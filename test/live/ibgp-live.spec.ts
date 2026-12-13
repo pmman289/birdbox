@@ -11,8 +11,8 @@ test('iBGP real HTTP topology → independent endpoints → readonly preview →
   await left.locator('input[pattern]').first().fill(`live_ibgp_${info.project.name}_left`); await right.locator('input[pattern]').first().fill(`live_ibgp_${info.project.name}_right`);
   await left.locator('input[type=number]').first().fill('1179'); await right.locator('input[type=number]').first().fill('2179');
   const before = await (await page.request.get('/api/ibgp-domains')).json();
-  const preflight = async () => { const b = page.getByRole('button', { name: '预检并查看变更', exact: true }); await expect(b).toBeEnabled(); await b.click(); await expect(page.locator('.ibgp-change-review > summary')).toHaveText(/· 通过$/); };
-  const apply = async () => { await page.getByRole('button', { name: '确认应用', exact: true }).click(); await expect(page.getByRole('button', { name: '保存域', exact: true })).toBeVisible(); };
+  const preflight = async () => { const b = page.getByRole('button', { name: /^保存域/ }).last(); await expect(b).toBeEnabled(); await b.click(); await expect(page.getByRole('dialog', { name: '保存前预检', exact: true })).toBeVisible(); await expect(page.getByRole('button', { name: /^确认应用/ })).toBeEnabled(); };
+  const apply = async () => { await page.getByRole('button', { name: /^确认应用/ }).click(); await expect(page.getByRole('dialog', { name: '保存前预检', exact: true })).not.toBeVisible(); await expect(page.getByRole('button', { name: /^保存域/ }).last()).toBeVisible(); };
   await preflight(); const after = await (await page.request.get('/api/ibgp-domains')).json(); expect(after.inventory).toEqual(before.inventory); await apply();
   let stored = await (await page.request.get('/api/ibgp-domains')).json(); const domain = stored.domains.find((d: any) => d.name === name); expect(domain).toBeTruthy(); let sessions = stored.inventory.sessions.filter((s: any) => s.managedBy?.domainId === domain.id); expect(sessions.map((s: any) => s.localPort)).toEqual([1179, 2179]);
   await expect(left.locator('input[pattern]').first()).toHaveValue(`live_ibgp_${info.project.name}_left`);

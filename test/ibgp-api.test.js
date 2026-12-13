@@ -109,8 +109,44 @@ test('iBGP preview only stages nodes whose complete config changed', async t => 
  assert.equal((await h.request('POST', '/api/ibgp-domains', accepted(first))).statusCode, 201);
  h.calls.length = 0;
  const changed = await preview(h, { ...first.domain, sessionUpdates: first.sessions.map((session, index) => index === 0 ? { ...session, protocolName: 'left_changed' } : session) });
- assert.equal(changed.configs.find(item => item.nodeId === 'one').checked, true);
- assert.equal(changed.configs.find(item => item.nodeId === 'two').checked, false);
+ assert.deepEqual(changed.affectedNodeIds, ['one']);
+ assert.deepEqual(changed.configs.map(item => item.nodeId), ['one']);
+ assert.equal(changed.configs[0].checked, true);
  assert.equal(h.calls.filter(call => call.method === 'bird.stage').length, 1);
  assert.equal(h.calls.find(call => call.method === 'bird.stage').nodeId, 'one');
+});
+
+test('iBGP applies only nodes whose generated config changed', async t => {
+ const h = await setupResourceApi(t);
+ await h.store.mutate((state) => {
+  const seed = state.nodes[0];
+  state.nodes.push(
+   { ...seed, id: 'three', name: 'three', routerId: '192.0.2.3' },
+   { ...seed, id: 'four', name: 'four', routerId: '192.0.2.4' },
+  );
+ });
+ const fourNodeCandidate = {
+  id: 'core', name: 'Core', asn: 64512,
+  members: ['one', 'two', 'three', 'four'].map((nodeId, index) => ({ nodeId, address: `192.0.2.${index + 1}` })),
+  adjacencies: [
+   { id: 'pair_a', leftNodeId: 'one', rightNodeId: 'two', leftSessionId: 'left_a', rightSessionId: 'right_a', enabled: true },
+   { id: 'pair_b', leftNodeId: 'three', rightNodeId: 'four', leftSessionId: 'left_b', rightSessionId: 'right_b', enabled: true },
+  ], layout: {},
+ };
+ const first = await preview(h, fourNodeCandidate);
+ assert.deepEqual([...first.affectedNodeIds].sort(), ['four', 'one', 'three', 'two']);
+ assert.deepEqual(first.configs.map(item => item.nodeId).sort(), ['four', 'one', 'three', 'two']);
+ assert.equal((await h.request('POST', '/api/ibgp-domains', accepted(first))).statusCode, 201);
+
+ const changedSessions = first.sessions.map((session, index) => index === 0 ? { ...session, localPort: 1179 } : session);
+ const changed = await preview(h, { ...first.domain, sessionUpdates: changedSessions });
+ assert.deepEqual([...changed.affectedNodeIds].sort(), ['one', 'two']);
+ assert.deepEqual(changed.configs.map(item => item.nodeId).sort(), ['one', 'two']);
+ assert.ok(changed.configs.every(item => item.checked));
+
+ h.calls.length = 0;
+ const applied = await h.request('PUT', '/api/ibgp-domains/core', accepted(changed));
+ assert.equal(applied.statusCode, 200, applied.body);
+ assert.deepEqual([...applied.json().deployment.nodeIds].sort(), ['one', 'two']);
+ assert.deepEqual([...new Set(h.calls.map(call => call.nodeId))].sort(), ['one', 'two']);
 });

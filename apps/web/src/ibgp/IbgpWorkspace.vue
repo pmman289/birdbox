@@ -36,6 +36,7 @@ const selectedNodeId = ref<string | null>(null);
 const selectedAdjacencyId = ref<string | null>(null);
 const endpointView = ref<"left" | "right" | "both">("left");
 const workspace = ref<HTMLElement | null>(null);
+const reviewDialog = ref<HTMLDialogElement | null>(null);
 const draft = ref<IbgpDomain | null>(null);
 const sessionDrafts = ref<Record<string, BgpSession>>({});
 const loading = ref(false);
@@ -71,8 +72,6 @@ const policyActionContext = ref<{
   family: AddressFamily;
   direction: "import" | "export";
 } | null>(null);
-let previewTimer: number | null = null;
-let previewQueued = false;
 let previewAbort: AbortController | null = null;
 let adjacencySequence = 0;
 let domainLoadSequence = 0;
@@ -250,15 +249,14 @@ async function focusPairSide(side: "left" | "right"): Promise<void> {
 const workflowSteps = computed(() => [
   { id: "domain", title: "域与节点", detail: `${draft.value?.members.length ?? 0} 个成员 · AS${draft.value?.asn ?? '未设置'}` },
   { id: "connections", title: "连接与双端", detail: draft.value?.adjacencies.length ? `${draft.value.adjacencies.length} 条连接 · 分端编辑` : "在拓扑中选择端点 A 和端点 B" },
-  { id: "review", title: "预检与应用", detail: previewValid.value ? "当前草稿已通过预检" : "检查所有受影响节点", disabled: previewPending.value },
+  { id: "review", title: "预检与应用", detail: previewValid.value ? "当前草稿已通过预检" : "保存时检查实际变更节点", disabled: previewPending.value },
 ]);
 async function focusWorkflowStep(id: string): Promise<void> {
   if (id === "review") {
-    reviewOpen.value = true;
-    await runPreview();
-    await nextTick();
+    await openReview();
+    return;
   }
-  const selector = id === "domain" ? ".ibgp-domain-strip" : id === "connections" ? ".ibgp-connection-panel" : ".ibgp-change-review";
+  const selector = id === "domain" ? ".ibgp-domain-strip" : ".ibgp-connection-panel";
   const target = workspace.value?.querySelector<HTMLElement>(selector);
   target?.scrollIntoView({ behavior: "smooth", block: "start" });
   target?.focus({ preventScroll: true });
@@ -498,6 +496,9 @@ function newDomain(): void {
 }
 
 function resetReview(): void {
+  previewAbort?.abort();
+  previewAbort = null;
+  previewPending.value = false;
   reviewed.value = null;
   previewValid.value = null;
   previewSides.value = [];
@@ -506,6 +507,7 @@ function resetReview(): void {
   latestContext.value = null;
   reviewOpen.value = false;
   deploymentResult.value = null;
+  if (reviewDialog.value?.open) reviewDialog.value.close();
 }
 
 async function compareLatest(): Promise<void> {
@@ -536,21 +538,27 @@ function rebaseDraft(useLatest: boolean): void {
       if (session.bgp.aoKeys === "********") session.bgp.aoKeys = "";
     }
   }
-  schedulePreview();
+  if (!useLatest && !conflict.value) void openReview();
 }
 
-async function saveDomain(): Promise<void> {
+async function openReview(): Promise<void> {
   if (!draft.value || saving.value || conflict.value || layoutSaving.value) return;
-  if (!reviewed.value || reviewed.value.signature !== previewSignature.value || !reviewed.value.response.valid) {
-    reviewOpen.value = true;
-    await runPreview();
-    return;
-  }
+  reviewOpen.value = true;
+  await nextTick();
+  if (!reviewDialog.value?.open) reviewDialog.value?.showModal();
+  await runPreview();
+}
+
+function closeReview(): void {
+  previewAbort?.abort();
+  reviewOpen.value = false;
+  if (reviewDialog.value?.open) reviewDialog.value.close();
+}
+
+async function applyReviewedDomain(): Promise<void> {
+  if (!draft.value || saving.value || conflict.value || layoutSaving.value) return;
   const accepted = reviewed.value;
-  const names = accepted.response.configs?.map(item => item.nodeName) ?? [];
-  if (!window.confirm(`将应用 iBGP 域“${draft.value.name}”的配置${names.length ? `，影响节点：${names.join("、")}` : ""}。是否确认下发？`)) return;
-  // The browser confirmation may have remained open while async state changed.
-  if (accepted !== reviewed.value || accepted.signature !== previewSignature.value || conflict.value) return;
+  if (!accepted || !accepted.response.valid || accepted.signature !== previewSignature.value || conflict.value) return;
   saving.value = true;
   error.value = "";
   try {
@@ -575,7 +583,11 @@ async function saveDomain(): Promise<void> {
     }
     if (cause instanceof ApiError && cause.code === "STATE_CONFLICT") conflict.value = true;
     if (cause instanceof ApiError && cause.code === "IBGP_PREVIEW_STALE") reviewed.value = null;
-  } finally { saving.value = false; }
+    closeReview();
+  } finally {
+    saving.value = false;
+    if (accepted !== reviewed.value || conflict.value) closeReview();
+  }
 }
 
 async function removeDomain(): Promise<void> {
@@ -619,7 +631,8 @@ async function saveLayout(): Promise<void> {
     });
     if (selectedDomainId.value === domainId && typeof revision === "number" && response.inventoryRevision === revision + 1) inventoryRevision.value = response.inventoryRevision;
     reviewed.value = null;
-    schedulePreview();
+    previewValid.value = null;
+    previewSides.value = [];
   } catch (cause) {
     error.value = cause instanceof Error ? cause.message : "保存拓扑位置失败";
   } finally {
@@ -807,18 +820,15 @@ const previewSignature = computed(() => {
   return JSON.stringify({ ...domain, sessionUpdates: Object.values(sessionDrafts.value) });
 });
 
-function schedulePreview(): void {
-  if (previewTimer !== null) window.clearTimeout(previewTimer);
+function invalidateReview(): void {
+  previewAbort?.abort();
   reviewed.value = null;
   previewValid.value = null;
   previewSides.value = [];
-  if (!previewSignature.value || conflict.value || saving.value) return;
-  previewTimer = window.setTimeout(() => void runPreview(), 650);
 }
+
 async function runPreview(): Promise<void> {
   if (!mounted || !draft.value || conflict.value || saving.value) return;
-  if (previewTimer !== null) window.clearTimeout(previewTimer);
-  if (previewPending.value) { previewQueued = true; return; }
   const signature = previewSignature.value;
   if (!signature) return;
   const domainId = selectedDomainId.value;
@@ -837,23 +847,25 @@ async function runPreview(): Promise<void> {
       method: "POST", body: JSON.stringify({ ...domainPayload(draft.value), inventoryRevision: revision }), mutationWait: false, signal: controller.signal,
     });
     if (!mounted) return;
-    if (signature !== previewSignature.value || domainId !== selectedDomainId.value || revision !== inventoryRevision.value) { previewQueued = true; return; }
+    if (signature !== previewSignature.value || domainId !== selectedDomainId.value || revision !== inventoryRevision.value) return;
     // Keep typed credentials and unsaved fields. The normalized candidate lives only in the reviewed snapshot.
     reviewed.value = { signature, response };
     previewSides.value = response.sides;
     previewValid.value = response.valid;
   } catch (cause) {
     if (controller.signal.aborted) return;
-    if (!mounted || signature !== previewSignature.value || domainId !== selectedDomainId.value || revision !== inventoryRevision.value) { previewQueued = true; return; }
+    if (!mounted || signature !== previewSignature.value || domainId !== selectedDomainId.value || revision !== inventoryRevision.value) return;
     previewValid.value = false;
     previewError.value = cause instanceof Error ? cause.message : "iBGP 两端配置预检失败";
-    if (cause instanceof ApiError && cause.code === "STATE_CONFLICT") conflict.value = true;
+    if (cause instanceof ApiError && cause.code === "STATE_CONFLICT") {
+      conflict.value = true;
+      closeReview();
+    }
   } finally {
     if (previewAbort === controller) {
       previewAbort = null;
       previewPending.value = false;
     }
-    if (previewQueued && !previewAbort) { previewQueued = false; schedulePreview(); }
   }
 }
 function beforeUnload(event: BeforeUnloadEvent): void {
@@ -864,7 +876,7 @@ function confirmLeave(): boolean {
 }
 defineExpose({ confirmLeave });
 
-watch(previewSignature, schedulePreview);
+watch(previewSignature, invalidateReview);
 watch([selectedAdjacencyId, selectedNodeId], () => { endpointView.value = selectedAdjacency.value?.rightNodeId === selectedNodeId.value ? "right" : "left"; });
 watch(
   sessionDrafts,
@@ -902,7 +914,6 @@ onBeforeUnmount(() => {
   window.removeEventListener("birdbox:app-ready", handleAppReady);
   window.removeEventListener("beforeunload", beforeUnload);
   window.removeEventListener("resize", refreshCanvasViewport);
-  if (previewTimer !== null) window.clearTimeout(previewTimer);
   previewAbort?.abort();
   if (runtimeTimer !== null) window.clearInterval(runtimeTimer);
 });
@@ -956,17 +967,32 @@ onBeforeUnmount(() => {
         <button class="secondary-button" type="button" @click="rebaseDraft(false)">保留本地草稿并重新预检</button>
       </template>
     </section>
-    <details v-if="reviewOpen" class="ibgp-change-review" tabindex="-1" open>
-      <summary>预检与配置变更 · {{ previewPending ? '检查中' : previewValid === true ? '通过' : previewValid === false ? '未通过' : '待预检' }}</summary>
-      <p v-if="previewError" class="form-error">{{ previewError }}</p>
-      <p v-if="!previewPending && !previewError && !reviewed?.response.configs?.length">暂无节点配置差异；空域不会建立邻接。</p>
-      <details v-for="item in reviewed?.response.configs ?? []" :key="item.nodeId">
-        <summary>{{ item.nodeName }} · {{ item.validation.ok ? '通过' : '失败' }}<template v-if="item.checked === false"> · 未变化，已跳过远端预检</template></summary>
-        <p v-if="!item.validation.ok" class="form-error">{{ item.validation.stderr || item.validation.stdout }}</p>
-        <pre>{{ item.diff }}</pre>
-      </details>
-      <button class="primary-button" type="button" :disabled="saving || previewPending || !previewValid || conflict" @click="saveDomain">确认应用</button>
-    </details>
+    <dialog ref="reviewDialog" class="editor-dialog ibgp-review-dialog" aria-labelledby="ibgpReviewTitle" @cancel.prevent="closeReview">
+      <div class="dialog-head"><span class="dialog-icon">✓</span><div><p class="eyebrow">iBGP 保存预检</p><h2 id="ibgpReviewTitle">保存前预检</h2></div></div>
+      <p class="dialog-note">仅检查并下发完整生成配置实际发生变化的节点；未变化节点不会连接、预检或应用。</p>
+      <p v-if="previewError" class="form-error" role="alert">{{ previewError }}</p>
+      <p v-if="previewPending" class="ibgp-status-notice" role="status">正在检查实际受影响节点的候选配置…</p>
+      <template v-else-if="reviewed">
+        <div class="ibgp-review-affected">
+          <strong>受影响节点 {{ reviewed.response.affectedNodeIds.length }}</strong>
+          <div v-if="reviewed.response.configs?.length" class="ibgp-review-node-list">
+            <span v-for="item in reviewed.response.configs" :key="item.nodeId">{{ item.nodeName }}</span>
+          </div>
+          <p v-else>未检测到节点配置变化，本次只保存 iBGP 域元数据。</p>
+        </div>
+        <div v-if="reviewed.response.configs?.length" class="ibgp-review-list">
+          <details v-for="item in reviewed.response.configs" :key="item.nodeId">
+            <summary>{{ item.nodeName }} · {{ item.validation.ok ? '预检通过' : '预检失败' }}</summary>
+            <p v-if="!item.validation.ok" class="form-error">{{ item.validation.stderr || item.validation.stdout }}</p>
+            <pre>{{ item.diff }}</pre>
+          </details>
+        </div>
+      </template>
+      <div class="dialog-actions">
+        <button class="secondary-button" type="button" :disabled="saving" @click="closeReview">{{ previewPending ? '取消预检' : '取消' }}</button>
+        <button class="primary-button" type="button" :disabled="saving || previewPending || !reviewed || !previewValid || conflict" @click="applyReviewedDomain">{{ saving ? '正在应用' : `确认应用${reviewed ? ` · ${reviewed.response.affectedNodeIds.length} 个节点` : ''}` }}</button>
+      </div>
+    </dialog>
     <p v-if="saving" class="ibgp-status-notice" role="status">正在串行检查并应用各节点配置，请保持页面打开；单个节点失败会明确标记并尝试回滚。</p>
     <section v-if="deploymentResult" class="ibgp-status-notice" role="status">
       <p>{{ deploymentResult.applied ? '应用完成' : '应用未完成' }}</p>
@@ -1214,16 +1240,15 @@ onBeforeUnmount(() => {
       </section>
     </div>
     <div v-if="draft" class="protocol-action-bar" role="region" aria-label="iBGP 配置操作">
-      <span class="protocol-action-state">{{ draftDirty ? '有待应用修改' : '当前配置' }} · {{ previewValid ? '预检通过' : '应用前需预检' }} · {{ draft.members.length }} 个成员</span>
+      <span class="protocol-action-state">{{ draftDirty ? '有待应用修改' : '当前配置' }} · {{ previewValid ? '预检通过' : '保存时预检实际变更节点' }} · {{ draft.members.length }} 个成员</span>
       <div class="form-actions">
-        <button class="secondary-button" type="button" :disabled="saving || previewPending || conflict || !draft" @click="reviewOpen = true; runPreview()">预检并查看变更</button>
         <button
           class="primary-button"
           type="button"
           :disabled="
             saving || previewPending || !draft || conflict || layoutSaving
           "
-          @click="saveDomain"
+          @click="openReview"
         >
           {{ saving ? "正在保存" : draftDirty ? "保存域 · 有未保存修改" : "保存域" }}
         </button>

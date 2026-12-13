@@ -515,6 +515,7 @@ export interface IbgpDomainPreviewResponse {
   inventoryRevision?: number | null;
   previewId?: string;
   candidateHash?: string;
+  affectedNodeIds: string[];
   configs?: Array<{ nodeId: string; nodeName: string; config: string; previousConfig: string; diff: string; checked: boolean; validation: NodeCommandResponse }>;
   valid: boolean;
   domain: IbgpDomain;

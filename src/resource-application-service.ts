@@ -510,7 +510,17 @@ export function createResourceApplicationService(
     candidate.peers.push(...expanded.peers);
     candidate.sessions.push(...expanded.sessions);
     const inventory = validateInventory(candidate);
-    return { domain, sessions: expanded.sessions, inventory, affected: uniqueNodeIds(previous ? domainNodeIds(previous) : [], domainNodeIds(domain)) };
+    // Domain membership is only an editing/display scope. Applying an iBGP
+    // change must touch the nodes whose complete generated configuration
+    // actually changed, otherwise adding unrelated managed nodes to a domain
+    // would redeploy every router on each save.
+    const affected = uniqueNodeIds(previous ? domainNodeIds(previous) : [], domainNodeIds(domain))
+      .filter((nodeId) => {
+        const before = defineConfigText(configBundleForNode(current, findNode(current, nodeId)));
+        const after = defineConfigText(configBundleForNode(inventory, findNode(inventory, nodeId)));
+        return before !== after;
+      });
+    return { domain, sessions: expanded.sessions, inventory, affected };
   }
   async function saveIbgp(body: Record<string, unknown>, domainId?: string) {
     const token = body.previewId ? ibgpPreviews.get(String(body.previewId)) : undefined;
@@ -1616,10 +1626,12 @@ export function createResourceApplicationService(
         return { nodeId, nodeName: node.name, config, previousConfig, diff: configDiff(previousConfig, config), checked: !unchanged, validation };
       }));
       const sides: IbgpPreviewSide[] = candidate.sessions.map(session => {
-        const entry = configs.find(item => item.nodeId === session.nodeId)!;
+        const node = findNode(candidate.inventory, session.nodeId);
+        const entry = configs.find(item => item.nodeId === session.nodeId);
+        const config = entry?.config ?? defineConfigText(configBundleForNode(candidate.inventory, node));
         const adjacency = candidate.domain.adjacencies.find(item => item.id === session.managedBy?.adjacencyId)!;
-        return { side: adjacency.leftSessionId === session.id ? "left" : "right", nodeId: session.nodeId, nodeName: entry.nodeName,
-          session, config: bgpProtocolBlock(entry.config, session.protocolName), validation: entry.validation };
+        return { side: adjacency.leftSessionId === session.id ? "left" : "right", nodeId: session.nodeId, nodeName: node.name,
+          session, config: bgpProtocolBlock(config, session.protocolName), validation: entry?.validation ?? { ok: true, stdout: "", stderr: "" } };
       });
       const valid = configs.every(item => item.validation.ok);
       const candidateHash = ibgpHash(candidate.domain, candidate.sessions);
@@ -1629,7 +1641,7 @@ export function createResourceApplicationService(
         if (ibgpPreviews.size >= 200) ibgpPreviews.delete(ibgpPreviews.keys().next().value!);
         ibgpPreviews.set(previewId, { domain: candidate.domain, sessions: candidate.sessions, hash: candidateHash, revision, expiresAt: Date.now() + 300_000 });
       }
-      return { status: 200, payload: { valid, domain: candidate.domain, sessions: candidate.sessions, sides, configs, inventoryRevision: revision, previewId, candidateHash } };
+      return { status: 200, payload: { valid, domain: candidate.domain, sessions: candidate.sessions, affectedNodeIds: candidate.affected, sides, configs, inventoryRevision: revision, previewId, candidateHash } };
     }
   },
 
