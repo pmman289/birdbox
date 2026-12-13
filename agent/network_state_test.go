@@ -267,6 +267,44 @@ func TestIPRuleListingHandlesAllSourcesAndCanonicalAddresses(t *testing.T) {
 	}
 }
 
+func TestIPRuleListingUsesIPRoutePrefixLengths(t *testing.T) {
+	data, _ := json.Marshal(map[string]any{
+		"priority": 14096,
+		"src":      "192.168.8.0",
+		"srclen":   24,
+		"table":    "200",
+	})
+	var raw map[string]json.RawMessage
+	_ = json.Unmarshal(data, &raw)
+	rule, valid := installedIPRule(raw)
+	if !valid || rule != (ipRuleInput{Priority: 14096, Source: "192.168.8.0/24", Table: 200}) {
+		t.Fatalf("source prefix length not parsed: %+v, valid=%v", rule, valid)
+	}
+
+	data, _ = json.Marshal(map[string]any{
+		"priority": 9000,
+		"dst":      "203.0.113.0",
+		"dstlen":   24,
+		"table":    "254",
+	})
+	raw = nil
+	_ = json.Unmarshal(data, &raw)
+	rule, valid = installedIPRule(raw)
+	if !valid || rule != (ipRuleInput{Priority: 9000, Destination: "203.0.113.0/24", Table: 254}) {
+		t.Fatalf("destination prefix length not parsed: %+v, valid=%v", rule, valid)
+	}
+
+	manager, kernel := setupIPRuleManager(t)
+	owned := ipRuleInput{Priority: 14096, Source: "192.168.8.0/24", Table: 200}
+	kernel.rules = []map[string]any{{"priority": 14096, "src": "192.168.8.0", "srclen": 24, "table": "200"}}
+	if err := manager.apply(context.Background(), []ipRuleInput{owned}, nil); err != nil {
+		t.Fatalf("managed prefix rule was treated as unmanaged: %v", err)
+	}
+	if len(kernel.rules) != 0 {
+		t.Fatalf("managed prefix rule was not removed: %+v", kernel.rules)
+	}
+}
+
 func TestPolicyInspectionRejectsUnstructuredOrUnsafeSelectors(t *testing.T) {
 	for _, params := range []map[string]any{
 		{"tables": []any{"200; id"}, "priorities": []any{}},

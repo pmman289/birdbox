@@ -139,7 +139,7 @@ func installedIPRule(raw map[string]json.RawMessage) (ipRuleInput, bool) {
 	// Additional selectors (fwmark, interfaces, ports, inversion, etc.) belong
 	// to other tools and must not be removed by a less specific deletion.
 	for key := range raw {
-		if key != "priority" && key != "src" && key != "dst" && key != "table" && key != "protocol" {
+		if key != "priority" && key != "src" && key != "srclen" && key != "dst" && key != "dstlen" && key != "table" && key != "protocol" {
 			return ipRuleInput{}, false
 		}
 	}
@@ -148,8 +148,23 @@ func installedIPRule(raw map[string]json.RawMessage) (ipRuleInput, bool) {
 		return ipRuleInput{}, false
 	}
 	var source, destination, table string
+	var sourceLength, destinationLength int64
 	_ = json.Unmarshal(raw["src"], &source)
 	_ = json.Unmarshal(raw["dst"], &destination)
+	sourceLengthSet := false
+	if value, ok := raw["srclen"]; ok {
+		if json.Unmarshal(value, &sourceLength) != nil || sourceLength < 0 || sourceLength > 32 {
+			return ipRuleInput{}, false
+		}
+		sourceLengthSet = true
+	}
+	destinationLengthSet := false
+	if value, ok := raw["dstlen"]; ok {
+		if json.Unmarshal(value, &destinationLength) != nil || destinationLength < 0 || destinationLength > 32 {
+			return ipRuleInput{}, false
+		}
+		destinationLengthSet = true
+	}
 	if json.Unmarshal(raw["table"], &table) != nil {
 		table = string(raw["table"])
 	}
@@ -163,13 +178,21 @@ func installedIPRule(raw map[string]json.RawMessage) (ipRuleInput, bool) {
 	value := map[string]any{"priority": float64(priority), "table": float64(lookup)}
 	if source != "" && source != "all" && source != "0.0.0.0/0" {
 		if !strings.Contains(source, "/") {
-			source += "/32"
+			if sourceLengthSet {
+				source += "/" + strconv.FormatInt(sourceLength, 10)
+			} else {
+				source += "/32"
+			}
 		}
 		value["source"] = source
 	}
 	if destination != "" && destination != "all" && destination != "0.0.0.0/0" {
 		if !strings.Contains(destination, "/") {
-			destination += "/32"
+			if destinationLengthSet {
+				destination += "/" + strconv.FormatInt(destinationLength, 10)
+			} else {
+				destination += "/32"
+			}
 		}
 		value["destination"] = destination
 	}
