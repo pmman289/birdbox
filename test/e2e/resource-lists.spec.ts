@@ -91,3 +91,37 @@ for (const width of [375, 390, 430]) test(`resource filters, long tables and pag
  await page.locator('#resourceFamilyFilter').selectOption('ipv6'); await expect(page.getByRole('button', { name: '第 1 页', exact: true })).toHaveAttribute('aria-current', 'page'); await page.locator('#resourceKeyword').fill('不匹配'); await expect(page.getByTestId('resource-list-empty')).toBeVisible(); await page.getByRole('button', { name: '清除全部筛选', exact: true }).click(); await expect(page.locator('#managementStaticRows > tr')).toHaveCount(10);
  expect(h.errors).toEqual([]);
 });
+
+test('batch Agent upgrade survives dialog close, restores completed status and fits mobile width', async ({ page }) => {
+ const h = await fixture(page);
+ const agentIds = Array.from({ length: 25 }, (_, i) => `list_agent_${i + 1}`);
+ await page.route('**/api/agent/status', route => route.fulfill({ json: { agents: agentIds.map((nodeId) => ({ nodeId, connected: true, agentVersion: 'old', architecture: 'amd64', platform: 'linux', hostname: nodeId })) } }));
+ let currentJob: any = null;
+ let completeJob = false;
+ await page.route('**/api/agent/upgrades/batch', async route => {
+  if (route.request().method() === 'POST') {
+   const body = route.request().postDataJSON();
+   const ids = body.nodes.map((item: any) => item.nodeId);
+   currentJob = { id: 'batch-test', status: 'running', createdAt: new Date().toISOString(), startedAt: new Date().toISOString(), finishedAt: null, currentNodeId: ids[0], items: ids.map((nodeId: string, index: number) => ({ nodeId, status: index === 0 ? 'running' : 'pending', startedAt: index === 0 ? new Date().toISOString() : null, finishedAt: null, error: null })) };
+   return route.fulfill({ status: 202, json: { job: currentJob } });
+  }
+  if (completeJob && currentJob) {
+   currentJob = { ...currentJob, status: 'completed', currentNodeId: null, finishedAt: new Date().toISOString(), items: currentJob.items.map((item: any, index: number) => index === 0 ? { ...item, status: 'success', finishedAt: new Date().toISOString() } : index === 1 ? { ...item, status: 'skipped', error: '已是最新版本 0.38.0-alpha.16', finishedAt: new Date().toISOString() } : { ...item, status: 'skipped', error: 'Agent 当前未连接', finishedAt: new Date().toISOString() }) };
+  }
+  return route.fulfill({ json: { job: currentJob } });
+ });
+ await page.getByRole('button', { name: '选择全部筛选结果（25 个 Agent）', exact: true }).click();
+ await page.getByRole('button', { name: '批量升级 Agent', exact: true }).click();
+ await expect(page.getByRole('dialog', { name: '批量升级 Agent' })).toBeVisible();
+ await page.getByRole('button', { name: '开始批量升级', exact: true }).click();
+ await expect(page.getByRole('dialog', { name: '批量升级 Agent' })).toContainText('升级中');
+ await page.getByRole('button', { name: '关闭，后台继续', exact: true }).click();
+ await expect(page.getByRole('dialog', { name: '批量升级 Agent' })).not.toBeVisible();
+ completeJob = true;
+ await page.setViewportSize({ width: 390, height: 844 });
+ await page.getByRole('button', { name: '批量升级 Agent', exact: true }).click();
+ await expect(page.getByRole('dialog', { name: '批量升级 Agent' })).toContainText('成功 1');
+ await expect(page.getByRole('dialog', { name: '批量升级 Agent' })).toContainText('已是最新版本');
+ expect(await page.getByRole('dialog', { name: '批量升级 Agent' }).evaluate(el => el.scrollWidth <= el.clientWidth + 1)).toBe(true);
+ expect(h.errors).toEqual([]);
+});

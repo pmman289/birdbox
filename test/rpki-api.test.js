@@ -48,8 +48,8 @@ test('RPKI old/new node scopes are preflighted; node failures are isolated; fail
  const moved=await requestPreview(h,{id,nodeIds:['two']}); assert.deepEqual(new Set(moved.configs.map(c=>c.nodeId)),new Set(['one','two']));
  assert.doesNotMatch(moved.configs.find(c=>c.nodeId==='one').config,/protocol rpki/);
  await h.service.updateRpki(id,apply(moved));
- h.failures.set('two:bird.stage','节点预检超时');
- const invalid=await requestPreview(h,{id,nodeIds:null}); assert.equal(invalid.valid,false); assert.equal(invalid.configs.find(c=>c.nodeId==='one').validation.ok,true); assert.equal(invalid.configs.find(c=>c.nodeId==='two').validation.ok,false);
+ h.failures.set('one:bird.stage','节点预检超时');
+ const invalid=await requestPreview(h,{id,nodeIds:null}); assert.equal(invalid.valid,false); assert.equal(invalid.configs.find(c=>c.nodeId==='one').validation.ok,false); assert.equal(invalid.configs.find(c=>c.nodeId==='two').validation.ok,true);
  assert.equal((await h.request('PUT',`/api/rpki/${id}`,apply(invalid))).json().code,'RPKI_PREVIEW_STALE');
  h.failures.clear(); const ready=await requestPreview(h,{id,nodeIds:null}); const before=await h.store.read(); h.calls.length=0;
  h.failures.set('two:bird.apply','apply failed');

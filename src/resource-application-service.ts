@@ -139,6 +139,10 @@ export function createResourceApplicationService(
   function defineConfigText(bundle: ReturnType<typeof configBundleForNode>): string {
     return [bundle.main, ...bundle.resources.map(file => `\n# 文件 ${file.relativePath}\n${file.content}`)].join("\n");
   }
+  /** Skip remote BIRD parsing when the complete node bundle is byte-identical. */
+  function unchangedValidation(unchanged: boolean, validate: () => Promise<Awaited<ReturnType<typeof stageAndValidate>>>): Promise<Awaited<ReturnType<typeof stageAndValidate>>> {
+    return unchanged ? Promise.resolve({ ok: true, stdout: "", stderr: "" }) : validate();
+  }
   function defineDiff(before: string, after: string): string {
     if (before === after) return "无配置变化";
     const a = before.split("\n"), b = after.split("\n");
@@ -511,6 +515,7 @@ export function createResourceApplicationService(
   async function saveIbgp(body: Record<string, unknown>, domainId?: string) {
     const token = body.previewId ? ibgpPreviews.get(String(body.previewId)) : undefined;
     let affected: string[] = [];
+    const lockedNodeIds: string[] = [];
     const { state, result: domain, deployment } = await mutateAndApply(async draft => {
       const current = await store.read();
       assertIbgpRevision(body, current);
@@ -527,9 +532,10 @@ export function createResourceApplicationService(
       const candidate = ibgpCandidate(draft, restored, previous, id, token?.sessions);
       if (token && ibgpHash(candidate.domain, candidate.sessions) !== token.hash) fail(409, "iBGP 草稿已变化，请重新预检", "IBGP_PREVIEW_STALE");
       affected = candidate.affected;
+      lockedNodeIds.splice(0, lockedNodeIds.length, ...affected);
       Object.assign(draft, candidate.inventory);
       return candidate.domain;
-    }, () => affected);
+    }, () => affected, { lockedNodeIds: () => lockedNodeIds });
     event("success", `已${domainId ? "更新" : "创建"} iBGP 域 ${domain.name}`);
     return { status: domainId ? 200 : 201, payload: { domain, inventory: state, inventoryRevision: store.revisionOf(state), deployment, events: events() } };
   }
@@ -834,8 +840,9 @@ export function createResourceApplicationService(
       const probeState = resource.enabled ? state : validateInventory(probe);
       const configs = await Promise.all(affected.map(async nodeId => {
         const node = findNode(state, nodeId), bundle = configBundleForNode(state, node);
-        const validation = await stageAndValidate(node, resource.enabled ? bundle : configBundleForNode(probeState, node)).catch((error: unknown) => ({ ok: false, stdout: "", stderr: error instanceof Error ? error.message : "节点预检失败" }));
         const config = defineConfigText(bundle);
+        const targetBundle = resource.enabled ? bundle : configBundleForNode(probeState, node);
+        const validation = await unchangedValidation(defineConfigText(targetBundle) === defineConfigText(configBundleForNode(current, findNode(current, nodeId))), () => stageAndValidate(node, targetBundle)).catch((error: unknown) => ({ ok: false, stdout: "", stderr: error instanceof Error ? error.message : "节点预检失败" }));
         return { nodeId, config, diff: defineDiff(defineConfigText(configBundleForNode(current, findNode(current, nodeId))), config), validation };
       }));
       const valid = configs.every(item => item.validation.ok), previewId = randomUUID(), candidateHash = systemHash(resource), revision = store.revisionOf(current);
@@ -862,7 +869,7 @@ export function createResourceApplicationService(
       const configs = await Promise.all(affected.map(async (nodeId) => {
         const node = findNode(state, nodeId);
         const bundle = configBundleForNode(state, node);
-        const validation = await stageAndValidate(node, bundle).catch((error: unknown) => ({ ok: false, stdout: "", stderr: error instanceof Error ? error.message : "节点预检失败", code: "NODE_PREFLIGHT_ERROR" }));
+        const validation = await unchangedValidation(defineConfigText(bundle) === defineConfigText(configBundleForNode(current, findNode(current, nodeId))), () => stageAndValidate(node, bundle)).catch((error: unknown) => ({ ok: false, stdout: "", stderr: error instanceof Error ? error.message : "节点预检失败", code: "NODE_PREFLIGHT_ERROR" }));
         return { nodeId, config: bundle.main, validation };
       }));
       return { status: 200, payload: { valid: configs.every((item) => item.validation.ok), resource, configs } };
@@ -978,7 +985,8 @@ export function createResourceApplicationService(
       const previousConfig = configForNode(current, findNode(current, node.id));
       const probe = structuredClone(state);
       probe.staticProtocols.find(item => item.id === resource.id)!.enabled = true;
-      const validation = await stageAndValidate(node, resource.enabled ? bundle : configBundleForNode(validateInventory(probe), node)).catch((e: unknown) => ({ ok: false, stdout: "", stderr: e instanceof Error ? e.message : "节点预检失败" }));
+      const targetBundle = resource.enabled ? bundle : configBundleForNode(validateInventory(probe), node);
+      const validation = await unchangedValidation(defineConfigText(targetBundle) === defineConfigText(configBundleForNode(current, findNode(current, node.id))), () => stageAndValidate(node, targetBundle).catch((e: unknown) => ({ ok: false, stdout: "", stderr: e instanceof Error ? e.message : "节点预检失败" })));
       const oldLines = previousConfig.split("\n"), newLines = bundle.main.split("\n");
       let start = 0;
       while (start < oldLines.length && start < newLines.length && oldLines[start] === newLines[start]) start++;
@@ -1076,7 +1084,8 @@ export function createResourceApplicationService(
       const configs = await Promise.all(affected.map(async nodeId => {
         const node = findNode(inventory, nodeId), bundle = configBundleForNode(inventory, node);
         const config = defineConfigText(bundle);
-        const validation = await stageAndValidate(node, resourceAppliesToNode(resource, nodeId) ? configBundleForNode(probeInventory, node) : bundle)
+        const targetBundle = resourceAppliesToNode(resource, nodeId) ? configBundleForNode(probeInventory, node) : bundle;
+        const validation = await unchangedValidation(defineConfigText(targetBundle) === defineConfigText(configBundleForNode(current, node)), () => stageAndValidate(node, targetBundle))
           .catch((error: unknown) => ({ ok: false, stdout: "", stderr: error instanceof Error ? error.message : "节点预检失败" }));
         return { nodeId, config, diff: defineDiff(defineConfigText(configBundleForNode(current, node)), config), validation };
       }));
@@ -1176,7 +1185,8 @@ export function createResourceApplicationService(
       const configs = await Promise.all(affected.map(async nodeId => {
         const node = findNode(inventory, nodeId), bundle = configBundleForNode(inventory, node);
         const config = defineConfigText(bundle);
-        const validation = await stageAndValidate(node, resourceAppliesToNode(resource, nodeId) ? configBundleForNode(enabledProbe, node) : bundle)
+        const targetBundle = resourceAppliesToNode(resource, nodeId) ? configBundleForNode(enabledProbe, node) : bundle;
+        const validation = await unchangedValidation(defineConfigText(targetBundle) === defineConfigText(configBundleForNode(current, node)), () => stageAndValidate(node, targetBundle))
           .catch((error: unknown) => ({ ok: false, stdout: "", stderr: error instanceof Error ? error.message : String(error) }));
         return { nodeId, config, diff: configDiff(defineConfigText(configBundleForNode(current, node)), config), validation };
       }));
@@ -1289,7 +1299,8 @@ export function createResourceApplicationService(
       const configs = await Promise.all(affected.map(async nodeId => {
         const node = findNode(inventory, nodeId), bundle = configBundleForNode(inventory, node);
         const config = defineConfigText(bundle);
-        const validation = await stageAndValidate(node, resourceAppliesToNode(resource, nodeId) ? configBundleForNode(enabledProbe, node) : bundle)
+        const targetBundle = resourceAppliesToNode(resource, nodeId) ? configBundleForNode(enabledProbe, node) : bundle;
+        const validation = await unchangedValidation(defineConfigText(targetBundle) === defineConfigText(configBundleForNode(current, node)), () => stageAndValidate(node, targetBundle))
           .catch((error: unknown) => ({ ok: false, stdout: "", stderr: error instanceof Error ? error.message : String(error) }));
         return { nodeId, config, diff: configDiff(defineConfigText(configBundleForNode(current, node)), config), validation };
       }));
@@ -1578,8 +1589,11 @@ export function createResourceApplicationService(
     return { status: 200, payload: { domains, inventoryRevision: store.revisionOf(state), inventory: { ...state, ibgpDomains: domains } } };
   },
 
-  async previewIbgpDomain(body) {
-    return withDeploymentLock(async () => {
+  async previewIbgpDomain(body, signal?: AbortSignal) {
+    // Preview is read-only with respect to inventory and the active BIRD
+    // generated config. It must never hold the global deployment lock while a
+    // slow or offline member is being inspected.
+    {
       const current = await store.read();
       assertIbgpRevision(body, current);
       const requestedId = body.id ? String(body.id) : undefined;
@@ -1591,10 +1605,15 @@ export function createResourceApplicationService(
         const bundle = configBundleForNode(candidate.inventory, node);
         const config = defineConfigText(bundle);
         const previousConfig = defineConfigText(configBundleForNode(current, findNode(current, nodeId)));
+        const unchanged = config === previousConfig;
         let validation: Awaited<ReturnType<typeof stageAndValidate>>;
-        try { validation = await stageAndValidate(node, bundle); }
-        catch (cause) { validation = { ok: false, stdout: "", stderr: cause instanceof Error ? cause.message : String(cause), code: "NODE_CHECK_FAILED" }; }
-        return { nodeId, nodeName: node.name, config, previousConfig, diff: configDiff(previousConfig, config), validation };
+        if (unchanged) {
+          validation = { ok: true, stdout: "", stderr: "" };
+        } else {
+          try { validation = await stageAndValidate(node, bundle, { signal }); }
+          catch (cause) { validation = { ok: false, stdout: "", stderr: cause instanceof Error ? cause.message : String(cause), code: "NODE_CHECK_FAILED" }; }
+        }
+        return { nodeId, nodeName: node.name, config, previousConfig, diff: configDiff(previousConfig, config), checked: !unchanged, validation };
       }));
       const sides: IbgpPreviewSide[] = candidate.sessions.map(session => {
         const entry = configs.find(item => item.nodeId === session.nodeId)!;
@@ -1611,14 +1630,29 @@ export function createResourceApplicationService(
         ibgpPreviews.set(previewId, { domain: candidate.domain, sessions: candidate.sessions, hash: candidateHash, revision, expiresAt: Date.now() + 300_000 });
       }
       return { status: 200, payload: { valid, domain: candidate.domain, sessions: candidate.sessions, sides, configs, inventoryRevision: revision, previewId, candidateHash } };
-    });
+    }
   },
 
-  async createIbgpDomain(body) { return saveIbgp(body); },
-  async updateIbgpDomain(domainId, body) { return saveIbgp(body, domainId); },
+  async createIbgpDomain(body) {
+    const state = await store.read();
+    const candidate = ibgpCandidate(state, body, state.ibgpDomains.find(item => item.id === String(body.id ?? "")) ?? undefined);
+    return options.deploymentService.runWithNodeLocks(candidate.affected, () => saveIbgp(body));
+  },
+  async updateIbgpDomain(domainId, body) {
+    const state = await store.read();
+    const previous = state.ibgpDomains.find(item => item.id === domainId);
+    if (!previous) fail(404, "iBGP 域不存在");
+    const candidate = ibgpCandidate(state, body, previous, domainId);
+    return options.deploymentService.runWithNodeLocks(candidate.affected, () => saveIbgp(body, domainId));
+  },
 
   async deleteIbgpDomain(domainId, body = {}) {
+    const initial = await store.read();
+    const initialDomain = initial.ibgpDomains.find(item => item.id === domainId);
+    if (!initialDomain) fail(404, "iBGP 域不存在");
+    const lockedNodeIds = domainNodeIds(initialDomain);
     let affectedNodeIds: string[] = [];
+    return options.deploymentService.runWithNodeLocks(lockedNodeIds, async () => {
     const { state, result: domain, deployment } = await mutateAndApply(async draft => {
       assertIbgpRevision(body, await store.read());
       const index = draft.ibgpDomains.findIndex(item => item.id === domainId);
@@ -1629,9 +1663,10 @@ export function createResourceApplicationService(
       draft.peers = draft.peers.filter(peer => peer.managedBy?.domainId !== domainId);
       draft.sessions = draft.sessions.filter(session => session.managedBy?.domainId !== domainId);
       return target;
-    }, () => affectedNodeIds);
+    }, () => affectedNodeIds, { lockedNodeIds: () => affectedNodeIds });
     event("success", `已删除 iBGP 域 ${domain.name}`);
     return { status: 200, payload: { inventory: state, inventoryRevision: store.revisionOf(state), deployment, events: events() } };
+    });
   },
 
   async updateIbgpDomainLayout(domainId, body) {

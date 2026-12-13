@@ -368,12 +368,27 @@ func runCommandInDir(parent context.Context, executable string, args []string, t
 	return result
 }
 
+const (
+	// Read-only status queries must never pin the Agent's single execution
+	// loop. Configuration checks and commits retain a larger bounded window.
+	birdReadTimeout      = 20 * time.Second
+	birdConfigureTimeout = 60 * time.Second
+)
+
 func runBirdc(parent context.Context, socket, command string) commandResult {
-	return runCommand(parent, "birdc", []string{"-s", socket, command}, 120*time.Second, 8*1024*1024)
+	return runBirdcTimeout(parent, socket, command, birdReadTimeout)
 }
 
 func runBirdcVerbose(parent context.Context, socket, command string) commandResult {
-	return runCommand(parent, "birdc", []string{"-s", socket, "-v", command}, 120*time.Second, 8*1024*1024)
+	return runCommand(parent, "birdc", []string{"-s", socket, "-v", command}, birdReadTimeout, 8*1024*1024)
+}
+
+func runBirdcTimeout(parent context.Context, socket, command string, timeout time.Duration) commandResult {
+	return runCommand(parent, "birdc", []string{"-s", socket, command}, timeout, 8*1024*1024)
+}
+
+func runBirdcConfigure(parent context.Context, socket, command string) commandResult {
+	return runBirdcTimeout(parent, socket, command, birdConfigureTimeout)
 }
 
 func capturePath(path string) (pathState, error) {
@@ -703,7 +718,7 @@ func restoreSnapshot(snapshot map[string]pathState, gid int) error {
 
 func runBirdCheck(parent context.Context, mode, generated, socket string) commandResult {
 	if mode == "include" {
-		return runBirdc(parent, socket, "configure check")
+		return runBirdcConfigure(parent, socket, "configure check")
 	}
 	return runCommand(parent, "bird", []string{"-p", "-c", generated}, 120*time.Second, 8*1024*1024)
 }
@@ -968,7 +983,7 @@ func applyBirdTask(parent context.Context, params map[string]any, r result) resu
 	check := runBirdCheck(parent, mode, generated, socket)
 	if check.ok {
 		if mode == "include" {
-			configured := runBirdc(parent, socket, "configure")
+			configured := runBirdcConfigure(parent, socket, "configure")
 			check.stdout += configured.stdout
 			check.stderr += configured.stderr
 			check.ok = configured.ok
@@ -978,7 +993,7 @@ func applyBirdTask(parent context.Context, params map[string]any, r result) resu
 	if !check.ok {
 		_ = restoreSnapshot(snapshot, gid)
 		if mode == "include" {
-			_ = runBirdc(parent, socket, "configure")
+			_ = runBirdcConfigure(parent, socket, "configure")
 		}
 	}
 	if mode == "include" {
@@ -1057,7 +1072,7 @@ func rollbackBirdTask(parent context.Context, params map[string]any, r result) r
 	}
 	check := runBirdCheck(parent, mode, generated, socket)
 	if check.ok && mode == "include" {
-		configured := runBirdc(parent, socket, "configure")
+		configured := runBirdcConfigure(parent, socket, "configure")
 		check.stdout += configured.stdout
 		check.stderr += configured.stderr
 		check.ok, check.code = configured.ok, configured.code
@@ -1065,7 +1080,7 @@ func rollbackBirdTask(parent context.Context, params map[string]any, r result) r
 	if !check.ok {
 		_ = restoreSnapshot(snapshot, gid)
 		if mode == "include" {
-			_ = runBirdc(parent, socket, "configure")
+			_ = runBirdcConfigure(parent, socket, "configure")
 		}
 	}
 	r.Stdout, r.Stderr, r.OK, r.Code = check.stdout, check.stderr, check.ok, check.code
@@ -1092,6 +1107,9 @@ func birdTaskStructured(parent context.Context, method string, params map[string
 			r.Code = version.code
 		} else if !protocols.ok {
 			r.Code = protocols.code
+		}
+		if !r.OK && (version.code == "TIMEOUT" || protocols.code == "TIMEOUT") {
+			r.Code = "AGENT_TIMEOUT"
 		}
 		return r
 	case "bird.protocol":

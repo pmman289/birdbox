@@ -192,6 +192,7 @@ deploymentService = new DeploymentService({
   database,
   store,
   withDeploymentLock,
+  withNodeOperationLock,
   configForNode: configBundleForNode,
   emptyConfigForNode: (node) => ({ main: renderBirdConfig(node, [], [], [], [], [], [], []), resources: [], removedResources: [] }),
   findNode,

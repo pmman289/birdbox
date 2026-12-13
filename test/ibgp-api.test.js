@@ -59,6 +59,58 @@ test('iBGP full include preflight isolates node errors, failed apply rolls back 
  assert.equal((await h.request('POST', '/api/ibgp-domains', accepted(invalid))).json().code, 'IBGP_PREVIEW_STALE');
  h.failures.clear(); const p = await preview(h, candidate()); const before = await h.store.read();
  h.failures.set('two:bird.apply', 'reload failed');
- const failed = await h.request('POST', '/api/ibgp-domains', accepted(p)); assert.equal(failed.statusCode, 500); assert.ok(h.calls.some(c => c.method === 'bird.rollback')); assert.deepEqual(await h.store.read(), before);
+ const failed = await h.request('POST', '/api/ibgp-domains', accepted(p)); assert.equal(failed.statusCode, 502); assert.ok(h.calls.some(c => c.method === 'bird.rollback')); assert.deepEqual(await h.store.read(), before);
  h.failures.clear(); assert.equal((await h.request('POST', '/api/ibgp-domains', accepted(p))).statusCode, 201);
+});
+
+test('iBGP preview does not hold the global deployment lock while a node is slow', async t => {
+ const h = await setupResourceApi(t);
+ let release;
+ const blocked = new Promise(resolve => { release = resolve; });
+ h.failures.set('one:bird.stage', async () => { await blocked; return 'node slow'; });
+ const previewPromise = preview(h, candidate()).catch(error => error);
+ await new Promise(resolve => setTimeout(resolve, 10));
+ // The deployment lock remains available while the read-only preview waits.
+ const other = await h.request('GET', '/api/ibgp-domains');
+ assert.equal(other.statusCode, 200);
+ release();
+ const result = await previewPromise;
+ assert.equal(result.valid, false);
+});
+
+test('iBGP deployment reports timeout phase and code without losing the failed node result', async t => {
+ const h = await setupResourceApi(t);
+ const p = await preview(h, candidate());
+ h.failures.set('two:bird.apply', () => {
+   return 'Agent 任务超时';
+ });
+ const failed = await h.request('POST', '/api/ibgp-domains', accepted(p));
+ assert.equal(failed.statusCode, 502);
+ const report = failed.json().deployment;
+ assert.equal(report.applied, false);
+ assert.equal(report.nodeResults.find(item => item.nodeId === 'two').phase, 'rollback');
+ assert.match(report.nodeResults.find(item => item.nodeId === 'two').error, /超时/);
+});
+
+test('iBGP deployment preserves explicit Agent timeout code in the node report', async t => {
+ const h = await setupResourceApi(t);
+ const p = await preview(h, candidate());
+ h.failures.set('two:bird.apply', () => ({ ok: false, stdout: '', stderr: 'Agent 任务超时', code: 'AGENT_TIMEOUT' }));
+ const failed = await h.request('POST', '/api/ibgp-domains', accepted(p));
+ assert.equal(failed.statusCode, 502);
+ const report = failed.json().deployment;
+ assert.equal(report.nodeResults.find(item => item.nodeId === 'two').code, 'AGENT_TIMEOUT');
+});
+
+test('iBGP preview only stages nodes whose complete config changed', async t => {
+ const h = await setupResourceApi(t);
+ const first = await preview(h, candidate());
+ assert.equal(first.configs.every(item => item.checked === true), true);
+ assert.equal((await h.request('POST', '/api/ibgp-domains', accepted(first))).statusCode, 201);
+ h.calls.length = 0;
+ const changed = await preview(h, { ...first.domain, sessionUpdates: first.sessions.map((session, index) => index === 0 ? { ...session, protocolName: 'left_changed' } : session) });
+ assert.equal(changed.configs.find(item => item.nodeId === 'one').checked, true);
+ assert.equal(changed.configs.find(item => item.nodeId === 'two').checked, false);
+ assert.equal(h.calls.filter(call => call.method === 'bird.stage').length, 1);
+ assert.equal(h.calls.find(call => call.method === 'bird.stage').nodeId, 'one');
 });

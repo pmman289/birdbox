@@ -23,12 +23,37 @@ interface AgentState {
   architecture: string | null;
   hostname: string | null;
 }
-interface PendingTask { task: AgentTask; resolve: (result: AgentTaskResult) => void; timer: NodeJS.Timeout; }
 type PollWaiter = (task: AgentTask | null) => void;
+
+interface PendingTask {
+  task: AgentTask;
+  resolve: (result: AgentTaskResult) => void;
+  timer: NodeJS.Timeout;
+  /** Serializes state-changing tasks for one node without blocking reads. */
+  exclusive: boolean;
+  /** Present until the controller hands the task to an Agent long-poll. */
+  waiter?: PollWaiter;
+  /** Null while queued; set when an Agent poll takes the task. */
+  deliveredAt: string | null;
+}
+
+interface DispatchOptions {
+  signal?: AbortSignal;
+  /** State-changing tasks are never delivered concurrently for the same node. */
+  exclusive?: boolean;
+}
+
+interface ExpiredTask {
+  nodeId: string;
+  method: string;
+  expiresAt: number;
+}
 
 export interface AgentBatchUpgradeInput {
   nodeId: string;
   params: Record<string, unknown>;
+  /** Precomputed reason to skip without dispatching an upgrade task. */
+  skipReason?: string;
 }
 
 export interface AgentBatchUpgradeItem {
@@ -76,6 +101,10 @@ function isBackgroundMethod(method: string): boolean {
   return BACKGROUND_METHODS.has(method);
 }
 
+function isExclusiveMethod(method: string): boolean {
+  return !isBackgroundMethod(method);
+}
+
 function hashToken(token: string): string {
   return createHash("sha256").update(token, "utf8").digest("hex");
 }
@@ -95,6 +124,11 @@ export class AgentBroker {
   readonly #queues = new Map<string, AgentTask[]>();
   readonly #waiters = new Map<string, PollWaiter[]>();
   readonly #pending = new Map<string, PendingTask>();
+  /** Short-lived tombstones make late Agent acknowledgements harmless. */
+  readonly #expired = new Map<string, ExpiredTask>();
+  readonly #taskEvents = new Map<string, number>();
+  /** Nodes whose binary was replaced and are expected to re-register shortly. */
+  readonly #restarting = new Map<string, number>();
   #batchUpgradeJob: AgentBatchUpgradeJob | null = null;
   #singleUpgradeRunning = false;
   #credentialWrites: Promise<unknown> = Promise.resolve();
@@ -179,6 +213,7 @@ export class AgentBroker {
     if (!this.authenticate(input.nodeId, input.token)) throw new Error("Agent 凭据无效或已撤销");
     if (input.protocolVersion !== AGENT_PROTOCOL_VERSION) throw new Error("Agent 协议版本不兼容");
     const now = new Date().toISOString();
+    this.#restarting.delete(input.nodeId);
     const previous = this.#agents.get(input.nodeId);
     this.#agents.set(input.nodeId, {
       nodeId: input.nodeId,
@@ -208,10 +243,67 @@ export class AgentBroker {
   status(nodeId: string): AgentState | null {
     const item = this.#agents.get(nodeId);
     if (!item) return null;
-    const connected = Date.now() - Date.parse(item.lastSeenAt) < 45_000;
+    const restartingAt = this.#restarting.get(nodeId);
+    if (restartingAt && Date.now() - restartingAt > 5 * 60_000) this.#restarting.delete(nodeId);
+    const connected = !this.#restarting.has(nodeId) && Date.now() - Date.parse(item.lastSeenAt) < 45_000;
     return { ...item, connected, capabilities: [...item.capabilities] };
   }
+
+  #isRestarting(nodeId: string): boolean {
+    const restartingAt = this.#restarting.get(nodeId);
+    if (restartingAt && Date.now() - restartingAt > 5 * 60_000) {
+      this.#restarting.delete(nodeId);
+      return false;
+    }
+    return this.#restarting.has(nodeId);
+  }
   statuses(): AgentState[] { return [...this.#agents.keys()].map((nodeId) => this.status(nodeId)!).filter(Boolean); }
+
+  /** Read-only Agent version inventory used by the dashboard and diagnostics. */
+  versions(): Array<{ nodeId: string; connected: boolean; agentVersion: string; protocolVersion: number; lastSeenAt: string; capabilities: string[] }> {
+    return this.statuses().map((agent) => ({
+      nodeId: agent.nodeId,
+      connected: agent.connected,
+      agentVersion: agent.agentVersion,
+      protocolVersion: agent.protocolVersion,
+      lastSeenAt: agent.lastSeenAt,
+      capabilities: agent.capabilities,
+    }));
+  }
+
+  #count(event: string, method?: string): void {
+    const key = method ? `${event}|${method}` : event;
+    this.#taskEvents.set(key, (this.#taskEvents.get(key) ?? 0) + 1);
+  }
+
+  stats(): { pending: number; queued: number; lateResults: number; timeouts: number; failures: number; byMethod: Record<string, { dispatched: number; completed: number; failed: number; timeout: number }> } {
+    const methods = new Set<string>();
+    for (const key of this.#taskEvents.keys()) {
+      const [, method] = key.split("|");
+      if (method) methods.add(method);
+    }
+    const byMethod = Object.fromEntries([...methods].map((method) => [method, {
+      dispatched: this.#taskEvents.get(`dispatch|${method}`) ?? 0,
+      completed: this.#taskEvents.get(`completed|${method}`) ?? 0,
+      failed: this.#taskEvents.get(`failed|${method}`) ?? 0,
+      timeout: this.#taskEvents.get(`timeout|${method}`) ?? 0,
+    }]));
+    return {
+      pending: this.#pending.size,
+      queued: [...this.#queues.values()].reduce((sum, queue) => sum + queue.length, 0),
+      lateResults: this.#taskEvents.get("late_result") ?? 0,
+      timeouts: this.#taskEvents.get("timeout") ?? 0,
+      failures: this.#taskEvents.get("failed") ?? 0,
+      byMethod,
+    };
+  }
+
+  /** Bounded test/diagnostic view of queued task metadata; never includes params. */
+  pendingTasks(nodeId?: string): Array<{ taskId: string; nodeId: string; method: string; delivered: boolean }> {
+    return [...this.#pending.values()]
+      .filter((pending) => !nodeId || pending.task.nodeId === nodeId)
+      .map((pending) => ({ taskId: pending.task.taskId, nodeId: pending.task.nodeId, method: pending.task.method, delivered: Boolean(pending.deliveredAt) }));
+  }
 
   batchUpgradeStatus(): AgentBatchUpgradeJob | null {
     const job = this.#batchUpgradeJob;
@@ -274,6 +366,12 @@ export class AgentBroker {
       const input = inputs[index]!;
       const item = job.items[index]!;
       job.currentNodeId = input.nodeId;
+      if (input.skipReason) {
+        item.status = "skipped";
+        item.error = input.skipReason;
+        item.finishedAt = new Date().toISOString();
+        continue;
+      }
       if (!this.status(input.nodeId)?.connected) {
         item.status = "skipped";
         item.error = "Agent 当前未连接";
@@ -316,13 +414,42 @@ export class AgentBroker {
   }
 
   #takeTask(nodeId: string): AgentTask | null {
-    const queue = this.#queues.get(nodeId);
+    let queue = this.#queues.get(nodeId);
     if (!queue) return null;
     this.#pruneQueue(nodeId);
-    const current = this.#queues.get(nodeId);
-    const task = current?.shift() ?? null;
-    if (current && current.length === 0) this.#queues.delete(nodeId);
-    return task;
+    queue = this.#queues.get(nodeId);
+    if (!queue?.length) return null;
+    const busy = this.#exclusivePending(nodeId);
+    let index = 0;
+    if (busy) {
+      // A mutation owns the node's change slot. Status reads may still run, so
+      // observability never has to wait for a slow deployment.
+      if (isExclusiveMethod(busy.task.method)) {
+        index = queue.findIndex((task) => isBackgroundMethod(task.method));
+      } else {
+        index = queue.findIndex((task) => isExclusiveMethod(task.method));
+      }
+      if (index < 0) index = 0;
+    } else {
+      // Prefer the first exclusive task; background work must not leapfrog it.
+      index = queue.findIndex((task) => isExclusiveMethod(task.method));
+      if (index < 0) index = 0;
+    }
+    const [task] = queue.splice(index, 1);
+    if (queue.length) this.#queues.set(nodeId, queue);
+    else this.#queues.delete(nodeId);
+    if (task) {
+      const pending = this.#pending.get(task.taskId);
+      if (pending) pending.deliveredAt = new Date().toISOString();
+    }
+    return task ?? null;
+  }
+
+  #rememberExpired(task: AgentTask): void {
+    const now = Date.now();
+    for (const [taskId, entry] of this.#expired) if (entry.expiresAt <= now) this.#expired.delete(taskId);
+    if (this.#expired.size >= 512) this.#expired.delete(this.#expired.keys().next().value!);
+    this.#expired.set(task.taskId, { nodeId: task.nodeId, method: task.method, expiresAt: now + 10 * 60_000 });
   }
 
   #resolveDroppedTask(task: AgentTask, code: string, message: string): void {
@@ -330,7 +457,53 @@ export class AgentBroker {
     if (!pending) return;
     clearTimeout(pending.timer);
     this.#pending.delete(task.taskId);
+    this.#count("failed", task.method);
+    this.#count("failed");
     pending.resolve({ taskId: task.taskId, nodeId: task.nodeId, ok: false, stdout: "", stderr: message, code });
+    this.#wake(task.nodeId);
+  }
+
+  /** Cancel a queued or in-flight task exactly once. */
+  cancel(taskId: string, code = "TASK_CANCELLED", message = "Agent 任务已取消"): boolean {
+    let found = false;
+    for (const [nodeId, queue] of this.#queues) {
+      const retained = queue.filter((task) => task.taskId !== taskId);
+      if (retained.length !== queue.length) {
+        found = true;
+        if (retained.length) this.#queues.set(nodeId, retained);
+        else this.#queues.delete(nodeId);
+      }
+    }
+    const pending = this.#pending.get(taskId);
+    if (pending) {
+      found = true;
+      // A task already assigned to a poll waiter is still pending. Dropping it
+      // here prevents a timed-out caller from receiving a late result as if it
+      // were a fresh request.
+      this.#rememberExpired(pending.task);
+      this.#resolveDroppedTask(pending.task, code, message);
+    }
+    return found;
+  }
+
+  #exclusivePending(nodeId: string): PendingTask | null {
+    for (const pending of this.#pending.values()) {
+      if (pending.task.nodeId === nodeId && pending.exclusive && pending.deliveredAt) return pending;
+    }
+    return null;
+  }
+
+  /** Wake a waiting poll when a queued task becomes deliverable. */
+  #wake(nodeId: string): void {
+    const queue = this.#queues.get(nodeId);
+    if (!queue?.length) return;
+    const waiters = this.#waiters.get(nodeId) ?? [];
+    if (!waiters.length) return;
+    const task = this.#takeTask(nodeId);
+    if (!task) return;
+    const waiter = waiters.shift();
+    if (waiters.length) this.#waiters.set(nodeId, waiters); else this.#waiters.delete(nodeId);
+    waiter?.(task);
   }
 
   #pruneQueue(nodeId: string, now = Date.now()): void {
@@ -394,23 +567,37 @@ export class AgentBroker {
       this.#waiters.set(nodeId, waiters);
       const timer = setTimeout(() => {
         remove(); finish(null);
-      }, Math.max(1000, Math.min(waitMs, 30_000)));
-      timer.unref();
+      }, Math.max(250, Math.min(waitMs, 30_000)));
       signal?.addEventListener("abort", onAbort, { once: true });
     });
   }
 
   requeue(task: AgentTask): void {
-    if (!this.#pending.has(task.taskId)) return;
+    const pending = this.#pending.get(task.taskId);
+    if (!pending) return;
+    pending.deliveredAt = null;
     const queue = this.#queues.get(task.nodeId) ?? [];
     this.#queues.set(task.nodeId, [task, ...queue].sort((left, right) => taskPriority(left.method) - taskPriority(right.method)));
     logger.warn("Agent 任务投递失败，已重新入队", { nodeId: task.nodeId, taskId: task.taskId, method: task.method });
+    this.#wake(task.nodeId);
   }
 
-  dispatch(nodeId: string, method: string, params: Record<string, unknown> = {}, timeoutMs = 120_000): Promise<AgentTaskResult> {
+  dispatch(
+    nodeId: string,
+    method: string,
+    params: Record<string, unknown> = {},
+    timeoutMs = 120_000,
+    options: DispatchOptions = {},
+  ): Promise<AgentTaskResult> {
+    if (options.signal?.aborted) {
+      return Promise.resolve({ taskId: "", nodeId, ok: false, stdout: "", stderr: "Agent 任务已取消", code: "TASK_CANCELLED" });
+    }
     if (!AGENT_METHODS.has(method)) {
       logger.warn("拒绝未知 Agent 方法", { nodeId, method });
       return Promise.resolve({ taskId: "", nodeId, ok: false, stdout: "", stderr: `不支持的 Agent 方法：${method}`, code: "METHOD_NOT_ALLOWED" });
+    }
+    if (this.#isRestarting(nodeId)) {
+      return Promise.resolve({ taskId: "", nodeId, ok: false, stdout: "", stderr: "Agent 升级后正在重启，等待重新注册", code: "AGENT_RESTARTING" });
     }
     if (isBackgroundMethod(method) && !this.status(nodeId)?.connected) {
       return Promise.resolve({ taskId: "", nodeId, ok: false, stdout: "", stderr: "Agent 当前未连接", code: "AGENT_OFFLINE" });
@@ -422,6 +609,15 @@ export class AgentBroker {
       return Promise.resolve({ taskId: "", nodeId, ok: false, stdout: "", stderr: "Agent 任务参数过大", code: "TASK_TOO_LARGE" });
     }
     const agent = this.#agents.get(nodeId);
+    // Old Agents may predate capability reporting entirely. Only reject when
+    // the Agent supplied a non-empty capability set that definitely omits the
+    // requested method; an empty list remains compatible with legacy nodes.
+    if (agent && agent.capabilities.length > 0 && !agent.capabilities.includes(method)) {
+      logger.warn("Agent 未声明所需能力", { nodeId, method, version: agent.agentVersion });
+      return Promise.resolve({
+        taskId: "", nodeId, ok: false, stdout: "", stderr: `当前 Agent 版本（${agent.agentVersion}）不支持 ${method}，请先升级 Agent`, code: "AGENT_UPGRADE_REQUIRED",
+      });
+    }
     if (Buffer.byteLength(serializedParams, "utf8") > 1_900_000 && agent && !agent.capabilities.includes("task.large_payload")) {
       return Promise.resolve({ taskId: "", nodeId, ok: false, stdout: "", stderr: `当前 Agent 版本（${agent.agentVersion}）无法接收超过 2 MiB 的配置，请先升级 Agent`, code: "AGENT_UPGRADE_REQUIRED" });
     }
@@ -450,23 +646,46 @@ export class AgentBroker {
     }
     const now = Date.now();
     const task: AgentTask = { taskId: this.#makeId("agent_task"), nodeId, method, params, createdAt: new Date(now).toISOString(), deadlineAt: new Date(now + timeoutMs).toISOString() };
-    const waiter = this.#waiters.get(nodeId)?.shift();
+    const exclusive = options.exclusive ?? isExclusiveMethod(method);
+    // Exclusive tasks are always queued. A poll draining the queue gets the
+    // task and atomically marks it delivered, so an Agent can never observe
+    // two mutating operations for the same node at once.
+    const waiter = exclusive ? undefined : this.#waiters.get(nodeId)?.shift();
+    let deliveredAt: string | null = waiter ? new Date(now).toISOString() : null;
     const taskPromise = new Promise<AgentTaskResult>((resolve) => {
       const timer = setTimeout(() => {
         this.#pending.delete(task.taskId);
+        this.#rememberExpired(task);
+        this.#count("timeout", method);
         logger.warn("Agent 任务超时", { nodeId, method, taskId: task.taskId, timeoutMs });
         resolve({ taskId: task.taskId, nodeId, ok: false, stdout: "", stderr: "Agent 任务超时", code: "AGENT_TIMEOUT" });
+        this.#wake(nodeId);
       }, timeoutMs);
       timer.unref();
-      this.#pending.set(task.taskId, { task, resolve, timer });
+      this.#pending.set(task.taskId, { task, resolve, timer, exclusive, waiter, deliveredAt });
+      this.#count("dispatch", method);
     });
+    // The pending record is mutable through the map; keep this helper in sync.
+    const markDelivered = (): void => {
+      deliveredAt = new Date().toISOString();
+      const pending = this.#pending.get(task.taskId);
+      if (pending) pending.deliveredAt = deliveredAt;
+    };
+    const onAbort = (): void => {
+      this.cancel(task.taskId, "TASK_CANCELLED", "Agent 任务已取消");
+    };
+    options.signal?.addEventListener("abort", onAbort, { once: true });
+    const clearAbort = (): void => options.signal?.removeEventListener("abort", onAbort);
+    taskPromise.then(clearAbort, clearAbort);
     if (waiter) {
       if (!this.#waiters.get(nodeId)?.length) this.#waiters.delete(nodeId);
+      markDelivered();
       waiter(task);
     } else {
       const nextQueue = [...(this.#queues.get(nodeId) ?? []), task]
         .sort((left, right) => taskPriority(left.method) - taskPriority(right.method));
       this.#queues.set(nodeId, nextQueue);
+      this.#wake(nodeId);
     }
     return taskPromise;
   }
@@ -474,9 +693,29 @@ export class AgentBroker {
   result(input: AgentTaskResult, token: string): void {
     if (!this.authenticate(input.nodeId, token)) throw new Error("Agent 凭据无效或已撤销");
     const pending = this.#pending.get(input.taskId);
-    if (!pending || pending.task.nodeId !== input.nodeId) return;
+    if (!pending || pending.task.nodeId !== input.nodeId) {
+      const expired = this.#expired.get(input.taskId);
+      if (expired && expired.nodeId === input.nodeId) {
+        this.#count("late_result");
+        logger.info("收到超时任务的迟到结果", {
+          nodeId: input.nodeId,
+          taskId: input.taskId,
+          method: expired.method,
+          ok: input.ok,
+          code: input.code === undefined ? null : String(input.code),
+        });
+        return;
+      }
+      return;
+    }
     clearTimeout(pending.timer); this.#pending.delete(input.taskId);
+    if (input.ok && pending.task.method === "agent.self_upgrade") {
+      this.#restarting.set(input.nodeId, Date.now());
+    }
+    this.#count(input.ok ? "completed" : "failed", pending.task.method);
+    if (!input.ok) this.#count("failed");
     logger.info("收到 Agent 任务结果", { nodeId: input.nodeId, taskId: input.taskId, ok: input.ok, code: input.code === undefined ? null : String(input.code) });
     pending.resolve({ ...input, stdout: String(input.stdout ?? "").slice(0, 8 * 1024 * 1024), stderr: String(input.stderr ?? "").slice(0, 8 * 1024 * 1024) });
+    this.#wake(input.nodeId);
   }
 }

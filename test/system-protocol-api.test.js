@@ -122,3 +122,15 @@ test('Kernel custom BIRD tables integrate with Pipe/Static, keep declarations wh
  await h.service.deleteKernel(id); const after = (await h.service.previewSystemProtocol('kernels', { id: other.payload.resource.id })).payload;
  assert.match(after.configs[0].config, /ipv4 table business4;/); assert.doesNotMatch(after.configs[0].config, /ipv6 table business6;/);
 });
+
+test('system protocol preview skips remote validation when the generated config is unchanged', async t => {
+  const h = await setupResourceApi(t);
+  const first = (await h.request('POST', '/api/directs/preview', resource('directs'))).json();
+  assert.equal(first.valid, true);
+  assert.equal((await h.request('POST', '/api/directs', applyBody(first))).statusCode, 201);
+  h.calls.length = 0;
+  const id = first.resource.id;
+  const second = (await h.request('POST', '/api/directs/preview', { id, label: '仅修改备注' })).json();
+  assert.equal(second.valid, true);
+  assert.equal(h.calls.filter(call => call.method === 'bird.stage').length, 0);
+});

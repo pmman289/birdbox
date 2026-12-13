@@ -718,7 +718,7 @@ function resourceRemovalCommands(bundle: NodeConfigBundle, baseDirectory: string
   });
 }
 
-export async function stageAndValidate(nodeInput: unknown, bundleInput: string | NodeConfigBundle): Promise<NodeCommandResult> {
+export async function stageAndValidate(nodeInput: unknown, bundleInput: string | NodeConfigBundle, options: { signal?: AbortSignal } = {}): Promise<NodeCommandResult> {
   const node = normalizeNode(nodeInput);
   const bundle = validateBundle(bundleInput);
   if (node.transport === "agent") {
@@ -732,7 +732,7 @@ export async function stageAndValidate(nodeInput: unknown, bundleInput: string |
       config: bundle.main,
       resources: bundle.resources,
       removedResources: bundle.removedResources ?? [],
-    }, 60_000);
+    }, 60_000, options.signal);
   }
   const config = bundle.main;
   if (node.deploymentMode === "include") {
@@ -818,7 +818,7 @@ export async function stageAndValidate(nodeInput: unknown, bundleInput: string |
   return executeNodeCommand(node, command, { timeout: 15_000, input: config });
 }
 
-export async function applyStagedConfig(nodeInput: unknown, bundleInput: string | NodeConfigBundle = ""): Promise<NodeCommandResult> {
+export async function applyStagedConfig(nodeInput: unknown, bundleInput: string | NodeConfigBundle = "", options: { signal?: AbortSignal } = {}): Promise<NodeCommandResult> {
   const node = normalizeNode(nodeInput);
   const bundle = validateBundle(bundleInput);
   if (node.transport === "agent") {
@@ -832,7 +832,7 @@ export async function applyStagedConfig(nodeInput: unknown, bundleInput: string 
       config: bundle.main,
       resources: bundle.resources,
       removedResources: bundle.removedResources ?? [],
-    }, 60_000);
+    }, 60_000, options.signal);
   }
   if (node.deploymentMode === "include") {
     const deviceCheck = await executeNodeCommand(node, [
@@ -886,7 +886,7 @@ export async function applyStagedConfig(nodeInput: unknown, bundleInput: string 
   return executeNodeCommand(node, command, { timeout: 20_000 });
 }
 
-export async function rollbackNode(nodeInput: unknown, bundleInput: string | NodeConfigBundle = ""): Promise<NodeCommandResult> {
+export async function rollbackNode(nodeInput: unknown, bundleInput: string | NodeConfigBundle = "", options: { signal?: AbortSignal } = {}): Promise<NodeCommandResult> {
   const node = normalizeNode(nodeInput);
   const bundle = validateBundle(bundleInput);
   if (node.transport === "agent") {
@@ -900,7 +900,7 @@ export async function rollbackNode(nodeInput: unknown, bundleInput: string | Nod
       config: bundle.main,
       resources: bundle.resources,
       removedResources: bundle.removedResources ?? [],
-    }, 60_000);
+    }, 60_000, options.signal);
   }
   if (node.deploymentMode === "include") {
     const activePath = node.generatedConfigPath;

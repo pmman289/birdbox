@@ -34,6 +34,11 @@ BIRDBOX_PORT=3000
 BIRDBOX_SECURE_COOKIE=false
 BIRDBOX_SHUTDOWN_TIMEOUT_MS=1800000
 BIRDBOX_PUBLIC_URL=https://birdbox.example.com
+# 反向代理所在地址；不要填 true，除非代理链完全由 Birdbox 控制。
+BIRDBOX_TRUST_PROXY=172.20.0.0/16
+BIRDBOX_METRICS_TOKEN=<随机的监控抓取令牌>
+# 首次初始化时可选，强烈建议公网部署设置。
+BIRDBOX_SETUP_TOKEN=<随机的初始化令牌>
 ```
 
 `.env` 含有凭据，不要提交 Git 或公开分享。直接使用 HTTP 时保持
@@ -156,6 +161,16 @@ curl -fsS -H "Authorization: Bearer $BIRDBOX_METRICS_TOKEN" \
 ```
 
 指标只包含请求方法、有限路由模板、状态类别和耗时，不包含节点名称、IP、路由前缀或配置内容。
+
+## 反向代理与指标端点
+
+如果 Birdbox 位于 OpenResty、Nginx 或其它反向代理之后，必须把 `BIRDBOX_TRUST_PROXY`
+设置为实际代理地址或可信网段，而不是无条件使用 `true`。Fastify 会据此从
+`X-Forwarded-For` 取得真实客户端 IP；错误配置会让登录限流按代理地址聚合，攻击者可以
+用少量失败登录锁住所有管理员。代理必须覆盖而不是追加不可信的同名请求头。
+
+`/metrics` 在生产环境未配置 `BIRDBOX_METRICS_TOKEN` 时默认返回 404。配置 Token 后，
+应只允许监控网络或反向代理访问该端点，并始终通过 Authorization Bearer 抓取。
 
 ## 单副本约束
 

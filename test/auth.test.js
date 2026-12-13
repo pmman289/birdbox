@@ -370,3 +370,28 @@ test("refuses to rotate a missing controller SSH identity for an existing manage
   assert.match(stderr, /SSH 私钥缺失.*拒绝静默轮换身份/);
   await assert.rejects(() => fs.access(path.join(dataDir, "ssh", "id_ed25519")), (error) => error.code === "ENOENT");
 });
+
+test("trusted proxy keeps login throttling per client and ignores spoofed sources without trust", async () => {
+  const Fastify = (await import("fastify")).default;
+  const { mkdtemp, rm } = await import("node:fs/promises");
+  const os = await import("node:os");
+  const path = await import("node:path");
+  const { AuthStore } = await import("../src/auth.js");
+  const { MemoryDatabase } = await import("../src/database.js");
+  const { authRoutes } = await import("../src/http/auth-routes.js");
+  const root = await mkdtemp(path.join(os.tmpdir(), "auth-trust-proxy-"));
+  const database = new MemoryDatabase();
+  const auth = new AuthStore({ database, dataDir: root });
+  await auth.initialize();
+  await auth.setup("password-1234", "password-1234", { address: "seed" });
+
+  const trusted = Fastify({ trustProxy: "127.0.0.1" });
+  await trusted.register(authRoutes, { authStore: auth, secureCookieSetting: false });
+  for (let index = 0; index < 5; index += 1) {
+    await trusted.inject({ method: "POST", url: "/api/auth/login", remoteAddress: "127.0.0.1", headers: { host: "birdbox.example", "x-forwarded-for": `203.0.113.${index + 1}` }, payload: { password: "wrong-password" } });
+  }
+  const independent = await trusted.inject({ method: "POST", url: "/api/auth/login", remoteAddress: "127.0.0.1", headers: { host: "birdbox.example", "x-forwarded-for": "198.51.100.9" }, payload: { password: "wrong-password" } });
+  assert.equal(independent.statusCode, 401);
+  await trusted.close();
+  await rm(root, { recursive: true, force: true });
+});

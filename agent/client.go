@@ -50,21 +50,30 @@ type pollResponse struct {
 	Task *task `json:"task"`
 }
 type result struct {
-	TaskID string `json:"taskId"`
-	NodeID string `json:"nodeId"`
-	OK     bool   `json:"ok"`
-	Stdout string `json:"stdout"`
-	Stderr string `json:"stderr"`
-	Code   any    `json:"code,omitempty"`
-	Result any    `json:"result,omitempty"`
+	TaskID         string `json:"taskId"`
+	NodeID         string `json:"nodeId"`
+	OK             bool   `json:"ok"`
+	Stdout         string `json:"stdout"`
+	Stderr         string `json:"stderr"`
+	Code           any    `json:"code,omitempty"`
+	Result         any    `json:"result,omitempty"`
+	restartService string
 }
 
+const (
+	// Result delivery is latency-sensitive: the controller has its own task
+	// deadline. Do not let a single stalled POST consume that entire window.
+	resultUploadTimeout = 15 * time.Second
+	resultUploadRetries = 3
+	resultRetryBase     = 250 * time.Millisecond
+)
+
 func NewClient(cfg Config) *Client {
-	return &Client{cfg: cfg, http: &http.Client{Timeout: 45 * time.Second}, upload: &http.Client{Timeout: 5 * time.Minute}}
+	return &Client{cfg: cfg, http: &http.Client{Timeout: 40 * time.Second}, upload: &http.Client{Timeout: resultUploadTimeout}}
 }
 
 func NewClientWithTransport(cfg Config, transport *http.Transport) *Client {
-	return &Client{cfg: cfg, http: &http.Client{Timeout: 45 * time.Second, Transport: transport}, upload: &http.Client{Timeout: 5 * time.Minute, Transport: transport}}
+	return &Client{cfg: cfg, http: &http.Client{Timeout: 40 * time.Second, Transport: transport}, upload: &http.Client{Timeout: resultUploadTimeout, Transport: transport}}
 }
 
 const (
@@ -187,11 +196,52 @@ func (c *Client) RunPoll(ctx context.Context) error {
 		log.Printf("agent task result delivery failed node_id=%s task_id=%s error=%v", c.cfg.NodeID, response.Task.TaskID, err)
 		return err
 	}
+	if r.OK && r.restartService != "" {
+		log.Printf("agent upgrade result delivered; restarting service node_id=%s service=%s", c.cfg.NodeID, r.restartService)
+		if err := restartAgentService(r.restartService); err != nil {
+			log.Printf("agent service restart failed node_id=%s service=%s error=%v", c.cfg.NodeID, r.restartService, err)
+			return err
+		}
+	}
 	return nil
 }
 
 func (c *Client) deliverResult(ctx context.Context, t *task, r result) error {
-	return c.doRequest(ctx, c.upload, http.MethodPost, "/api/agent/tasks/"+t.TaskID+"/result", r, nil)
+	var last error
+	for attempt := 0; attempt < resultUploadRetries; attempt++ {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		deliveryCtx, cancel := context.WithTimeout(ctx, resultUploadTimeout)
+		err := c.doRequest(deliveryCtx, c.upload, http.MethodPost, "/api/agent/tasks/"+t.TaskID+"/result", r, nil)
+		cancel()
+		if err == nil {
+			return nil
+		}
+		last = err
+		// A rejected credential is terminal; retrying only creates a restart or
+		// backoff storm. Do not retry after an explicit unauthorized response.
+		if errors.Is(err, ErrUnauthorized) {
+			return err
+		}
+		// The task context ends at the controller deadline. Retrying a delivery
+		// that has already reached that deadline cannot make the result atomic
+		// with the original operation, so stop before the caller starts rollback.
+		if attempt+1 < resultUploadRetries && ctx.Err() == nil {
+			delay := resultRetryBase << attempt
+			if deadline, ok := ctx.Deadline(); ok && time.Until(deadline) <= delay {
+				return last
+			}
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(delay):
+			}
+		} else {
+			break
+		}
+	}
+	return last
 }
 
 func readOnlyTask(method string) bool {
@@ -407,10 +457,8 @@ func upgradeTask(parent context.Context, t task, r result) result {
 		r.Code = "INSTALL_FAILED"
 		return r
 	}
-	if service != "" {
-		scheduleServiceRestart(service)
-	}
 	r.OK = true
+	r.restartService = service
 	r.Result = map[string]any{"version": t.Params["version"]}
 	return r
 }
@@ -441,17 +489,19 @@ func probeBinary(parent context.Context, path string) error {
 	return fmt.Errorf("%v: %s", err, strings.TrimSpace(string(out)))
 }
 
-func scheduleServiceRestart(service string) {
-	// Return the upgrade result first. Restarting the current process inline
-	// would terminate it before it can POST the task result to the controller.
-	time.AfterFunc(5*time.Second, func() {
-		if _, err := exec.LookPath("systemctl"); err == nil {
-			if err := exec.Command("systemctl", "restart", service).Run(); err == nil {
-				return
-			}
+func restartAgentService(service string) error {
+	if service == "" {
+		return nil
+	}
+	if _, err := exec.LookPath("systemctl"); err == nil {
+		if err := exec.Command("systemctl", "restart", service).Run(); err == nil {
+			return nil
 		}
-		if _, err := exec.LookPath("service"); err == nil {
-			_ = exec.Command("service", service, "restart").Run()
+	}
+	if _, err := exec.LookPath("service"); err == nil {
+		if err := exec.Command("service", service, "restart").Run(); err == nil {
+			return nil
 		}
-	})
+	}
+	return fmt.Errorf("cannot restart service %s", service)
 }

@@ -37,7 +37,7 @@ test("HTTP mutations are auditable and Prometheus metrics are scrapeable", async
     secureCookieSetting: false, ping: async () => true, isDeploymentLocked: () => false,
     loadDashboard: async () => { throw new Error("not used"); },
     withDeploymentLock: async (operation) => operation(), withNodeOperationLock: async (_nodeId, operation) => operation(),
-    mutationService: {}, addEvent: () => ({ timestamp: "", level: "info", message: "", nodeId: null }), getEvents: () => [], agentBroker: {},
+    mutationService: {}, addEvent: () => ({ timestamp: "", level: "info", message: "", nodeId: null }), getEvents: () => [], agentBroker: { stats: () => ({ pending: 0, queued: 0, lateResults: 0, timeouts: 0, failures: 0, byMethod: {} }) },
     database, metricsToken: "metrics-secret",
   });
   context.after(() => app.close());
@@ -77,4 +77,22 @@ test("unauthenticated API errors do not expose change events", async (context) =
   assert.equal(response.statusCode, 400);
   assert.equal(response.json().events, undefined);
   assert.equal(eventWrites, 0);
+});
+
+test("production metrics endpoint fails closed when no token is configured", async (context) => {
+  const previous = process.env.NODE_ENV;
+  process.env.NODE_ENV = "production";
+  context.after(() => { if (previous === undefined) delete process.env.NODE_ENV; else process.env.NODE_ENV = previous; });
+  const app = await createHttpApplication({
+    publicDirectory: path.resolve("public"), appVersion: "test", authStore: { isAuthenticated: async () => true },
+    store: { read: async () => ({ version: 28, nodes: [], peers: [], defines: [], functions: [], filters: [], rpki: [], staticProtocols: [], directProtocols: [], kernelProtocols: [], sourcePolicies: [], sessions: [], ibgpDomains: [], ospfDomains: [], ospfLayout: {} }) },
+    secureCookieSetting: false, ping: async () => true, isDeploymentLocked: () => false,
+    loadDashboard: async () => { throw new Error("not used"); },
+    withDeploymentLock: async (operation) => operation(), withNodeOperationLock: async (_nodeId, operation) => operation(),
+    mutationService: {}, addEvent: () => ({ timestamp: "", level: "info", message: "", nodeId: null }), getEvents: () => [],
+    agentBroker: { stats: () => ({ pending: 0, queued: 0, lateResults: 0, timeouts: 0, failures: 0, byMethod: {} }) }, database: new MemoryDatabase(),
+  });
+  context.after(() => app.close());
+  const response = await app.inject({ method: "GET", url: "/metrics" });
+  assert.equal(response.statusCode, 404);
 });

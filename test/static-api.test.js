@@ -160,3 +160,17 @@ test('Unified Define/direct workflow previews, applies, reopens and inherits for
  assert.equal(h.calls.filter(c => c.method === 'bird.stage').at(-1).params.config, patched.configs[0].config);
  assert.equal((await h.store.read()).staticProtocols[0].routeActions['203.0.113.0/24'].type, 'recursive');
 });
+
+test('Static duplicate preview with identical configuration skips remote BIRD staging', async t => {
+  const h = await setup(t);
+  const created = await h.request('POST', '/api/statics', resource());
+  assert.equal(created.statusCode, 201, created.body);
+  const saved = created.json().resource;
+  h.calls.length = 0;
+  const unchanged = (await h.service.previewStatic({ ...saved })).payload;
+  assert.equal(unchanged.valid, true);
+  assert.equal(h.calls.filter(call => call.method === "bird.stage").length, 0);
+  const changed = (await h.service.previewStatic({ ...saved, routes: [route({ filter: { operations: [{ type: 'set', attribute: 'preference', value: 200 }], custom: '' } })] })).payload;
+  assert.equal(changed.valid, true);
+  assert.equal(h.calls.filter(call => call.method === "bird.stage").length, 1);
+});

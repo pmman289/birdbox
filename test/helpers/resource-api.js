@@ -29,7 +29,7 @@ export async function setupResourceApi(t, { inventory } = {}) {
     calls.push({ nodeId, method, params });
     const configuredFailure = failures.get(`${nodeId}:${method}`);
     const failure = typeof configuredFailure === 'function' ? configuredFailure(params) : configuredFailure;
-    if (failure) return { ok: false, stdout: "", stderr: failure };
+    if (failure) return typeof failure === "object" ? failure : { ok: false, stdout: "", stderr: failure };
     if (outputs.has(`${nodeId}:${method}`)) return { ok: true, stdout: outputs.get(`${nodeId}:${method}`), stderr: "" };
     if (method === "bird.protocol") return { ok: true, stdout: "1002-api_static Static master4 up 00:00\n1006-  Channel ipv4\n    Table: master4\n    Routes: 1 imported, 0 exported", stderr: "" };
     if (method === "bird.routes") return { ok: true, stdout: `Table ${params.table}:\n198.51.100.0/24 blackhole [api_static 00:00] * (200)\n Type: static univ`, stderr: "" };

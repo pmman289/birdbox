@@ -189,7 +189,7 @@ function clearFilters(): void {
 
     <div class="ebgp-workbench" :class="{ 'mobile-detail-open': mobileDetailVisible }">
       <div class="ebgp-peer-list-panel" aria-label="eBGP Peer 列表">
-        <div class="ebgp-list-toolbar">
+        <div v-if="node && peers.length" class="ebgp-list-toolbar">
           <label class="ebgp-search-field" for="ebgpPeerSearch"><span>搜索 Peer</span><input id="ebgpPeerSearch" v-model="searchTerm" type="search" placeholder="名称、地址、ASN 或协议名"></label>
           <div class="ebgp-filter-row">
             <label for="ebgpStatusFilter">状态</label>

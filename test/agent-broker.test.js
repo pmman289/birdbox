@@ -262,3 +262,146 @@ test("Agent broker rejects a second running batch upgrade", async () => {
   const task = await broker.poll("batch_busy", token, 1000);
   broker.result({ taskId: task.taskId, nodeId: "batch_busy", ok: true, stdout: "", stderr: "" }, token);
 });
+
+test("Agent broker serializes state-changing tasks and lets reads pass a busy node", async () => {
+  const broker = new AgentBroker({ database: new MemoryDatabase() });
+  await broker.initialize();
+  const token = await broker.issueToken("serial_agent");
+  await broker.register({ nodeId: "serial_agent", token, agentVersion: "test", protocolVersion: 1 });
+
+  const first = broker.dispatch("serial_agent", "bird.stage", { config: "first" }, 2000);
+  const delivered = await broker.poll("serial_agent", token, 1000);
+  assert.equal(delivered?.method, "bird.stage");
+
+  const second = broker.dispatch("serial_agent", "bird.apply", { config: "second" }, 2000);
+  const read = broker.dispatch("serial_agent", "bird.inspect", {}, 2000);
+  const readTask = await broker.poll("serial_agent", token, 1000);
+  assert.equal(readTask?.method, "bird.inspect");
+
+  // The second mutation stays queued until the first mutation completes.
+  // Wakeup is event-driven; no speculative long poll should receive it early.
+  const queuedMutation = broker.dispatch("serial_agent", "bird.stage", { config: "third" }, 2000);
+  broker.result({ taskId: readTask.taskId, nodeId: "serial_agent", ok: true, stdout: "", stderr: "" }, token);
+  broker.result({ taskId: delivered.taskId, nodeId: "serial_agent", ok: true, stdout: "", stderr: "" }, token);
+  assert.equal((await first).ok, true);
+
+  const mutation = await broker.poll("serial_agent", token, 1000);
+  assert.equal(mutation?.method, "bird.apply");
+  broker.result({ taskId: mutation.taskId, nodeId: "serial_agent", ok: true, stdout: "", stderr: "" }, token);
+  assert.equal((await second).ok, true);
+  const third = await broker.poll("serial_agent", token, 1000);
+  assert.equal(third?.method, "bird.stage");
+  broker.result({ taskId: third.taskId, nodeId: "serial_agent", ok: true, stdout: "", stderr: "" }, token);
+  assert.equal((await queuedMutation).ok, true);
+  assert.equal((await read).ok, true);
+});
+
+test("Agent broker cancellation removes queued and in-flight tasks without delivering them later", async () => {
+  const broker = new AgentBroker({ database: new MemoryDatabase() });
+  await broker.initialize();
+  const token = await broker.issueToken("cancel_agent");
+  await broker.register({ nodeId: "cancel_agent", token, agentVersion: "test", protocolVersion: 1 });
+
+  const queuedController = new AbortController();
+  const queued = broker.dispatch("cancel_agent", "bird.apply", { config: "queued" }, 2000, { signal: queuedController.signal });
+  queuedController.abort();
+  assert.equal((await queued).code, "TASK_CANCELLED");
+  const empty = broker.poll("cancel_agent", token, 1000);
+  await new Promise(resolve => setTimeout(resolve, 5));
+  // The public protocol has no cancel endpoint yet; aborts are the controller
+  // side cancellation mechanism. Ensure the long poll itself remains bounded.
+  assert.equal(await broker.poll("cancel_agent", token, 30), null);
+  broker.cancel("agent_task_queued_cancel");
+  assert.equal(await empty, null);
+
+  const inFlight = broker.dispatch("cancel_agent", "bird.stage", { config: "inflight" }, 2000);
+  const task = await broker.poll("cancel_agent", token, 1000);
+  assert.equal(broker.cancel(task.taskId), true);
+  assert.equal((await inFlight).code, "TASK_CANCELLED");
+  const afterCancel = broker.poll("cancel_agent", token, 1000);
+  await new Promise(resolve => setTimeout(resolve, 5));
+  assert.equal(await broker.poll("cancel_agent", token, 30), null);
+  broker.cancel("agent_task_after_cancel");
+  assert.equal(await afterCancel, null);
+});
+
+test('Agent broker accepts a late result as an acknowledgement after timeout', async () => {
+  const broker = new AgentBroker({ database: new MemoryDatabase() });
+  await broker.initialize();
+  const token = await broker.issueToken("late_agent");
+  await broker.register({ nodeId: "late_agent", token, agentVersion: "test", protocolVersion: 1 });
+  // Keep the process alive for the timeout window in this isolated test.
+  const keepAlive = setTimeout(() => {}, 1000);
+  // Hold the node's exclusive slot with a harmless task so the read remains
+  // deterministically queued while its deadline expires.
+  const blocker = broker.dispatch("late_agent", "bird.apply", {}, 1000);
+  const blockingTask = await broker.poll("late_agent", token, 1000);
+  assert.ok(blockingTask);
+  const pending = broker.dispatch("late_agent", "bird.inspect", {}, 250);
+  const expiredTaskId = broker.pendingTasks("late_agent").find(task => task.method === "bird.inspect")?.taskId;
+  assert.ok(expiredTaskId);
+  assert.equal((await pending).code, "AGENT_TIMEOUT");
+  broker.result({ taskId: blockingTask.taskId, nodeId: "late_agent", ok: true, stdout: "", stderr: "" }, token);
+  assert.equal((await blocker).ok, true);
+  clearTimeout(keepAlive);
+  // A late upload must not throw or resolve a second caller.
+  // The expired task is not redelivered; an Agent acknowledgement is still
+  // accepted harmlessly if the controller already moved on.
+  broker.result({ taskId: expiredTaskId, nodeId: "late_agent", ok: true, stdout: "late", stderr: "" }, token);
+  assert.equal(await broker.poll("late_agent", token, 50), null);
+});
+
+test('Agent broker exposes bounded task lifecycle metrics', async () => {
+  const broker = new AgentBroker({ database: new MemoryDatabase() });
+  await broker.initialize();
+  const token = await broker.issueToken("metrics_agent");
+  await broker.register({ nodeId: "metrics_agent", token, agentVersion: "test", protocolVersion: 1 });
+  const pending = broker.dispatch("metrics_agent", "system.info", {}, 1000);
+  const task = await broker.poll("metrics_agent", token, 1000);
+  broker.result({ taskId: task.taskId, nodeId: "metrics_agent", ok: true }, token);
+  await pending;
+  const stats = broker.stats();
+  assert.equal(stats.pending, 0);
+  assert.equal(stats.queued, 0);
+  assert.equal(stats.byMethod["system.info"].dispatched, 1);
+  assert.equal(stats.byMethod["system.info"].completed, 1);
+});
+
+test("Agent broker rejects a task when the registered Agent does not advertise that capability", async () => {
+  const broker = new AgentBroker({ database: new MemoryDatabase() });
+  await broker.initialize();
+  const token = await broker.issueToken("legacy_cap_agent");
+  await broker.register({ nodeId: "legacy_cap_agent", token, agentVersion: "old", protocolVersion: 1, capabilities: ["bird.inspect"] });
+  const result = await broker.dispatch("legacy_cap_agent", "bird.stage", {}, 1000);
+  assert.equal(result.code, "AGENT_UPGRADE_REQUIRED");
+});
+
+test("Agent broker blocks tasks while an upgraded Agent is restarting", async () => {
+  const broker = new AgentBroker({ database: new MemoryDatabase() });
+  await broker.initialize();
+  const token = await broker.issueToken("restart_agent");
+  await broker.register({ nodeId: "restart_agent", token, agentVersion: "old", protocolVersion: 1, capabilities: ["agent.self_upgrade", "bird.inspect"] });
+  const upgrade = broker.dispatch("restart_agent", "agent.self_upgrade", {}, 2000);
+  const task = await broker.poll("restart_agent", token, 1000);
+  broker.result({ taskId: task.taskId, nodeId: "restart_agent", ok: true }, token);
+  assert.equal((await upgrade).ok, true);
+  assert.equal(broker.status("restart_agent")?.connected, false);
+  const blocked = await broker.dispatch("restart_agent", "bird.inspect", {}, 1000);
+  assert.equal(blocked.code, "AGENT_RESTARTING");
+  await broker.register({ nodeId: "restart_agent", token, agentVersion: "new", protocolVersion: 1, capabilities: ["agent.self_upgrade", "bird.inspect"] });
+  assert.equal(broker.status("restart_agent")?.connected, true);
+});
+
+test("Agent batch upgrade records precomputed skip reasons without dispatching", async () => {
+  const broker = new AgentBroker({ database: new MemoryDatabase() });
+  await broker.initialize();
+  const token = await broker.issueToken("same_version_agent");
+  await broker.register({ nodeId: "same_version_agent", token, agentVersion: "new", protocolVersion: 1 });
+  const job = broker.startBatchUpgrade([{ nodeId: "same_version_agent", params: {}, skipReason: "已是最新版本 new" }]);
+  await new Promise((resolve) => setTimeout(resolve, 5));
+  const completed = broker.batchUpgradeStatus();
+  assert.equal(completed?.items[0]?.status, "skipped");
+  assert.match(completed?.items[0]?.error ?? "", /已是最新版本/);
+  assert.equal(await broker.poll("same_version_agent", token, 30), null);
+  assert.equal(job.items[0]?.nodeId, "same_version_agent");
+});

@@ -23,8 +23,8 @@
 ## P2
 
 - [x] **P2-1 凭据保护**：已有 Agent 默认拒绝重新生成脚本，只有显式轮换才签发新凭据。
-- [x] **P2-2 反向代理限流**：支持 `BIRDBOX_TRUST_PROXY` 并统一使用 Fastify `request.ip`。
-- [x] **P2-3 首次初始化令牌**：支持可选 `BIRDBOX_SETUP_TOKEN`，未提供时保持旧部署兼容。
+- [x] **P2-2 反向代理限流**：支持 `BIRDBOX_TRUST_PROXY` 并统一使用 Fastify `request.ip`；标准 Compose 和环境模板已传递该配置。生产必须填写可信代理地址，不能设置为无条件的 `true`。
+- [x] **P2-3 首次初始化令牌**：支持可选 `BIRDBOX_SETUP_TOKEN`，未提供时保持旧部署兼容；标准 Compose 和环境模板已传递该配置。
 - [x] **P2-4 IRR 退避**：部署失败写入错误状态和下一次重试时间，并保留旧前缀集直到新结果成功部署。证据：`test/irr-as-set.test.js`。
 - [x] **P2-5 OSPF 输入校验**：密码算法、ID、控制字符和 DSCP 在规范化/渲染阶段拒绝非法值。
 - [x] **P2-6 Socket GID**：从 Socket 或系统组解析属组，不再硬编码 999。

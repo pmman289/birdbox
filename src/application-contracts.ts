@@ -68,7 +68,7 @@ export interface MutationService {
   applySession(body: Record<string, unknown>): Promise<MutationResult>;
   deleteSession(sessionId: string, body?: Record<string, unknown>): Promise<MutationResult>;
   listIbgpDomains(): Promise<MutationResult>;
-  previewIbgpDomain(body: Record<string, unknown>): Promise<MutationResult>;
+  previewIbgpDomain(body: Record<string, unknown>, signal?: AbortSignal): Promise<MutationResult>;
   createIbgpDomain(body: Record<string, unknown>): Promise<MutationResult>;
   updateIbgpDomain(domainId: string, body: Record<string, unknown>): Promise<MutationResult>;
   deleteIbgpDomain(domainId: string, body?: Record<string, unknown>): Promise<MutationResult>;

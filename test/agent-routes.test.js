@@ -44,3 +44,13 @@ test("Agent release download accepts the mipsle spelling used by setup scripts",
     await rm(directory, { recursive: true, force: true });
   }
 });
+
+test("Agent status exposes versions and bounded task metrics", async () => {
+  const broker = new AgentBroker({ database: new MemoryDatabase() });
+  await broker.initialize();
+  const token = await broker.issueToken("status_agent");
+  await broker.register({ nodeId: "status_agent", token, agentVersion: "0.38.0-alpha.16", protocolVersion: 1 });
+  const payload = { agents: broker.statuses(), versions: broker.versions(), tasks: broker.stats() };
+  assert.equal(payload.versions[0].agentVersion, "0.38.0-alpha.16");
+  assert.equal(payload.tasks.pending, 0);
+});

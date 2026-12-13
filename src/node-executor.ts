@@ -20,6 +20,8 @@ export interface NodeExecutorOptions {
   timeout?: number;
   maxBuffer?: number;
   input?: string;
+  /** Cancels the controller-side wait and expires the Agent task. */
+  signal?: AbortSignal;
 }
 
 export interface NodeCommandResult {
@@ -39,6 +41,7 @@ export async function executeNodeRpc(
   method: string,
   params: Record<string, unknown> = {},
   timeout = 120_000,
+  signal?: AbortSignal,
 ): Promise<NodeCommandResult> {
   const input = nodeInput && typeof nodeInput === "object" ? nodeInput as Partial<ManagedNode> : null;
   assertValidation(input?.kind === "managed-node", "RPC 只能在受管节点执行");
@@ -48,7 +51,7 @@ export async function executeNodeRpc(
   const startedAt = Date.now();
   logger.info("开始执行 Agent 操作", { nodeId: node.id, method, timeoutMs: timeout });
   try {
-    const result = await agentBroker.dispatch(node.id, method, params, timeout);
+    const result = await agentBroker.dispatch(node.id, method, params, timeout, { signal });
     const normalized = {
       ok: result.ok,
       stdout: String(result.stdout ?? "").trim(),

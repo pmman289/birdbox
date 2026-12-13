@@ -73,6 +73,7 @@ const policyActionContext = ref<{
 } | null>(null);
 let previewTimer: number | null = null;
 let previewQueued = false;
+let previewAbort: AbortController | null = null;
 let adjacencySequence = 0;
 let domainLoadSequence = 0;
 let runtimeRefreshSequence = 0;
@@ -569,6 +570,9 @@ async function saveDomain(): Promise<void> {
     window.dispatchEvent(new CustomEvent("birdbox:dashboard-selection", { detail: { nodeId: selectedNodeId.value, peerId: null } }));
   } catch (cause) {
     error.value = cause instanceof Error ? cause.message : "保存 iBGP 域失败";
+    if (cause instanceof ApiError && cause.data && typeof cause.data === "object" && "deployment" in cause.data) {
+      deploymentResult.value = (cause.data as { deployment?: DeploymentReport }).deployment ?? null;
+    }
     if (cause instanceof ApiError && cause.code === "STATE_CONFLICT") conflict.value = true;
     if (cause instanceof ApiError && cause.code === "IBGP_PREVIEW_STALE") reviewed.value = null;
   } finally { saving.value = false; }
@@ -823,9 +827,14 @@ async function runPreview(): Promise<void> {
   previewValid.value = null;
   previewPending.value = true;
   previewError.value = "";
+  // Drop an older, slower check as soon as the draft changes. The service also
+  // binds the returned ticket to the inventory revision.
+  previewAbort?.abort();
+  const controller = new AbortController();
+  previewAbort = controller;
   try {
     const response = await api<IbgpDomainPreviewResponse>("/api/ibgp-domains/preview", {
-      method: "POST", body: JSON.stringify({ ...domainPayload(draft.value), inventoryRevision: revision }), mutationWait: false,
+      method: "POST", body: JSON.stringify({ ...domainPayload(draft.value), inventoryRevision: revision }), mutationWait: false, signal: controller.signal,
     });
     if (!mounted) return;
     if (signature !== previewSignature.value || domainId !== selectedDomainId.value || revision !== inventoryRevision.value) { previewQueued = true; return; }
@@ -834,13 +843,17 @@ async function runPreview(): Promise<void> {
     previewSides.value = response.sides;
     previewValid.value = response.valid;
   } catch (cause) {
+    if (controller.signal.aborted) return;
     if (!mounted || signature !== previewSignature.value || domainId !== selectedDomainId.value || revision !== inventoryRevision.value) { previewQueued = true; return; }
     previewValid.value = false;
     previewError.value = cause instanceof Error ? cause.message : "iBGP 两端配置预检失败";
     if (cause instanceof ApiError && cause.code === "STATE_CONFLICT") conflict.value = true;
   } finally {
-    previewPending.value = false;
-    if (previewQueued) { previewQueued = false; schedulePreview(); }
+    if (previewAbort === controller) {
+      previewAbort = null;
+      previewPending.value = false;
+    }
+    if (previewQueued && !previewAbort) { previewQueued = false; schedulePreview(); }
   }
 }
 function beforeUnload(event: BeforeUnloadEvent): void {
@@ -890,6 +903,7 @@ onBeforeUnmount(() => {
   window.removeEventListener("beforeunload", beforeUnload);
   window.removeEventListener("resize", refreshCanvasViewport);
   if (previewTimer !== null) window.clearTimeout(previewTimer);
+  previewAbort?.abort();
   if (runtimeTimer !== null) window.clearInterval(runtimeTimer);
 });
 </script>
@@ -947,16 +961,22 @@ onBeforeUnmount(() => {
       <p v-if="previewError" class="form-error">{{ previewError }}</p>
       <p v-if="!previewPending && !previewError && !reviewed?.response.configs?.length">暂无节点配置差异；空域不会建立邻接。</p>
       <details v-for="item in reviewed?.response.configs ?? []" :key="item.nodeId">
-        <summary>{{ item.nodeName }} · {{ item.validation.ok ? '通过' : '失败' }}</summary>
+        <summary>{{ item.nodeName }} · {{ item.validation.ok ? '通过' : '失败' }}<template v-if="item.checked === false"> · 未变化，已跳过远端预检</template></summary>
         <p v-if="!item.validation.ok" class="form-error">{{ item.validation.stderr || item.validation.stdout }}</p>
         <pre>{{ item.diff }}</pre>
       </details>
       <button class="primary-button" type="button" :disabled="saving || previewPending || !previewValid || conflict" @click="saveDomain">确认应用</button>
     </details>
-    <p v-if="saving" class="ibgp-status-notice" role="status">正在预检和应用各节点配置，请保持页面打开。</p>
+    <p v-if="saving" class="ibgp-status-notice" role="status">正在串行检查并应用各节点配置，请保持页面打开；单个节点失败会明确标记并尝试回滚。</p>
     <section v-if="deploymentResult" class="ibgp-status-notice" role="status">
-      <p>应用完成</p>
-      <p v-for="item in deploymentResult.nodeResults ?? []" :key="item.nodeId">{{ nodes.find(node => node.id === item.nodeId)?.name ?? item.nodeId }} · {{ item.status === 'success' ? '成功' : item.status }} {{ item.error ?? '' }}</p>
+      <p>{{ deploymentResult.applied ? '应用完成' : '应用未完成' }}</p>
+      <p v-for="item in deploymentResult.nodeResults ?? []" :key="item.nodeId">
+        {{ nodes.find(node => node.id === item.nodeId)?.name ?? item.nodeId }} ·
+        {{ item.phase === 'preflight' ? '预检' : item.phase === 'rollback' ? '回滚' : item.phase === 'apply' ? '应用' : '处理' }} ·
+        {{ item.status === 'success' ? '成功' : item.status === 'rolled_back' ? '已回滚' : item.status === 'unknown' ? '结果未知' : item.status === 'not_attempted' ? '未执行' : '失败' }}
+        <template v-if="item.code"> · {{ item.code }}</template>
+        <template v-if="item.error"> · {{ item.error }}</template>
+      </p>
     </section>
     <div v-if="loading" class="empty-state">正在加载 iBGP 域…</div>
     <div v-else-if="!draft" class="empty-state">

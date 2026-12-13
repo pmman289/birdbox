@@ -71,6 +71,19 @@ function findNode(state: Inventory, nodeId: string): ManagedNode {
 }
 
 const OSPF_RUNTIME_NODE_TIMEOUT_MS = 12_000;
+const MULTI_NODE_RUNTIME_TIMEOUT_MS = 20_000;
+
+async function withRuntimeDeadline<T>(operation: Promise<T>, fallback: () => T, timeoutMs = MULTI_NODE_RUNTIME_TIMEOUT_MS): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      operation,
+      new Promise<T>((resolve) => { timer = setTimeout(() => resolve(fallback()), timeoutMs); }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
 
 function emptyOspfRuntime(error: string): OspfRuntimeResult {
   return {
@@ -138,7 +151,7 @@ export const sessionRuntimeRoutes: FastifyPluginAsync<SessionRuntimeRoutesOption
     const resource = state.rpki.find(item => item.id === request.params.resourceId);
     if (!resource) throw routeError(404, "RPKI 资源不存在");
     const instances = resource.sourceType === "server" ? [resource.name] : [resource.roa4Table ? `${resource.name}_v4` : null, resource.roa6Table ? `${resource.name}_v6` : null].filter((name): name is string => name !== null);
-    const nodes: RpkiRuntimeResponse["nodes"] = await Promise.all(state.nodes.filter(node => resourceAppliesToNode(resource, node.id)).map(async node => ({
+    const nodes: RpkiRuntimeResponse["nodes"] = await withRuntimeDeadline(Promise.all(state.nodes.filter(node => resourceAppliesToNode(resource, node.id)).map(async node => ({
       nodeId: node.id, lastCheckedAt: new Date().toISOString(), protocols: await Promise.all(instances.map(async name => {
         const base = { name, channels: [], rtrState: null, raw: "", error: null };
         if (!resource.enabled) return { ...base, state: "disabled" as const };
@@ -147,6 +160,10 @@ export const sessionRuntimeRoutes: FastifyPluginAsync<SessionRuntimeRoutesOption
           if (!result.ok && !/no protocols? match(?:es)?|no such protocol/i.test(`${result.error} ${result.output}`)) throw new Error(result.error ?? "无法读取 RPKI 状态");
           return { ...base, ...parseRpkiRuntime(result.output, name, resource.sourceType === "server" ? "RPKI" : "Static"), raw: result.output };
         } catch (error) { return { ...base, state: "error" as const, error: error instanceof Error ? error.message : "节点检查失败" }; }
+      })),
+    }))), () => state.nodes.filter(node => resourceAppliesToNode(resource, node.id)).map(node => ({
+      nodeId: node.id, lastCheckedAt: new Date().toISOString(), protocols: instances.map(name => ({
+        name, channels: [], rtrState: null, raw: "", state: "error" as const, error: "运行态查询超时",
       })),
     })));
     return jsonReply(reply, 200, { resourceId: resource.id, nodes });
@@ -175,7 +192,7 @@ export const sessionRuntimeRoutes: FastifyPluginAsync<SessionRuntimeRoutesOption
       const families = [...(resource.ipv4 ? ["ipv4" as const] : []), ...(resource.ipv6 ? ["ipv6" as const] : [])];
       const names = kind === "directs" ? [{ name: resource.name, family: families.length === 2 ? "dual" as const : families[0]! }]
         : families.map(family => ({ name: families.length === 2 ? `${resource.name}${family === "ipv4" ? "4" : "6"}` : resource.name, family }));
-      const nodes: SystemProtocolRuntimeResponse["nodes"] = await Promise.all(state.nodes.filter(node => resourceAppliesToNode(resource, node.id)).map(async node => ({
+      const nodes: SystemProtocolRuntimeResponse["nodes"] = await withRuntimeDeadline(Promise.all(state.nodes.filter(node => resourceAppliesToNode(resource, node.id)).map(async node => ({
         nodeId: node.id, lastCheckedAt: new Date().toISOString(), protocols: await Promise.all(names.map(async instance => {
           const base = { ...instance, imported: null, exported: null, error: null, raw: "" };
           if (!resource.enabled) return { ...base, state: "disabled" as const };
@@ -184,6 +201,10 @@ export const sessionRuntimeRoutes: FastifyPluginAsync<SessionRuntimeRoutesOption
             if (!result.ok && !/no protocols? match(?:es)?|no such protocol/i.test(`${result.error} ${result.output}`)) throw new Error(result.error ?? "无法读取协议状态");
             return { ...base, ...parseSystemProtocolRuntime(result.output, instance.name, kind === "directs" ? "Direct" : "Kernel"), raw: result.output };
           } catch (error) { return { ...base, state: "error" as const, error: error instanceof Error ? error.message : "节点检查失败" }; }
+        })),
+      }))), () => state.nodes.filter(node => resourceAppliesToNode(resource, node.id)).map(node => ({
+        nodeId: node.id, lastCheckedAt: new Date().toISOString(), protocols: names.map(instance => ({
+          ...instance, state: "error" as const, imported: null, exported: null, raw: "", error: "运行态查询超时",
         })),
       })));
       return jsonReply(reply, 200, { resourceId: resource.id, nodes });
@@ -241,7 +262,7 @@ export const sessionRuntimeRoutes: FastifyPluginAsync<SessionRuntimeRoutesOption
     const state = await options.store.read();
     const resource = state.pipeProtocols.find((item) => item.id === request.params.resourceId);
     if (!resource) throw routeError(404, "Pipe 资源不存在");
-    const nodes = await Promise.all(state.nodes.filter((node) => resourceAppliesToNode(resource, node.id)).map(async (node): Promise<PipeRuntimeResponse["nodes"][number]> => {
+    const nodes = await withRuntimeDeadline(Promise.all(state.nodes.filter((node) => resourceAppliesToNode(resource, node.id)).map(async (node): Promise<PipeRuntimeResponse["nodes"][number]> => {
       const empty = { table: null, state: null, imported: null, exported: null };
       if (!resource.enabled) return { nodeId: node.id, lastCheckedAt: new Date().toISOString(), ok: true, state: "disabled", primary: { ...empty }, peer: { ...empty }, error: null, raw: "" };
       try {
@@ -251,7 +272,9 @@ export const sessionRuntimeRoutes: FastifyPluginAsync<SessionRuntimeRoutesOption
       } catch (error) {
         return { nodeId: node.id, lastCheckedAt: new Date().toISOString(), ok: false, state: "error", primary: { ...empty }, peer: { ...empty }, error: error instanceof Error ? error.message : "节点查询失败", raw: "" };
       }
-    }));
+    })), () => state.nodes.filter((node) => resourceAppliesToNode(resource, node.id)).map((node) => ({
+      nodeId: node.id, lastCheckedAt: new Date().toISOString(), ok: false, state: "error" as const, primary: { table: null, state: null, imported: null, exported: null }, peer: { table: null, state: null, imported: null, exported: null }, error: "运行态查询超时", raw: "",
+    })));
     return jsonReply(reply, 200, { resourceId: resource.id, lastCheckedAt: new Date().toISOString(), nodes });
   });
 

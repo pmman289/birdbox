@@ -92,7 +92,7 @@ test("adds actionable global RPKI file requirements to node onboarding", async (
 
   const service = new NodeOnboardingService({
     store: { read: async () => inventory },
-    deploymentService: {},
+    deploymentService: { runWithNodeLocks: async (_ids, operation) => operation() },
     withDeploymentLock: async (operation) => operation(),
     controllerPublicKey: () => "ssh-ed25519 test-controller-key birdbox",
     makeId: () => "unused",
@@ -120,7 +120,7 @@ test("defaults new onboarding to an Agent installer with valid shell syntax", as
   const broker = new AgentBroker({ database: new MemoryDatabase() });
   await broker.initialize();
   const service = new NodeOnboardingService({
-    store: { read: async () => inventoryWithRpki([]) }, deploymentService: {},
+    store: { read: async () => inventoryWithRpki([]) }, deploymentService: { runWithNodeLocks: async (_ids, operation) => operation() },
     withDeploymentLock: async (operation) => operation(), controllerPublicKey: () => "",
     makeId: () => "agent_test", addEvent: () => ({ timestamp: "", level: "info", message: "", nodeId: null }), getEvents: () => [],
     agentBroker: broker, agentControllerUrl: "https://controller.example",
@@ -156,7 +156,7 @@ test("creates an Agent node after registration without requiring inbound SSH", a
     store: {
       read: async () => inventory,
       mutate: async (mutator) => { const draft = structuredClone(inventory); const result = await mutator(draft); inventory = validateInventory(draft); return { state: inventory, result }; },
-    }, deploymentService: {}, withDeploymentLock: async (operation) => operation(), controllerPublicKey: () => "",
+    }, deploymentService: { runWithNodeLocks: async (_ids, operation) => operation() }, withDeploymentLock: async (operation) => operation(), controllerPublicKey: () => "",
     makeId: () => "agent_created", addEvent: () => ({ timestamp: "", level: "info", message: "", nodeId: null }), getEvents: () => [], agentBroker: broker,
   });
   const payload = { name: "Created Agent", transport: "agent", routerId: "192.0.2.11", id: "agent_created" };
@@ -192,7 +192,7 @@ test("keeps the existing node ID in an Agent upgrade script", async () => {
   };
   const service = new NodeOnboardingService({
     store: { read: async () => ({ ...inventoryWithRpki([]), nodes: [legacyNode] }) },
-    deploymentService: {},
+    deploymentService: { runWithNodeLocks: async (_ids, operation) => operation() },
     withDeploymentLock: async (operation) => operation(),
     controllerPublicKey: () => "",
     makeId: () => "unused",
@@ -232,7 +232,7 @@ for (const transport of ["agent", "ssh"]) {
     const lockOptions = [];
     const service = new NodeOnboardingService({
       store: { read: async () => inventory },
-      deploymentService: {},
+      deploymentService: { runWithNodeLocks: async (_ids, operation) => operation() },
       withDeploymentLock: async (operation, options) => {
         lockEntries += 1;
         lockOptions.push(options);
@@ -276,7 +276,7 @@ for (const transport of ["agent", "ssh"]) {
 test("reinstall refuses unknown and local nodes before issuing credentials", async () => {
   const inventory = validateInventory({ ...inventoryWithRpki([]), nodes: [{ id: "local", name: "Local", transport: "local", routerId: "192.0.2.1" }] });
   const service = new NodeOnboardingService({
-    store: { read: async () => inventory }, deploymentService: {},
+    store: { read: async () => inventory }, deploymentService: { runWithNodeLocks: async (_ids, operation) => operation() },
     withDeploymentLock: async (operation) => operation(), controllerPublicKey: () => "",
     makeId: () => { throw new Error("must not generate a new identity"); },
     addEvent: () => { throw new Error("must not record success"); }, getEvents: () => [],
@@ -293,7 +293,7 @@ test("reinstall API requires login and delivers a script without replacing worki
   const oldToken = await broker.issueToken(nodeId);
   await broker.register({ nodeId, token: oldToken, agentVersion: "test", protocolVersion: 1 });
   const service = new NodeOnboardingService({
-    store: { read: async () => inventory }, deploymentService: {},
+    store: { read: async () => inventory }, deploymentService: { runWithNodeLocks: async (_ids, operation) => operation() },
     withDeploymentLock: async (operation) => operation(), controllerPublicKey: () => "",
     makeId: () => { throw new Error("must reuse identity"); },
     addEvent: () => ({ timestamp: "", level: "info", message: "", nodeId }), getEvents: () => [],
@@ -359,7 +359,7 @@ test("rejects onboarding before SSH when a global policy depends on scoped RPKI"
   }, { allowInvalidResourceDependencies: true });
   const service = new NodeOnboardingService({
     store: { read: async () => inventory },
-    deploymentService: {},
+    deploymentService: { runWithNodeLocks: async (_ids, operation) => operation() },
     withDeploymentLock: async (operation) => operation(),
     controllerPublicKey: () => "",
     makeId: () => "unused",
@@ -412,7 +412,7 @@ test("force-forgetting a node narrows multi-node Filter and RPKI scopes", async 
         return replacement;
       },
     },
-    deploymentService: {},
+    deploymentService: { runWithNodeLocks: async (_ids, operation) => operation() },
     withDeploymentLock: async (operation) => operation(),
     controllerPublicKey: () => "",
     makeId: () => "unused",
@@ -453,7 +453,7 @@ test("normal node deletion explains OSPF membership before remote cleanup", asyn
   });
   const service = new NodeOnboardingService({
     store: { read: async () => inventory, replace: async (_current, replacement) => { inventory = replacement; return replacement; } },
-    deploymentService: {},
+    deploymentService: { runWithNodeLocks: async (_ids, operation) => operation() },
     withDeploymentLock: async (operation) => operation(),
     controllerPublicKey: () => "",
     makeId: () => "unused",
@@ -485,7 +485,7 @@ test("force-forgetting an OSPF node removes virtual links targeting it", async (
   });
   const service = new NodeOnboardingService({
     store: { read: async () => inventory, replace: async (_current, replacement) => { inventory = replacement; return replacement; } },
-    deploymentService: {},
+    deploymentService: { runWithNodeLocks: async (_ids, operation) => operation() },
     withDeploymentLock: async (operation) => operation(),
     controllerPublicKey: () => "",
     makeId: () => "unused",
@@ -519,7 +519,7 @@ test("force-forgetting an offline iBGP member detaches its domain resources atom
       read: async () => inventory,
       replace: async (_current, replacement) => { inventory = replacement; return replacement; },
     },
-    deploymentService: {},
+    deploymentService: { runWithNodeLocks: async (_ids, operation) => operation() },
     withDeploymentLock: async (operation) => operation(),
     controllerPublicKey: () => "",
     makeId: () => "unused",
@@ -535,4 +535,18 @@ test("force-forgetting an offline iBGP member detaches its domain resources atom
   assert.deepEqual(result.state.ibgpDomains[0]?.adjacencies, []);
   assert.deepEqual(result.state.peers, []);
   assert.deepEqual(result.state.sessions, []);
+});
+
+test("node decommission acquires the node operation lock before remote cleanup", async () => {
+  const nodes = [{ id: "locked", name: "Locked", transport: "agent", routerId: "192.0.2.1", deploymentMode: "include", mainConfigPath: "/etc/bird/bird.conf", generatedConfigPath: "/var/lib/birdbox/generated.conf", socketPath: "/run/bird/bird.ctl" }];
+  let inventory = validateInventory({ version: 28, nodes, peers: [], defines: [], functions: [], filters: [], rpki: [], staticProtocols: [], directProtocols: [], kernelProtocols: [], sourcePolicies: [], sessions: [], ibgpDomains: [], ospfDomains: [], ospfLayout: {} });
+  const locked = [];
+  const service = new NodeOnboardingService({
+    store: { read: async () => inventory, replace: async (_current, replacement) => { inventory = replacement; return replacement; } },
+    deploymentService: { runWithNodeLocks: async (ids, operation) => { locked.push(...ids); return operation(); }, beginJournal: async () => ({ id: "journal", before: inventory, after: inventory, forwardTargets: [], rollbackTargets: [] }), clearJournal: async () => {} },
+    withDeploymentLock: async (operation) => operation(),
+    controllerPublicKey: () => "", makeId: () => "unused", addEvent: () => ({ timestamp: "", level: "info", message: "", nodeId: null }), getEvents: () => [],
+  });
+  await assert.rejects(() => service.decommission("locked", false), /节点删除配置检查失败|Agent/);
+  assert.deepEqual(locked, ["locked"]);
 });

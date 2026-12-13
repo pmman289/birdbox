@@ -308,11 +308,28 @@ export async function createHttpApplication(options: HttpApplicationOptions) {
 
   app.get("/metrics", async (request, reply) => {
     const expected = options.metricsToken?.trim() || null;
+    if (!expected && process.env.NODE_ENV === "production") {
+      return reply.code(404).type("text/plain; charset=utf-8").send("metrics disabled\n");
+    }
     if (expected) {
       const authorization = String(request.headers.authorization ?? "");
       if (authorization !== `Bearer ${expected}`) return reply.code(401).type("text/plain; version=0.0.4").send("unauthorized\n");
     }
-    return reply.type("text/plain; version=0.0.4").header("cache-control", "no-store").send(metrics.render());
+    const agentStats = typeof options.agentBroker.stats === "function"
+      ? options.agentBroker.stats()
+      : { pending: 0, queued: 0, lateResults: 0, timeouts: 0, failures: 0, byMethod: {} };
+    const taskLines = [
+      "# HELP birdbox_agent_tasks_active Controller-side pending and queued Agent tasks.",
+      "# TYPE birdbox_agent_tasks_active gauge",
+      `birdbox_agent_tasks_active{state="pending"} ${agentStats.pending}`,
+      `birdbox_agent_tasks_active{state="queued"} ${agentStats.queued}`,
+      "# HELP birdbox_agent_task_events_total Agent task lifecycle events observed by the controller.",
+      "# TYPE birdbox_agent_task_events_total counter",
+      `birdbox_agent_task_events_total{event="timeout"} ${agentStats.timeouts}`,
+      `birdbox_agent_task_events_total{event="failed"} ${agentStats.failures}`,
+      `birdbox_agent_task_events_total{event="late_result"} ${agentStats.lateResults}`,
+    ];
+    return reply.type("text/plain; version=0.0.4").header("cache-control", "no-store").send(`${metrics.render()}${taskLines.join("\n")}\n`);
   });
 
   return app;

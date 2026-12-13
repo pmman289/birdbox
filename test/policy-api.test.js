@@ -32,7 +32,7 @@ test('policy preflight includes IRR bundles, isolates failed nodes, rejects inva
  assert.ok(h.calls.filter(c => c.method === 'bird.stage').every(c => c.params.resources.some(r => r.content.includes('IRR_V4'))));
  h.failures.clear(); const p = await preview(h, 'functions', body('functions')); const before = await h.store.read();
  h.failures.set('two:bird.stage', 'syntax rejected'); assert.equal((await h.request('POST', '/api/functions', accepted(p))).statusCode, 422); assert.deepEqual(await h.store.read(), before);
- h.failures.clear(); h.failures.set('two:bird.apply', 'reload failed'); assert.equal((await h.request('POST', '/api/functions', accepted(p))).statusCode, 500); assert.ok(h.calls.some(c => c.method === 'bird.rollback')); assert.deepEqual(await h.store.read(), before);
+ h.failures.clear(); h.failures.set('two:bird.apply', 'reload failed'); assert.equal((await h.request('POST', '/api/functions', accepted(p))).statusCode, 502); assert.ok(h.calls.some(c => c.method === 'bird.rollback')); assert.deepEqual(await h.store.read(), before);
  h.failures.clear(); assert.equal((await h.request('POST', '/api/functions', accepted(p))).statusCode, 201);
 });
 test('policy references track direct Function/Filter consumers and indirect dependencies; native dependency protections survive edits', async t => {

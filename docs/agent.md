@@ -38,6 +38,17 @@ Agent 使用以下主控接口：
 
 升级按钮只对在线 Agent 开放。旧 SSH 节点应先按上一节生成并执行 Agent 升级脚本，再切换管理方式；已切换的 Agent 节点无需再次执行脚本即可从节点管理页面升级。
 
+批量升级按顺序逐个节点执行，并且只允许一个节点下载发布包。主控会提前跳过离线节点和已经运行当前控制器版本的 Agent；批量任务运行期间可以关闭进度窗口，升级会在后台继续，重新打开同一批节点的窗口即可恢复进度。Agent 会先上传升级成功结果，再重启自身服务；主控在重启窗口内拒绝向该节点下发其他任务，直到 Agent 重新注册。
+
+## 任务回传与故障诊断
+
+- Agent 长轮询失败（连接重置、Cloudflare `520`、超时）不应导致重新注册；只有 `401` 才进入重新注册流程。
+- 任务结果上传使用独立、短于任务 deadline 的超时，并在 deadline 内进行有界重试。
+- 主控判超时后会在短期 tombstone 中保留任务 ID；迟到结果只作为幂等确认记录，不重新执行任务，也不覆盖已开始的回滚。
+- 当前生产日志中已观察到 `mdde` 等节点仍运行旧 Agent，因此回传重试必须随 Agent 升级一起发布；只升级主控不能修复旧 Agent 的单次上传行为。
+- `GET /api/agent/status` 返回在线 Agent、版本分布、pending/queued 数量和任务生命周期计数；`/metrics` 增加 `birdbox_agent_tasks_active`、`birdbox_agent_task_events_total`。
+- 如果日志持续出现 `AGENT_TIMEOUT`，先区分执行超时和回传超时：检查 Agent 的 `agent task finished` 时间、`result delivery failed`、公网入口 `520/522` 和残余 pending 数量，再决定是否升级 Agent 或调整网络入口。
+
 ## 安全要求
 
 - Agent token 只在生成脚本和创建响应中显示一次，库存接口不返回明文 token。

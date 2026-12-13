@@ -228,7 +228,13 @@ export interface DeploymentReport {
   transactionId?: string;
   nodeIds: string[];
   nodes: Array<{ id: string; name: string }>;
-  nodeResults?: Array<{ nodeId: string; status: "success" | "failed" | "rolled_back" | "unknown" | "not_attempted"; error?: string | null }>;
+  nodeResults?: Array<{
+    nodeId: string;
+    status: "success" | "failed" | "rolled_back" | "unknown" | "not_attempted";
+    error?: string | null;
+    code?: string | number | null;
+    phase?: "preflight" | "apply" | "rollback";
+  }>;
   rollback?: { attempted: boolean; succeeded: boolean; error?: string | null };
   sessions: Array<{ id: string; nodeId: string; protocolName: string }>;
 }
@@ -509,7 +515,7 @@ export interface IbgpDomainPreviewResponse {
   inventoryRevision?: number | null;
   previewId?: string;
   candidateHash?: string;
-  configs?: Array<{ nodeId: string; nodeName: string; config: string; previousConfig: string; diff: string; validation: NodeCommandResponse }>;
+  configs?: Array<{ nodeId: string; nodeName: string; config: string; previousConfig: string; diff: string; checked: boolean; validation: NodeCommandResponse }>;
   valid: boolean;
   domain: IbgpDomain;
   sessions: BgpSession[];

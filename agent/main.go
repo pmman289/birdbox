@@ -20,10 +20,17 @@ import (
 var version = "0.1.0"
 var buildArch = ""
 
+func handleVersionFlag(args []string) bool {
+	if len(args) > 1 && (args[1] == "-version" || args[1] == "--version") {
+		fmt.Println(version)
+		return true
+	}
+	return false
+}
+
 func main() {
 	log.SetFlags(log.LstdFlags | log.LUTC)
-	if len(os.Args) > 1 && (os.Args[1] == "-version" || os.Args[1] == "--version") {
-		fmt.Println(version)
+	if handleVersionFlag(os.Args) {
 		return
 	}
 	if os.Geteuid() != 0 {

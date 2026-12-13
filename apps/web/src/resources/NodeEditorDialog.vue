@@ -38,6 +38,7 @@ const includeLine = ref("");
 const onboardingAgentId = ref<string | null>(null);
 const agentStatus = ref<AgentStatus | null>(null);
 const agentUpgradeStatus = ref("");
+let agentUpgradePollTimer: number | null = null;
 const cleanupNode = ref<ManagedNode | null>(null);
 const cleanupForced = ref(false);
 const systemPreset = ref<NodeSystemPreset>("linux");
@@ -114,6 +115,10 @@ function resetDraft(node: ManagedNode | null): void {
   onboardingAgentId.value = node?.id ?? null;
   agentStatus.value = null;
   agentUpgradeStatus.value = "";
+  if (agentUpgradePollTimer !== null) {
+    window.clearTimeout(agentUpgradePollTimer);
+    agentUpgradePollTimer = null;
+  }
   if (form.value) clearFormValidation(form.value);
 }
 
@@ -167,6 +172,34 @@ async function loadAgentStatus(nodeId: string): Promise<void> {
   }
 }
 
+function stopAgentUpgradePoll(): void {
+  if (agentUpgradePollTimer !== null) {
+    window.clearTimeout(agentUpgradePollTimer);
+    agentUpgradePollTimer = null;
+  }
+}
+
+function pollAgentUpgrade(nodeId: string, targetVersion: string, attempt = 0): void {
+  stopAgentUpgradePoll();
+  if (editingId.value !== nodeId || !isAgent.value) return;
+  agentUpgradePollTimer = window.setTimeout(async () => {
+    agentUpgradePollTimer = null;
+    if (editingId.value !== nodeId || !isAgent.value) return;
+    await loadAgentStatus(nodeId);
+    if (agentStatus.value?.connected && agentStatus.value.agentVersion === targetVersion) {
+      agentUpgradeStatus.value = `Agent 已重新上线，当前版本 ${targetVersion}`;
+      dispatchToast("Agent 已重新上线", "success");
+      return;
+    }
+    if (attempt >= 29) {
+      agentUpgradeStatus.value = "升级任务已提交，但 Agent 尚未重新上线；请检查节点服务日志后手动刷新状态";
+      return;
+    }
+    agentUpgradeStatus.value = `升级任务已提交，正在等待 Agent 重新上线（${attempt + 1}/30）`;
+    pollAgentUpgrade(nodeId, targetVersion, attempt + 1);
+  }, 2000);
+}
+
 function agentArchitecture(): string {
   const value = String(agentStatus.value?.architecture ?? "").toLowerCase();
   const mapped: Record<string, string> = {
@@ -198,9 +231,10 @@ async function upgradeAgent(): Promise<void> {
       body: JSON.stringify({}),
     });
     if (!result.ok) throw new Error(result.stderr || result.stdout || "Agent 升级失败");
-    agentUpgradeStatus.value = `升级任务完成，目标版本 ${String(result.result?.version ?? __BIRDBOX_VERSION__)}；等待 Agent 重新注册`;
+    const targetVersion = String(result.result?.version ?? __BIRDBOX_VERSION__);
+    agentUpgradeStatus.value = `升级任务完成，目标版本 ${targetVersion}；等待 Agent 重新注册`;
     dispatchToast("Agent 升级已完成，正在等待重新连接", "success");
-    window.setTimeout(() => { if (editingId.value === nodeId) void loadAgentStatus(nodeId); }, 7000);
+    pollAgentUpgrade(nodeId, targetVersion);
   } catch (error) {
     agentUpgradeStatus.value = "升级失败";
     dispatchToast(error instanceof Error ? error.message : "Agent 升级失败", "error");
@@ -210,7 +244,10 @@ async function upgradeAgent(): Promise<void> {
 }
 
 function close(): void {
-  if (!pending.value) dialog.value?.close();
+  if (!pending.value) {
+    stopAgentUpgradePoll();
+    dialog.value?.close();
+  }
 }
 
 function onboardingPayload(): NodeMutationRequest {

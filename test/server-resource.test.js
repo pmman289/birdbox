@@ -525,7 +525,7 @@ exit 0
     method: "PUT",
     body: JSON.stringify({ entries: "192.0.2.0/24" }),
   });
-  assert.equal(failedApply.status, 500);
+  assert.equal(failedApply.status, 502);
   const afterFailedApply = await authenticatedRequest("/api/dashboard");
   assert.deepEqual(afterFailedApply.body.inventory.defines[0].entries, ["203.0.113.0/24"]);
 });

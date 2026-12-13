@@ -884,7 +884,7 @@ export class NodeOnboardingService {
     // Deletion is destructive and is commonly triggered while the editor's
     // background preflight is still running. Wait for that in-process
     // deployment to finish instead of returning a misleading conflict.
-    return this.#options.withDeploymentLock(async () => {
+    return this.#options.withDeploymentLock(async () => this.#options.deploymentService.runWithNodeLocks([nodeId], async () => {
       let applied = false;
       let committed = false;
       let node: ManagedNode | null = null;
@@ -1029,6 +1029,6 @@ export class NodeOnboardingService {
         }
         throw error;
       }
-    }, { waitForActive: true });
+    }), { waitForActive: true });
   }
 }

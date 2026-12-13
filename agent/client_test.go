@@ -2,6 +2,8 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -71,6 +73,26 @@ func TestSelfUpgradeHonorsParentCancellation(t *testing.T) {
 	}})
 	if result.OK || result.Code != "DOWNLOAD_FAILED" {
 		t.Fatalf("expected cancelled upgrade download, got %#v", result)
+	}
+}
+
+func TestDeliverResultRetriesTransientFailures(t *testing.T) {
+	var attempts int
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, request *http.Request) {
+		attempts++
+		if attempts < 3 {
+			http.Error(w, "temporary", http.StatusBadGateway)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true})
+	}))
+	defer server.Close()
+	client := NewClient(Config{ControllerURL: server.URL, NodeID: "node", Token: "token"})
+	if err := client.deliverResult(context.Background(), &task{TaskID: "retry-result"}, result{TaskID: "retry-result", NodeID: "node", OK: true}); err != nil {
+		t.Fatal(err)
+	}
+	if attempts != 3 {
+		t.Fatalf("expected 3 delivery attempts, got %d", attempts)
 	}
 }
 
@@ -189,5 +211,22 @@ func TestExecuteTaskRejectsMappedIPv6IPRule(t *testing.T) {
 	}})
 	if result.OK || result.Code != "INVALID_IP_RULE" {
 		t.Fatalf("unexpected result: %#v", result)
+	}
+}
+
+func TestUpgradeTaskDefersRestartUntilAfterResultDelivery(t *testing.T) {
+	payload := []byte("#!/bin/sh\nexit 0\n")
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, request *http.Request) {
+		_, _ = w.Write(payload)
+	}))
+	defer server.Close()
+	sum := sha256.Sum256(payload)
+	target := filepath.Join(t.TempDir(), "birdbox-agent")
+	r := executeTask(context.Background(), task{
+		TaskID: "upgrade", NodeID: "node", Method: "agent.self_upgrade",
+		Params: map[string]any{"url": server.URL, "sha256": hex.EncodeToString(sum[:]), "targetPath": target, "service": "birdbox-agent", "version": "test"},
+	})
+	if !r.OK || r.restartService != "birdbox-agent" {
+		t.Fatalf("upgrade should defer service restart: %#v", r)
 	}
 }

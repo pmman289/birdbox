@@ -56,7 +56,7 @@ test('OSPF full Include preflight isolates node failures and deployment rollback
  assert.ok(h.calls.filter(c => c.method === 'bird.stage').every(c => c.params.resources.some(r => r.content.includes('IRR_OSPF'))));
  h.failures.clear(); const p = await preview(h, candidate()); const before = await h.store.read();
  h.failures.set('two:bird.apply', 'reload failed');
- const failed = await h.request('POST', '/api/ospf', accepted(p)); assert.equal(failed.statusCode, 500, failed.body);
+ const failed = await h.request('POST', '/api/ospf', accepted(p)); assert.equal(failed.statusCode, 502, failed.body);
  assert.deepEqual(failed.json().deployment.nodeResults.map(r => r.status), ['rolled_back', 'rolled_back']);
  assert.equal(failed.json().deployment.rollback.succeeded, true); assert.ok(failed.json().deployment.transactionId);
  assert.deepEqual(await h.store.read(), before); assert.ok(h.calls.some(c => c.method === 'bird.rollback')); assert.equal((await h.deploymentService.readJournal()).active, null);
@@ -121,7 +121,7 @@ test('OSPF failed preflight reports the failed node and unattempted nodes; faile
  assert.deepEqual(failed.json().deployment.nodeResults.map(r => r.status), ['failed', 'not_attempted']);
  assert.equal(failed.json().deployment.rollback.attempted, false);
  h.failures.clear(); h.failures.set('two:bird.apply', 'reload failed'); h.failures.set('one:bird.rollback', 'connection lost');
- failed = await h.request('POST', '/api/ospf', accepted(p)); assert.equal(failed.statusCode, 500);
+ failed = await h.request('POST', '/api/ospf', accepted(p)); assert.equal(failed.statusCode, 502);
  assert.deepEqual(failed.json().deployment.nodeResults.map(r => r.status), ['unknown', 'rolled_back']);
  assert.equal(failed.json().deployment.rollback.succeeded, false); assert.ok((await h.deploymentService.readJournal()).active);
 });

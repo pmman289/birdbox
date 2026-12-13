@@ -97,7 +97,7 @@ export const mutationRoutes: FastifyPluginAsync<MutationRoutesOptions> = async (
   app.post("/api/nodes", async (request, reply) => jsonReply(reply, await options.service.createNode(jsonBody(request))));
   app.put<{ Params: { nodeId: string } }>("/api/nodes/:nodeId", async (request, reply) => jsonReply(reply, await options.service.updateNode(validId(request.params.nodeId), jsonBody(request))));
   app.delete<{ Params: { nodeId: string }; Querystring: { force?: string } }>("/api/nodes/:nodeId", async (request, reply) => jsonReply(reply, await options.service.deleteNode(validId(request.params.nodeId), request.query.force === "true")));
-  app.get("/api/agent/status", async (_request, reply) => reply.header("cache-control", "no-store").send({ agents: options.agentBroker.statuses() }));
+  app.get("/api/agent/status", async (_request, reply) => reply.header("cache-control", "no-store").send({ agents: options.agentBroker.statuses(), versions: options.agentBroker.versions(), tasks: options.agentBroker.stats() }));
   app.get("/api/agent/upgrades/batch", async (_request, reply) => reply.header("cache-control", "no-store").send({ job: options.agentBroker.batchUpgradeStatus() }));
   app.post("/api/agent/upgrades/batch", async (request, reply) => {
     const body = jsonBody(request);
@@ -115,7 +115,13 @@ export const mutationRoutes: FastifyPluginAsync<MutationRoutesOptions> = async (
       seen.add(nodeId);
       if (record.params !== undefined && (typeof record.params !== "object" || record.params === null || Array.isArray(record.params))) throw routeError(400, "批量升级参数不合法", "INVALID_BATCH_UPGRADE_PARAMS");
       const status = options.agentBroker.status(nodeId);
-      inputs.push({ nodeId, params: status?.connected ? await upgradeParams(nodeId) : {} });
+      if (!status?.connected) {
+        inputs.push({ nodeId, params: {}, skipReason: "Agent 当前未连接" });
+      } else if (status.agentVersion === options.appVersion) {
+        inputs.push({ nodeId, params: {}, skipReason: `已是最新版本 ${options.appVersion}` });
+      } else {
+        inputs.push({ nodeId, params: await upgradeParams(nodeId) });
+      }
     }
     if (!inputs.length) throw routeError(400, "请选择至少一个不同的 Agent 节点", "INVALID_BATCH_UPGRADE_NODES");
     try {
@@ -205,7 +211,16 @@ export const mutationRoutes: FastifyPluginAsync<MutationRoutesOptions> = async (
   app.delete<{ Params: { sessionId: string } }>("/api/sessions/:sessionId", async (request, reply) => jsonReply(reply, await options.service.deleteSession(validId(request.params.sessionId), jsonBody(request))));
 
   app.get("/api/ibgp-domains", async (_request, reply) => jsonReply(reply, await options.service.listIbgpDomains()));
-  app.post("/api/ibgp-domains/preview", async (request, reply) => jsonReply(reply, await options.service.previewIbgpDomain(jsonBody(request))));
+  app.post("/api/ibgp-domains/preview", async (request, reply) => {
+    const controller = new AbortController();
+    const onClose = (): void => controller.abort();
+    request.raw.socket.once("close", onClose);
+    try {
+      return jsonReply(reply, await options.service.previewIbgpDomain(jsonBody(request), controller.signal));
+    } finally {
+      request.raw.socket.off("close", onClose);
+    }
+  });
   app.post("/api/ibgp-domains", async (request, reply) => jsonReply(reply, await options.service.createIbgpDomain(jsonBody(request))));
   app.put<{ Params: { domainId: string } }>("/api/ibgp-domains/:domainId", async (request, reply) => jsonReply(reply, await options.service.updateIbgpDomain(validId(request.params.domainId), jsonBody(request))));
   app.delete<{ Params: { domainId: string } }>("/api/ibgp-domains/:domainId", async (request, reply) => jsonReply(reply, await options.service.deleteIbgpDomain(validId(request.params.domainId), jsonBody(request))));

@@ -28,6 +28,8 @@ interface DeploymentTarget {
 export interface DeploymentHooks {
   apply?(node: ManagedNode, inventory: Inventory): Promise<void>;
   rollback?(node: ManagedNode, inventory: Inventory): Promise<void>;
+  /** Optional node-lock ownership persisted with the recovery journal. */
+  lockedNodeIds?(): string[];
 }
 
 export interface ActiveDeploymentJournal {
@@ -37,6 +39,8 @@ export interface ActiveDeploymentJournal {
   after: Inventory;
   forwardTargets: DeploymentTarget[];
   rollbackTargets: DeploymentTarget[];
+  /** Node-level write ownership held for the full deployment. */
+  lockedNodeIds?: string[];
 }
 
 interface DeploymentJournal {
@@ -51,6 +55,7 @@ interface DeploymentServiceOptions {
     operation: () => Promise<Result> | Result,
     options?: { allowPendingJournal?: boolean; waitForActive?: boolean },
   ): Promise<Result>;
+  withNodeOperationLock?<Result>(nodeId: string, operation: () => Promise<Result> | Result): Promise<Result>;
   configForNode(inventory: Inventory, node: ManagedNode): NodeConfigBundle;
   emptyConfigForNode(node: ManagedNode): NodeConfigBundle;
   findNode(inventory: Inventory, nodeId: string): ManagedNode;
@@ -62,6 +67,29 @@ interface DeploymentServiceOptions {
 const DEPLOYMENT_JOURNAL_KEY = "deployment_journal";
 const EMPTY_DEPLOYMENT_JOURNAL: DeploymentJournal = Object.freeze({ version: 1, active: null });
 const INVENTORY_COMMIT_RETRIES = 3;
+
+function taskFailureCode(result: { code?: string | number; stderr?: string; stdout?: string }): string | null {
+  const code = result.code === undefined ? null : String(result.code);
+  if (code === "AGENT_TIMEOUT" || code === "TIMEOUT") return "AGENT_TIMEOUT";
+  if (code === "AGENT_OFFLINE") return "AGENT_OFFLINE";
+  if (code === "TASK_BUSY" || code === "TASK_QUEUE_FULL") return code;
+  if (code === "TASK_CANCELLED" || code === "TASK_EXPIRED") return code;
+  const text = `${result.stderr ?? ""} ${result.stdout ?? ""}`;
+  if (/timed? ?out|超时/i.test(text)) return "AGENT_TIMEOUT";
+  return code;
+}
+
+function nodeFailure(
+  fail: (status: number, message: string, code?: string) => never,
+  status: number,
+  message: string,
+  nodeId: string,
+  code: string | null,
+  phase: "preflight" | "apply" | "rollback",
+): never {
+  fail(status, message, code ?? undefined);
+  throw Object.assign(new Error(message), { status, code: code ?? undefined, nodeId, phase });
+}
 
 export class DeploymentService {
   readonly #options: DeploymentServiceOptions;
@@ -84,6 +112,7 @@ export class DeploymentService {
     after: Inventory,
     nodeIds: string[],
     fallbackNodes: ManagedNode[] = [],
+    lockedNodeIds: string[] = nodeIds,
   ): Promise<ActiveDeploymentJournal> {
     const forwardTargets = this.#targets(after, nodeIds, fallbackNodes);
     const rollbackTargets = this.#targets(before, nodeIds, fallbackNodes);
@@ -96,6 +125,7 @@ export class DeploymentService {
       after,
       forwardTargets,
       rollbackTargets,
+      lockedNodeIds: uniqueNodeIds(lockedNodeIds),
     };
     await this.#options.database.mutateState<DeploymentJournal, void>(DEPLOYMENT_JOURNAL_KEY, EMPTY_DEPLOYMENT_JOURNAL, (current) => {
       const journal = this.#validateJournal(current);
@@ -127,6 +157,7 @@ export class DeploymentService {
       const journal = await this.readJournal();
       const active = journal.active;
       if (!active) return;
+      const recover = async (): Promise<void> => {
       logger.warn("开始恢复未完成部署", { deploymentId: active.id, direction: active.direction });
       const actual = await this.#options.store.read();
       const desired = active.direction === "forward" ? active.after : active.before;
@@ -152,7 +183,26 @@ export class DeploymentService {
       await this.clearJournal(active);
       this.#options.addEvent("warning", `已完成中断部署 ${active.id} 的${active.direction === "forward" ? "提交" : "回滚"}恢复`);
       logger.info("未完成部署恢复完成", { deploymentId: active.id, direction: active.direction });
+      };
+      await this.#withNodeLocks(active.lockedNodeIds ?? [], recover);
     }, { allowPendingJournal: true });
+  }
+
+  async #withNodeLocks<Result>(nodeIds: string[], operation: () => Promise<Result>): Promise<Result> {
+    const withLock = this.#options.withNodeOperationLock;
+    const unique = uniqueNodeIds(nodeIds);
+    if (!withLock || !unique.length) return operation();
+    // Locks are sorted to avoid two multi-node deployments acquiring nodes in
+    // opposite order. A conflict is explicit; the caller keeps its draft.
+    const acquire = (index: number): Promise<Result> => {
+      if (index >= unique.length) return operation();
+      return withLock(unique[index]!, () => acquire(index + 1));
+    };
+    return acquire(0);
+  }
+
+  async runWithNodeLocks<Result>(nodeIds: string[], operation: () => Promise<Result>): Promise<Result> {
+    return this.#withNodeLocks(nodeIds, operation);
   }
 
   async mutateAndApply<Result>(
@@ -186,18 +236,50 @@ export class DeploymentService {
           for (const node of nodes) {
             failedNodeId = node.id;
             const config = this.#options.configForNode(inventory, node);
-            const validation = await stageAndValidate(node, config);
-            if (!validation.ok) this.#options.fail(422, this.#options.validationError(config.main, validation.stderr || validation.stdout, `${node.name} 的 BIRD 语法检查失败`));
+            let validation;
+            try {
+              validation = await stageAndValidate(node, config);
+            } catch (error) {
+              nodeResults.set(node.id, {
+                nodeId: node.id,
+                status: "failed",
+                phase: "preflight",
+                code: (error as { code?: string }).code ?? null,
+                error: error instanceof Error ? error.message : String(error),
+              });
+              throw error;
+            }
+            if (!validation.ok) {
+              const code = taskFailureCode(validation);
+              nodeResults.set(node.id, { nodeId: node.id, status: "failed", phase: "preflight", code, error: validation.stderr || validation.stdout || "节点预检失败" });
+              nodeFailure(this.#options.fail, 422, this.#options.validationError(config.main, validation.stderr || validation.stdout, `${node.name} 的 BIRD 语法检查失败`), node.id, code, "preflight");
+            }
           }
           failedNodeId = null;
-          if (nodes.length) journal = await this.beginJournal(current, inventory, nodeIds, nodes);
+          if (nodes.length) journal = await this.beginJournal(current, inventory, nodeIds, nodes, hooks.lockedNodeIds?.() ?? nodeIds);
           transactionId = journal?.id;
           for (const node of nodes) {
             failedNodeId = node.id;
             attemptedNodes.push(node);
             const target = journal?.forwardTargets.find((item) => item.node.id === node.id);
-            const applied = await applyStagedConfig(node, target?.config ?? this.#options.configForNode(inventory, node));
-            if (!applied.ok) this.#options.fail(500, applied.stderr || applied.stdout || `${node.name} 的 BIRD 配置应用失败`);
+            let applied;
+            try {
+              applied = await applyStagedConfig(node, target?.config ?? this.#options.configForNode(inventory, node));
+            } catch (error) {
+              nodeResults.set(node.id, {
+                nodeId: node.id,
+                status: "unknown",
+                phase: "apply",
+                code: (error as { code?: string }).code ?? null,
+                error: error instanceof Error ? error.message : String(error),
+              });
+              throw error;
+            }
+            if (!applied.ok) {
+              const code = taskFailureCode(applied);
+              nodeResults.set(node.id, { nodeId: node.id, status: "failed", phase: "apply", code, error: applied.stderr || applied.stdout || "配置应用失败" });
+              nodeFailure(this.#options.fail, 502, applied.stderr || applied.stdout || `${node.name} 的 BIRD 配置应用失败`, node.id, code, "apply");
+            }
             logger.info("节点配置已应用", { nodeId: node.id, nodeName: node.name });
             if (hooks.apply) await hooks.apply(node, inventory);
             nodeResults.set(node.id, { nodeId: node.id, status: "success", error: null });
@@ -214,7 +296,16 @@ export class DeploymentService {
           return { state, result: mutation, deployment: this.#report(inventory, nodeIds, transactionId) };
         } catch (error) {
           const failureMessage = error instanceof Error ? error.message : "部署失败";
-          if (failedNodeId) nodeResults.set(failedNodeId, { nodeId: failedNodeId, status: "failed", error: failureMessage });
+          if (failedNodeId) {
+            const previous = nodeResults.get(failedNodeId);
+            nodeResults.set(failedNodeId, {
+              nodeId: failedNodeId,
+              status: previous?.status ?? "failed",
+              phase: previous?.phase,
+              code: previous?.code ?? (error as { code?: string | number }).code ?? null,
+              error: failureMessage,
+            });
+          }
           const code = (error as Partial<{ code: unknown }>).code;
           const retryableConflict = code === "STATE_CONFLICT" && attempt + 1 < INVENTORY_COMMIT_RETRIES;
           const failureContext = { ...errorContext(error), attemptedNodeIds: attemptedNodes.map((node) => node.id).join(","), attempt: attempt + 1 };
@@ -236,11 +327,14 @@ export class DeploymentService {
               const rollback = await rollbackNode(node, target?.config ?? { main: "", resources: [] });
               if (!rollback.ok) {
                 rollbackSucceeded = false;
-                nodeResults.set(node.id, { nodeId: node.id, status: "unknown", error: rollback.stderr || rollback.stdout || "节点回滚失败，需检查恢复日志" });
+                nodeResults.set(node.id, { nodeId: node.id, status: "unknown", phase: "rollback", code: taskFailureCode(rollback), error: rollback.stderr || rollback.stdout || "节点回滚失败，需检查恢复日志" });
                 this.#options.addEvent("error", `${node.name} 回滚失败：${rollback.stderr || rollback.stdout}`, node.id);
               }
               else {
-                nodeResults.set(node.id, { nodeId: node.id, status: "rolled_back", error: node.id === failedNodeId ? failureMessage : null });
+                const rootCode = node.id === failedNodeId
+                  ? (nodeResults.get(node.id)?.code ?? taskFailureCode({ stderr: failureMessage }))
+                  : null;
+                nodeResults.set(node.id, { nodeId: node.id, status: "rolled_back", phase: "rollback", code: rootCode, error: node.id === failedNodeId ? failureMessage : null });
                 logger.info("节点配置已回滚", { nodeId: node.id, nodeName: node.name });
               }
               if (hooks.rollback) {
@@ -347,6 +441,7 @@ export class DeploymentService {
         after,
         forwardTargets: normalizeTargets(active.forwardTargets),
         rollbackTargets: normalizeTargets(active.rollbackTargets),
+        lockedNodeIds: Array.isArray(active.lockedNodeIds) ? active.lockedNodeIds.filter((id): id is string => typeof id === "string") : undefined,
       },
     };
   }

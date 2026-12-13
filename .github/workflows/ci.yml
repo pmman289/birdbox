@@ -20,10 +20,18 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version-file: agent/go.mod
-      - name: Install BIRD parser
+      - name: Install BIRD parser 2.17.5
         run: |
           sudo apt-get update
-          sudo apt-get install -y bird2
+          sudo apt-get install -y build-essential autoconf automake libtool flex bison libncurses-dev
+          curl -fsSL https://bird.network.cz/download/bird-2.17.5.tar.gz -o /tmp/bird.tar.gz
+          mkdir /tmp/bird-src
+          tar -xzf /tmp/bird.tar.gz -C /tmp/bird-src --strip-components=1
+          cd /tmp/bird-src
+          ./configure --prefix=/usr/local
+          make -j"$(nproc)"
+          sudo make install
+          /usr/local/sbin/bird --version
       - run: npm ci
       - run: npm run typecheck:server
       - run: npm run typecheck:web
