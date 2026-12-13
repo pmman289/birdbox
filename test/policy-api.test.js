@@ -25,6 +25,20 @@ for (const kind of ['functions', 'filters']) test(`${kind}: HTTP readonly prefli
  assert.equal((await h.request('DELETE', url)).statusCode, 200); assert.equal((await h.store.read())[kind].length, 0);
  const deleted = (await h.request('GET', `/api/${kind}/editor-context?id=${id}`)).json(); assert.equal(deleted.resource, null);
 });
+for (const kind of ['functions', 'filters']) test(`${kind}: metadata-only update does not contact unchanged/offline nodes`, async t => {
+ const h = await setupResourceApi(t);
+ const created = await h.request('POST', `/api/${kind}`, accepted(await preview(h, kind, body(kind))));
+ assert.equal(created.statusCode, 201, created.body);
+ h.calls.length = 0;
+ const metadata = await preview(h, kind, { ...created.json().resource, label: '仅修改备注' });
+ assert.equal(metadata.valid, true);
+ assert.equal(h.calls.filter(call => call.method === 'bird.stage').length, 0);
+ h.failures.set('one:bird.stage', 'node offline'); h.failures.set('two:bird.stage', 'node offline');
+ const applied = await h.request('PUT', `/api/${kind}/${created.json().resource.id}`, accepted(metadata));
+ assert.equal(applied.statusCode, 200, applied.body);
+ assert.deepEqual(applied.json().deployment.nodeIds, []);
+ assert.equal(h.calls.filter(call => call.method === 'bird.stage' || call.method === 'bird.apply').length, 0);
+});
 test('policy preflight includes IRR bundles, isolates failed nodes, rejects invalid reviewed candidates and rolls back failures', async t => {
  const h = await setupResourceApi(t);
  await h.store.mutate(s => s.defines.push({ id: 'irr', name: 'IRR_V4', label: 'IRR', type: 'cidr4', nodeIds: null, enabled: true, entries: ['203.0.113.0/24'], entrySource: { kind: 'irr-as-set', asSet: 'AS-LAB', server: 'rr.example', databases: [], refreshIntervalSeconds: 900, prefixLimit: 100, allowMoreSpecific: false }, sync: { status: 'ready', contentHash: 'test', lastAttemptAt: null, lastSuccessAt: null, nextRefreshAt: null, error: null } }));

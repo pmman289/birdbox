@@ -133,4 +133,10 @@ test('system protocol preview skips remote validation when the generated config 
   const second = (await h.request('POST', '/api/directs/preview', { id, label: '仅修改备注' })).json();
   assert.equal(second.valid, true);
   assert.equal(h.calls.filter(call => call.method === 'bird.stage').length, 0);
+
+  h.failures.set('one:bird.stage', 'node offline');
+  const applied = await h.request('PUT', `/api/directs/${id}`, applyBody(second));
+  assert.equal(applied.statusCode, 200, applied.body);
+  assert.deepEqual(applied.json().deployment.nodeIds, []);
+  assert.equal(h.calls.filter(call => call.method === 'bird.stage' || call.method === 'bird.apply').length, 0);
 });

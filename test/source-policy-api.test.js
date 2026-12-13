@@ -77,6 +77,21 @@ test('source policy plan is local-only; full preflight freezes IDs/tables/priori
  assert.equal((await h.request('GET', `/api/source-policies/editor-context?id=${id}`)).json().resource, null);
 });
 
+test('source policy scope update does not contact unchanged/offline nodes', async t => {
+ const h = await setupResourceApi(t);
+ const created = await h.request('POST', '/api/source-policies', accepted(await preview(h, input({ nodeIds: ['one'] }))));
+ assert.equal(created.statusCode, 201, created.body);
+ h.calls.length = 0;
+ const expanded = await preview(h, { ...created.json().resource, nodeIds: null });
+ assert.equal(expanded.valid, true);
+ assert.deepEqual(h.calls.filter(call => call.method === 'bird.stage').map(call => call.nodeId), ['two']);
+ h.failures.set('one:bird.stage', 'node offline'); h.failures.set('one:network.ip_rules', 'node offline');
+ const applied = await h.request('PUT', `/api/source-policies/${created.json().resource.id}`, accepted(expanded));
+ assert.equal(applied.statusCode, 200, applied.body);
+ assert.deepEqual(applied.json().deployment.nodeIds, ['two']);
+ assert.equal(h.calls.some(call => call.nodeId === 'one' && ['bird.stage', 'bird.apply', 'network.ip_rules'].includes(call.method)), false);
+});
+
 test('source policy CAS, candidate expiry/missing proof and cross-resource IDs cannot apply a different reviewed plan', async t => {
  const h = await setupResourceApi(t), p = await preview(h, input());
  assert.equal((await h.request('POST', '/api/source-policies', { ...input(), mode: 'apply' })).json().code, 'SOURCE_POLICY_PREVIEW_STALE');

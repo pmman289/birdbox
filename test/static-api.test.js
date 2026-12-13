@@ -170,6 +170,13 @@ test('Static duplicate preview with identical configuration skips remote BIRD st
   const unchanged = (await h.service.previewStatic({ ...saved })).payload;
   assert.equal(unchanged.valid, true);
   assert.equal(h.calls.filter(call => call.method === "bird.stage").length, 0);
+  const metadata = (await h.service.previewStatic({ id: saved.id, label: '仅修改备注' })).payload;
+  assert.equal(h.calls.filter(call => call.method === "bird.stage").length, 0);
+  h.failures.set('one:bird.stage', 'node offline');
+  const metadataApplied = await h.service.updateStatic(saved.id, { ...metadata.resource, previewId: metadata.previewId, inventoryRevision: metadata.inventoryRevision });
+  assert.deepEqual(metadataApplied.payload.deployment.nodeIds, []);
+  assert.equal(h.calls.filter(call => call.method === "bird.stage" || call.method === "bird.apply").length, 0);
+  h.failures.clear();
   const changed = (await h.service.previewStatic({ ...saved, routes: [route({ filter: { operations: [{ type: 'set', attribute: 'preference', value: 200 }], custom: '' } })] })).payload;
   assert.equal(changed.valid, true);
   assert.equal(h.calls.filter(call => call.method === "bird.stage").length, 1);

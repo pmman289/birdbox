@@ -84,6 +84,19 @@ test("Pipe preview isolates node failures; invalid saves and apply failures pres
   assert.equal((await h.deploymentService.readJournal()).active, null);
   h.failures.clear(); assert.equal((await h.service.createPipe(pipe())).status, 201);
 });
+test("Pipe metadata-only update does not contact unchanged/offline nodes", async t => {
+  const h = await setup(t);
+  const created = await h.service.createPipe({ ...pipe(), nodeIds: null });
+  const id = created.payload.resource.id;
+  h.calls.length = 0;
+  const metadata = await h.service.previewPipe({ id, label: "仅修改备注" });
+  assert.equal(metadata.payload.valid, true);
+  assert.equal(h.calls.filter(call => call.method === "bird.stage").length, 0);
+  h.failures.set("one:bird.stage", "node offline"); h.failures.set("two:bird.stage", "node offline");
+  const applied = await h.service.updatePipe(id, { ...metadata.payload.resource });
+  assert.deepEqual(applied.payload.deployment.nodeIds, []);
+  assert.equal(h.calls.filter(call => call.method === "bird.stage" || call.method === "bird.apply").length, 0);
+});
 test("Pipe runtime and table queries isolate errors and resolve only saved tables", async t => {
   const h = await setup(t); const result = await h.service.createPipe({ ...pipe(), nodeIds: null }); const id = result.payload.resource.id;
   h.failures.set("two:bird.protocol", "Agent offline");

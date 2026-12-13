@@ -14,7 +14,10 @@ test('RPKI HTTP readonly preview → create → edit → single stack → stop �
  const created = await h.request('POST','/api/rpki',apply(preview)); assert.equal(created.statusCode,201,created.body);
  const id = created.json().resource.id;
  assert.equal(h.calls.filter(c=>c.method==='bird.stage').at(-1).params.config,preview.configs[0].config);
- const edit = await requestPreview(h,{id,label:'双栈缓存'}); assert.equal((await h.request('PUT',`/api/rpki/${id}`,apply(edit))).statusCode,200);
+ const edit = await requestPreview(h,{id,label:'双栈缓存'}); assert.equal(h.calls.filter(c=>c.method==='bird.stage').length,2);
+ h.failures.set('one:bird.stage','node offline');
+ const edited = await h.request('PUT',`/api/rpki/${id}`,apply(edit)); assert.equal(edited.statusCode,200,edited.body); assert.deepEqual(edited.json().deployment.nodeIds,[]);
+ assert.equal(h.calls.filter(c=>c.method==='bird.stage').length,2); h.failures.clear();
  const v6 = await requestPreview(h,{id,roa4Table:null}); assert.equal(v6.resource.roa4Table,null); assert.doesNotMatch(v6.configs[0].config,/roa4 table API_ROA4/);
  assert.equal((await h.request('PUT',`/api/rpki/${id}`,apply(v6))).statusCode,200);
  const stopped=await requestPreview(h,{id,enabled:false}); assert.equal(stopped.valid,true); assert.doesNotMatch(stopped.configs[0].config,/protocol rpki/);
@@ -52,7 +55,7 @@ test('RPKI old/new node scopes are preflighted; node failures are isolated; fail
  const invalid=await requestPreview(h,{id,nodeIds:null}); assert.equal(invalid.valid,false); assert.equal(invalid.configs.find(c=>c.nodeId==='one').validation.ok,false); assert.equal(invalid.configs.find(c=>c.nodeId==='two').validation.ok,true);
  assert.equal((await h.request('PUT',`/api/rpki/${id}`,apply(invalid))).json().code,'RPKI_PREVIEW_STALE');
  h.failures.clear(); const ready=await requestPreview(h,{id,nodeIds:null}); const before=await h.store.read(); h.calls.length=0;
- h.failures.set('two:bird.apply','apply failed');
+ h.failures.set('one:bird.apply','apply failed');
  await assert.rejects(()=>h.service.updateRpki(id,apply(ready)),/apply failed/);
  assert.deepEqual(await h.store.read(),before); assert.ok(h.calls.some(c=>c.method==='bird.rollback'));
  h.failures.clear(); assert.equal((await h.service.updateRpki(id,apply(ready))).status,200);

@@ -58,7 +58,7 @@ Fastify routes -> application use cases -> DeploymentService / domain -> databas
 - BIRD 规范化与渲染模块不得导入 Fastify、Vue 或 DOM。
 - `DeploymentService` 是远端变更事务的唯一实现，不得在路由中复制预检、日志或回滚流程。跨节点变更应获取排序后的节点级联合锁；只读预检不得持有全局部署锁。
 - Agent Broker 对同一节点的变更任务串行、只读状态查询可并行，并支持控制器取消；任何任务超时都必须移除 pending 记录，禁止迟到结果被当作新任务。
-- 资源预检应比较“实际远端预检目标 bundle”与当前 bundle；完整文本一致时可跳过远端 stage，但新增、删除、启停探针和 scope 变化不得被误跳过。
+- 资源预检和应用应共用同一原则：比较完整节点 bundle 的当前文本与目标文本。完整文本一致时既跳过远端 `bird.stage`，也不进入应用节点集合；新增、删除、启停探针和 scope 变化导致目标 bundle 变化时仍须预检和应用对应节点。
 - MySQL 与远端 BIRD 都不是 Vue 状态的附属缓存；成功写入后必须重新读取权威状态。
 
 ### 可观测性与审计

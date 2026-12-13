@@ -139,6 +139,15 @@ export function createResourceApplicationService(
   function defineConfigText(bundle: ReturnType<typeof configBundleForNode>): string {
     return [bundle.main, ...bundle.resources.map(file => `\n# 文件 ${file.relativePath}\n${file.content}`)].join("\n");
   }
+  function changedConfigNodeIds(current: Inventory, candidate: Inventory, nodeIds: readonly string[]): string[] {
+    return uniqueNodeIds(nodeIds).filter((nodeId) => {
+      const beforeNode = current.nodes.find((node) => node.id === nodeId);
+      const afterNode = candidate.nodes.find((node) => node.id === nodeId);
+      if (!beforeNode || !afterNode) return true;
+      return defineConfigText(configBundleForNode(current, beforeNode))
+        !== defineConfigText(configBundleForNode(candidate, afterNode));
+    });
+  }
   /** Skip remote BIRD parsing when the complete node bundle is byte-identical. */
   function unchangedValidation(unchanged: boolean, validate: () => Promise<Awaited<ReturnType<typeof stageAndValidate>>>): Promise<Awaited<ReturnType<typeof stageAndValidate>>> {
     return unchanged ? Promise.resolve({ ok: true, stdout: "", stderr: "" }) : validate();
@@ -274,10 +283,12 @@ export function createResourceApplicationService(
         if (!token || token.kind !== kind || token.expires < Date.now() || token.resource.id !== resourceId || systemHash(resource) !== token.hash || body.candidateHash !== token.hash) fail(409, "预检已失效或草稿已变化，请重新预检", "PROTOCOL_PREVIEW_STALE");
         if (token.revision !== revision) fail(409, "库存已变化，请对比后重新预检", "STATE_CONFLICT");
       }
-      affected = resourceChangeNodeIds(draft, previous ?? resource, resource);
-      if (!affected.length) fail(400, "请至少选择一个可用节点");
+      const before = structuredClone(draft);
+      const scope = resourceChangeNodeIds(before, previous ?? resource, resource);
+      if (!scope.length) fail(400, "请至少选择一个可用节点");
       putSystemResource(draft, kind, resource);
       const candidate = validateInventory(draft);
+      affected = changedConfigNodeIds(before, candidate, scope);
       await preflightDisabledSystem(candidate, kind, resource);
       return resource;
     }, () => affected);
@@ -290,9 +301,11 @@ export function createResourceApplicationService(
       await assertSystemRevision(body);
       const resource = draft[systemCollection(kind)].find(item => item.id === resourceId);
       if (!resource) fail(404, `${systemLabel(kind)} 资源不存在`);
-      affected = resourceNodeIds(draft, resource);
+      const before = structuredClone(draft);
+      const scope = resourceNodeIds(before, resource);
       if (kind === "directs") draft.directProtocols = draft.directProtocols.filter(item => item.id !== resourceId);
       else draft.kernelProtocols = draft.kernelProtocols.filter(item => item.id !== resourceId);
+      affected = changedConfigNodeIds(before, validateInventory(draft), scope);
       return resource;
     }, () => affected);
     event("success", `已删除 ${systemLabel(kind)} 资源 ${resource.label}`);
@@ -888,11 +901,14 @@ export function createResourceApplicationService(
 
   async createPipe(body) {
     const resource = normalizePipeProtocol({ ...body, id: makeId("pipe") });
+    let affected: string[] = [];
     const { state, deployment } = await mutateAndApply((draft) => {
+      const before = structuredClone(draft);
       draft.pipeProtocols.push(resource);
-      validateInventory(draft);
+      const candidate = validateInventory(draft);
+      affected = changedConfigNodeIds(before, candidate, resourceNodeIds(candidate, resource));
       return resource;
-    }, (_result, state) => resourceNodeIds(state, resource));
+    }, () => affected);
     event("success", `已添加 Pipe ${resource.label}`);
     return { status: 201, payload: { resource, inventory: state, deployment, events: events() } };
   },
@@ -903,10 +919,11 @@ export function createResourceApplicationService(
       const index = draft.pipeProtocols.findIndex((item) => item.id === resourceId);
       if (index < 0) fail(404, "Pipe 资源不存在");
       const previous = draft.pipeProtocols[index]!;
+      const before = structuredClone(draft);
       const updated = normalizePipeProtocol({ ...previous, ...body, id: resourceId });
-      affected = resourceChangeNodeIds(draft, previous, updated);
+      const scope = resourceChangeNodeIds(before, previous, updated);
       draft.pipeProtocols[index] = updated;
-      validateInventory(draft);
+      affected = changedConfigNodeIds(before, validateInventory(draft), scope);
       return updated;
     }, () => affected);
     event("success", `已更新 Pipe ${resource.label}`);
@@ -914,12 +931,16 @@ export function createResourceApplicationService(
   },
 
   async deletePipe(resourceId) {
+    let affected: string[] = [];
     const { state, deployment } = await mutateAndApply((draft) => {
       const resource = draft.pipeProtocols.find((item) => item.id === resourceId);
       if (!resource) fail(404, "Pipe 资源不存在");
+      const before = structuredClone(draft);
+      const scope = resourceNodeIds(before, resource);
       draft.pipeProtocols = draft.pipeProtocols.filter((item) => item.id !== resourceId);
+      affected = changedConfigNodeIds(before, validateInventory(draft), scope);
       return resource;
-    }, (resource, state) => resourceNodeIds(state, resource));
+    }, () => affected);
     event("success", "已删除 Pipe 资源");
     return { status: 200, payload: { inventory: state, deployment, events: events() } };
   },
@@ -1031,11 +1052,13 @@ export function createResourceApplicationService(
   },
 
   async updateStatic(resourceId, body) {
+    let affected: string[] = [];
     const { state, result: resource, deployment } = await mutateAndApply(async (draft) => {
       const index = draft.staticProtocols.findIndex((item) => item.id === resourceId);
       if (index < 0) fail(404, "Static 资源不存在");
       const previous = draft.staticProtocols[index];
       if (!previous) fail(404, "Static 资源不存在");
+      const before = structuredClone(draft);
       const nodeId = previous.nodeId;
       if (Object.hasOwn(body, "nodeId") && body.nodeId !== previous.nodeId) {
         fail(409, "Static 资源不可直接移动到其他节点；请删除后重新添加");
@@ -1050,10 +1073,11 @@ export function createResourceApplicationService(
       const updated = normalizeStaticProtocol(staticInput);
       draft.staticProtocols[index] = updated;
       const candidate = validateInventory(draft);
+      affected = changedConfigNodeIds(before, candidate, [nodeId]);
       await assertStaticCandidate(body, candidate.staticProtocols.find(item => item.id === resourceId)!);
       if (!updated.enabled) await preflightStaticProtocol(candidate, resourceId);
       return updated;
-    }, (updated) => [updated.nodeId]);
+    }, () => affected);
     event("success", `已更新 Static 资源 ${resource.name}`, resource.nodeId);
     return {
       status: 200,
@@ -1062,14 +1086,17 @@ export function createResourceApplicationService(
   },
 
   async deleteStatic(resourceId) {
+    let affected: string[] = [];
     const { state, result: resource, deployment } = await mutateAndApply((draft) => {
       const index = draft.staticProtocols.findIndex((item) => item.id === resourceId);
       if (index < 0) fail(404, "Static 资源不存在");
       const target = draft.staticProtocols[index];
       if (!target) fail(404, "Static 资源不存在");
+      const before = structuredClone(draft);
       draft.staticProtocols.splice(index, 1);
+      affected = changedConfigNodeIds(before, validateInventory(draft), [target.nodeId]);
       return target;
-    }, (deleted) => [deleted.nodeId]);
+    }, () => affected);
     event("success", `已删除 Static 资源 ${resource.name}`, resource.nodeId);
     return { status: 200, payload: { inventory: state, deployment, events: events() } };
   },
@@ -1112,13 +1139,16 @@ export function createResourceApplicationService(
   async createRpki(body) {
     const prepared = prepareRpki(await store.read(), body);
     const resource = prepared.resource;
+    let affectedNodeIds: string[] = [];
     const { state, deployment } = await mutateAndApply(async draft => {
       await assertRpkiPrepared(prepared.revision);
+      const before = structuredClone(draft);
       draft.rpki.push(resource);
       const candidate = validateInventory(draft);
+      affectedNodeIds = changedConfigNodeIds(before, candidate, resourceNodeIds(candidate, resource));
       if (!resource.enabled) await preflightRPKIResource(candidate, resource.id);
       return resource;
-    }, (_result, inventory) => resourceNodeIds(inventory, resource));
+    }, () => affectedNodeIds);
     event("success", `已添加 RPKI 资源 ${resource.name}`, resourceSingleNodeId(resource));
     return { status: 201, payload: { resource, inventory: state, inventoryRevision: store.revisionOf(state), deployment, events: events() } };
   },
@@ -1131,9 +1161,12 @@ export function createResourceApplicationService(
       await assertRpkiPrepared(prepared.revision);
       const index = draft.rpki.findIndex(item => item.id === resourceId);
       if (index < 0) fail(404, "RPKI 资源不存在");
-      affectedNodeIds = resourceChangeNodeIds(draft, draft.rpki[index]!, resource);
+      const before = structuredClone(draft);
+      const previous = draft.rpki[index]!;
+      const scope = resourceChangeNodeIds(before, previous, resource);
       draft.rpki[index] = resource;
       const candidate = validateInventory(draft);
+      affectedNodeIds = changedConfigNodeIds(before, candidate, scope);
       if (!resource.enabled) await preflightRPKIResource(candidate, resourceId);
       return resource;
     }, () => affectedNodeIds);
@@ -1148,11 +1181,13 @@ export function createResourceApplicationService(
       const index = draft.rpki.findIndex(item => item.id === resourceId);
       if (index < 0) fail(404, "RPKI 资源不存在");
       const target = draft.rpki[index]!;
-      affectedNodeIds = resourceNodeIds(draft, target);
+      const before = structuredClone(draft);
+      const scope = resourceNodeIds(before, target);
       for (const symbol of [target.name, target.roa4Table, target.roa6Table]) {
         if (symbol && resourceReferencesSymbol(draft, symbol)) fail(409, `请先更新引用 RPKI 符号 ${symbol} 的策略`);
       }
       draft.rpki.splice(index, 1);
+      affectedNodeIds = changedConfigNodeIds(before, validateInventory(draft), scope);
       return target;
     }, () => affectedNodeIds);
     event("success", `已删除 RPKI 资源 ${resource.name}`, resourceSingleNodeId(resource));
@@ -1214,17 +1249,20 @@ export function createResourceApplicationService(
   async createSourcePolicy(body) {
     const prepared = await prepareSourceCandidate(body);
     let current: SourcePolicyEgress | null = null;
+    let affectedNodeIds: string[] = [];
     const { state, result: resource, deployment } = await mutateAndApply(async (draft) => {
       await assertSourcePrepared(prepared.revision);
       const created = prepared.resource;
       assertSourcePolicyAgentScope(draft, created, null);
+      const before = structuredClone(draft);
       draft.sourcePolicies.push(created);
       current = created;
       const candidate = validateInventory(draft);
+      affectedNodeIds = changedConfigNodeIds(before, candidate, resourceNodeIds(candidate, created));
       assertSourcePolicyGatewaySafety(candidate, created, null);
       if (!created.enabled) await preflightSourcePolicy(candidate, created.id);
       return created;
-    }, (created, inventory) => resourceNodeIds(inventory, created), {
+    }, () => affectedNodeIds, {
       apply: async (node, inventory) => applySourcePolicyRules(node, inventory, null),
       rollback: async (node, inventory) => applySourcePolicyRules(node, inventory, current),
     });
@@ -1246,12 +1284,14 @@ export function createResourceApplicationService(
       const existing = draft.sourcePolicies[index];
       if (!existing) fail(404, "源地址出口映射不存在");
       previous = structuredClone(existing);
+      const before = structuredClone(draft);
       const updated = prepared.resource;
       assertSourcePolicyAgentScope(draft, updated, existing);
       draft.sourcePolicies[index] = updated;
       updatedForSync = updated;
-      affectedNodeIds = resourceChangeNodeIds(draft, existing, updated);
+      const scope = resourceChangeNodeIds(before, existing, updated);
       const candidate = validateInventory(draft);
+      affectedNodeIds = changedConfigNodeIds(before, candidate, scope);
       assertSourcePolicyGatewaySafety(candidate, updated, previous);
       if (!updated.enabled) await preflightSourcePolicy(candidate, resourceId);
       return updated;
@@ -1274,9 +1314,11 @@ export function createResourceApplicationService(
       if (index < 0) fail(404, "源地址出口映射不存在");
       const target = draft.sourcePolicies[index];
       if (!target) fail(404, "源地址出口映射不存在");
-      affectedNodeIds = resourceNodeIds(draft, target);
+      const before = structuredClone(draft);
+      const scope = resourceNodeIds(before, target);
       deletedForSync = target;
       draft.sourcePolicies.splice(index, 1);
+      affectedNodeIds = changedConfigNodeIds(before, validateInventory(draft), scope);
       return target;
     }, () => affectedNodeIds, {
       apply: async (node, inventory) => applySourcePolicyRules(node, inventory, deletedForSync),
@@ -1369,14 +1411,17 @@ export function createResourceApplicationService(
     const preparedSource = collection !== "defines" ? await preparePolicy(collection, body) : null;
     const prepared = collection === "defines" ? await prepareDefine(body) : null;
     const resource = prepared?.resource ?? preparedSource?.resource ?? normalizePolicyResource(collection, { ...body, id: makeId(idPrefix) });
+    let affectedNodeIds: string[] = [];
     const { state, deployment } = await mutateAndApply(async (draft) => {
       if (prepared) await assertPreparedDefine(prepared);
       if (preparedSource) await assertPreparedPolicy(preparedSource);
+      const before = structuredClone(draft);
       policyResources(draft, collection).push(resource);
       const candidate = validateInventory(draft);
+      affectedNodeIds = changedConfigNodeIds(before, candidate, resourceNodeIds(candidate, resource));
       if (!resource.enabled) await preflightPolicyResource(candidate, collection, resource.id);
       return resource;
-    }, (_result, inventory) => resourceNodeIds(inventory, resource));
+    }, () => affectedNodeIds);
     event("success", `已添加 ${kind} ${resource.name}`, resourceSingleNodeId(resource));
     return { status: 201, payload: { resource, inventory: state, deployment, events: events() } };
   },
@@ -1390,18 +1435,25 @@ export function createResourceApplicationService(
       if (index < 0) fail(404, `${kind} 不存在`);
       const current = resources[index];
       if (!current) fail(404, `${kind} 不存在`);
-      affectedNodeIds = resourceNodeIds(draft, current);
+      const before = structuredClone(draft);
+      const scope = resourceNodeIds(before, current);
       const targetIndex = index + (direction === "up" ? -1 : 1);
-      if (targetIndex < 0 || targetIndex >= resources.length) return current;
+      if (targetIndex < 0 || targetIndex >= resources.length) {
+        affectedNodeIds = [];
+        return current;
+      }
       const target = resources[targetIndex];
-      if (!target) return current;
+      if (!target) {
+        affectedNodeIds = [];
+        return current;
+      }
       resources[index] = target;
       resources[targetIndex] = current;
       const candidate = validateInventory(draft);
+      affectedNodeIds = changedConfigNodeIds(before, candidate, scope);
       const moved = policyResources(candidate, collection)[targetIndex];
       if (!moved) fail(404, `${kind} 不存在`);
       if (!moved.enabled) await preflightPolicyResource(candidate, collection, resourceId);
-      affectedNodeIds = uniqueNodeIds(affectedNodeIds, resourceNodeIds(draft, current));
       return moved;
     }, () => affectedNodeIds);
     event("success", `已调整 ${kind} ${resource.name} 的声明顺序`, resourceSingleNodeId(resource));
@@ -1430,9 +1482,11 @@ export function createResourceApplicationService(
       if ((collection === "defines" || collection === "functions") && updated.name !== previous.name && resourceReferencesSymbol(draft, previous.name, resourceId, previous)) {
         fail(409, `请先更新引用 ${kind} ${previous.name} 的资源`);
       }
+      const before = structuredClone(draft);
+      const scope = resourceChangeNodeIds(before, previous, updated);
       resources[index] = updated;
-      affectedNodeIds = resourceChangeNodeIds(draft, previous, updated);
       const candidate = validateInventory(draft);
+      affectedNodeIds = changedConfigNodeIds(before, candidate, scope);
       if (!updated.enabled) await preflightPolicyResource(candidate, collection, resourceId);
       return updated;
     }, () => affectedNodeIds);
@@ -1505,7 +1559,10 @@ export function createResourceApplicationService(
       }
       const resources = policyResources(draft, collection);
       const index = resources.findIndex((item) => item.id === target.id);
+      const before = structuredClone(draft);
+      const scope = resourceNodeIds(before, target);
       if (index >= 0) resources.splice(index, 1);
+      affectedNodeIds = changedConfigNodeIds(before, validateInventory(draft), scope);
       return target;
     }, () => affectedNodeIds);
     event("success", `已删除 ${kind} ${resource.name}`, resourceSingleNodeId(resource));

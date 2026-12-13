@@ -118,7 +118,7 @@ test('Define multi-node preview isolates failures, includes removed scope and sa
  h.failures.set('two:bird.stage', 'offline');
  const failed = (await h.service.previewDefine({ ...first, nodeIds: null })).payload;
  assert.equal(failed.valid, false); assert.equal(failed.configs.find(c => c.nodeId === 'one').validation.ok, true); assert.equal(failed.configs.find(c => c.nodeId === 'two').validation.ok, false);
- h.failures.clear(); const before = await h.store.read(); h.failures.set('two:bird.apply', 'reload failed');
+ h.failures.clear(); const before = await h.store.read(); h.failures.set('one:bird.apply', 'reload failed');
  const fresh = (await h.service.previewDefine({ ...first, nodeIds: null })).payload;
  await assert.rejects(() => h.service.updatePolicy('defines', first.id, previewBody(fresh)), /reload failed/);
  assert.deepEqual(await h.store.read(), before); assert.ok(h.calls.some(c => c.method === 'bird.rollback')); assert.equal((await h.deploymentService.readJournal()).active, null);
