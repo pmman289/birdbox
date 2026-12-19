@@ -28,7 +28,9 @@ func TestWriteReleaseBoundsAndVerifiesStream(t *testing.T) {
 			if code != tc.want || (err == nil) != (code == "") {
 				t.Fatalf("code=%q err=%v", code, err)
 			}
-			if _, err := tmp.Stat(); !errors.Is(err, os.ErrClosed) {
+			// Go 1.22 does not wrap os.ErrClosed from Stat. A second Close
+			// reports os.ErrClosed and also releases the handle on regression.
+			if err := tmp.Close(); !errors.Is(err, os.ErrClosed) {
 				t.Fatalf("release must be closed before probing: %v", err)
 			}
 		})
