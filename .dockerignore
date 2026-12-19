@@ -1,6 +1,10 @@
 .git
 .gitignore
 node_modules
+dist
+public/migrated
+playwright-report
+test-results
 data
 artifacts
 config/nodes.json
