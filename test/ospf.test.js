@@ -1,15 +1,13 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { execFile } from "node:child_process";
 import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { promisify } from "node:util";
+import { parseBirdConfig } from "./helpers/native-bird.js";
 import { normalizeOspfDomain, normalizePolicyFilter, normalizePolicyFunction, ospfProtocolName, renderBirdConfig, validateInventory } from "../src/bird.js";
 import { parseOspfNeighborDetails, parseOspfSectionByTable } from "../src/bird-runtime.js";
 import { parseRoutePath } from "../src/bird-runtime-parser.js";
 
-const execFileAsync = promisify(execFile);
 const node = (id, routerId) => ({ id, name: id, transport: "local", routerId, listenPort: 179 });
 const policy = (formAction) => ({ mode: "form", steps: [{ type: "form" }], filterId: null, formAction });
 
@@ -134,7 +132,7 @@ test("normalizes OSPF domain and renders both protocol versions", async () => {
   assert.doesNotMatch(config, /interface "eth0" \{[\s\S]*authentication /);
   const file = path.join(await fs.mkdtemp(path.join(os.tmpdir(), "birdbox-ospf-")), "bird.conf");
   await fs.writeFile(file, config);
-  await execFileAsync("bird", ["-p", "-c", file]);
+  await parseBirdConfig(file);
 });
 
 test("adds a global BFD instance when OSPF requests interface BFD", async () => {
@@ -146,7 +144,7 @@ test("adds a global BFD instance when OSPF requests interface BFD", async () => 
   assert.match(config, /protocol bfd birdbox_bfd \{\n\}/);
   const file = path.join(await fs.mkdtemp(path.join(os.tmpdir(), "birdbox-ospf-bfd-")), "bird.conf");
   await fs.writeFile(file, config);
-  await execFileAsync("bird", ["-p", "-c", file]);
+  await parseBirdConfig(file);
 });
 
 test("keeps explicitly disabled OSPF endpoints disabled while preserving topology", () => {
@@ -172,7 +170,7 @@ test("omits enabled OSPF protocols until a node has an area", async () => {
   try {
     const file = path.join(directory, "bird.conf");
     await fs.writeFile(file, config);
-    await execFileAsync("bird", ["-p", "-c", file]);
+    await parseBirdConfig(file);
   } finally {
     await fs.rm(directory, { recursive: true, force: true });
   }
@@ -219,7 +217,7 @@ test("does not emit orphaned OSPF passwords when authentication is disabled", as
   assert.doesNotMatch(config, /stale-secret|password/);
   const file = path.join(await fs.mkdtemp(path.join(os.tmpdir(), "birdbox-ospf-password-")), "bird.conf");
   await fs.writeFile(file, config);
-  await execFileAsync("bird", ["-p", "-c", file]);
+  await parseBirdConfig(file);
 });
 
 test("drops stale OSPF layout coordinates for removed nodes", () => {
@@ -339,7 +337,7 @@ test("preserves eligible neighbors when merging shared NBMA interfaces", async (
   try {
     const file = path.join(directory, "bird.conf");
     await fs.writeFile(file, config);
-    await execFileAsync("bird", ["-p", "-c", file]);
+    await parseBirdConfig(file);
   } finally {
     await fs.rm(directory, { recursive: true, force: true });
   }
@@ -472,7 +470,7 @@ test("normalizes and renders BIRD OSPF advanced protocol and interface options",
   assert.doesNotMatch(config, /secondary yes;/);
   const file = path.join(await fs.mkdtemp(path.join(os.tmpdir(), "birdbox-ospf-advanced-")), "bird.conf");
   await fs.writeFile(file, config);
-  await execFileAsync("bird", ["-p", "-c", file]);
+  await parseBirdConfig(file);
 });
 
 test("supports IPv6 Area prefixes in OSPFv3 and keeps them out of OSPFv2", async () => {
@@ -501,7 +499,7 @@ test("supports IPv6 Area prefixes in OSPFv3 and keeps them out of OSPFv2", async
   try {
     const file = path.join(directory, "bird.conf");
     await fs.writeFile(file, config);
-    await execFileAsync("bird", ["-p", "-c", file]);
+    await parseBirdConfig(file);
   } finally {
     await fs.rm(directory, { recursive: true, force: true });
   }
@@ -695,7 +693,7 @@ test("filters OSPF interface options by address-family support", async () => {
   assert.doesNotMatch(config, /secondary yes;/);
   const file = path.join(await fs.mkdtemp(path.join(os.tmpdir(), "birdbox-ospf-family-")), "bird.conf");
   await fs.writeFile(file, config);
-  await execFileAsync("bird", ["-p", "-c", file]);
+  await parseBirdConfig(file);
 });
 
 test("structured OSPF normalization preserves custom Area references across stored reads", async () => {

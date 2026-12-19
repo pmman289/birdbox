@@ -5,9 +5,9 @@ import { spawnSync } from 'node:child_process';
 import os from 'node:os';
 import path from 'node:path';
 import { normalizeDefine, renderBirdConfigBundle } from '../src/bird.js';
-const binary = process.env.BIRDBOX_TEST_BIRD ?? 'bird';
-const available = spawnSync(binary, ['--version'], { encoding: 'utf8' }).status === 0;
-test('Generated Define prefix patterns, expression templates and IRR includes pass native BIRD parsing', { skip: available ? false : 'BIRD binary unavailable' }, async t => {
+import { bird, nativeBirdSkipReason } from './helpers/native-bird.js';
+
+test('Generated Define prefix patterns, expression templates and IRR includes pass native BIRD parsing', { skip: nativeBirdSkipReason() }, async t => {
  const root = process.env.BIRDBOX_DEFINE_NATIVE_DIR ?? await fs.mkdtemp(path.join(os.tmpdir(), 'birdbox-define-native-'));
  await fs.mkdir(root, { recursive: true }); if (!process.env.BIRDBOX_DEFINE_NATIVE_DIR) t.after(() => fs.rm(root, { recursive: true, force: true }));
  const node = { id: 'native', name: 'Native', transport: 'agent', routerId: '192.0.2.1', deploymentMode: 'include', mainConfigPath: path.join(root, 'bird.conf'), generatedConfigPath: path.join(root, 'generated.conf'), socketPath: path.join(root, 'bird.ctl') };
@@ -27,6 +27,6 @@ test('Generated Define prefix patterns, expression templates and IRR includes pa
  await fs.mkdir(path.join(root, 'resources'), { recursive: true });
  for (const resource of bundle.resources) await fs.writeFile(path.join(root, 'resources', resource.relativePath), resource.content);
  await fs.writeFile(node.mainConfigPath, `router id 192.0.2.1;\nprotocol device native_device {}\n${bundle.main}\nfunction match_customer() { return net ~ 'CUSTOMERS4'; }\nfilter quoted_customer { if 'match_customer'() then accept; reject; }\n`);
- const parsed = spawnSync(binary, ['-p', '-c', node.mainConfigPath], { encoding: 'utf8', timeout: 10000 });
+ const parsed = spawnSync(bird, ['-p', '-c', node.mainConfigPath], { encoding: 'utf8', timeout: 10000 });
  assert.equal(parsed.status, 0, parsed.stderr || parsed.stdout); assert.equal(bundle.resources.length, 1);
 });

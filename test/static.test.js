@@ -3,8 +3,7 @@ import assert from 'node:assert/strict';
 import { promises as fs } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { execFile } from 'node:child_process';
-import { promisify } from 'node:util';
+import { parseBirdConfig } from './helpers/native-bird.js';
 import { normalizeStaticProtocol, staticRouteAction } from '../src/bird-static.js';
 import { parseStaticRuntime } from '../src/bird-static-runtime.js';
 import { validateInventory } from '../src/bird-inventory.js';
@@ -46,7 +45,7 @@ test('Static native BIRD parses ECMP, interface, onlink, recursive, BFD, repeate
  ] }));
  const state = validateInventory({ nodes: [node], staticProtocols: resources });
  const config = configForNode(state, state.nodes[0]); assert.match(config, /protocol bfd birdbox_bfd/);
- const file = path.join(root, 'bird.conf'); await fs.writeFile(file, config); await promisify(execFile)('/usr/sbin/bird', ['-p', '-c', file]);
+ const file = path.join(root, 'bird.conf'); await fs.writeFile(file, config); await parseBirdConfig(file);
  const rawState = validateInventory({ nodes: [node], staticProtocols: [resource({ routes: [], raw: 'route 198.51.100.0/24 via 192.0.2.2 bfd;' })] }); assert.match(configForNode(rawState, rawState.nodes[0]), /protocol bfd birdbox_bfd/);
 });
 test('Static runtime uses actual state and counters, never assumes up from routes', () => {
@@ -101,7 +100,7 @@ test('Linked Define routes render native dual-stack forwarding and attributes, s
  assert.match(config, /route 2001:db8:1::\/48 via fe80::2 dev "eth0" bfd weight 2 via "eth1"/);
  assert.match(config, /route 2001:db8:2::\/48 recursive 2001:db8::3;/);
  assert.match(config, /preference = 170;/); assert.doesNotMatch(config, /route (198\.51\.102\.0|2001:db8:3::)/);
- const file = path.join(root, 'bird.conf'); await fs.writeFile(file, config); await promisify(execFile)('/usr/sbin/bird', ['-p', '-c', file]);
+ const file = path.join(root, 'bird.conf'); await fs.writeFile(file, config); await parseBirdConfig(file);
  for (const s of state.staticProtocols) for (const action of Object.values(s.routeActions)) action.enabled = false;
  const disabled = configForNode(state, state.nodes[0]); assert.match(disabled, /protocol static s0/); assert.match(disabled, /protocol static s1/); assert.doesNotMatch(disabled, /\n  route /);
 });

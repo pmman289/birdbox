@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { spawn, execFile } from "node:child_process";
 import { promisify } from "node:util";
+import { bird, birdc, parseBirdConfig } from "./helpers/native-bird.js";
 import { normalizePipeProtocol, pipeManagedTables, knownPipeTables } from "../src/bird-pipe.js";
 import { validateInventory } from "../src/bird.js";
 import { configForNode } from "../src/inventory-domain.js";
@@ -76,26 +77,26 @@ for (const family of ["ipv4", "ipv6"]) test(`real BIRD ${family}: forward, rever
     const generated = configForNode(state, state.nodes[0]);
     assert.doesNotMatch(generated, /protocol kernel/);
     await fs.writeFile(configPath, `${generated}\nprotocol static primary_seed { ${family} { table ${master}; }; route ${forward} blackhole { bgp_local_pref = 177; bgp_community.add((64512,17)); }; route ${blocked} blackhole; }\nprotocol static peer_seed { ${family} { table peer4; }; route ${reverse} blackhole; }\n`);
-    await exec("bird", ["-p", "-c", configPath]);
+    await parseBirdConfig(configPath);
   }
   await write(false, false);
-  child = spawn("bird", ["-f", "-c", configPath, "-s", socketPath, "-P", path.join(root, "bird.pid")], { stdio: "ignore" });
+  child = spawn(bird, ["-f", "-c", configPath, "-s", socketPath, "-P", path.join(root, "bird.pid")], { stdio: "ignore" });
   let ready = false;
-  for (let i = 0; i < 80; i++) { try { await exec("birdc", ["-s", socketPath, "show status"]); ready = true; break; } catch { await new Promise(r => setTimeout(r, 25)); } }
+  for (let i = 0; i < 80; i++) { try { await exec(birdc, ["-s", socketPath, "show status"]); ready = true; break; } catch { await new Promise(r => setTimeout(r, 25)); } }
   assert.ok(ready, "private BIRD started");
   const query = table => inspectProtocolRoutes(node, "test_pipe", family, "import", { tableOnly: true, table });
   let peer = await query("peer4"), primary = await query(master);
   assert.equal(peer.ok, true); assert.ok(peer.routes.some(r => r.prefix === forward)); assert.ok(!primary.routes.some(r => r.prefix === reverse));
   const origin = peer.routes.find(r => r.prefix === forward); assert.match(origin.summary, /primary_seed/); assert.match(origin.details, /BGP.local_pref: 177/); assert.match(origin.details, /\(64512,17\)/);
   let runtime = parsePipeRuntime((await inspectProtocolDetails(node, "test_pipe")).output, "test_pipe"); assert.equal(runtime.state, "up"); assert.equal(runtime.primary.exported, 2); assert.equal(runtime.primary.imported, 0);
-  await write(true, false); await exec("birdc", ["-s", socketPath, "configure"]);
+  await write(true, false); await exec(birdc, ["-s", socketPath, "configure"]);
   for (let i = 0; i < 40; i++) { primary = await query(master); if (primary.routes.some(r => r.prefix === reverse)) break; await new Promise(r => setTimeout(r, 25)); }
   assert.ok(primary.routes.some(r => r.prefix === reverse));
-  await write(true, true); await exec("birdc", ["-s", socketPath, "configure"]);
+  await write(true, true); await exec(birdc, ["-s", socketPath, "configure"]);
   for (let i = 0; i < 40; i++) { peer = await query("peer4"); if (!peer.routes.some(r => r.prefix === blocked)) break; await new Promise(r => setTimeout(r, 25)); }
   assert.ok(!peer.routes.some(r => r.prefix === blocked)); assert.ok(peer.routes.some(r => r.prefix === forward));
   const target = forward.split("/")[0]; const lookup = await inspectProtocolRoutes(node, "test_pipe", family, "import", { tableOnly: true, table: "peer4", target });
   assert.equal(lookup.routes[0]?.prefix, forward);
-  const version = await exec("bird", ["--version"]);
+  const version = await exec(bird, ["--version"]);
   t.diagnostic(`${version.stdout}${version.stderr}`.trim() + "; local birdc transport; private socket; no kernel protocols");
 });

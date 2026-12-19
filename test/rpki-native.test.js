@@ -7,10 +7,9 @@ import path from 'node:path';
 import { normalizeRPKI, renderBirdConfigBundle } from '../src/bird.js';
 import { parseRpkiRuntime, parseRoaEntries } from '../src/bird-rpki-runtime.js';
 import { createRtrCache } from '../scripts/fixtures/rpki-rtr.mjs';
-const bird=process.env.BIRDBOX_TEST_BIRD??'bird',birdc=process.env.BIRDBOX_TEST_BIRDC??'birdc';
-const available=spawnSync(bird,['--version'],{encoding:'utf8'}).status===0;
+import { bird, birdc, nativeBirdSkipReason } from './helpers/native-bird.js';
 async function until(check,message){for(let i=0;i<150;i++){if(await check())return;await new Promise(r=>setTimeout(r,50));}assert.fail(message);}
-test('Actual BIRD loads dual-stack file/RTR ROAs, parses established state, applies ROA validation and withdraws RTR records', {skip:available?false:'BIRD binary unavailable',timeout:30000},async t=>{
+test('Actual BIRD loads dual-stack file/RTR ROAs, parses established state, applies ROA validation and withdraws RTR records', {skip:nativeBirdSkipReason(),timeout:30000},async t=>{
  const root=await fs.mkdtemp(path.join(os.tmpdir(),'birdbox-rpki-native-'));t.after(()=>fs.rm(root,{recursive:true,force:true}));
  const cache=await createRtrCache();t.after(()=>cache.close());
  const node={id:'native',name:'Native',transport:'agent',routerId:'192.0.2.1',deploymentMode:'include',mainConfigPath:path.join(root,'bird.conf'),generatedConfigPath:path.join(root,'generated.conf'),socketPath:path.join(root,'bird.ctl')};

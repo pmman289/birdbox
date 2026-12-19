@@ -1,10 +1,9 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { execFile } from "node:child_process";
 import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { promisify } from "node:util";
+import { nativeBirdSkipReason, parseBirdConfig } from "./helpers/native-bird.js";
 
 import {
   checkIncludeNodeAccess,
@@ -40,8 +39,6 @@ import {
 } from "../src/resource-impact.js";
 import { AgentBroker } from "../src/agent-broker.js";
 import { MemoryDatabase } from "../src/database.js";
-
-const execFileAsync = promisify(execFile);
 
 const node = {
   id: "local",
@@ -733,13 +730,13 @@ test("renders structured per-route Static filter operations and maps diagnostics
     ...customized,
     routeFilters: { "10.1.0.0/24": { operations: [{ type: "community", list: "standard", operation: "add", value: [70000, 1] }], custom: "" } },
   }), /超出范围/);
-  const nativeBinary = "/usr/sbin/bird";
-  try { await fs.access(nativeBinary); } catch { return context.skip("BIRD binary is unavailable"); }
+  const skip = nativeBirdSkipReason();
+  if (skip) return context.skip(skip);
   const root = await fs.mkdtemp(path.join(os.tmpdir(), "birdbox-native-static-filter-"));
   context.after(() => fs.rm(root, { recursive: true, force: true }));
   const configPath = path.join(root, "bird.conf");
   await fs.writeFile(configPath, config);
-  const result = await execFileAsync(nativeBinary, ["-p", "-c", configPath]);
+  const result = await parseBirdConfig(configPath);
   assert.equal(result.stderr, "");
 });
 
@@ -1141,17 +1138,8 @@ test("lets BIRD select the local address and bounds generated Static protocol na
 });
 
 test("native BIRD 2 parses automatic local binding and configurable Static channels", async (context) => {
-  const available = [];
-  for (const candidate of ["/usr/sbin/bird", "/usr/bin/bird"]) {
-    try {
-      await fs.access(candidate);
-      available.push(candidate);
-      break;
-    } catch {}
-  }
-  if (!available.length) return context.skip("BIRD binary is unavailable");
-  const { stdout, stderr } = await execFileAsync(available[0], ["--version"]);
-  if (!/^BIRD version 2\./.test(`${stdout}${stderr}`)) return context.skip("BIRD 2 is unavailable");
+  const skip = nativeBirdSkipReason({ requireV2: true });
+  if (skip) return context.skip(skip);
   const root = await fs.mkdtemp(path.join(os.tmpdir(), "birdbox-native-parse-"));
   context.after(() => fs.rm(root, { recursive: true, force: true }));
   const configPath = path.join(root, "bird.conf");
@@ -1173,17 +1161,12 @@ test("native BIRD 2 parses automatic local binding and configurable Static chann
     export: "all",
   };
   await fs.writeFile(configPath, renderBirdConfig(node, [peers[0]], [session], [], [], [cidrDefines[0]], [], [configurableStatic]));
-  await execFileAsync(available[0], ["-p", "-c", configPath]);
+  await parseBirdConfig(configPath);
 });
 
 test("native BIRD 2 parses IPv4-over-IPv6 ENH and IPv6-over-IPv4 without ENH", async (context) => {
-  let binary = null;
-  for (const candidate of ["/usr/sbin/bird", "/usr/bin/bird"]) {
-    try { await fs.access(candidate); binary = candidate; break; } catch {}
-  }
-  if (!binary) return context.skip("BIRD binary is unavailable");
-  const { stdout, stderr } = await execFileAsync(binary, ["--version"]);
-  if (!/^BIRD version 2\./.test(`${stdout}${stderr}`)) return context.skip("BIRD 2 is unavailable");
+  const skip = nativeBirdSkipReason({ requireV2: true });
+  if (skip) return context.skip(skip);
   const root = await fs.mkdtemp(path.join(os.tmpdir(), "birdbox-native-enh-"));
   context.after(() => fs.rm(root, { recursive: true, force: true }));
   const configPath = path.join(root, "bird.conf");
@@ -1207,17 +1190,12 @@ test("native BIRD 2 parses IPv4-over-IPv6 ENH and IPv6-over-IPv4 without ENH", a
   assert.match(config, /protocol bgp native_v4_via_v6[\s\S]*?extended next hop on;/);
   assert.doesNotMatch(config.match(/protocol bgp native_v6_via_v4[\s\S]*?\n\}/)?.[0] ?? "", /extended next hop on;/);
   await fs.writeFile(configPath, config);
-  await execFileAsync(binary, ["-p", "-c", configPath]);
+  await parseBirdConfig(configPath);
 });
 
 test("native BIRD 2 parses per-family Kernel export modes", async (context) => {
-  let binary = null;
-  for (const candidate of ["/usr/sbin/bird", "/usr/bin/bird"]) {
-    try { await fs.access(candidate); binary = candidate; break; } catch {}
-  }
-  if (!binary) return context.skip("BIRD binary is unavailable");
-  const { stdout, stderr } = await execFileAsync(binary, ["--version"]);
-  if (!/^BIRD version 2\./.test(`${stdout}${stderr}`)) return context.skip("BIRD 2 is unavailable");
+  const skip = nativeBirdSkipReason({ requireV2: true });
+  if (skip) return context.skip(skip);
   const root = await fs.mkdtemp(path.join(os.tmpdir(), "birdbox-native-kernel-export-"));
   context.after(() => fs.rm(root, { recursive: true, force: true }));
   const configPath = path.join(root, "bird.conf");
@@ -1239,7 +1217,7 @@ test("native BIRD 2 parses per-family Kernel export modes", async (context) => {
   assert.match(config, /krt_prefsrc = 192\.0\.2\.1;/);
   assert.match(config, /krt_prefsrc = 2001:db8::1;/);
   await fs.writeFile(configPath, config);
-  await execFileAsync(binary, ["-p", "-c", configPath]);
+  await parseBirdConfig(configPath);
 });
 
 test("renders Kernel protocols after referenced Functions and Filters", () => {

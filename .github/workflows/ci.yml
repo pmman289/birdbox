@@ -34,6 +34,7 @@ jobs:
           make -j"$(nproc)"
           sudo make install
           /usr/local/sbin/bird --version
+          echo /usr/local/sbin >> "$GITHUB_PATH"
       - run: npm ci
       - run: npm run typecheck:server
       - run: npm run typecheck:web

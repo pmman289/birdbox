@@ -4,6 +4,7 @@ import { spawnSync } from "node:child_process";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { bird } from "./helpers/native-bird.js";
 
 import { expandIbgpDomain, normalizeIbgpDomain, renderBirdConfig, validateInventory } from "../src/bird.js";
 import { createResourceApplicationService } from "../src/resource-application-service.js";
@@ -76,7 +77,7 @@ test("expands a manual iBGP adjacency into independently configurable equal-ASN 
   const directory = mkdtempSync(path.join(tmpdir(), "birdbox-ibgp-"));
   const configPath = path.join(directory, "bird.conf");
   writeFileSync(configPath, clusterOnlyConfig);
-  const result = spawnSync("bird", ["-p", "-c", configPath], { encoding: "utf8" });
+  const result = spawnSync(bird, ["-p", "-c", configPath], { encoding: "utf8" });
   rmSync(directory, { recursive: true, force: true });
   assert.equal(result.status, 0, result.stderr || result.stdout);
   assert.equal(inventory.ibgpDomains[0]?.id, "core");
@@ -151,7 +152,7 @@ test("supports a three-node route-reflector domain and keeps separate domains is
   const directory = mkdtempSync(path.join(tmpdir(), "birdbox-rr-"));
   const configPath = path.join(directory, "bird.conf");
   writeFileSync(configPath, rrConfig);
-  const result = spawnSync("bird", ["-p", "-c", configPath], { encoding: "utf8" });
+  const result = spawnSync(bird, ["-p", "-c", configPath], { encoding: "utf8" });
   rmSync(directory, { recursive: true, force: true });
   assert.equal(result.status, 0, result.stderr || result.stdout);
   assert.equal(inventory.sessions.filter((session) => session.managedBy?.domainId === "rr_domain").length, 4);
