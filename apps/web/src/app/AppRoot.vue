@@ -17,7 +17,7 @@ import SessionEditor from "../sessions/SessionEditor.vue";
 import { confirmLeaveSession, useSessionStore } from "../sessions/session-store";
 import IbgpWorkspace from "../ibgp/IbgpWorkspace.vue";
 import OspfWorkspace from "../ospf/OspfWorkspace.vue";
-import { api } from "../shared/api-client";
+import { api, invalidateApiSession } from "../shared/api-client";
 import type { MutationStartEventDetail, ResourceWorkspaceTarget, ToastType } from "../shared/events";
 import type { MutationWaitPresentation } from "../shared/interaction-state";
 
@@ -31,7 +31,10 @@ const THEME_STORAGE_KEY = "birdbox-theme";
 const RUNTIME_REFRESH_INTERVAL_MS = 3_000;
 const authenticated = ref(false);
 const ibgpWorkspace = ref<InstanceType<typeof IbgpWorkspace> | null>(null);
-const activeWorkspace = ref<"sessionWorkspace" | "resourceWorkspace" | "ibgpWorkspace" | "ospfWorkspace">("sessionWorkspace");
+const ospfWorkspace = ref<InstanceType<typeof OspfWorkspace> | null>(null);
+type Workspace = "sessionWorkspace" | "resourceWorkspace" | "ibgpWorkspace" | "ospfWorkspace";
+const activeWorkspace = ref<Workspace>("sessionWorkspace");
+const openedWorkspaces = reactive(new Set<Workspace>());
 const accountDialog = ref<HTMLDialogElement | null>(null);
 const ospfWarningDialog = ref<HTMLDialogElement | null>(null);
 const passwordForm = ref<HTMLFormElement | null>(null);
@@ -49,9 +52,10 @@ const toasts = ref<ToastItem[]>([]);
 const mutations = reactive(new Map<number, MutationWaitPresentation>());
 const { dashboard, loading } = useDashboardStore();
 let toastSequence = 0;
+let sessionGeneration = 0;
 let authMonitorTimer: number | null = null;
 let runtimeMonitorTimer: number | null = null;
-let unknownOutcomeTimer: number | null = null;
+let reconciliationTimer: number | null = null;
 let systemThemeQuery: MediaQueryList | null = null;
 
 const mutationPresentation = computed(() => [...mutations.values()].at(-1) ?? null);
@@ -145,13 +149,16 @@ function toast(message: string, type: ToastType = ""): void {
   }, 4300);
 }
 
-async function refresh(nodeId = dashboard.value?.node?.id ?? null, peerId = dashboard.value?.selectedPeer?.id ?? null): Promise<void> {
+async function refresh(nodeId = dashboard.value?.node?.id ?? null, peerId = dashboard.value?.selectedPeer?.id ?? null): Promise<boolean> {
+  if (!authenticated.value) return false;
   try {
+    if (!await loadDashboard(nodeId, peerId)) return false;
     dashboardError.value = false;
-    await loadDashboard(nodeId, peerId);
+    return true;
   } catch (error) {
     dashboardError.value = true;
     toast(errorText(error, "无法加载控制器状态"), "error");
+    return false;
   }
 }
 
@@ -165,7 +172,7 @@ async function refreshControllerHealth(): Promise<void> {
 }
 
 function stopAuthMonitor(): void {
-  if (authMonitorTimer !== null) window.clearInterval(authMonitorTimer);
+  if (authMonitorTimer !== null) window.clearTimeout(authMonitorTimer);
   authMonitorTimer = null;
 }
 
@@ -191,11 +198,22 @@ function handleVisibilityChange(): void {
 }
 
 function showAuthentication(status: Pick<AuthStatusResponse, "configured" | "setupTokenRequired"> = { configured: true }): void {
+  ++sessionGeneration;
+  invalidateApiSession();
   stopAuthMonitor();
   stopRuntimeMonitor();
+  if (reconciliationTimer !== null) window.clearTimeout(reconciliationTimer);
+  reconciliationTimer = null;
   authenticated.value = false;
+  activeWorkspace.value = "sessionWorkspace";
+  openedWorkspaces.clear();
+  ospfWarningAcknowledged.value = false;
+  clearPasswordForm();
+  toasts.value = [];
+  recoveryState.value = "idle";
   dashboardError.value = false;
   clearDashboard();
+  useSessionStore().resetDraft();
   mutations.clear();
   if (mutationDialog.value?.open) mutationDialog.value.close();
   document.querySelectorAll<HTMLDialogElement>("dialog[open]").forEach((item) => item.close());
@@ -205,50 +223,57 @@ function showAuthentication(status: Pick<AuthStatusResponse, "configured" | "set
   }));
 }
 
-function startAuthMonitor(): void {
+function scheduleAuthCheck(generation: number): void {
   stopAuthMonitor();
-  authMonitorTimer = window.setInterval(async () => {
+  authMonitorTimer = window.setTimeout(async () => {
     try {
       const status = await api<AuthStatusResponse>("/api/auth/status");
-      if (!status.authenticated) showAuthentication(status);
+      if (generation !== sessionGeneration) return;
+      if (!status.authenticated) return showAuthentication(status);
       await refreshControllerHealth();
     } catch {
       // Dashboard requests surface connectivity failures without ejecting the user.
+    } finally {
+      if (generation === sessionGeneration) scheduleAuthCheck(generation);
     }
   }, 15_000);
 }
 
 async function showApplication(): Promise<void> {
+  if (authenticated.value) return;
+  const generation = ++sessionGeneration;
   authenticated.value = true;
   document.body.classList.remove("auth-active");
   window.dispatchEvent(new CustomEvent("birdbox:app-ready"));
-  startAuthMonitor();
-  await refreshControllerHealth();
+  scheduleAuthCheck(generation);
+  void refreshControllerHealth();
   await refresh(null, null);
-  startRuntimeMonitor();
+  if (generation === sessionGeneration) startRuntimeMonitor();
 }
 
 async function logout(): Promise<void> {
-  if (!confirmLeaveSession() || !ibgpWorkspace.value?.confirmLeave()) return;
+  if (!confirmLeaveSession() || ibgpWorkspace.value?.confirmLeave(true) === false
+    || ospfWorkspace.value?.confirmLogout() === false) return;
   try {
     await api("/api/auth/logout", { method: "POST" });
+    showAuthentication();
   } catch (error) {
-    toast(errorText(error, "退出失败"), "error");
-  } finally {
-    showAuthentication({ configured: true });
+    if (authenticated.value) toast(errorText(error, "退出失败，请重试"), "error");
   }
 }
 
-function activateWorkspace(workspace: "sessionWorkspace" | "resourceWorkspace" | "ibgpWorkspace" | "ospfWorkspace", resourceTarget: ResourceWorkspaceTarget | null = null): void {
-  if (activeWorkspace.value === "ibgpWorkspace" && workspace !== "ibgpWorkspace" && !ibgpWorkspace.value?.confirmLeave()) return;
-  if (activeWorkspace.value === "sessionWorkspace" && workspace !== "sessionWorkspace") {
-    if (!confirmLeaveSession()) return;
-    useSessionStore().resetDraft();
-  }
+function activateWorkspace(workspace: Workspace, resourceTarget: ResourceWorkspaceTarget | null = null): void {
+  if (!authenticated.value) return;
   if (workspace === "ospfWorkspace" && !ospfWarningAcknowledged.value) {
     if (!ospfWarningDialog.value?.open) ospfWarningDialog.value?.showModal();
     return;
   }
+  if (activeWorkspace.value === "ibgpWorkspace" && workspace !== "ibgpWorkspace" && ibgpWorkspace.value?.confirmLeave() === false) return;
+  if (activeWorkspace.value === "sessionWorkspace" && workspace !== "sessionWorkspace") {
+    if (!confirmLeaveSession()) return;
+    useSessionStore().resetDraft();
+  }
+  openedWorkspaces.add(workspace);
   activeWorkspace.value = workspace;
   if (!resourceTarget) return;
   window.dispatchEvent(new CustomEvent("birdbox:resource-tab-select", { detail: { target: resourceTarget } }));
@@ -263,7 +288,7 @@ function activateWorkspace(workspace: "sessionWorkspace" | "resourceWorkspace" |
 function confirmOspfWarning(): void {
   ospfWarningAcknowledged.value = true;
   ospfWarningDialog.value?.close();
-  activeWorkspace.value = "ospfWorkspace";
+  activateWorkspace("ospfWorkspace");
 }
 
 function closeOspfWarning(): void {
@@ -279,18 +304,24 @@ function moveWorkspaceTab(event: KeyboardEvent, current: number): void {
   void nextTick(() => document.querySelector<HTMLButtonElement>(`[data-workspace="${workspace}"]`)?.focus());
 }
 
-function openAccountSettings(): void {
+function clearPasswordForm(): void {
   currentPassword.value = "";
   newPassword.value = "";
   newPasswordConfirmation.value = "";
   passwordError.value = "";
+}
+
+function openAccountSettings(): void {
+  clearPasswordForm();
   accountDialog.value?.showModal();
   window.dispatchEvent(new CustomEvent("birdbox:account-sessions-open"));
   void nextTick(() => document.querySelector<HTMLInputElement>("#currentPassword")?.focus());
 }
 
 function closeAccountSettings(): void {
-  if (!passwordPending.value) accountDialog.value?.close();
+  if (passwordPending.value) return;
+  accountDialog.value?.close();
+  clearPasswordForm();
 }
 
 async function changePassword(): Promise<void> {
@@ -313,9 +344,7 @@ async function changePassword(): Promise<void> {
       }),
     });
     accountDialog.value?.close();
-    currentPassword.value = "";
-    newPassword.value = "";
-    newPasswordConfirmation.value = "";
+    clearPasswordForm();
     toast("管理密码已更新，其他登录会话已注销", "success");
   } catch (error) {
     passwordError.value = errorText(error, "管理密码更新失败");
@@ -338,17 +367,14 @@ function handleMutationEnd(event: CustomEvent<{ requestId: number }>): void {
   if (!mutations.size && mutationDialog.value?.open) mutationDialog.value.close();
 }
 
-function handleUnknownOutcome(event: CustomEvent<{ path: string; method: string }>): void {
+function handleReconciliation(event: CustomEvent<{ path: string; method: string }>): void {
   if (event.detail.path === "/api/sessions/apply") return;
-  if (unknownOutcomeTimer !== null) window.clearTimeout(unknownOutcomeTimer);
-  unknownOutcomeTimer = window.setTimeout(async () => {
-    unknownOutcomeTimer = null;
-    try {
-      await refresh();
-      toast("请求结果未知，已刷新库存和节点状态", "success");
-    } catch {
-      // The network error remains visible and manual refresh can retry reconciliation.
-    }
+  if (reconciliationTimer !== null) window.clearTimeout(reconciliationTimer);
+  reconciliationTimer = window.setTimeout(async () => {
+    reconciliationTimer = null;
+    if (await refresh()) toast(event.type === "birdbox:deployment-committed"
+      ? "配置已提交，已刷新库存。部署收尾仍在重试。"
+      : "请求结果未知，已刷新库存和节点状态");
   }, 0);
 }
 
@@ -379,15 +405,18 @@ onMounted(() => {
   window.addEventListener("birdbox:toast", handleToast);
   window.addEventListener("birdbox:mutation-start", handleMutationStart);
   window.addEventListener("birdbox:mutation-end", handleMutationEnd);
-  window.addEventListener("birdbox:unknown-mutation-outcome", handleUnknownOutcome);
+  window.addEventListener("birdbox:unknown-mutation-outcome", handleReconciliation);
+  window.addEventListener("birdbox:deployment-committed", handleReconciliation);
   window.addEventListener("birdbox:workspace-resource-open", handleWorkspaceResourceOpen);
   window.addEventListener("birdbox:dashboard-selection", handleDashboardSelection);
 });
 
 onBeforeUnmount(() => {
+  ++sessionGeneration;
+  invalidateApiSession();
   stopAuthMonitor();
   stopRuntimeMonitor();
-  if (unknownOutcomeTimer !== null) window.clearTimeout(unknownOutcomeTimer);
+  if (reconciliationTimer !== null) window.clearTimeout(reconciliationTimer);
   systemThemeQuery?.removeEventListener("change", followSystemTheme);
   document.removeEventListener("click", handleDelegatedThemeToggle);
   document.removeEventListener("visibilitychange", handleVisibilityChange);
@@ -396,7 +425,8 @@ onBeforeUnmount(() => {
   window.removeEventListener("birdbox:toast", handleToast);
   window.removeEventListener("birdbox:mutation-start", handleMutationStart);
   window.removeEventListener("birdbox:mutation-end", handleMutationEnd);
-  window.removeEventListener("birdbox:unknown-mutation-outcome", handleUnknownOutcome);
+  window.removeEventListener("birdbox:unknown-mutation-outcome", handleReconciliation);
+  window.removeEventListener("birdbox:deployment-committed", handleReconciliation);
   window.removeEventListener("birdbox:workspace-resource-open", handleWorkspaceResourceOpen);
   window.removeEventListener("birdbox:dashboard-selection", handleDashboardSelection);
 });
@@ -405,7 +435,7 @@ onBeforeUnmount(() => {
 <template>
   <AuthView />
 
-  <header id="appHeader" class="app-header" :hidden="!authenticated">
+  <header v-if="authenticated" id="appHeader" class="app-header">
     <div class="brand-block"><div class="brand-mark" aria-hidden="true">B</div><div><h1>Birdbox</h1><p>BIRD 2 控制台</p></div></div>
     <div class="header-actions">
       <div class="global-state-wrap">
@@ -422,7 +452,7 @@ onBeforeUnmount(() => {
     </div>
   </header>
 
-  <main id="appMain" :hidden="!authenticated">
+  <main v-if="authenticated" id="appMain">
     <nav class="workspace-tabs" role="tablist" aria-label="Birdbox 工作区">
       <button id="sessionWorkspaceTab" class="workspace-tab" :class="{ active: activeWorkspace === 'sessionWorkspace' }" type="button" role="tab" :aria-selected="activeWorkspace === 'sessionWorkspace'" aria-controls="sessionWorkspace" data-workspace="sessionWorkspace" :tabindex="activeWorkspace === 'sessionWorkspace' ? 0 : -1" @click="activateWorkspace('sessionWorkspace')" @keydown="moveWorkspaceTab($event, 0)">eBGP 管理</button>
       <button id="ibgpWorkspaceTab" class="workspace-tab" :class="{ active: activeWorkspace === 'ibgpWorkspace' }" type="button" role="tab" :aria-selected="activeWorkspace === 'ibgpWorkspace'" aria-controls="ibgpWorkspace" data-workspace="ibgpWorkspace" :tabindex="activeWorkspace === 'ibgpWorkspace' ? 0 : -1" @click="activateWorkspace('ibgpWorkspace')" @keydown="moveWorkspaceTab($event, 1)">iBGP 管理</button>
@@ -442,10 +472,10 @@ onBeforeUnmount(() => {
     </div>
 
     <section id="ibgpWorkspace" class="workspace-panel ibgp-workspace-panel" role="tabpanel" aria-labelledby="ibgpWorkspaceTab" :hidden="activeWorkspace !== 'ibgpWorkspace'">
-      <IbgpWorkspace ref="ibgpWorkspace" />
+      <IbgpWorkspace v-if="openedWorkspaces.has('ibgpWorkspace')" ref="ibgpWorkspace" :active="activeWorkspace === 'ibgpWorkspace'" />
     </section>
     <section id="ospfWorkspace" class="workspace-panel ospf-workspace-panel" role="tabpanel" aria-labelledby="ospfWorkspaceTab" :hidden="activeWorkspace !== 'ospfWorkspace'">
-      <OspfWorkspace />
+      <OspfWorkspace v-if="openedWorkspaces.has('ospfWorkspace')" ref="ospfWorkspace" :active="activeWorkspace === 'ospfWorkspace'" />
     </section>
     <section id="resourceWorkspace" class="workspace-panel resource-workspace" role="tabpanel" aria-labelledby="resourceWorkspaceTab" :hidden="activeWorkspace !== 'resourceWorkspace'">
       <div id="resourceWorkspaceApp"><ResourceWorkspace /></div>
@@ -454,21 +484,21 @@ onBeforeUnmount(() => {
 
   <div id="operationStatus" class="visually-hidden" role="status" aria-live="polite">{{ mutationPresentation?.title ?? "" }}</div>
   <div id="toastRegion" class="toast-region" aria-live="assertive"><div v-for="item in toasts" :key="item.id" class="toast" :class="item.type">{{ item.message }}</div></div>
-  <div id="routeDetailsApp"><RouteDetailsDialog /></div>
-  <div id="protocolDetailsApp"><ProtocolDetailsDialog /></div>
-  <div id="routePathApp"><RoutePathDialog /></div>
+  <div v-if="authenticated" id="routeDetailsApp"><RouteDetailsDialog /></div>
+  <div v-if="authenticated" id="protocolDetailsApp"><ProtocolDetailsDialog /></div>
+  <div v-if="authenticated" id="routePathApp"><RoutePathDialog /></div>
 
   <dialog id="mutationWaitDialog" ref="mutationDialog" class="mutation-wait-dialog" aria-labelledby="mutationWaitTitle" aria-describedby="mutationWaitDetail" @cancel.prevent>
     <div class="mutation-wait-content" role="status" aria-live="polite" aria-atomic="true"><span class="mutation-wait-spinner" aria-hidden="true"></span><div class="mutation-wait-copy"><strong id="mutationWaitTitle">{{ mutationPresentation?.title ?? "正在处理变更" }}</strong><span id="mutationWaitDetail">{{ mutationPresentation?.detail ?? "正在变更，请等待节点返回结果" }}</span></div></div>
   </dialog>
 
-  <dialog id="ospfWarningDialog" ref="ospfWarningDialog" class="editor-dialog ospf-warning-dialog" aria-labelledby="ospfWarningTitle" aria-describedby="ospfWarningDetail" @cancel.prevent="closeOspfWarning">
+  <dialog v-if="authenticated" id="ospfWarningDialog" ref="ospfWarningDialog" class="editor-dialog ospf-warning-dialog" aria-labelledby="ospfWarningTitle" aria-describedby="ospfWarningDetail" @cancel.prevent="closeOspfWarning">
     <div class="dialog-head"><span class="dialog-icon warning">!</span><div><p class="eyebrow">OSPF MANAGEMENT</p><h2 id="ospfWarningTitle">应用 OSPF 配置前请确认</h2></div></div>
     <p id="ospfWarningDetail" class="ospf-warning-copy">保存并应用会对受管节点执行 BIRD 配置检查、部署和重载。建议先执行预检，并确认已有配置备份和可用的回滚条件。</p>
     <div class="dialog-actions"><button class="secondary-button" type="button" @click="closeOspfWarning">返回</button><button class="primary-button danger" type="button" @click="confirmOspfWarning">我已了解风险，继续</button></div>
   </dialog>
 
-  <dialog id="passwordDialog" ref="accountDialog" class="editor-dialog account-settings-dialog" aria-labelledby="passwordDialogTitle" @cancel.prevent="closeAccountSettings">
+  <dialog v-if="authenticated" id="passwordDialog" ref="accountDialog" class="editor-dialog account-settings-dialog" aria-labelledby="passwordDialogTitle" @cancel.prevent="closeAccountSettings">
     <form id="passwordForm" ref="passwordForm" :aria-busy="passwordPending" @submit.prevent="changePassword">
       <div class="dialog-head"><span class="dialog-icon">A</span><div><p class="eyebrow">ADMIN</p><h2 id="passwordDialogTitle">账户设置</h2></div></div>
       <div id="accountSessionsApp"><AccountSessions /></div>

@@ -1,14 +1,9 @@
-import type { FastifyPluginAsync, FastifyReply, FastifyRequest } from "fastify";
+import { fail } from "../errors.js";
+import { jsonBody, jsonReply } from "./admin-json.js";
+import type { FastifyPluginAsync, FastifyRequest } from "fastify";
 import { createHash, timingSafeEqual } from "node:crypto";
 
-import type { AuthStore } from "../auth.js";
-import { AUTH_COOKIE_NAME, AUTH_SESSION_TTL_MS } from "../auth.js";
-import type { BirdboxError } from "../database.js";
-
-interface AuthRoutesOptions {
-  authStore: AuthStore;
-  secureCookieSetting: boolean | null;
-}
+import { markAuthenticated, requestSessionToken, sessionCookie, type SessionOptions } from "./request-session.js";
 
 interface LoginAttempt {
   id: number;
@@ -20,8 +15,6 @@ interface LoginReservation {
   id: number;
 }
 
-type JsonObject = Record<string, unknown>;
-
 declare module "fastify" {
   interface FastifyRequest {
     loginReservation: LoginReservation | null;
@@ -31,65 +24,16 @@ declare module "fastify" {
 const LOGIN_ATTEMPT_WINDOW_MS = 5 * 60 * 1000;
 const LOGIN_ATTEMPT_LIMIT = 5;
 const MAX_LOGIN_FAILURE_KEYS = 10_000;
-const setupToken = process.env.BIRDBOX_SETUP_TOKEN?.trim() || null;
 
-function setupTokenMatches(value: unknown): boolean {
+interface AuthRouteOptions extends SessionOptions {
+  setupToken?: string | null;
+}
+
+function setupTokenMatches(value: unknown, setupToken: AuthRouteOptions["setupToken"]): boolean {
   if (!setupToken) return true;
-  return timingSafeEqual(createHash("sha256").update(String(value ?? "")).digest(), createHash("sha256").update(setupToken).digest());
-}
-
-function routeError(status: number, code: string, message: string): BirdboxError {
-  const error = new Error(message) as BirdboxError;
-  error.status = status;
-  error.code = code;
-  return error;
-}
-
-function jsonBody(request: FastifyRequest): JsonObject {
-  const value = request.body === undefined ? {} : request.body;
-  if (!value || typeof value !== "object" || Array.isArray(value)) {
-    throw routeError(400, "INVALID_JSON_BODY", "JSON 请求体必须是合法对象");
-  }
-  return value as JsonObject;
-}
-
-function jsonReply(reply: FastifyReply, status: number, payload: unknown, headers: Record<string, string> = {}): FastifyReply {
-  return reply.code(status).headers({
-    "content-type": "application/json; charset=utf-8",
-    "cache-control": "no-store",
-    "x-content-type-options": "nosniff",
-    ...headers,
-  }).send(payload);
-}
-
-export function requestSessionToken(request: FastifyRequest): string {
-  const cookie = String(request.headers.cookie ?? "");
-  for (const part of cookie.split(";")) {
-    const [name, ...valueParts] = part.trim().split("=");
-    if (name !== AUTH_COOKIE_NAME) continue;
-    try {
-      return decodeURIComponent(valueParts.join("="));
-    } catch {
-      return "";
-    }
-  }
-  return "";
-}
-
-function secureCookieEnabled(request: FastifyRequest, setting: boolean | null): boolean {
-  if (setting !== null) return setting;
-  return Boolean((request.socket as { encrypted?: boolean }).encrypted)
-    || String(request.headers["x-forwarded-proto"] ?? "").split(",")[0]?.trim() === "https";
-}
-
-export function sessionCookie(
-  request: FastifyRequest,
-  token: string,
-  secureCookieSetting: boolean | null,
-  maxAgeSeconds = Math.floor(AUTH_SESSION_TTL_MS / 1000),
-): string {
-  const secure = secureCookieEnabled(request, secureCookieSetting) ? "; Secure" : "";
-  return `${AUTH_COOKIE_NAME}=${encodeURIComponent(token)}; Path=/; HttpOnly; SameSite=Strict; Max-Age=${maxAgeSeconds}${secure}`;
+  return typeof value === "string" && timingSafeEqual(
+    createHash("sha256").update(value).digest(), createHash("sha256").update(setupToken).digest(),
+  );
 }
 
 function loginAttemptKey(request: FastifyRequest): string {
@@ -103,7 +47,8 @@ function authSessionContext(request: FastifyRequest): { address: string; userAge
   };
 }
 
-export const authRoutes: FastifyPluginAsync<AuthRoutesOptions> = async (app, options) => {
+export const authRoutes: FastifyPluginAsync<AuthRouteOptions> = async (app, options) => {
+  const { setupToken } = options;
   const loginFailures = new Map<string, LoginAttempt[]>();
   let loginAttemptSequence = 0;
   let lastLoginFailurePruneAt = 0;
@@ -133,7 +78,7 @@ export const authRoutes: FastifyPluginAsync<AuthRoutesOptions> = async (app, opt
     const key = loginAttemptKey(request);
     const recent = activeLoginFailures(request);
     if (recent.length >= LOGIN_ATTEMPT_LIMIT || (!loginFailures.has(key) && loginFailures.size >= MAX_LOGIN_FAILURE_KEYS)) {
-      throw routeError(429, "AUTH_RATE_LIMITED", "登录尝试过多，请稍后再试");
+      fail(429, "登录尝试过多，请稍后再试", "AUTH_RATE_LIMITED");
     }
     const reservation = { id: ++loginAttemptSequence, timestamp: Date.now() };
     loginFailures.set(key, [...recent, reservation]);
@@ -167,8 +112,9 @@ export const authRoutes: FastifyPluginAsync<AuthRoutesOptions> = async (app, opt
 
   app.post("/api/auth/setup", async (request, reply) => {
     const body = jsonBody(request);
-    if (!setupTokenMatches(body.setupToken)) throw routeError(403, "SETUP_TOKEN_INVALID", "初始化令牌不正确");
+    if (!setupTokenMatches(body.setupToken, setupToken)) fail(403, "初始化令牌不正确", "SETUP_TOKEN_INVALID");
     const token = await options.authStore.setup(body.password, body.confirmation, authSessionContext(request));
+    markAuthenticated(request);
     return jsonReply(reply, 201, { ok: true, ...await options.authStore.status(token) }, {
       "set-cookie": sessionCookie(request, token, options.secureCookieSetting),
     });
@@ -186,10 +132,11 @@ export const authRoutes: FastifyPluginAsync<AuthRoutesOptions> = async (app, opt
     }
     if (!token) {
       request.loginReservation = null;
-      throw routeError(401, "AUTH_INVALID", "密码不正确");
+      fail(401, "密码不正确", "AUTH_INVALID");
     }
     clearLoginFailures(request);
     request.loginReservation = null;
+    markAuthenticated(request);
     return jsonReply(reply, 200, { ok: true, ...await options.authStore.status(token) }, {
       "set-cookie": sessionCookie(request, token, options.secureCookieSetting),
     });
@@ -205,6 +152,7 @@ export const authRoutes: FastifyPluginAsync<AuthRoutesOptions> = async (app, opt
       body.confirmation,
       authSessionContext(request),
     );
+    markAuthenticated(request);
     return jsonReply(reply, 200, { ok: true, ...await options.authStore.status(nextToken) }, {
       "set-cookie": sessionCookie(request, nextToken, options.secureCookieSetting),
     });
@@ -216,14 +164,16 @@ export const authRoutes: FastifyPluginAsync<AuthRoutesOptions> = async (app, opt
 
   app.delete("/api/auth/sessions", async (request, reply) => {
     const revoked = await options.authStore.revokeOtherSessions(requestSessionToken(request));
+    markAuthenticated(request);
     return jsonReply(reply, 200, { ok: true, revoked });
   });
 
   app.delete<{ Params: { sessionId: string } }>("/api/auth/sessions/:sessionId", async (request, reply) => {
     if (!/^[A-Za-z0-9_-]{16,64}$/.test(request.params.sessionId)) {
-      throw routeError(404, "NOT_FOUND", "接口不存在");
+      fail(404, "接口不存在", "NOT_FOUND");
     }
     const result = await options.authStore.revokeSession(requestSessionToken(request), request.params.sessionId);
+    markAuthenticated(request);
     const headers: Record<string, string> = result.current
       ? { "set-cookie": sessionCookie(request, "", options.secureCookieSetting, 0) }
       : {};
@@ -231,7 +181,7 @@ export const authRoutes: FastifyPluginAsync<AuthRoutesOptions> = async (app, opt
   });
 
   app.post("/api/auth/logout", async (request, reply) => {
-    await options.authStore.logout(requestSessionToken(request));
+    if (await options.authStore.logout(requestSessionToken(request))) markAuthenticated(request);
     return jsonReply(reply, 200, { ok: true }, {
       "set-cookie": sessionCookie(request, "", options.secureCookieSetting, 0),
     });

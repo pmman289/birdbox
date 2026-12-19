@@ -12,7 +12,7 @@ const ALIASES: Record<string, string> = {
 
 export function normalizeAgentArch(value: unknown): string | null {
   const key = String(value ?? "").trim().toLowerCase();
-  return ALIASES[key] ?? (AGENT_ARCHITECTURES.has(key) ? key : null);
+  return Object.hasOwn(ALIASES, key) ? ALIASES[key]! : null;
 }
 
 export function agentBinaryFile(base: string, arch: string): string {

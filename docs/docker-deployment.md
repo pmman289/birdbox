@@ -31,7 +31,7 @@ MYSQL_PASSWORD=<随机的应用数据库密码>
 MYSQL_ROOT_PASSWORD=<随机的数据库 root 密码>
 BIRDBOX_BIND_ADDRESS=127.0.0.1
 BIRDBOX_PORT=3000
-BIRDBOX_SECURE_COOKIE=false
+BIRDBOX_SECURE_COOKIE=true
 BIRDBOX_SHUTDOWN_TIMEOUT_MS=1800000
 BIRDBOX_PUBLIC_URL=https://birdbox.example.com
 # 反向代理所在地址；不要填 true，除非代理链完全由 Birdbox 控制。
@@ -41,9 +41,10 @@ BIRDBOX_METRICS_TOKEN=<随机的监控抓取令牌>
 BIRDBOX_SETUP_TOKEN=<随机的初始化令牌>
 ```
 
-`.env` 含有凭据，不要提交 Git 或公开分享。直接使用 HTTP 时保持
-`BIRDBOX_SECURE_COOKIE=false`；只有 HTTPS 已由 Birdbox 或可信反向代理提供时才启用
-`BIRDBOX_SECURE_COOKIE=true`。端口默认只绑定宿主机
+`.env` 含有凭据，不要提交 Git 或公开分享。示例使用 HTTPS，强制设置安全 Cookie。
+`BIRDBOX_SECURE_COOKIE` 留空时，只要公开地址是 HTTPS 或当前请求经过可信的 HTTPS 入口，
+控制器就会设置 `Secure`。显式指定 `true` 或 `false` 会覆盖自动判断。升级前检查旧
+`.env` 中是否保留了 `false`。端口默认只绑定宿主机
 `127.0.0.1`；只有防火墙和 HTTPS 入口已准备好时，才把
 `BIRDBOX_BIND_ADDRESS` 改为 `0.0.0.0`。
 
@@ -91,10 +92,15 @@ Compose 会在停止 Birdbox 时为正在执行的远端部署保留 30 分 10 �
 30 分钟后强制退出。若调整 `BIRDBOX_SHUTDOWN_TIMEOUT_MS`，编排平台的停止宽限期应
 始终比它更长。
 
-远端配置切换前，Birdbox 会在 MySQL 写入部署恢复日志。容器或进程意外中断后，下次
-启动会在同一数据库部署锁下完成目标提交或回滚；若库存既不匹配日志的旧版本也不匹配
-目标版本，服务会拒绝启动，避免自动覆盖人工修改的数据。此时应保留现场并从同一时间点
-的 MySQL 与 `birdbox_data` 备份恢复。
+远端配置切换前，Birdbox 在 MySQL 中记录回滚所需的快照。节点应用成功后，控制器在同一笔
+事务中提交库存、切换恢复方向。进程中断或在线清理失败时，控制器会在部署锁内恢复。
+HTTP 先开放，便于 Agent 回连。查看 `GET /api/health` 中的 `recovery`，等待 `pending`
+或 `failed` 恢复到 `idle` 再提交变更。重试间隔从 5 秒逐步增加到 5 分钟。
+
+收到 `DEPLOYMENT_CLEANUP_PENDING` 表示库存已提交，等待控制器清理即可。收到
+`COMMIT_OUTCOME_UNKNOWN` 表示提交结果暂时无法核实，应先检查恢复状态并刷新库存，
+避免重复创建或下发。如果库存与日志中的新旧快照都不匹配，控制器会阻止自动覆盖和继续
+部署。此时应保留现场，核对变更历史和同一时间点的 MySQL 与 `birdbox_data` 备份。
 
 ## 升级和回滚
 
@@ -165,9 +171,9 @@ curl -fsS -H "Authorization: Bearer $BIRDBOX_METRICS_TOKEN" \
 ## 反向代理与指标端点
 
 如果 Birdbox 位于 OpenResty、Nginx 或其它反向代理之后，必须把 `BIRDBOX_TRUST_PROXY`
-设置为实际代理地址或可信网段，而不是无条件使用 `true`。Fastify 会据此从
-`X-Forwarded-For` 取得真实客户端 IP；错误配置会让登录限流按代理地址聚合，攻击者可以
-用少量失败登录锁住所有管理员。代理必须覆盖而不是追加不可信的同名请求头。
+设置为实际代理 IP 或可信网段，多个地址用逗号分隔。只填写数字跳数会禁用转发头并给出
+启动警告。代理应覆盖客户端传来的 `X-Forwarded-For` 和 `X-Forwarded-Proto`，确保登录
+限流按真实来源区分客户端，并让控制器识别外部 HTTPS 请求。直接访问时保持 `false`。
 
 `/metrics` 在生产环境未配置 `BIRDBOX_METRICS_TOKEN` 时默认返回 404。配置 Token 后，
 应只允许监控网络或反向代理访问该端点，并始终通过 Authorization Bearer 抓取。

@@ -138,7 +138,8 @@ docker buildx build \
 docker buildx imagetools inspect "pmman/birdbox:${VERSION}"
 ```
 
-输出应包含 `linux/amd64`、`linux/arm64` 和 `linux/arm/v7`。记录 digest，生产环境推荐将
+输出应包含 `linux/amd64` 和 `linux/arm64` 两种控制器平台。ARMv7 由镜像内的 Agent 支持。
+记录 digest，生产环境推荐将
 `.env` 中的 `BIRDBOX_IMAGE_TAG` 设置为例如
 `0.02a@sha256:...`，从而避免 tag 被意外替换。
 
@@ -151,10 +152,10 @@ docker push pmman/birdbox:tagname
 
 这种方式不会生成 amd64/arm64 manifest list，不应替代正式的多架构发布流程。
 
-## 稳定版标签
+## 同步 latest 标签
 
-预发布版本只推送版本 tag。稳定版本如需更新 `latest`，先完成版本 tag 的冒烟
-测试，再执行：
+发布脚本对正式版和预发布版都会更新 `latest`。手工发布时，先完成冒烟验证并核对版本
+镜像的两个控制器平台。然后用相同的版本清单更新 `latest`。
 
 ```bash
 docker buildx imagetools create \
@@ -162,11 +163,12 @@ docker buildx imagetools create \
   pmman/birdbox:"$VERSION"
 ```
 
-不要让 `latest` 成为生产 Compose 的唯一依赖；生产部署应记录具体版本或 digest。
+发布后检查版本标签和 `latest` 的 digest 是否相同。生产部署应记录具体版本和 digest。
 
 ## Agent 构建与发布
 
-Agent 使用仓库根目录 `Dockerfile` 的 `agent-build` 阶段交叉编译，最终复制到镜像的
+前端资源和控制器 JS 在构建机上生成一次。Agent 使用仓库根目录 `Dockerfile` 的
+`agent-build` 阶段在同一构建机上交叉编译，最终复制到镜像的
 `/usr/local/lib/birdbox-agent` 目录下。服务端默认通过
 `/usr/local/lib/birdbox-agent/birdbox-agent-*` 查找对应架构的文件；当前发布的架构和下载参数如下：
 

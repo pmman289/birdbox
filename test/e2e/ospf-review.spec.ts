@@ -4,11 +4,12 @@ async function fixture(page: Page, draftOnly = false, runtime: any = { nodes: []
  const policy = (formAction: string) => ({ mode: 'form', formAction, steps: [{ type: 'form' }], filterId: null });
  const initial = { id: 'review', name: 'Reviewed OSPF', nodeConfigs: ['local', 'edge'].map(nodeId => ({ nodeId, enabled: true, versions: ['ospfv2', 'ospfv3'], routerId: nodeId === 'local' ? '192.0.2.1' : '192.0.2.2', importPolicies: { ospfv2: policy('all'), ospfv3: policy('all') }, exportPolicies: { ospfv2: policy('none'), ospfv3: policy('none') }, exportDefineIds: { ospfv2: null, ospfv3: null }, areaOptions: {}, virtualLinks: [] })), links: [{ id: 'pair', fromNodeId: 'local', toNodeId: 'edge', localInterface: 'eth0', remoteInterface: 'eth0', area: '0.0.0.0', cost: 10, hello: 10, dead: 40 }], layout: {} };
  let active: any = draftOnly ? null : structuredClone(initial), draft: any = draftOnly ? { domain: structuredClone(initial), inventoryRevision: 1 } : null;
- let revision = 1, failPreview = false, failApply = false, conflict = false;
+ let revision = 1, failPreview = false, failApply = false, conflict = false, loseResponse = false;
  const writes: any[] = [], errors: string[] = [];
  page.on('pageerror', e => errors.push(e.message));
- await page.route('**/api/ospf', async route => {
-  if (route.request().method() === 'GET') return route.fulfill({ json: { domains: active ? [active] : draft ? [draft.domain] : [], drafts: draft ? { review: draft } : {}, inventory: { ospfDomains: active ? [active] : [] }, inventoryRevision: revision, layout: {} } });
+ await page.route(/\/api\/ospf(?:\?.*)?$/, async route => {
+  const previewId = new URL(route.request().url()).searchParams.get('previewId');
+  if (route.request().method() === 'GET') return route.fulfill({ json: { ...(previewId ? { matchesPreview: previewId === 'ticket' && revision > 1 } : {}), domains: active ? [active] : draft ? [draft.domain] : [], drafts: draft ? { review: draft } : {}, inventory: { ospfDomains: active ? [active] : [] }, inventoryRevision: revision, layout: {} } });
   return mutate(route);
  });
  const mutate = async (route: import('@playwright/test').Route) => {
@@ -16,7 +17,11 @@ async function fixture(page: Page, draftOnly = false, runtime: any = { nodes: []
   if (body.mode === 'draft') { draft = { domain: body, inventoryRevision: revision }; return route.fulfill({ json: { domain: body, inventoryRevision: revision } }); }
   if (conflict) { conflict = false; revision++; active.name = 'Remote OSPF'; return route.fulfill({ status: 409, json: { code: 'STATE_CONFLICT', error: '库存已变化' } }); }
   if (failApply) { failApply = false; return route.fulfill({ status: 500, json: { error: '第二节点应用失败，已回滚', deployment: { applied: false, nodeResults: [{ nodeId: 'local', status: 'rolled_back' }, { nodeId: 'edge', status: 'unknown', error: '节点失联，回滚待确认' }], rollback: { attempted: true, succeeded: false } } } }); }
-  active = body; draft = null; revision++; return route.fulfill({ json: { domain: active, inventoryRevision: revision, deployment: { applied: true, nodeResults: ['local', 'edge'].map(nodeId => ({ nodeId, status: 'success' })) } } });
+  active = route.request().method() === 'DELETE' ? null : body;
+  draft = null;
+  revision++;
+  if (loseResponse) { loseResponse = false; return route.abort('connectionreset'); }
+  return route.fulfill({ json: { domain: active, inventoryRevision: revision, deployment: { applied: true, nodeResults: ['local', 'edge'].map(nodeId => ({ nodeId, status: 'success' })) } } });
  };
  await page.route('**/api/ospf/review', mutate);
  await page.route('**/api/ospf/render', route => route.fulfill({ json: { configs: [{ nodeId: 'local', config: 'server generated draft' }] } }));
@@ -32,7 +37,7 @@ async function fixture(page: Page, draftOnly = false, runtime: any = { nodes: []
  await page.locator('#ospfWorkspaceTab').click(); if (await page.locator('#ospfWarningDialog').isVisible()) await page.getByRole('button', { name: '我已了解风险，继续' }).click();
  await expect(page.locator('.ospf-topology-node')).toHaveCount(2);
  await expect(page.getByRole('textbox', { name: 'OSPF 域名称' })).toHaveValue('Reviewed OSPF');
- return { writes, errors, failPreview() { failPreview = true; }, failApply() { failApply = true; }, conflict() { conflict = true; } };
+ return { writes, errors, loseResponse() { loseResponse = true; }, failPreview() { failPreview = true; }, failApply() { failApply = true; }, conflict() { conflict = true; } };
 }
 async function applyPlan(page: Page) { await page.getByRole('button', { name: '保存并应用', exact: true }).click(); await expect(page.locator('.ospf-apply-dialog')).toBeVisible(); }
 test('OSPF topology link creation makes the second endpoint step explicit', async ({ page }) => {
@@ -111,7 +116,9 @@ test('OSPF CAS comparison preserves local draft and retries against explicitly a
  await page.locator('.ospf-apply-dialog').getByRole('button', { name: '确认应用', exact: true }).click(); await page.locator('.ospf-apply-dialog').getByRole('button', { name: '取消', exact: true }).click();
  await page.getByRole('button', { name: '加载最新版本并对比', exact: true }).click(); await expect(page.locator('.ospf-conflict-comparison')).toContainText('Remote OSPF');
  await expect(page.getByRole('textbox', { name: 'OSPF 域名称' })).toHaveValue('My OSPF');
- await page.getByRole('button', { name: '保留草稿并重新预检', exact: true }).click(); await applyPlan(page); await page.locator('.ospf-apply-dialog').getByRole('button', { name: '确认应用', exact: true }).click();
+ await page.getByRole('button', { name: '保留草稿并重新预检', exact: true }).click();
+ await page.getByRole('button', { name: '查看应用计划', exact: true }).click();
+ await page.locator('.ospf-apply-dialog').getByRole('button', { name: '确认应用', exact: true }).click();
  await expect(page.locator('.ospf-apply-dialog').getByRole('button', { name: '完成', exact: true })).toBeVisible(); expect(h.writes.at(-1).body.inventoryRevision).toBe(2); expect(h.errors).toEqual([]);
 });
 
@@ -154,4 +161,26 @@ test('OSPF inspectors show only the selected object and retain draft while switc
  expect(h.writes[0].body.mode).toBe('draft');
  expect(h.writes[0].body.nodeConfigs.find((node: any) => node.nodeId === 'local').routerId).toBe('192.0.2.83');
  expect(h.errors).toEqual([]);
+});
+
+test("OSPF reconciles a lost apply response and permits deletion without another preflight", async ({ page }) => {
+  const h = await fixture(page);
+  const name = page.getByRole("textbox", { name: "OSPF 域名称" });
+  await name.fill("Recovered OSPF");
+  await applyPlan(page);
+  h.loseResponse();
+  await page.locator(".ospf-apply-dialog").getByRole("button", { name: "确认应用", exact: true }).click();
+  await expect(page.locator("#toastRegion")).toContainText("已确认服务端 OSPF 配置与预检一致");
+  await expect(page.locator(".ospf-apply-dialog")).not.toBeVisible();
+  await expect(name).toHaveValue("Recovered OSPF");
+  await expect(page.locator(".ospf-conflict-panel")).toHaveCount(0);
+  await expect(page.locator(".ospf-health-grid")).not.toContainText("有待应用修改");
+  h.loseResponse();
+  page.once("dialog", dialog => dialog.accept());
+  await page.getByRole("button", { name: "删除域", exact: true }).click();
+  await expect(page.locator("#toastRegion")).toContainText("已确认服务端不再包含该 OSPF 域");
+  await expect(name).toHaveValue("新 OSPF 域");
+  expect(h.writes.map(write => write.method)).toEqual(["PUT", "DELETE"]);
+  expect(h.writes[1].body).toMatchObject({ inventoryRevision: 2, draftSavedAt: null });
+  expect(h.errors).toEqual([]);
 });

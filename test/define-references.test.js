@@ -52,3 +52,32 @@ test('Define reference paths respect node scope even when different nodes reuse 
  const local = { ...define, nodeIds: ['one'] }; i.defines = [local];
  assert.deepEqual(defineReferences(i, local).map(r => r.id), ['fn_one', 'fl_one']);
 });
+
+test("inline filters follow indirect symbols once per consumer and each active OSPF node", () => {
+  const i = base();
+  const local = { ...define, nodeIds: ["one", "three"] };
+  i.defines.push(local);
+  i.functions.push({
+    id: "fn", name: "match_prefixes", label: "Match", nodeIds: local.nodeIds,
+    source: "function match_prefixes() { return net ~ PREFIXES; }",
+  });
+  const inline = { mode: "custom", filterId: null, inlineFilterSource: "if 'match_prefixes'() then accept; reject;" };
+  const noise = { ...inline, inlineFilterSource: 'print "PREFIXES"; # match_prefixes()\n/* PREFIXES */ reject;' };
+  i.sessions.push({ id: "bgp", nodeId: "one", protocolName: "BGP", channels: { ipv4: { importPolicy: inline, exportPolicy: inline } } });
+  i.staticProtocols.push({ id: "static", nodeId: "one", name: "Routes", importPolicy: inline });
+  i.staticProtocols.push({ id: "comment", nodeId: "one", importPolicy: noise });
+  i.pipeProtocols.push({ id: "pipe", nodeIds: ["one"], exportPolicy: inline });
+  i.kernelProtocols.push({ id: "kernel", nodeIds: ["one"], exportPolicies: { ipv6: { mode: "visual", policy: inline } } });
+  i.kernelProtocols.push({ id: "unused", nodeIds: ["one"], exportPolicies: { ipv4: { mode: "krt_prefsrc", policy: inline } } });
+  i.ospfDomains.push({
+    id: "ospf", name: "OSPF", nodeConfigs: ["one", "two", "three"].map(nodeId => ({
+      nodeId, enabled: true, importPolicies: { ospfv2: inline }, exportPolicies: { ospfv2: {}, ospfv3: {} }, exportDefineIds: {},
+    })),
+  });
+  const refs = defineReferences(i, local);
+  assert.deepEqual(refs.map(ref => ref.id), ["fn", "bgp", "static", "pipe", "kernel", "ospf"]);
+  for (const ref of refs.slice(1)) assert.deepEqual(ref.via, ["Match"]);
+  assert.deepEqual(refs.at(-1).nodeIds, ["one", "three"]);
+  i.ospfDomains[0].nodeConfigs[0].enabled = false;
+  assert.deepEqual(defineReferences(i, local).at(-1).nodeIds, ["three"]);
+});

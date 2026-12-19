@@ -125,3 +125,128 @@ test('OSPF failed preflight reports the failed node and unattempted nodes; faile
  assert.deepEqual(failed.json().deployment.nodeResults.map(r => r.status), ['unknown', 'rolled_back']);
  assert.equal(failed.json().deployment.rollback.succeeded, false); assert.ok((await h.deploymentService.readJournal()).active);
 });
+
+test("an OSPF draft changed after preview blocks stale saves, deletions and applications before staging", async t => {
+  const h = await setupResourceApi(t);
+  const save = (draftSavedAt, name) => h.request("POST", "/api/ospf", { ...candidate(), mode: "draft", draftSavedAt, name });
+  assert.equal((await save(null, "Original draft")).statusCode, 200);
+  const first = await h.store.readOspfDraft("core");
+  const p = await preview(h, { ...candidate(), draftSavedAt: first.savedAt });
+  assert.equal((await save(first.savedAt, "Newer draft")).statusCode, 200);
+  const second = await h.store.readOspfDraft("core");
+  assert.notEqual(first.savedAt, second.savedAt);
+  h.calls.length = 0;
+  for (const result of [
+    await save(null, "Old create"),
+    await save(first.savedAt, "Stale edit"),
+    await h.request("POST", "/api/ospf/preview", { ...candidate(), draftSavedAt: first.savedAt }),
+    await h.request("DELETE", "/api/ospf/core", { draftSavedAt: first.savedAt }),
+    await h.request("POST", "/api/ospf", accepted(p)),
+  ]) {
+    assert.equal(result.statusCode, 409, result.body);
+    assert.equal(result.json().code, "STATE_CONFLICT");
+  }
+  assert.deepEqual(h.calls, []);
+  assert.deepEqual(await h.store.readOspfDraft("core"), second);
+  assert.equal((await h.store.read()).ospfDomains.length, 0);
+});
+
+for (const committed of [false, true]) {
+  test(`OSPF inventory, recovery direction and draft removal share a CAS (committed: ${committed})`, async t => {
+    const h = await setupResourceApi(t);
+    const body = candidate();
+    await h.request("POST", "/api/ospf", { ...body, mode: "draft" });
+    const before = await h.store.readOspfDraft("core");
+    const p = await preview(h, body);
+    const replace = h.database.replaceState.bind(h.database);
+    let keys;
+    t.mock.method(h.database, "replaceState", async (key, revision, value, ...others) => {
+      keys = [key, ...others.map(change => change.key)].sort();
+      if (committed) await replace(key, revision, value, ...others);
+      throw new Error("simulated lost database response");
+    });
+    h.calls.length = 0;
+    const result = await h.request("POST", "/api/ospf", accepted(p));
+    assert.deepEqual(keys, ["deployment_journal", "inventory", "inventory_ospf_drafts"]);
+    assert.equal(result.statusCode, committed ? 201 : 500, result.body);
+    assert.equal((await h.store.read()).ospfDomains.length, committed ? 1 : 0);
+    assert.deepEqual(await h.store.readOspfDraft("core"), committed ? undefined : before);
+    assert.equal(h.calls.filter(item => item.method === "bird.rollback").length, committed ? 0 : 2);
+    assert.equal((await h.deploymentService.readJournal()).active, null);
+  });
+}
+
+test("adopting active OSPF credentials cannot silently restore a different password from a saved draft", async t => {
+  const h = await setupResourceApi(t);
+  const body = candidate();
+  body.nodeConfigs.forEach(node => { node.versions = ["ospfv2"]; });
+  body.links[0].authentication = "md5";
+  body.links[0].options = { password: "active-fixture-secret" };
+  const initial = await preview(h, body);
+  assert.equal((await h.request("POST", "/api/ospf", accepted(initial))).statusCode, 201);
+  body.links[0].options = { password: "draft-fixture-secret" };
+  assert.equal((await h.request("PUT", "/api/ospf/core", { ...body, mode: "draft" })).statusCode, 200);
+  const listed = (await h.request("GET", "/api/ospf")).json();
+  const selected = await preview(h, {
+    ...listed.domains[0], useActiveCredentials: true, draftSavedAt: listed.drafts.core.savedAt,
+  });
+  assert.doesNotMatch(JSON.stringify(selected), /fixture-secret/);
+  assert.equal((await h.request("PUT", "/api/ospf/core", accepted(selected))).statusCode, 200);
+  assert.equal((await h.store.read()).ospfDomains[0].links[0].localOptions.password, "active-fixture-secret");
+  assert.deepEqual(await h.store.readOspfDrafts(), {});
+});
+
+test("moving an OSPF link between Areas retains both masked endpoint passwords by link identity", async t => {
+  const h = await setupResourceApi(t);
+  const body = candidate();
+  for (const member of body.nodeConfigs) member.versions = ["ospfv2"];
+  Object.assign(body.links[0], {
+    authentication: "md5", localOptions: { password: "test-left" }, remoteOptions: { password: "test-right" },
+  });
+  const saved = await h.request("POST", "/api/ospf", accepted(await preview(h, body)));
+  assert.equal(saved.statusCode, 201, saved.body);
+  const { id, name, links, nodeConfigs } = saved.json().domain;
+  const moved = {
+    id, name, nodeConfigs,
+    links: links.map(({ areaId, endpoints, ...link }) => ({ ...link, area: "0.0.0.8" })),
+  };
+  const p = await preview(h, moved);
+  assert.doesNotMatch(JSON.stringify(p), /test-(left|right)/);
+  const applied = await h.request("PUT", "/api/ospf/core", accepted(p));
+  assert.equal(applied.statusCode, 200, applied.body);
+  const link = (await h.store.read()).ospfDomains[0].links[0];
+  assert.equal(link.area, "0.0.0.8");
+  assert.equal(link.localOptions.password, "test-left");
+  assert.equal(link.remoteOptions.password, "test-right");
+
+  moved.links[0].id = "new-link";
+  const previousCalls = h.calls.length;
+  const missing = await h.request("POST", "/api/ospf/preview", moved);
+  assert.equal(missing.statusCode, 400, missing.body);
+  assert.equal(missing.json().code, "CREDENTIAL_SOURCE_MISSING");
+  assert.equal(h.calls.length, previousCalls);
+});
+
+test("OSPF lost-response checks look at applied secrets, not a saved draft or layout changes", async t => {
+  const h = await setupResourceApi(t);
+  const body = candidate();
+  for (const member of body.nodeConfigs) member.versions = ["ospfv2"];
+  body.links[0].authentication = "md5";
+  body.links[0].options = { password: "key-before" };
+  const p = await preview(h, body);
+  const compare = async (id = p.previewId) => (await h.request("GET", `/api/ospf?previewId=${id}`)).json();
+  assert.equal((await compare()).matchesPreview, false);
+  assert.equal((await h.request("POST", "/api/ospf", { ...accepted(p), layout: { one: { x: 25, y: 35 } } })).statusCode, 201);
+  assert.equal((await compare()).matchesPreview, true);
+  assert.equal((await compare("expired")).matchesPreview, null);
+  body.links[0].options.password = "key-after";
+  const saved = await h.request("PUT", "/api/ospf/core", { ...body, mode: "draft" });
+  assert.equal(saved.statusCode, 200, saved.body);
+  const response = await compare();
+  assert.equal(response.matchesPreview, true);
+  assert.doesNotMatch(JSON.stringify(response), /key-before|key-after/);
+  const changed = await preview(h, body);
+  assert.equal((await h.request("PUT", "/api/ospf/core", accepted(changed))).statusCode, 200);
+  assert.equal((await compare()).matchesPreview, false);
+  assert.equal((await compare(changed.previewId)).matchesPreview, true);
+});

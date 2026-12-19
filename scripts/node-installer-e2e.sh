@@ -3,7 +3,9 @@
 # and npm dependencies installed in the checkout. No host services/config are modified.
 set -euo pipefail
 
-PROJECT_ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+PROJECT_ROOT=$(CDPATH='' cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
+# shellcheck source=fixtures/routing-lab.bash
+source "$PROJECT_ROOT/scripts/fixtures/routing-lab.bash"
 FIXTURES="$PROJECT_ROOT/scripts/fixtures/node-installer"
 TEST_DIRECTORY=$(mktemp -d /tmp/birdbox-node-installer.XXXXXX)
 TEST_ID="birdbox-installer-$(basename "$TEST_DIRECTORY" | tr '[:upper:]' '[:lower:]')"
@@ -33,16 +35,7 @@ docker run --rm -v "$PROJECT_ROOT/agent:/src:ro" -v "$TEST_DIRECTORY/bin:/out" -
   sh -c 'agent_arch=$(go env GOARCH); go build -trimpath -ldflags="-s -w -X main.version=installer-e2e -X main.buildArch=$agent_arch" -o "/out/birdbox-agent-$agent_arch" .'
 cp "$FIXTURES/verify.mjs" "$TEST_DIRECTORY/verify.mjs"
 docker network create "$TEST_ID" >/dev/null
-docker run -d --name "$CONTROLLER" --network "$TEST_ID" \
-  -v "$PROJECT_ROOT:/app:ro" -v "$TEST_DIRECTORY:/verification" -w /app \
-  -e NODE_ENV=test -e BIRDBOX_DATABASE_URL=memory: -e BIRDBOX_DATA_DIR=/verification/data \
-  -e BIRDBOX_NODES_FILE=/verification/no-nodes.json -e BIRDBOX_HOST=0.0.0.0 -e BIRDBOX_PORT=3000 \
-  -e "BIRDBOX_PUBLIC_URL=http://$CONTROLLER:3000" -e BIRDBOX_SECURE_COOKIE=false \
-  -e BIRDBOX_AGENT_BINARY_PATH=/verification/bin \
-  node:24-bookworm@sha256:7b559cf7f77d837192392499a850abb1a3d1f49fbc2bd0692d54b212c9e38f6d node --import=tsx src/server.ts >/dev/null
-docker exec "$CONTROLLER" node -e '
-  for(let i=0;i<100;i++){try{if((await fetch("http://127.0.0.1:3000/api/health")).ok)process.exit(0)}catch{}
-  await new Promise(r=>setTimeout(r,200))}process.exit(1)'
+start_routing_test_controller "$PROJECT_ROOT" "$TEST_DIRECTORY" "$CONTROLLER" "$TEST_ID"
 
 verify() { docker exec "$CONTROLLER" node /verification/verify.mjs "$@"; }
 create_node() {
@@ -52,6 +45,7 @@ create_node() {
 router id 192.0.2.1;
 protocol device {}
 EOF
+  wait_for_routing_test_systemd "$TEST_NODE"
   docker exec "$TEST_NODE" sh -c '
     systemctl restart bird
     for i in $(seq 1 100); do birdc -s /run/bird/bird.ctl show status >/dev/null 2>&1 && break; sleep .1; done

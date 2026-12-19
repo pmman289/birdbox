@@ -58,8 +58,10 @@ function close(): void {
         <button class="icon-button" type="button" aria-label="关闭 OSPF 应用确认" title="关闭" :disabled="pending" @click="close">×</button>
       </header>
       <div class="ospf-apply-copy">
-        <strong>{{ completed ? '已完成' : '即将更新' }} {{ nodes.length }} 个节点</strong>
-        <span>应用会按节点执行检查、部署和重载；失败节点会显示原因并保留当前草稿。</span>
+        <strong v-if="nodes.length">{{ completed ? '已完成' : '即将更新' }} {{ nodes.length }} 个节点</strong>
+        <strong v-else>仅保存域信息</strong>
+        <span v-if="nodes.length">应用会按节点执行检查、部署和重载。失败节点会显示原因并保留当前草稿。</span>
+        <span v-else>节点配置没有变化，无需下发或重载 BIRD。</span>
       </div>
       <div class="ospf-apply-list">
         <div v-for="node in nodes" :key="node.nodeId" class="ospf-apply-row" :class="`status-${node.status}`">
@@ -69,9 +71,9 @@ function close(): void {
       </div>
       <p v-if="error" class="field-error" role="alert">{{ error }}</p>
       <div class="dialog-actions">
-        <button class="secondary-button" type="button" :disabled="pending" @click="close">取消</button>
-        <button v-if="error" class="secondary-button" type="button" :disabled="pending" @click="emit('retry')">重新预检并重试</button>
-        <button v-else-if="completed" class="primary-button" type="button" @click="close">完成</button>
+        <button v-if="!completed" class="secondary-button" type="button" :disabled="pending" @click="close">取消</button>
+        <button v-if="completed" class="primary-button" type="button" @click="close">完成</button>
+        <button v-else-if="error" class="secondary-button" type="button" :disabled="pending" @click="emit('retry')">重新预检并重试</button>
         <button v-else class="primary-button" type="button" :disabled="pending" @click="emit('confirm')">{{ pending ? "正在应用…" : "确认应用" }}</button>
       </div>
     </div>

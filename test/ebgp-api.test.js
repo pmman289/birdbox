@@ -59,7 +59,66 @@ test('eBGP preflights full IRR include bundle, retains state on validation/apply
  const invalid = await h.request('POST', '/api/sessions/apply', accepted(p)); assert.equal(invalid.statusCode, 422); assert.deepEqual(await h.store.read(), before);
  h.failures.clear(); h.failures.set('one:bird.apply', 'reload failed');
  const failed = await h.request('POST', '/api/sessions/apply', accepted(p)); assert.equal(failed.statusCode, 500); assert.ok(h.calls.some(c => c.method === 'bird.rollback')); assert.deepEqual(await h.store.read(), before);
+ const [preflight, apply, rollback] = h.calls.slice(-3);
+ assert.deepEqual([preflight.method, apply.method, rollback.method], ['bird.stage', 'bird.apply', 'bird.rollback']);
+ assert.ok(preflight.params.deploymentId);
+ assert.deepEqual(apply.params, preflight.params);
+ assert.deepEqual(rollback.params, preflight.params);
+ assert.equal(invalid.json().inventory, undefined);
  h.failures.clear(); assert.equal((await h.request('POST', '/api/sessions/apply', accepted(p))).statusCode, 202);
  const id = (await h.store.read()).sessions[0].id;
  h.calls.length = 0; assert.equal((await h.request('DELETE', `/api/sessions/${id}`)).statusCode, 200); assert.ok(h.calls.find(c => c.method === 'bird.stage').params.resources.length);
+ assert.deepEqual(h.calls.find(c => c.method === 'bird.apply').params, h.calls.find(c => c.method === 'bird.stage').params);
+});
+
+test('eBGP releases node ownership on cancellation and rejects snapshots changed during preflight', async t => {
+ const h = await setup(t);
+ const entered = Promise.withResolvers(), gate = Promise.withResolvers();
+ h.failures.set('one:bird.stage', async () => { entered.resolve(); await gate.promise; });
+ const pending = h.request('POST', '/api/sessions/preview', candidate(h.peer));
+ await entered.promise;
+ try {
+  assert.equal(h.coordinator.locked, false);
+  const other = await h.service.createPeer('two', { name: 'Other', address: '192.0.2.12', asn: 64514 });
+  assert.equal(other.status, 201);
+  await assert.rejects(h.coordinator.withRuntimeLock('one', () => 1), { code: 'TASK_BUSY' });
+ } finally {
+  gate.resolve();
+ }
+ const stale = await pending;
+ assert.equal(stale.statusCode, 409);
+ assert.equal(stale.json().code, 'STATE_CONFLICT');
+ assert.equal(stale.json().previewId, undefined);
+ const controller = new AbortController();
+ h.failures.set('one:bird.stage', async (_params, { signal }) => {
+  assert.equal(signal, controller.signal);
+  controller.abort();
+  return { ok: false, stdout: '', stderr: 'cancelled', code: 'TASK_CANCELLED' };
+ });
+ await assert.rejects(h.service.previewSession(candidate(h.peer), controller.signal), { name: 'AbortError' });
+ assert.equal(await h.coordinator.withRuntimeLock('one', () => 1), 1);
+});
+
+test("lost eBGP responses reconcile against the saved secret even when runtime is offline", async t => {
+ const h = await setup(t);
+ const preview = async password => (await h.request("POST", "/api/sessions/preview", {
+  ...candidate(h.peer), bgp: { authentication: "md5", password },
+ })).json();
+ const check = async previewId => (await h.request("GET",
+  `/api/sessions/editor-context?nodeId=one&peerId=${h.peer.id}&previewId=${previewId}`)).json();
+ const first = await preview("first-password");
+ assert.equal((await check(first.previewId)).matchesPreview, false);
+ assert.equal((await h.request("POST", "/api/sessions/apply", accepted(first))).statusCode, 202);
+ const second = await preview("second-password");
+ assert.deepEqual(second.session, first.session);
+ assert.equal((await check(second.previewId)).matchesPreview, false);
+ assert.equal((await h.request("POST", "/api/sessions/apply", accepted(second))).statusCode, 202);
+ h.calls.length = 0;
+ h.failures.set("one:bird.inspect", "offline");
+ const saved = await check(second.previewId);
+ assert.equal(saved.matchesPreview, true);
+ assert.equal((await check(first.previewId)).matchesPreview, false);
+ assert.equal((await check("missing")).matchesPreview, null);
+ assert.doesNotMatch(JSON.stringify(saved), /first-password|second-password/);
+ assert.deepEqual(h.calls, []);
 });

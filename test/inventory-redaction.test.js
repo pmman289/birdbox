@@ -1,9 +1,11 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { credentialSafeSummary } from "../packages/contracts/src/credential-fields.ts";
 
 import {
   SECRET_PLACEHOLDER,
   redactPayload,
+  resolveSubmittedSecrets,
   restoreSecretPlaceholders,
 } from "../src/inventory-redaction.ts";
 
@@ -67,4 +69,60 @@ test("redacts credentials in OSPF structured unified diffs", () => {
  const result = redactPayload({ configs: [{ diff: { unified: '- password "ospf-old";\n+ password "ospf-new";' } }] });
  assert.doesNotMatch(JSON.stringify(result), /ospf-old|ospf-new/);
  assert.match(result.configs[0].diff.unified, /password "\*{8}"/);
+});
+
+test("virtual links to the same router from different nodes keep independent credentials", () => {
+  const identity = { id: "192.0.2.2", area: "0.0.0.1" };
+  const previous = { virtualLinks: [
+    { ...identity, nodeId: "one", password: "first-key" },
+    { ...identity, nodeId: "two", password: "second-key" },
+  ] };
+  const reordered = redactPayload({ virtualLinks: [...previous.virtualLinks].reverse() });
+  assert.deepEqual(resolveSubmittedSecrets(reordered, previous).virtualLinks.map(link => link.password), ["second-key", "first-key"]);
+  reordered.virtualLinks[0].nodeId = "third";
+  assert.throws(() => resolveSubmittedSecrets(reordered, previous), { status: 400, code: "CREDENTIAL_SOURCE_MISSING" });
+});
+
+test("UI comparisons mask credentials entered locally, including nested endpoint and AO credentials", () => {
+  const typed = { links: [{ localOptions: { password: "typed-1" } }], bgp: { aoKeys: "typed-2" }, remotePublicKey: "typed-3", port: 123 };
+  const text = credentialSafeSummary(typed);
+  assert.doesNotMatch(text, /typed-/);
+  assert.deepEqual(JSON.parse(text), redactPayload(typed));
+  assert.equal(typed.links[0].localOptions.password, "typed-1");
+});
+
+test("a missing record ID never falls back to a named record's password", () => {
+  const previous = { links: [{ id: "old", options: { password: "old-secret" } }] };
+  const incoming = { links: [{ options: { password: SECRET_PLACEHOLDER } }] };
+  assert.throws(() => resolveSubmittedSecrets(incoming, previous), { code: "CREDENTIAL_SOURCE_MISSING" });
+});
+
+test("redacts BIRD credential directives split by line breaks and comments", () => {
+  const config = [
+    "keys {",
+    "  key { id 1; secret",
+    "    # rotated",
+    "    /* shared material */",
+    '    "first-sample-key";',
+    "  };",
+    "};",
+    "password /* primary */ 'second-sample-key';",
+    "bird private key",
+    '  "/example/third-sample-key";',
+  ].join("\n");
+  const sanitized = redactPayload({ config, previousConfig: config, sessionConfig: config, birdConfig: config });
+  for (const value of Object.values(sanitized)) {
+    assert.doesNotMatch(value, /sample-key/);
+    assert.equal(value.split("\n").length, config.split("\n").length);
+    assert.equal(value.split(SECRET_PLACEHOLDER).length, 4);
+    assert.match(value, /id 1/);
+  }
+});
+
+test("comment text cannot absorb the opening quote of a following BIRD credential", () => {
+  const input = '# example password "value\npassword "hidden-follows-comment";\nsecret "first-half\nsecond-half";';
+  const result = redactPayload({ config: input });
+  assert.doesNotMatch(result.config, /hidden-follows-comment|first-half|second-half/);
+  assert.equal(result.config.split("\n").length, input.split("\n").length);
+  assert.equal(redactPayload(result).config, result.config);
 });

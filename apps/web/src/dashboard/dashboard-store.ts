@@ -3,7 +3,7 @@ import { ref, shallowRef } from "vue";
 import type { DashboardResponse, DashboardRuntimeResponse } from "@birdbox/contracts/api";
 
 import { api } from "../shared/api-client";
-import { sessionProtocolEnabledSnapshot } from "./session-control-state";
+import { runtimeDashboardSnapshot, sessionProtocolEnabledSnapshot } from "./session-control-state";
 
 const dashboardState = shallowRef<DashboardResponse | null>(null);
 const dashboardLoading = ref(false);
@@ -11,7 +11,12 @@ const dashboardUpdatedAt = ref<number | null>(null);
 const dashboardLoadGeneration = ref(0);
 let dashboardRequestId = 0;
 let dashboardAbortController: AbortController | null = null;
-let runtimeRefreshPending = false;
+let runtimeController: AbortController | null = null;
+
+function cancelRuntimeRefresh(): void {
+  runtimeController?.abort();
+  runtimeController = null;
+}
 
 function dashboardPath(nodeId: string | null, peerId: string | null): string {
   const params = new URLSearchParams();
@@ -29,6 +34,7 @@ function dispatchDashboardLoading(loading: boolean): void {
 }
 
 export function setDashboardSnapshot(dashboard: DashboardResponse, updatedAt = Date.now()): void {
+  cancelRuntimeRefresh();
   dashboardState.value = dashboard;
   dashboardUpdatedAt.value = updatedAt;
   dispatchDashboardUpdated(dashboard, updatedAt);
@@ -41,6 +47,7 @@ export function setDashboardLoading(loading: boolean): void {
 
 export function clearDashboard(): void {
   dashboardRequestId += 1;
+  cancelRuntimeRefresh();
   dashboardAbortController?.abort();
   dashboardAbortController = null;
   dashboardState.value = null;
@@ -50,6 +57,7 @@ export function clearDashboard(): void {
 
 export async function loadDashboard(nodeId: string | null = null, peerId: string | null = null): Promise<DashboardResponse | null> {
   const requestId = ++dashboardRequestId;
+  cancelRuntimeRefresh();
   dashboardAbortController?.abort();
   const controller = new AbortController();
   dashboardAbortController = controller;
@@ -74,103 +82,24 @@ export async function loadDashboard(nodeId: string | null = null, peerId: string
 export async function refreshDashboardRuntime(): Promise<DashboardResponse | null> {
   const current = dashboardState.value;
   const nodeId = current?.node?.id;
-  if (!current || !nodeId || runtimeRefreshPending || dashboardLoading.value) return null;
-  runtimeRefreshPending = true;
+  if (!current || !nodeId || runtimeController || dashboardLoading.value) return null;
+  const controller = new AbortController();
+  runtimeController = controller;
   try {
-    const response = await api<DashboardRuntimeResponse>(`/api/nodes/${encodeURIComponent(nodeId)}/runtime`);
-    if (dashboardState.value !== current || response.nodeId !== nodeId) return null;
-    const runtimeByName = new Map(response.runtime.protocols.map((protocol) => [protocol.name, protocol]));
-    const sessionByPeerId = new Map(response.sessions.map((session) => [session.peerId, session]));
-    const peers = current.peers.map((peer) => ({
-      ...peer,
-      session: sessionByPeerId.get(peer.id) ?? null,
-      protocol: sessionByPeerId.has(peer.id)
-        ? runtimeByName.get(sessionByPeerId.get(peer.id)!.protocolName) ?? (peer.protocol ? {
-            ...peer.protocol,
-            configured: false,
-          } : {
-            name: sessionByPeerId.get(peer.id)!.protocolName,
-            configured: false,
-            disabled: false,
-            state: null,
-            established: false,
-            neighbor: null,
-            neighborAs: null,
-            imported: null,
-            exported: null,
-          })
-        : null,
-    }));
-    const selectedPeer = peers.find((peer) => peer.id === current.selectedPeer?.id) ?? null;
-    const previousSessionNames = current.inventory.sessions
-      .filter((session) => session.nodeId === nodeId && session.enabled)
-      .map((session) => session.protocolName);
-    const nextSessionNames = response.sessions
-      .filter((session) => session.enabled)
-      .map((session) => session.protocolName);
-    const previousRuntimeByName = new Map(current.runtime.protocols.map((protocol) => [protocol.name, protocol]));
-    const previousEstablished = previousSessionNames.filter((name) => previousRuntimeByName.get(name)?.established).length;
-    const nextEstablished = nextSessionNames.filter((name) => runtimeByName.get(name)?.established).length;
-    const onlineNodes = Math.max(0, Math.min(
-      current.health.totalNodes,
-      current.health.onlineNodes
-        + (response.runtime.reachable ? 1 : 0)
-        - (current.runtime.reachable ? 1 : 0),
-    ));
-    const activeSessions = Math.max(0,
-      current.health.activeSessions
-        - previousSessionNames.length
-        + nextSessionNames.length,
-    );
-    const normalSessions = Math.max(0, Math.min(
-      activeSessions,
-      current.health.normalSessions + nextEstablished - previousEstablished,
-    ));
-    const abnormalSessions = activeSessions - normalSessions;
-    const next: DashboardResponse = {
-      ...current,
-      peers,
-      selectedPeer,
-      runtime: response.runtime,
-      established: selectedPeer?.protocol?.established ?? false,
-      inventory: {
-        ...current.inventory,
-        sessions: [
-          ...current.inventory.sessions.filter((session) => session.nodeId !== nodeId),
-          ...response.sessions,
-        ],
-      },
-      config: response.config,
-      events: response.events,
-      health: {
-        ...current.health,
-        onlineNodes,
-        activeSessions,
-        normalSessions,
-        abnormalSessions,
-        status: onlineNodes < current.health.totalNodes
-          ? "error"
-          : abnormalSessions > 0 ? "warning" : "ready",
-        nodeStatuses: current.health.nodeStatuses?.map((item) => item.nodeId === nodeId
-          ? {
-              ...item,
-              status: !response.runtime.reachable || !response.runtime.bird2
-                ? "error"
-                : nextEstablished < nextSessionNames.length ? "warning" : "ready",
-              reachable: response.runtime.reachable,
-              bird2: response.runtime.bird2,
-              version: response.runtime.version,
-              error: response.runtime.error,
-              activeSessions: nextSessionNames.length,
-              normalSessions: nextEstablished,
-            }
-          : item),
-      },
-    };
+    const response = await api<DashboardRuntimeResponse>(`/api/nodes/${encodeURIComponent(nodeId)}/runtime`, {
+      signal: controller.signal,
+    });
+    if (controller.signal.aborted || dashboardState.value !== current) return null;
+    const next = runtimeDashboardSnapshot(current, response);
+    if (next === current) return null;
+    runtimeController = null;
     setDashboardSnapshot(next);
     return next;
+  } catch (error) {
+    if (controller.signal.aborted || dashboardState.value !== current) return null;
+    throw error;
   } finally {
-    runtimeRefreshPending = false;
+    if (runtimeController === controller) runtimeController = null;
   }
 }
 
@@ -180,18 +109,6 @@ export function setSessionProtocolEnabled(sessionId: string, enabled: boolean): 
   const next = sessionProtocolEnabledSnapshot(current, sessionId, enabled);
   if (next !== current) setDashboardSnapshot(next);
 }
-
-function acceptLegacyDashboard(event: CustomEvent<{ dashboard: DashboardResponse; updatedAt: number }>): void {
-  dashboardState.value = event.detail.dashboard;
-  dashboardUpdatedAt.value = event.detail.updatedAt;
-}
-
-function acceptLegacyLoading(event: CustomEvent<{ loading: boolean }>): void {
-  dashboardLoading.value = event.detail.loading;
-}
-
-window.addEventListener("birdbox:dashboard-updated", acceptLegacyDashboard);
-window.addEventListener("birdbox:dashboard-loading", acceptLegacyLoading);
 
 export function useDashboardStore() {
   return {

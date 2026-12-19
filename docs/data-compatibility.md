@@ -8,10 +8,45 @@ Birdbox 的迁移必须原位兼容现有用户数据。禁止要求用户清空
 | --- | --- | ---: | --- |
 | 库存 | MySQL `birdbox_state:inventory` | 31 | `InventoryStore` |
 | 认证 | MySQL `birdbox_state:auth` | 2 | `AuthStore` |
+| Agent 凭据 | MySQL `birdbox_state:agent_credentials` | 按节点保存令牌摘要 | `AgentBroker` |
 | 数据库结构 | `birdbox_schema_migrations` | 1 | `MySqlDatabase` |
 | 部署恢复日志 | MySQL `birdbox_state:deployment_journal` | 1 | deployment service |
+| 拓扑坐标 | MySQL `birdbox_state:inventory_ibgp_layouts` 和 `inventory_ospf_layouts` | 按域合并 | `InventoryStore` |
+| OSPF 未应用草稿 | MySQL `birdbox_state:inventory_ospf_drafts` | 按域保存 | `InventoryStore` |
 | 旧库存文件 | `/var/lib/birdbox/inventory.json` | 多版本 | 首次数据库初始化 |
 | 旧认证文件 | `/var/lib/birdbox/auth.json` | 1/2 | 一次性导入标记 |
+
+创建尚无凭据的 Agent 节点时，库存和首个令牌摘要在一次事务中保存。若已从准备脚本完成
+注册，保存节点沿用已有凭据。轮换或撤销遇到数据库回执丢失时先等待写事务结束再核对摘要。
+暂时无法核实时，仅停用该节点的缓存凭据。数据库恢复后，在它重新注册或再次修改凭据时读取持久记录。
+
+旧客户端创建 Agent 节点时，可以继续直接调用 `POST /api/nodes`，仅将节点写入库存。
+新页面会携带 `POST /api/nodes/test` 返回的 `onboardingPreviewId`。该凭证在当前主控进程
+内最多保留 5 分钟，绑定接入参数、库存版本和 Agent 注册。在确认保存时，主控会在节点锁内
+再次检查需要下发的配置。
+
+更新和删除节点以及增删改外部 Peer 时，支持在 JSON 请求体中传入 `inventoryRevision`。
+旧客户端可省略。普通更新按配置差异决定下发范围。更新节点时传入 `resync: true` 会重新下发
+该节点上的 BIRD 配置及适用的 Agent 系统规则，适用于节点重装或迁移。
+
+拓扑坐标和草稿复用现有状态表。旧库存中的布局作为初值，独立记录按节点 ID 覆盖变动的
+坐标。拖动节点只更新布局记录，库存 revision 保持不变。降级到仅读取库存布局的版本时，
+仍能看到原有坐标，之后单独保存的位置需使用新版本读取。
+
+每个 OSPF 草稿保留其库存版本和保存时间。新版编辑器提交 `draftSavedAt` 时，时间戳必须
+匹配同一域上次读取的值。`null` 表示打开时没有草稿。旧客户端可以省略此字段。应用或
+删除生效域时，若存在对应草稿，草稿移除、库存替换和部署日志更新在同一事务内完成。
+只删除未应用的草稿不会更改库存或联系节点。
+
+部署日志保留 v1 格式，支持旧版只含主配置文本的目标。新部署先记录回滚方向，随后在
+同一个数据库事务中校验库存与日志的 revision、写入新库存并把日志切换到提交方向。
+任一记录发生冲突，整笔事务回滚。恢复时对照新旧库存快照，拒绝覆盖第三种状态。
+
+日志里的可选字段 `rollbackPreparedNodeIds` 记录了哪些节点已确认本次部署标记，`resync`
+记录本次是否要求重新同步。部分节点回滚失败时，`pendingRollbackNodeIds` 记录后续仍需
+重试的节点。旧日志缺少这些字段时，已有节点仍按原库存重建。首次接入的
+节点缺少旧库存配置，如果也没有本次部署备份标记，主控会保留恢复记录并报告错误。此时
+先核对节点的受管文件、备份和系统规则，再按部署前备份恢复。不要直接清除日志。
 
 ## 必须保持的兼容性
 

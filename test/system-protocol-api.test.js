@@ -140,3 +140,80 @@ test('system protocol preview skips remote validation when the generated config 
   assert.deepEqual(applied.json().deployment.nodeIds, []);
   assert.equal(h.calls.filter(call => call.method === 'bird.stage' || call.method === 'bird.apply').length, 0);
 });
+
+test('Kernel timeouts affect only one protocol and cancel the underlying RPC', async t => {
+  const h = await setupResourceApi(t, { protocolTimeoutMs: 35 });
+  const saved = await h.service.createKernel(resource('kernels', { nodeIds: null }));
+  for (const node of ['one', 'two']) {
+    h.outputs.set(`${node}:bird.protocol`, '1002-api_kernels4 Kernel master4 up 12:00\n1002-api_kernels6 Kernel master6 up 12:00');
+  }
+  let cancelled = 0;
+  h.failures.set('two:bird.protocol', ({ protocolName }, { signal }) => {
+    if (protocolName !== 'api_kernels6') return null;
+    return new Promise(resolve => signal.addEventListener('abort', () => {
+      cancelled++;
+      resolve('task stopped');
+    }, { once: true }));
+  });
+  const result = await h.request('GET', `/api/kernels/${saved.payload.resource.id}/runtime`);
+  assert.equal(result.statusCode, 200);
+  const { nodes } = result.json();
+  assert.deepEqual(nodes.map(node => node.protocols.map(protocol => protocol.state)), [['up', 'up'], ['up', 'error']]);
+  assert.match(nodes[1].protocols[1].error, /超时/);
+  assert.equal(cancelled, 1);
+});
+
+for (const kind of ['directs', 'kernels']) {
+  test(`editing the first of two ${kind} keeps declaration order and metadata edits offline`, async t => {
+    const h = await setupResourceApi(t);
+    const url = '/api/' + kind;
+    const second = kind === 'directs'
+      ? { interfaces: ['eth5'] }
+      : { table: 121, tables: { ipv4: { name: 'other4', source: 'managed' }, ipv6: { name: 'other6', source: 'managed' } } };
+    const create = async body => {
+      const res = await h.request('POST', url, body);
+      assert.equal(res.statusCode, 201, res.body);
+      return res.json().resource.id;
+    };
+    const id = await create(resource(kind));
+    const next = await create(resource(kind, { name: 'second_' + kind, ...second }));
+    h.calls.length = 0;
+    h.failures.set('one:bird.stage', 'node offline');
+    const preview = (await h.request('POST', url + '/preview', { id, label: '修改业务备注' })).json();
+    assert.equal(preview.valid, true);
+    const edit = await h.request('PUT', url + '/' + id, applyBody(preview));
+    assert.equal(edit.statusCode, 200, edit.body);
+    assert.deepEqual(edit.json().deployment.nodeIds, []);
+    const collection = kind === 'directs' ? 'directProtocols' : 'kernelProtocols';
+    assert.deepEqual((await h.store.read())[collection].map(item => item.id), [id, next]);
+    assert.equal(h.calls.length, 0);
+  });
+}
+
+test("Kernel inline symbols protect Define and RPKI edits before any node is contacted", async t => {
+  const h = await setupResourceApi(t);
+  const prefix = (await h.service.createPolicy("defines", {
+    name: "CUSTOM_NET", label: "Local", type: "cidr4", nodeIds: ["one"], entries: ["198.51.100.0/24"],
+  })).payload.resource;
+  const cache = (await h.service.createRpki({
+    name: "kernel_roa", label: "Local ROA", nodeIds: ["one"], sourceType: "server",
+    roa4Table: "API_ROA4", roa6Table: "API_ROA6", remote: "192.0.2.100",
+  })).payload.resource;
+  const importPolicy = {
+    mode: "custom", steps: [], filterId: null, formAction: "none",
+    inlineFilterSource: 'print "API_ROA6"; if net ~ CUSTOM_NET && roa_check(API_ROA4, net, 64496) = ROA_VALID then accept; reject;',
+  };
+  const kernel = (await h.service.createKernel(resource("kernels", { importPolicies: { ipv4: importPolicy } }))).payload.resource;
+  assert.deepEqual((await h.service.getDefineContext(prefix.id)).payload.references.map(item => item.kind), ["kernels"]);
+  assert.deepEqual((await h.service.getRpkiContext(cache.id)).payload.references, [
+    { id: kernel.id, kind: "kernels", label: kernel.label, symbols: ["API_ROA4"] },
+  ]);
+  h.calls.length = 0;
+  await assert.rejects(h.service.previewDefine({ id: prefix.id, name: "BREAKS_KERNEL" }), /引用/);
+  await assert.rejects(h.service.previewDefine({ id: prefix.id, enabled: false }), /停用/);
+  await assert.rejects(h.service.deletePolicy("defines", prefix.id), /引用/);
+  await assert.rejects(h.service.previewRpki({ id: cache.id, roa4Table: "OTHER_TABLE" }), /引用/);
+  await assert.rejects(h.service.deleteRpki(cache.id), /引用/);
+  await assert.rejects(h.service.previewSystemProtocol("kernels", { id: kernel.id, nodeIds: ["two"] }), /作用域不兼容/);
+  assert.equal(h.calls.length, 0);
+});

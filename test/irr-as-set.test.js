@@ -80,7 +80,7 @@ test("backs off after a successful AS-SET expansion cannot be deployed", async (
   };
   let calls = 0;
   const service = createResourceApplicationService({
-    store: { read: async () => state },
+    store: { read: async () => state, revisionOf: () => 1 },
     deploymentService: {
       mutateAndApply: async (mutator) => {
         calls += 1;

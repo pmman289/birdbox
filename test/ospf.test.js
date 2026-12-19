@@ -715,7 +715,7 @@ test("compact editor updates replace structured projections in server previews",
   const saved = toOspfDomainModel(normalizeOspfDomain(domain()));
   const current = validateInventory({ version: 28, nodes: [node("n1", "192.0.2.1"), { ...node("n2", "192.0.2.2"), transport: "agent" }], ospfDomains: [saved] });
   const service = createResourceApplicationService({
-    store: { read: async () => current, readOspfDrafts: async () => ({}), revisionOf: () => 4 },
+    store: { read: async () => current, readOspfDraft: async () => undefined, revisionOf: () => 4 },
     deploymentService: { mutateAndApply: () => { throw new Error("preview must not deploy"); } },
     nodeOnboarding: {}, sessions: {}, withDeploymentLock: async (operation) => operation(),
     makeId: (prefix) => `${prefix}_test`, addEvent: () => ({}), getEvents: () => [],
@@ -734,4 +734,33 @@ test("compact editor updates replace structured projections in server previews",
   assert.equal(response.payload.domain.links[0].cost, 57);
   assert.match(response.payload.configs[0].config, /cost 57;/);
   assert.equal(current.ospfDomains[0].links[0].cost, 20);
+});
+
+test("OSPF Area projection retains per-node options until explicitly edited and copies shared prefixes independently", async () => {
+  const { toOspfDomainModel } = await import("../src/ospf.js");
+  const input = domain();
+  for (const [index, config] of input.nodeConfigs.entries()) {
+    config.areaOptions = { "0.0.0.0": {
+      networks: [{ prefix: "192.0.2.0/24", hidden: index === 1 }],
+      external: [{ prefix: "198.51.100.0/24", tag: 400 + index }],
+      stubnets: [{ prefix: "203.0.113.0/24", cost: 10 + index }],
+    } };
+  }
+  const legacy = normalizeOspfDomain(input);
+  const projected = toOspfDomainModel(legacy);
+  const stored = normalizeOspfDomain(JSON.parse(JSON.stringify(projected)));
+  assert.deepEqual(stored.nodeConfigs, legacy.nodeConfigs);
+  assert.equal(stored.nodeConfigs[1].areaOptions["0.0.0.0"].external[0].tag, 401);
+  const raw = structuredClone(stored);
+  raw.areas[0].prefixes = raw.areas[0].prefixes.map(({ prefix, kind }) => ({ prefix, kind }));
+  raw.areas[0].prefixes.push({ prefix: "198.18.0.0/15", kind: "network", hidden: true });
+  const edited = normalizeOspfDomain(raw);
+  const [first, second] = edited.nodeConfigs.map(config => config.areaOptions["0.0.0.0"]);
+  assert.deepEqual(first, second);
+  assert.equal(first.external[0].tag, 400);
+  assert.equal(first.stubnets[0].cost, 10);
+  assert.equal(first.networks[1].hidden, true);
+  first.external[0].tag = 999;
+  assert.equal(second.external[0].tag, 400);
+  assert.equal(raw.areas[0].options.external[0].tag, 400);
 });

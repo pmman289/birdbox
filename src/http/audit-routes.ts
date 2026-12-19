@@ -1,39 +1,16 @@
-import type { FastifyPluginAsync, FastifyReply, FastifyRequest } from "fastify";
+import { jsonReply } from "./admin-json.js";
+import type { FastifyPluginAsync } from "fastify";
 
-import type { AuthStore } from "../auth.js";
 import type { StateDatabase } from "../database.js";
-import { requestSessionToken, sessionCookie } from "./auth-routes.js";
+import { requireAuthentication, type SessionOptions } from "./request-session.js";
 
-interface AuditRoutesOptions {
-  authStore: AuthStore;
-  secureCookieSetting: boolean | null;
+interface AuditRoutesOptions extends SessionOptions {
   database: StateDatabase;
-}
-
-function jsonReply(reply: FastifyReply, status: number, payload: unknown, headers: Record<string, string> = {}): FastifyReply {
-  return reply.code(status).headers({
-    "content-type": "application/json; charset=utf-8",
-    "cache-control": "no-store",
-    "x-content-type-options": "nosniff",
-    ...headers,
-  }).send(payload);
-}
-
-async function requireAuthentication(
-  request: FastifyRequest,
-  reply: FastifyReply,
-  options: AuditRoutesOptions,
-): Promise<FastifyReply | undefined> {
-  if (await options.authStore.isAuthenticated(requestSessionToken(request))) return undefined;
-  return jsonReply(reply, 401, { error: "请先登录", code: "AUTH_REQUIRED" }, {
-    "set-cookie": sessionCookie(request, "", options.secureCookieSetting, 0),
-  });
 }
 
 export const auditRoutes: FastifyPluginAsync<AuditRoutesOptions> = async (app, options) => {
   app.get<{ Querystring: { limit?: string } }>("/api/audit/events", async (request, reply) => {
-    const unauthenticated = await requireAuthentication(request, reply, options);
-    if (unauthenticated) return unauthenticated;
+    if (!await requireAuthentication(request, reply, options)) return reply;
     const rawLimit = request.query.limit;
     const limit = rawLimit === undefined ? 100 : Number(rawLimit);
     if (!Number.isSafeInteger(limit) || limit < 1 || limit > 1000) {

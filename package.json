@@ -12,6 +12,8 @@
     "start": "node dist/src/server.js",
     "test": "NODE_OPTIONS=--import=tsx node --test --test-concurrency=1 test/*.test.js",
     "test:e2e": "playwright test",
+    "test:demo": "playwright test --config playwright.demo.config.ts",
+    "typecheck:demos": "tsc -p scripts/tsconfig.json",
     "typecheck:server": "tsc -p tsconfig.server.json --noEmit",
     "typecheck:web": "vue-tsc --noEmit -p apps/web/tsconfig.json",
     "demo:ospf": "npm run build:web && tsx scripts/ospf-demo.ts",
@@ -31,7 +33,7 @@
     "pinyin-pro": "3.28.2",
     "tsx": "4.23.15",
     "typescript": "5.9.3",
-    "vite": "6.4.5",
+    "vite": "6.4.6",
     "vue": "3.5.44",
     "vue-tsc": "3.3.13"
   }

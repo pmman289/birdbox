@@ -4,19 +4,28 @@ import type {
   PolicyFilter,
   PolicyFunction,
   RpkiSource,
-  SourcePolicyEgress,
-  StaticProtocol,
-  OspfDomain,
 } from "../packages/contracts/src/inventory.js";
+import { resourceScopeContains, type NodeScopedResource } from "../packages/contracts/src/resource-scope.js";
 import {
-  resourceScopeContains,
-  type NodeScopedResource,
-} from "../packages/contracts/src/resource-scope.js";
+  policySource,
+  protocolPolicyUses,
+  type ProtocolKind,
+  type ProtocolPolicyInventory,
+} from "../packages/contracts/src/policy-uses.js";
 import { birdIdentifierList } from "./bird-identifiers.js";
 import { assertValidation } from "./bird-normalize-common.js";
 
-type DependencyKind = "Define" | "Function" | "Filter" | "RPKI" | "Static" | "SourcePolicy" | "OSPF" | "Pipe";
-type DependencyInventory = Pick<Inventory, "defines" | "functions" | "filters" | "rpki" | "staticProtocols" | "sourcePolicies" | "ospfDomains"> & { pipeProtocols?: Inventory["pipeProtocols"] };
+const protocolNames = {
+  sessions: "BGP",
+  statics: "Static",
+  sourcePolicies: "SourcePolicy",
+  ospf: "OSPF",
+  pipes: "Pipe",
+  kernels: "Kernel",
+} as const satisfies Record<ProtocolKind, string>;
+
+type DependencyKind = "Define" | "Function" | "Filter" | "RPKI" | (typeof protocolNames)[ProtocolKind];
+type DependencyInventory = Pick<Inventory, "defines" | "functions" | "filters" | "rpki"> & ProtocolPolicyInventory;
 
 interface DependencyNode {
   key: string;
@@ -36,14 +45,7 @@ interface DependencyEdge {
   symbol: string;
 }
 
-function policySource(resource: PolicyDefine | PolicyFunction | PolicyFilter): string | null {
-  if ("source" in resource) return resource.source;
-  return resource.type === "expression" ? resource.value : null;
-}
-
-function sourceReferences(
-  resource: PolicyDefine | PolicyFunction | PolicyFilter,
-): Set<string> {
+function sourceReferences(resource: PolicyDefine | PolicyFunction | PolicyFilter): Set<string> {
   const source = policySource(resource);
   if (source === null) return new Set();
   const identifiers = birdIdentifierList(source);
@@ -83,102 +85,59 @@ function rpkiNode(resource: RpkiSource, index: number): DependencyNode {
     phase: 1,
     index,
     references: new Set(),
-    providedSymbols: new Set([resource.name, resource.roa4Table, resource.roa6Table].filter((value): value is string => value !== null)),
+    providedSymbols: new Set(
+      [resource.name, resource.roa4Table, resource.roa6Table].filter((value): value is string => value !== null),
+    ),
   };
-}
-
-function staticNode(resource: StaticProtocol, index: number): DependencyNode {
-  const sources = [resource.raw, ...Object.values(resource.routeFilters).map((filter) => filter.custom), ...(resource.routes ?? []).map(route => route.filter.custom)];
-  return {
-    key: `Static:${resource.id}`,
-    kind: "Static",
-    name: resource.name,
-    enabled: resource.enabled,
-    scope: resource,
-    phase: 4,
-    index,
-    references: new Set(sources.flatMap((source) => birdIdentifierList(source))),
-    providedSymbols: new Set(),
-  };
-}
-
-function sourcePolicyNode(resource: SourcePolicyEgress, index: number, defineNames: ReadonlyMap<string, string>): DependencyNode {
-  return {
-    key: `SourcePolicy:${resource.id}`,
-    kind: "SourcePolicy",
-    name: resource.label,
-    enabled: resource.enabled,
-    scope: resource,
-    phase: 4,
-    index,
-    references: new Set(resource.internalDefineIds.map((id) => defineNames.get(id)).filter((value): value is string => Boolean(value))),
-    providedSymbols: new Set(),
-  };
-}
-
-function ospfNodes(domains: OspfDomain[], functions: ReadonlyMap<string, string>, filters: ReadonlyMap<string, string>, defines: ReadonlyMap<string, string>): DependencyNode[] {
-  // OSPF policies are selected per node configuration. Represent each
-  // configuration as its own dependency consumer so a node-scoped Function,
-  // Filter, or Define can be used by the matching endpoint without making a
-  // domain-wide global-scope claim that incorrectly includes every member.
-  return domains.flatMap((domain, domainIndex) => domain.nodeConfigs.map((config, configIndex) => {
-    const references = new Set<string>();
-    if (config.enabled !== false) {
-      for (const version of ["ospfv2", "ospfv3"] as const) {
-        const exportPolicy = config.exportPolicies[version];
-        const define = exportPolicy.mode !== "custom" && exportPolicy.formAction === "cidr"
-          ? config.exportDefineIds[version]
-          : null;
-        if (define) { const name = defines.get(define); if (name) references.add(name); }
-        for (const policy of [config.importPolicies[version], config.exportPolicies[version]]) {
-          if (policy.mode === "custom" && policy.filterId) { const name = filters.get(policy.filterId); if (name) references.add(name); }
-          if (policy.mode === "combined") {
-            for (const step of policy.steps) if (step.type === "function") { const name = functions.get(step.functionId); if (name) references.add(name); }
-          }
-        }
-      }
-    }
-    return {
-      key: `OSPF:${domain.id}:${config.nodeId}`,
-      kind: "OSPF",
-      name: `${domain.name} (${config.nodeId})`,
-      enabled: config.enabled !== false,
-      scope: { nodeId: config.nodeId },
-      phase: 4,
-      index: domainIndex * 100_000 + configIndex,
-      references,
-      providedSymbols: new Set(),
-    };
-  }));
 }
 
 function dependencyNodes(inventory: DependencyInventory): DependencyNode[] {
-  const defineNames = new Map(inventory.defines.map((resource) => [resource.id, resource.name]));
-  const functionNames = new Map(inventory.functions.map((resource) => [resource.id, resource.name]));
-  const filterNames = new Map(inventory.filters.map((resource) => [resource.id, resource.name]));
-  return [
+  const nodes = [
     ...inventory.defines.map((resource, index) => policyNode(resource, "Define", 0, index)),
     ...inventory.rpki.map(rpkiNode),
     ...inventory.functions.map((resource, index) => policyNode(resource, "Function", 2, index)),
     ...inventory.filters.map((resource, index) => policyNode(resource, "Filter", 3, index)),
-    ...(inventory.pipeProtocols ?? []).map((pipe, index): DependencyNode => ({
-      key: `Pipe:${pipe.id}`, kind: "Pipe", name: pipe.name, enabled: pipe.enabled, scope: pipe, phase: 4, index,
-      references: new Set([pipe.importPolicy, pipe.exportPolicy].flatMap((policy) => [
-        ...(policy.mode === "custom" && policy.filterId ? [filterNames.get(policy.filterId)] : []),
-        ...(policy.mode === "combined" ? policy.steps.flatMap((step) => step.type === "function" ? [functionNames.get(step.functionId)] : []) : []),
-      ]).filter((name): name is string => Boolean(name))),
-      providedSymbols: new Set(),
-    })),
-    ...inventory.staticProtocols.map(staticNode),
-    ...inventory.sourcePolicies.map((resource, index) => sourcePolicyNode(resource, index, defineNames)),
-    ...ospfNodes(inventory.ospfDomains, functionNames, filterNames, defineNames),
   ];
+  const names = {
+    defines: new Map(inventory.defines.map((item) => [item.id, item.name])),
+    functions: new Map(inventory.functions.map((item) => [item.id, item.name])),
+    filters: new Map(inventory.filters.map((item) => [item.id, item.name])),
+  };
+  for (const use of protocolPolicyUses(inventory)) {
+    const references = use.symbols;
+    // Kernel selections are already checked against each targeted node in
+    // validateInventory. An explicit selection may cover all current nodes.
+    if (use.kind !== "kernels") {
+      for (const collection of ["defines", "functions", "filters"] as const) {
+        for (const id of use.ids[collection]) {
+          const name = names[collection].get(id);
+          if (name) references.add(name);
+        }
+      }
+    }
+    if (!references.size) continue;
+    const kind = protocolNames[use.kind];
+    nodes.push({
+      key: `${kind}:${use.id}:${nodes.length}`,
+      kind,
+      name: use.name,
+      enabled: use.enabled,
+      scope: use.scope,
+      phase: 4,
+      index: nodes.length,
+      references,
+      providedSymbols: new Set(),
+    });
+  }
+  return nodes;
 }
 
 function resolveProvider(consumer: DependencyNode, candidates: DependencyNode[]): DependencyNode {
-  return candidates.find((candidate) => resourceScopeContains(candidate.scope, consumer.scope))
-    ?? candidates.find((candidate) => candidate.key === consumer.key)
-    ?? candidates[0] as DependencyNode;
+  return (
+    candidates.find((candidate) => resourceScopeContains(candidate.scope, consumer.scope)) ??
+    candidates.find((candidate) => candidate.key === consumer.key) ??
+    (candidates[0] as DependencyNode)
+  );
 }
 
 function dependencyEdges(nodes: DependencyNode[]): DependencyEdge[] {
@@ -207,7 +166,7 @@ function pathLabel(path: readonly DependencyNode[]): string {
 }
 
 function assertAcyclic(nodes: DependencyNode[], edges: DependencyEdge[]): void {
-  const graphNodes = new Map(nodes.filter((node) => node.kind !== "Static").map((node) => [node.key, node]));
+  const graphNodes = new Map(nodes.filter((node) => node.providedSymbols.size > 0).map((node) => [node.key, node]));
   const outgoing = new Map<string, DependencyEdge[]>();
   for (const edge of edges) {
     if (!graphNodes.has(edge.consumer.key) || !graphNodes.has(edge.provider.key)) continue;

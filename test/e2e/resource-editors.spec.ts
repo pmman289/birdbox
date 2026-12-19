@@ -357,3 +357,219 @@ test("Vue 资源编辑器保留完整功能、错误定位和无重叠布局", a
 
   expect(pageErrors).toEqual([]);
 });
+
+test("new Agent saves only the last verified configuration and requires a new test after credential renewal", async ({ page }) => {
+  let generation = 0;
+  let checks = 0;
+  const saves: Array<{ id: string; onboardingPreviewId: string; name: string }> = [];
+  await page.route("**/api/nodes/setup-script", route => route.fulfill({ json: {
+    script: "#!/bin/sh\n# installer " + ++generation, nodeId: "joined", includeLine: 'include "/etc/birdbox/generated.conf";',
+    setupScriptUrl: "https://controller.example/api/nodes/setup-script/short_token",
+  } }));
+  await page.route("**/api/nodes/test", route => {
+    expect(route.request().postDataJSON().id).toBe("joined");
+    return route.fulfill({ json: {
+      ok: true, runtime: { bird2: true, version: "BIRD version 2.17.5" }, onboardingPreviewId: "checked_" + ++checks,
+    } });
+  });
+  await page.route("**/api/nodes", route => {
+    saves.push(route.request().postDataJSON());
+    if (saves.length === 1) return route.fulfill({
+      status: 409, json: { code: "ONBOARDING_PREVIEW_STALE", error: "Agent 注册已变化，请重新测试连接" },
+    });
+    return route.fulfill({ status: 201, json: { node: { id: "joined" }, deployment: { applied: true, nodeIds: ["joined"] } } });
+  });
+  await authenticate(page);
+  await page.locator("#resourceWorkspaceTab").click();
+  await page.locator("#resource-nodes .primary-button").click();
+  await page.locator("#nodeEditorName").fill("New Agent");
+  await page.locator("#nodeEditorRouterId").fill("192.0.2.51");
+  const generate = page.locator("#generateNodeSetupButton");
+  const check = page.locator("#testNodeConnectionButton");
+  const save = page.locator("#saveNodeButton");
+  await generate.click();
+  await expect(page.locator("#nodeSetupCommand")).toContainText('fi && sh -n "$file" && sh "$file"');
+  await check.click();
+  await expect(page.locator("#nodeOnboardingPanel")).toContainText("BIRD version 2.17.5");
+  await expect(save).toBeEnabled();
+  await generate.click();
+  await expect(page.locator("#nodeSetupScript")).toContainText("installer 2");
+  await expect(save).toBeDisabled();
+  await check.click();
+  await save.click();
+  await expect(page.locator("#nodeOnboardingPanel")).toContainText("请重新测试连接");
+  await expect(page.locator("#nodeEditorName")).toHaveValue("New Agent");
+  await expect(save).toBeDisabled();
+  await check.click();
+  await save.click();
+  await expect(page.locator("#nodeDialog")).not.toBeVisible();
+  await expect(page.locator("#nodeSetupScript")).toHaveCount(0);
+  expect(saves.map(row => [row.id, row.onboardingPreviewId, row.name])).toEqual([
+    ["joined", "checked_2", "New Agent"], ["joined", "checked_3", "New Agent"],
+  ]);
+});
+
+async function openAgentEditor(page: import("@playwright/test").Page): Promise<void> {
+  await page.route("**/api/dashboard**", async route => {
+    const response = await route.fetch();
+    const dashboard = await response.json();
+    const node = dashboard.inventory.nodes.find((item: { id: string }) => item.id === "edge");
+    Object.assign(node, { transport: "agent", sshUser: null, sshHost: null, sshPort: null, deploymentMode: "include" });
+    await route.fulfill({ response, json: dashboard });
+  });
+  await authenticate(page);
+  await page.locator("#resourceWorkspaceTab").click();
+  await page.getByRole("button", { name: "编辑节点 E2E Edge" }).click();
+}
+
+test("a closed node editor cannot restart a single Agent upgrade poll from an old status response", async ({ page }) => {
+  const errors: string[] = [];
+  page.on("pageerror", error => errors.push(error.message));
+  let statusRequests = 0;
+  let upgrades = 0;
+  let release!: () => void;
+  const held = new Promise<void>(resolve => { release = resolve; });
+  await page.route("**/api/agent/status", async route => {
+    statusRequests++;
+    if (statusRequests === 2) await held;
+    await route.fulfill({ json: { agents: [{
+      nodeId: "edge", connected: true, architecture: "mips64el", platform: "linux", agentVersion: statusRequests > 2 ? "current" : "old",
+    }] } });
+  });
+  await page.route("**/api/agent/nodes/edge/upgrade", route => {
+    upgrades++;
+    expect(route.request().postDataJSON()).toEqual({});
+    return route.fulfill({ json: { ok: true, result: { version: "current" } } });
+  });
+  await openAgentEditor(page);
+  const upgradePanel = page.locator("#nodeAgentSelfUpgradePanel");
+  await expect(upgradePanel).toContainText("在线 · old");
+  await upgradePanel.getByRole("button", { name: "升级到当前版本" }).click();
+  await expect(upgradePanel).toContainText("等待 Agent 重新注册");
+  try {
+    await expect.poll(() => statusRequests).toBe(2);
+    await page.locator('#nodeDialog [data-close="nodeDialog"]').click();
+  } finally {
+    release();
+  }
+  await expect(page.locator("#nodeDialog")).not.toBeVisible();
+  await page.waitForTimeout(2300);
+  expect(statusRequests).toBe(2);
+  await page.getByRole("button", { name: "编辑节点 E2E Edge" }).click();
+  await expect(upgradePanel).toContainText("在线 · current");
+  await expect(upgradePanel).not.toContainText("正在等待");
+  expect(upgrades).toBe(1);
+  expect(errors).toEqual([]);
+});
+
+test("a committed Agent removal with cleanup pending shows the correct node and no empty SSH target", async ({ page }) => {
+  const confirmations: string[] = [];
+  const deletes: string[] = [];
+  page.on("dialog", dialog => {
+    confirmations.push(dialog.message());
+    return dialog.accept(dialog.type() === "prompt" ? "强制删除 edge" : undefined);
+  });
+  await page.route("**/api/agent/status", route => route.fulfill({ json: { agents: [] } }));
+  await page.route("**/api/nodes/edge?force=true", route => {
+    deletes.push(route.request().method());
+    return route.fulfill({ status: 503, json: {
+      code: "DEPLOYMENT_CLEANUP_PENDING", error: "库存已提交，正在恢复凭据清理", deployment: { applied: true },
+    } });
+  });
+  await openAgentEditor(page);
+  await page.getByText("节点无法连接时删除", { exact: true }).click();
+  await page.locator("#forceDeleteNodeButton").click();
+  const cleanup = page.locator("#nodeCleanupDialog");
+  await expect(cleanup).toBeVisible();
+  await expect(cleanup).toContainText("Agent edge");
+  await expect(cleanup).toContainText("停用该节点的 birdbox-agent 服务");
+  await expect(cleanup).not.toContainText("authorized_keys");
+  await expect(page.locator("#nodeDialog")).not.toBeVisible();
+  expect(confirmations).toHaveLength(2);
+  expect(confirmations[0]).toContain("Agent edge");
+  expect(confirmations[0]).not.toContain("null:null");
+  expect(deletes).toEqual(["DELETE"]);
+});
+
+test("节点资料编辑保留打开时的版本，对比后仅在测试连接通过时请求重新同步", async ({ page }) => {
+  let revision = 7;
+  const writes: Array<{ inventoryRevision: number; name: string; resync: boolean }> = [];
+  await page.route("**/api/dashboard**", async route => {
+    const response = await route.fetch();
+    const dashboard = await response.json();
+    dashboard.inventoryRevision = revision;
+    const edge = dashboard.inventory.nodes.find((item: { id: string }) => item.id === "edge");
+    if (revision > 7) edge.name = "Remote change";
+    await route.fulfill({ response, json: dashboard });
+  });
+  await page.route("**/api/nodes/test", route => route.fulfill({ json: { ok: true, runtime: { version: "BIRD 2.17", bird2: true } } }));
+  await page.route("**/api/nodes/edge", route => {
+    const body = route.request().postDataJSON();
+    writes.push(body);
+    if (writes.length === 1) {
+      revision = 8;
+      return route.fulfill({ status: 409, json: { code: "STATE_CONFLICT", error: "节点库存已变化" } });
+    }
+    return route.fulfill({ json: {
+      node: { id: "edge" }, deployment: { applied: true, nodeIds: ["edge"], nodes: [{ id: "edge" }], sessions: [] },
+    } });
+  });
+  await authenticate(page);
+  await page.locator("#resourceWorkspaceTab").click();
+  await page.getByRole("button", { name: "编辑节点 E2E Edge" }).click();
+  const dialog = page.locator("#nodeDialog");
+  await dialog.locator("#nodeEditorName").fill("Local change");
+  await dialog.locator("#saveNodeButton").click();
+  await expect(dialog.locator("#saveNodeButton")).toBeDisabled();
+  await dialog.getByRole("button", { name: "加载最新版本并对比" }).click();
+  await expect(dialog.getByLabel("库存冲突对比")).toContainText("Remote change");
+  await expect(dialog.locator("#forceDeleteNodeButton")).toBeDisabled();
+  await dialog.getByRole("button", { name: "保留草稿，继续编辑" }).click();
+  await expect(dialog.locator("#nodeEditorName")).toHaveValue("Local change");
+  await dialog.locator("#testNodeConnectionButton").click();
+  await expect(dialog).toContainText("保存时将重新同步配置");
+  await dialog.locator("#saveNodeButton").click();
+  await expect(dialog).not.toBeVisible();
+  expect(writes.map(({ inventoryRevision, name, resync }) => [inventoryRevision, name, resync])).toEqual([
+    [7, "Local change", false], [8, "Local change", true],
+  ]);
+});
+
+test("Peer 冲突时能采用最新配置，删除已完成后列表刷新失败不重复删除", async ({ page }) => {
+  let revision = 11;
+  const writes: Array<[string, number]> = [];
+  await page.route("**/api/dashboard**", async route => {
+    if (revision === 13) return route.fulfill({ status: 503, json: { error: "列表暂时不可用" } });
+    const response = await route.fetch();
+    const dashboard = await response.json();
+    dashboard.inventoryRevision = revision;
+    if (revision === 12) dashboard.inventory.peers[0].name = "Latest Peer";
+    await route.fulfill({ response, json: dashboard });
+  });
+  await page.route("**/api/peers/*", async route => {
+    const method = route.request().method();
+    writes.push([method, route.request().postDataJSON().inventoryRevision]);
+    if (method === "PUT") {
+      revision = 12;
+      return route.fulfill({ status: 409, json: { code: "STATE_CONFLICT", error: "Peer 库存已变化" } });
+    }
+    revision = 13;
+    return route.fulfill({ json: { ok: true } });
+  });
+  await authenticate(page);
+  await page.locator("#resourceWorkspaceTab").click();
+  await page.locator("#resourcePeersTab").click();
+  await page.locator("#managementPeerRows .row-edit-button").first().click();
+  const dialog = page.locator("#peerDialog");
+  await dialog.locator("#peerEditorName").fill("Local draft");
+  await dialog.locator("#savePeerButton").click();
+  await dialog.getByRole("button", { name: "加载最新版本并对比" }).click();
+  await expect(dialog.locator("#peerEditorName")).toHaveValue("Local draft");
+  await dialog.getByRole("button", { name: "采用最新版本" }).click();
+  await expect(dialog.locator("#peerEditorName")).toHaveValue("Latest Peer");
+  page.once("dialog", d => d.accept());
+  await dialog.locator("#deletePeerButton").click();
+  await expect(dialog).not.toBeVisible();
+  await expect(page.locator("#toastRegion")).toContainText("Peer 已删除。列表刷新失败");
+  expect(writes).toEqual([["PUT", 11], ["DELETE", 12]]);
+});

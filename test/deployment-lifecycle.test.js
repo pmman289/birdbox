@@ -84,7 +84,7 @@ if printf '%s' "$command" | grep -q -- '---BIRDBOX---'; then
   exit 0
 fi
 if printf '%s' "$command" | grep -q -- 'cat >'; then
-  if [ -f "$BIRDBOX_HOLD_VALIDATION" ]; then
+  if [ -f "$BIRDBOX_HOLD_VALIDATION" ] && ! printf '%s' "$*" | grep -q other.example; then
     : > "$BIRDBOX_VALIDATION_ENTERED"
     attempts=0
     while [ ! -f "$BIRDBOX_RELEASE_VALIDATION" ]; do
@@ -183,13 +183,13 @@ exit 0
     body: JSON.stringify(nodePayload),
   });
   assert.equal(blockedCreate.status, 409);
-  assert.match(blockedCreate.body.error, /另一个部署/);
-  const blockedPreview = await authenticatedRequest("/api/sessions/preview", {
+  assert.equal(blockedCreate.body.code, "TASK_BUSY");
+  const invalidPreview = await authenticatedRequest("/api/sessions/preview", {
     method: "POST",
     body: "{}",
   });
-  assert.equal(blockedPreview.status, 409);
-  assert.match(blockedPreview.body.error, /另一个部署/);
+  assert.equal(invalidPreview.status, 404);
+  assert.match(invalidPreview.body.error, /受管节点不存在/);
   await fs.writeFile(releaseValidation, "1\n");
   assert.equal((await nodeTest).status, 200);
   assert.match(await fs.readFile(capturedConfig, "utf8"), /define GLOBAL_TEST = 42;/);
@@ -219,12 +219,21 @@ exit 0
   await fs.writeFile(socketFailure, "1\n");
   const blockedNodeUpdate = await authenticatedRequest(`/api/nodes/${nodeId}`, {
     method: "PUT",
-    body: JSON.stringify({ name: "Unavailable BIRD node" }),
+    body: JSON.stringify({ name: "Unavailable BIRD node", resync: true }),
   });
   assert.equal(blockedNodeUpdate.status, 422);
   assert.match(blockedNodeUpdate.body.error, /Connection refused/);
   const unchangedNode = await authenticatedRequest("/api/dashboard?nodeId=" + encodeURIComponent(nodeId));
   assert.equal(unchangedNode.body.node.name, "Managed SSH node");
+  const beforeRename = await fs.readFile(fakeLog, "utf8");
+  const renamed = await authenticatedRequest(`/api/nodes/${nodeId}`, {
+    method: "PUT",
+    body: JSON.stringify({ name: "Renamed SSH node", inventoryRevision: unchangedNode.body.inventoryRevision }),
+  });
+  assert.equal(renamed.status, 200);
+  assert.equal(renamed.body.node.name, "Renamed SSH node");
+  assert.deepEqual(renamed.body.deployment.nodeIds, []);
+  assert.equal(await fs.readFile(fakeLog, "utf8"), beforeRename, "metadata-only edits must not contact SSH");
   await fs.rm(socketFailure, { force: true });
 
   const peer = await authenticatedRequest(`/api/nodes/${nodeId}/peers`, {
@@ -247,12 +256,11 @@ exit 0
     }),
   });
   await waitForFile(validationEntered);
-  const blockedNodeTest = await authenticatedRequest("/api/nodes/test", {
+  const otherNodeTest = await authenticatedRequest("/api/nodes/test", {
     method: "POST",
     body: JSON.stringify({ ...nodePayload, name: "Other node", sshHost: "other.example", routerId: "192.0.2.3" }),
   });
-  assert.equal(blockedNodeTest.status, 409);
-  assert.match(blockedNodeTest.body.error, /另一个部署/);
+  assert.equal(otherNodeTest.status, 200);
   await fs.writeFile(releaseValidation, "1\n");
   const previewResult = await preview;
   assert.equal(previewResult.status, 200);
@@ -384,7 +392,7 @@ exit 0
   await waitForFile(validationEntered);
   const forgottenPromise = authenticatedRequest(`/api/nodes/${nodeId}?force=true`, { method: "DELETE" });
   await new Promise((resolve) => setTimeout(resolve, 25));
-  assert.equal((await authenticatedRequest("/api/health")).body.deploymentLocked, true);
+  assert.equal((await authenticatedRequest("/api/health")).body.deploymentLocked, false);
   await fs.writeFile(releaseValidation, "1\n");
   assert.equal((await previewBeforeDelete).status, 200);
   const sshLogBeforeForce = await fs.readFile(fakeLog, "utf8");

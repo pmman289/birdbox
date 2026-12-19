@@ -3,8 +3,6 @@ package main
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -13,7 +11,6 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
-	"path/filepath"
 	"regexp"
 	"runtime"
 	"strings"
@@ -21,13 +18,15 @@ import (
 	"unicode/utf8"
 )
 
+var validTaskID = regexp.MustCompile(`^[a-zA-Z0-9_-]{1,128}$`)
 var ErrUnauthorized = errors.New("agent credentials rejected")
-var upgradeHTTPClient = http.DefaultClient
+var errRegistrationRequired = errors.New("agent registration required")
 
 type Client struct {
-	cfg    Config
-	http   *http.Client
-	upload *http.Client
+	cfg      Config
+	http     *http.Client
+	upload   *http.Client
+	download *http.Client
 }
 type registration struct {
 	NodeID          string   `json:"nodeId"`
@@ -69,11 +68,25 @@ const (
 )
 
 func NewClient(cfg Config) *Client {
-	return &Client{cfg: cfg, http: &http.Client{Timeout: 40 * time.Second}, upload: &http.Client{Timeout: resultUploadTimeout}}
+	return NewClientWithTransport(cfg, nil)
 }
 
-func NewClientWithTransport(cfg Config, transport *http.Transport) *Client {
-	return &Client{cfg: cfg, http: &http.Client{Timeout: 40 * time.Second, Transport: transport}, upload: &http.Client{Timeout: resultUploadTimeout, Transport: transport}}
+func NewClientWithTransport(cfg Config, transport http.RoundTripper) *Client {
+	rpc := func(timeout time.Duration) *http.Client {
+		return &http.Client{Transport: transport, Timeout: timeout, CheckRedirect: controllerRedirect}
+	}
+	return &Client{cfg: cfg, http: rpc(40 * time.Second), upload: rpc(resultUploadTimeout),
+		download: &http.Client{Transport: transport, CheckRedirect: releaseRedirect}}
+}
+
+// The registration token and task output are also present in POST bodies.
+// Preserve path redirects only when both the origin and method stay intact.
+func controllerRedirect(next *http.Request, via []*http.Request) error {
+	first := via[0]
+	if len(via) >= 10 || next.Method != first.Method || next.URL.Scheme != first.URL.Scheme || !strings.EqualFold(next.URL.Host, first.URL.Host) || next.URL.User != nil {
+		return http.ErrUseLastResponse
+	}
+	return nil
 }
 
 const (
@@ -112,8 +125,18 @@ func (c *Client) doRequest(ctx context.Context, client *http.Client, method, pat
 	if resp.StatusCode == http.StatusUnauthorized {
 		return ErrUnauthorized
 	}
+	if resp.StatusCode == http.StatusConflict && path == "/api/agent/tasks/poll" {
+		var problem struct {
+			Code string `json:"code"`
+		}
+		if json.Unmarshal(data, &problem) == nil && problem.Code == "AGENT_REGISTRATION_REQUIRED" {
+			return errRegistrationRequired
+		}
+	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return fmt.Errorf("controller returned %s: %s", resp.Status, strings.TrimSpace(string(data)))
+		// Proxy error pages may contain request credentials, echoed input or
+		// sensitive node details. The status is sufficient for retry decisions.
+		return fmt.Errorf("controller returned HTTP %d", resp.StatusCode)
 	}
 	if response != nil && len(data) > 0 {
 		if err := json.Unmarshal(data, response); err != nil {
@@ -138,72 +161,97 @@ func (c *Client) Register(ctx context.Context, version string) error {
 
 func hostname() string { h, _ := os.Hostname(); return h }
 
-func (c *Client) RunPoll(ctx context.Context) error {
+func (c *Client) pollTask(ctx context.Context) (*task, error) {
 	var response pollResponse
 	if err := c.request(ctx, http.MethodPost, "/api/agent/tasks/poll", map[string]any{"nodeId": c.cfg.NodeID}, &response); err != nil {
-		log.Printf("agent poll failed node_id=%s error=%v", c.cfg.NodeID, err)
+		return nil, err
+	}
+	if response.Task != nil && (response.Task.NodeID != c.cfg.NodeID || !validTaskID.MatchString(response.Task.TaskID)) {
+		return nil, errors.New("controller returned a task with invalid identity")
+	}
+	return response.Task, nil
+}
+
+func (c *Client) RunPoll(ctx context.Context) error {
+	t, err := c.pollTask(ctx)
+	if err != nil || t == nil {
 		return err
 	}
-	if response.Task == nil {
-		return nil
-	}
-	log.Printf("agent task started node_id=%s task_id=%s method=%s", c.cfg.NodeID, response.Task.TaskID, response.Task.Method)
-	deadline, deadlineErr := time.Parse(time.RFC3339Nano, response.Task.DeadlineAt)
+	return c.runTask(ctx, t)
+}
+
+func (c *Client) runTask(ctx context.Context, t *task) error {
+	log.Printf("agent task started node_id=%s task_id=%s method=%s", c.cfg.NodeID, t.TaskID, t.Method)
+	deadline, deadlineErr := time.Parse(time.RFC3339Nano, t.DeadlineAt)
 	if deadlineErr != nil {
-		log.Printf("dropping agent task with invalid deadline node_id=%s task_id=%s method=%s", c.cfg.NodeID, response.Task.TaskID, response.Task.Method)
-		return c.deliverResult(ctx, response.Task, result{
-			TaskID: response.Task.TaskID, NodeID: c.cfg.NodeID, Stderr: "task deadline is invalid", Code: "TASK_INVALID_DEADLINE",
+		log.Printf("dropping agent task with invalid deadline node_id=%s task_id=%s method=%s", c.cfg.NodeID, t.TaskID, t.Method)
+		return c.rejectTask(ctx, t, result{
+			TaskID: t.TaskID, NodeID: c.cfg.NodeID, Stderr: "task deadline is invalid", Code: "TASK_INVALID_DEADLINE",
 		})
 	}
-	if time.Now().After(deadline) {
-		log.Printf("dropping expired agent task node_id=%s task_id=%s method=%s", c.cfg.NodeID, response.Task.TaskID, response.Task.Method)
-		return c.deliverResult(ctx, response.Task, result{
-			TaskID: response.Task.TaskID, NodeID: c.cfg.NodeID, Stderr: "task deadline expired", Code: "TASK_EXPIRED",
+	if !time.Now().Before(deadline) {
+		log.Printf("dropping expired agent task node_id=%s task_id=%s method=%s", c.cfg.NodeID, t.TaskID, t.Method)
+		return c.rejectTask(ctx, t, result{
+			TaskID: t.TaskID, NodeID: c.cfg.NodeID, Stderr: "task deadline expired", Code: "TASK_EXPIRED",
 		})
 	}
-	taskContext := ctx
 	// The controller removes a task from its pending set at the deadline and
 	// may start a rollback. Every operation, including mutating BIRD changes,
 	// must stop at that same boundary so a late agent cannot keep changing the
 	// node after the controller has moved on.
-	var cancel context.CancelFunc
-	taskContext, cancel = context.WithDeadline(ctx, deadline)
-	defer cancel()
+	bounded, stop := context.WithDeadline(ctx, deadline)
+	defer stop()
+	taskContext, cancel := context.WithCancelCause(bounded)
+	defer cancel(nil)
 	heartbeatCtx, stopHeartbeat := context.WithCancel(taskContext)
 	heartbeatDone := make(chan struct{})
 	go func() {
 		defer close(heartbeatDone)
-		ticker := time.NewTicker(15 * time.Second)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-heartbeatCtx.Done():
-				return
-			case <-ticker.C:
-				if err := c.request(heartbeatCtx, http.MethodPost, "/api/agent/heartbeat", map[string]any{"nodeId": c.cfg.NodeID}, nil); err != nil {
-					log.Printf("agent heartbeat failed while running task node_id=%s error=%v", c.cfg.NodeID, err)
-				}
-			}
+		interval := 15 * time.Second
+		if cancellableTask(t.Method) {
+			interval = 3 * time.Second
 		}
+		c.taskHeartbeats(heartbeatCtx, t, cancel, interval)
 	}()
-	r := executeTask(taskContext, *response.Task)
+	r := c.executeTask(taskContext, *t)
 	stopHeartbeat()
 	<-heartbeatDone
+	if errors.Is(context.Cause(taskContext), errTaskNotNeeded) {
+		return nil
+	}
 	r.Stdout = truncateUTF8(r.Stdout, maxResultStdout)
 	r.Stderr = truncateUTF8(r.Stderr, maxResultStderr)
-	log.Printf("agent task finished node_id=%s task_id=%s method=%s ok=%t code=%v", c.cfg.NodeID, response.Task.TaskID, response.Task.Method, r.OK, r.Code)
-	if err := c.deliverResult(ctx, response.Task, r); err != nil {
-		log.Printf("agent task result delivery failed node_id=%s task_id=%s error=%v", c.cfg.NodeID, response.Task.TaskID, err)
+	log.Printf("agent task finished node_id=%s task_id=%s method=%s ok=%t code=%v", c.cfg.NodeID, t.TaskID, t.Method, r.OK, r.Code)
+	if err := c.deliverResult(taskContext, t, r); err != nil {
+		if ctx.Err() == nil && errors.Is(taskContext.Err(), context.DeadlineExceeded) && !errors.Is(err, ErrUnauthorized) {
+			// An expired upload cannot be acknowledged. Poll immediately so a
+			// pending rollback need not wait for a fresh registration.
+			log.Printf("task deadline reached during delivery node_id=%s task_id=%s", c.cfg.NodeID, t.TaskID)
+			return nil
+		}
+		log.Printf("agent task result delivery failed node_id=%s task_id=%s error=%v", c.cfg.NodeID, t.TaskID, err)
 		return err
 	}
 	if r.OK && r.restartService != "" {
 		log.Printf("agent upgrade result delivered; restarting service node_id=%s service=%s", c.cfg.NodeID, r.restartService)
-		if err := restartAgentService(r.restartService); err != nil {
+		if err := restartAgentService(ctx, r.restartService, runServiceCommand); err != nil {
 			log.Printf("agent service restart failed node_id=%s service=%s error=%v", c.cfg.NodeID, r.restartService, err)
-			return err
+			// Let the controller know the old binary is still in service.
+			return fmt.Errorf("%w: service restart failed", errRegistrationRequired)
 		}
 	}
 	return nil
+}
+
+// Report malformed/expired work once, without spending the normal retry budget.
+func (c *Client) rejectTask(ctx context.Context, t *task, r result) error {
+	short, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	err := c.doRequest(short, c.upload, http.MethodPost, "/api/agent/tasks/"+t.TaskID+"/result", r, nil)
+	if ctx.Err() == nil && errors.Is(err, context.DeadlineExceeded) {
+		return nil
+	}
+	return err
 }
 
 func (c *Client) deliverResult(ctx context.Context, t *task, r result) error {
@@ -264,7 +312,7 @@ func truncateUTF8(value string, max int) string {
 	return value[:cut] + "\n...[birdbox-agent: output truncated]"
 }
 
-func executeTask(parent context.Context, t task) result {
+func (c *Client) executeTask(parent context.Context, t task) result {
 	r := result{TaskID: t.TaskID, NodeID: t.NodeID}
 	if t.Method == "system.info" {
 		r.OK = true
@@ -283,7 +331,7 @@ func executeTask(parent context.Context, t task) result {
 		return inspectIPRulesTask(parent, t.Params, r)
 	}
 	if t.Method == "agent.self_upgrade" {
-		return upgradeTask(parent, t, r)
+		return c.upgradeTask(parent, t, r, probeBinary)
 	}
 	if strings.HasPrefix(t.Method, "bird.") {
 		return birdTask(parent, t, r)
@@ -323,185 +371,7 @@ func executeTask(parent context.Context, t task) result {
 	if input, ok := t.Params["input"].(string); ok {
 		cmd.Stdin = strings.NewReader(input)
 	}
-	stdout, stderr, err := runLimited(cmd, maxBuffer)
-	r.Stdout, r.Stderr = stdout, stderr
-	r.OK = err == nil
-	if ctx.Err() != nil {
-		r.OK = false
-		r.Code = "TIMEOUT"
-	} else if err != nil {
-		if exit, ok := err.(*exec.ExitError); ok {
-			r.Code = exit.ExitCode()
-		} else {
-			r.Code = "EXEC_FAILED"
-		}
-	}
+	out := runLimited(ctx, cmd, maxBuffer)
+	r.Stdout, r.Stderr, r.OK, r.Code = out.stdout, out.stderr, out.ok, out.code
 	return r
-}
-
-func birdTask(parent context.Context, t task, r result) result {
-	if t.Method == "bird.validate" {
-		return stageBirdTask(parent, t.Params, r)
-	}
-	return birdTaskStructured(parent, t.Method, t.Params, r)
-}
-
-func runLimited(cmd *exec.Cmd, max int64) (string, string, error) {
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &limitedWriter{target: &stdout, remaining: max}
-	cmd.Stderr = &limitedWriter{target: &stderr, remaining: max}
-	err := cmd.Run()
-	return stdout.String(), stderr.String(), err
-}
-
-type limitedWriter struct {
-	target    *bytes.Buffer
-	remaining int64
-}
-
-func (w *limitedWriter) Write(p []byte) (int, error) {
-	if w.remaining <= 0 {
-		return len(p), nil
-	}
-	n := int64(len(p))
-	if n > w.remaining {
-		n = w.remaining
-	}
-	_, _ = w.target.Write(p[:n])
-	w.remaining -= n
-	return len(p), nil
-}
-
-func upgradeTask(parent context.Context, t task, r result) result {
-	url, _ := t.Params["url"].(string)
-	sha, _ := t.Params["sha256"].(string)
-	target, _ := t.Params["targetPath"].(string)
-	service, _ := t.Params["service"].(string)
-	if url == "" || target == "" || !filepath.IsAbs(target) || strings.IndexByte(target, 0) >= 0 || len(sha) != 64 {
-		r.Stderr = "upgrade requires an absolute targetPath, url and sha256"
-		r.Code = "INVALID_UPGRADE"
-		return r
-	}
-	if service != "" && !regexp.MustCompile(`^[A-Za-z0-9_.@-]+$`).MatchString(service) {
-		r.Stderr = "invalid service name"
-		r.Code = "INVALID_UPGRADE"
-		return r
-	}
-	ctx, cancel := context.WithTimeout(parent, 10*time.Minute)
-	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
-	if err != nil {
-		r.Stderr = err.Error()
-		r.Code = "DOWNLOAD_FAILED"
-		return r
-	}
-	resp, err := upgradeHTTPClient.Do(req)
-	if err != nil {
-		r.Stderr = err.Error()
-		r.Code = "DOWNLOAD_FAILED"
-		return r
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		r.Stderr = resp.Status
-		r.Code = "DOWNLOAD_FAILED"
-		return r
-	}
-	dir := filepath.Dir(target)
-	tmp, err := os.CreateTemp(dir, ".birdbox-agent-*")
-	if err != nil {
-		r.Stderr = err.Error()
-		r.Code = "INSTALL_FAILED"
-		return r
-	}
-	tmpName := tmp.Name()
-	defer os.Remove(tmpName)
-	h := sha256.New()
-	if _, err = io.Copy(io.MultiWriter(tmp, h), io.LimitReader(resp.Body, 128*1024*1024)); err != nil {
-		tmp.Close()
-		r.Stderr = err.Error()
-		r.Code = "DOWNLOAD_FAILED"
-		return r
-	}
-	if err = tmp.Close(); err != nil {
-		r.Stderr = err.Error()
-		r.Code = "INSTALL_FAILED"
-		return r
-	}
-	if !strings.EqualFold(hex.EncodeToString(h.Sum(nil)), sha) {
-		r.Stderr = "sha256 mismatch"
-		r.Code = "CHECKSUM_FAILED"
-		return r
-	}
-	if err = os.Chmod(tmpName, 0755); err != nil {
-		r.Stderr = err.Error()
-		r.Code = "INSTALL_FAILED"
-		return r
-	}
-	if err = probeBinary(ctx, tmpName); err != nil {
-		r.Stderr = "new agent binary cannot run on this host: " + err.Error()
-		r.Code = "INSTALL_FAILED"
-		return r
-	}
-	if err := ctx.Err(); err != nil {
-		r.Stderr = "upgrade deadline exceeded: " + err.Error()
-		r.Code = "TIMEOUT"
-		return r
-	}
-	if _, statErr := os.Stat(target); statErr == nil {
-		_ = os.Remove(target + ".prev")
-		_ = os.Link(target, target+".prev")
-	}
-	if err = os.Rename(tmpName, target); err != nil {
-		r.Stderr = err.Error()
-		r.Code = "INSTALL_FAILED"
-		return r
-	}
-	r.OK = true
-	r.restartService = service
-	r.Result = map[string]any{"version": t.Params["version"]}
-	return r
-}
-
-func probeBinary(parent context.Context, path string) error {
-	ctx, cancel := context.WithTimeout(parent, 10*time.Second)
-	defer cancel()
-	cmd := exec.CommandContext(ctx, path, "-version")
-	cmd.Env = []string{}
-	out, err := cmd.CombinedOutput()
-	if err == nil {
-		return nil
-	}
-	var exitErr *exec.ExitError
-	if errors.As(err, &exitErr) {
-		if status, ok := exitErr.Sys().(interface {
-			Signaled() bool
-			Signal() os.Signal
-		}); ok && status.Signaled() {
-			return fmt.Errorf("killed by signal %s", status.Signal())
-		}
-		// Older agents may not understand -version; exit status 1 still proves
-		// that the host can execute the binary.
-		if exitErr.ExitCode() == 1 {
-			return nil
-		}
-	}
-	return fmt.Errorf("%v: %s", err, strings.TrimSpace(string(out)))
-}
-
-func restartAgentService(service string) error {
-	if service == "" {
-		return nil
-	}
-	if _, err := exec.LookPath("systemctl"); err == nil {
-		if err := exec.Command("systemctl", "restart", service).Run(); err == nil {
-			return nil
-		}
-	}
-	if _, err := exec.LookPath("service"); err == nil {
-		if err := exec.Command("service", service, "restart").Run(); err == nil {
-			return nil
-		}
-	}
-	return fmt.Errorf("cannot restart service %s", service)
 }

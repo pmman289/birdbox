@@ -1,4 +1,4 @@
-import { expect, test } from '@playwright/test';
+import { expect, test } from '../helpers/demo-browser.js';
 
 test('Static demo adds routes over HTTP, previews, applies, reopens, edits and deletes', async ({ page }, info) => {
  const protocol = `http_static_${info.project.name}_${Date.now()}`;

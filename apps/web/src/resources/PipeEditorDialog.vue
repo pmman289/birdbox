@@ -6,8 +6,12 @@ import { resourceScopeContains } from "@birdbox/contracts/resource-scope";
 import { loadDashboard, useDashboardStore } from "../dashboard/dashboard-store";
 import { api } from "../shared/api-client";
 import { dispatchToast, type ResourceEditKind } from "../shared/events";
+import InventoryConflict from "./InventoryConflict.vue";
+import { useInventoryReview } from "./use-inventory-review";
 import PolicyEditor from "../sessions/PolicyEditor.vue";
 const { dashboard } = useDashboardStore();
+const review = useInventoryReview(inventory => inventory.pipeProtocols);
+const { conflict, revision } = review;
 const dialog = ref<HTMLDialogElement>();
 const pending = ref(false), previewPending = ref(false), error = ref("");
 const preview = ref<PipePreviewResponse | null>(null);
@@ -36,6 +40,7 @@ function close() {
 }
 async function open(resource?: PipeProtocol) {
   if (pending.value) return;
+  review.begin(resource);
   invalidate(); editingId.value = resource?.id ?? null;
   Object.assign(draft, resource ? (({ id: _id, ...rest }) => rest)(structuredClone(resource)) : { label: "", name: "birdbox_pipe", nodeIds: [dashboard.value?.node?.id ?? nodes.value[0]?.id].filter(Boolean), family: "ipv4", table: { name: "master4", source: "existing" }, peerTable: { name: "", source: "managed" }, importPolicy: policy("none"), exportPolicy: policy("all"), enabled: true });
   scopeAll.value = resource?.nodeIds === null;
@@ -52,32 +57,59 @@ function validate() {
   if (!draft.label.trim() || !draft.name.trim() || !draft.peerTable.name.trim() || !draft.table.name.trim()) throw new Error("请填写显示名称、协议名称和两侧路由表");
   if (!targetIds.value.length) throw new Error("请至少选择一个下发节点");
 }
+function resolveConflict(saved: boolean) {
+  review.accept(saved, open, id => {
+    editingId.value = id;
+    invalidate();
+    error.value = "";
+    void inspect();
+  });
+}
 async function inspect() {
+  if (conflict.value || pending.value) return;
   invalidate(); const request = generation; controller = new AbortController(); const signal = controller.signal;
   error.value = "";
   try {
     validate(); previewPending.value = true;
-    const result = await api<PipePreviewResponse>("/api/pipes/preview", { method: "POST", body: JSON.stringify({ ...body(), ...(editingId.value ? { id: editingId.value } : {}) }), signal, timeoutMs: 120_000, mutationWait: false });
+    const result = await api<PipePreviewResponse>("/api/pipes/preview", { method: "POST", body: JSON.stringify({ ...body(), inventoryRevision: revision.value, ...(editingId.value ? { id: editingId.value } : {}) }), signal, timeoutMs: 120_000, mutationWait: false });
     if (request === generation && !signal.aborted) {
       preview.value = result; await nextTick();
       const content = dialog.value?.querySelector<HTMLElement>(".pipe-content"), panel = dialog.value?.querySelector<HTMLElement>("#pipePreview");
       if (content && panel) content.scrollTop += panel.getBoundingClientRect().top - content.getBoundingClientRect().top;
     }
-  } catch (e) { if (request === generation && !signal.aborted) error.value = e instanceof Error ? e.message : "预检失败"; }
+  } catch (e) {
+    if (request === generation && !signal.aborted) {
+      error.value = e instanceof Error ? e.message : "预检失败";
+      review.recordConflict(e);
+    }
+  }
   finally { if (request === generation) previewPending.value = false; }
 }
 async function mutate(remove = false) {
-  if (pending.value) return;
+  if (pending.value || previewPending.value || conflict.value) return;
   try { if (!remove) validate(); } catch (e) { error.value = (e as Error).message; return; }
   if (remove && !window.confirm(`删除此 Pipe 并应用到 ${targetIds.value.length} 个节点？最后一个管理引用删除后，相关表声明也会移除。`)) return;
-  invalidate(); pending.value = true; error.value = "";
+  if (!remove && !preview.value?.valid) await inspect();
+  const reviewed = preview.value;
+  if (!remove && !reviewed?.valid) return;
+  const payload = remove || !reviewed
+    ? { inventoryRevision: revision.value }
+    : { ...reviewed.resource, mode: "apply", previewId: reviewed.previewId, candidateHash: reviewed.candidateHash, inventoryRevision: reviewed.inventoryRevision };
+  invalidate();
+  pending.value = true;
+  error.value = "";
   try {
-    await api(editingId.value ? `/api/pipes/${encodeURIComponent(editingId.value)}` : "/api/pipes", { method: remove ? "DELETE" : editingId.value ? "PUT" : "POST", ...(remove ? {} : { body: JSON.stringify(body()) }) });
+    await api(editingId.value ? `/api/pipes/${encodeURIComponent(editingId.value)}` : "/api/pipes", {
+      method: remove ? "DELETE" : editingId.value ? "PUT" : "POST", body: JSON.stringify(payload),
+    });
     savedSignature = signature.value; dialog.value?.close();
     dispatchToast(remove ? "Pipe 已删除并应用" : "Pipe 已保存并应用", "success");
     try { await loadDashboard(dashboard.value?.node?.id ?? null, dashboard.value?.selectedPeer?.id ?? null); }
     catch { dispatchToast("操作已成功，请刷新资源列表", "error"); }
-  } catch (e) { error.value = e instanceof Error ? e.message : "操作失败，编辑内容已保留"; }
+  } catch (e) {
+    error.value = e instanceof Error ? e.message : "操作失败，编辑内容已保留";
+    review.recordConflict(e, reviewed?.resource.id);
+  }
   finally { pending.value = false; }
 }
 function create(e: CustomEvent<{ kind: ResourceEditKind }>) { if (e.detail.kind === "pipes") void open(); }
@@ -91,7 +123,8 @@ const summary = (p: ChannelPolicy) => p.mode === "custom" ? "自定义 Filter" :
     <header class="dialog-head protocol-dialog-head"><span class="dialog-icon">⇄</span><div><p class="eyebrow">BIRD Pipe</p><h2 id="pipeTitle">{{ editingId ? '编辑 Pipe' : '添加 Pipe' }}</h2><p class="protocol-description">选择下发节点和两侧路由表，分别设置传递方向。</p></div><button type="button" class="secondary-button compact-command protocol-close" :disabled="pending" aria-label="关闭 Pipe 编辑器" @click="close">关闭</button></header>
     <form @submit.prevent="mutate()">
       <div class="pipe-content">
-        <fieldset :disabled="pending" class="pipe-fields">
+        <InventoryConflict v-if="conflict" :conflict="conflict" @compare="review.compare" @accept="resolveConflict" />
+        <fieldset :disabled="pending || !!conflict" class="pipe-fields">
           <section class="protocol-section" aria-labelledby="pipeBasicsTitle">
             <div class="protocol-section-title"><span>1</span><div><h3 id="pipeBasicsTitle">基本信息</h3><p>每条 Pipe 对应一个地址族。</p></div></div>
             <div class="dialog-grid"><label class="protocol-form-field">显示名称<input id="pipeLabel" v-model="draft.label" required></label><label class="protocol-form-field">协议名称<input id="pipeName" v-model="draft.name" required pattern="[A-Za-z_][A-Za-z0-9_]*"></label><label class="protocol-form-field">地址族<select id="pipeFamily" v-model="draft.family" @change="changeFamily"><option value="ipv4">IPv4</option><option value="ipv6">IPv6</option></select></label></div>
@@ -115,7 +148,7 @@ const summary = (p: ChannelPolicy) => p.mode === "custom" ? "自定义 Filter" :
         <p v-if="error" role="alert" class="protocol-notice protocol-error">{{ error }}</p>
         <section v-if="preview" id="pipePreview" class="protocol-preview"><h3>{{ preview.valid ? '预检通过' : '预检未通过' }}</h3><details v-for="item in preview.configs" :key="item.nodeId"><summary>{{ nodes.find(n => n.id === item.nodeId)?.name ?? item.nodeId }} · {{ item.validation.ok ? '通过' : '失败' }}</summary><pre>{{ item.validation.stdout }}{{ item.validation.stderr }}</pre><pre>{{ item.config }}</pre></details></section>
       </div>
-      <footer class="pipe-actions protocol-editor-actions"><button v-if="editingId" type="button" class="text-danger-button" :disabled="pending" @click="mutate(true)">删除 Pipe</button><span class="protocol-save-hint">{{ pending ? '正在下发配置，请稍候' : `将应用到 ${targetIds.length} 个节点` }}</span><button type="button" class="secondary-button" :disabled="pending" @click="close">取消</button><button type="button" class="secondary-button" :disabled="pending || previewPending" @click="inspect">{{ previewPending ? '预检中…' : '预检配置' }}</button><button class="primary-button" type="submit" :disabled="pending || previewPending">{{ pending ? '正在应用…' : '保存并应用' }}</button></footer>
+      <footer class="pipe-actions protocol-editor-actions"><button v-if="editingId" type="button" class="text-danger-button" :disabled="pending || !!conflict" @click="mutate(true)">删除 Pipe</button><span class="protocol-save-hint">{{ pending ? '正在下发配置，请稍候' : `将应用到 ${targetIds.length} 个节点` }}</span><button type="button" class="secondary-button" :disabled="pending" @click="close">取消</button><button type="button" class="secondary-button" :disabled="pending || previewPending || !!conflict" @click="inspect">{{ previewPending ? '预检中…' : '预检配置' }}</button><button class="primary-button" type="submit" :disabled="pending || previewPending || !!conflict">{{ pending ? '正在应用…' : '保存并应用' }}</button></footer>
     </form>
   </dialog>
 </template>

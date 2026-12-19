@@ -1,12 +1,13 @@
 import type { AuditEventRecord, StateDatabase } from "./database.js";
 import { errorContext, logger } from "./logger.js";
+import { redactDiagnostic, redactPath } from "./secret-redaction.js";
 
 const MAX_COUNTERS = 500;
 const MAX_AUDIT_TEXT = 512;
 
 function safeText(value: unknown, limit = MAX_AUDIT_TEXT): string | null {
   if (value === null || value === undefined) return null;
-  return String(value).replace(/[\u0000-\u001f\u007f]/g, " ").replace(/\s+/g, " ").trim().slice(0, limit) || null;
+  return redactDiagnostic(String(value)).replace(/[\u0000-\u001f\u007f]/g, " ").replace(/\s+/g, " ").trim().slice(0, limit) || null;
 }
 
 function escapeLabel(value: string): string {
@@ -31,7 +32,7 @@ export class MetricsRegistry {
     this.#requestDurationSeconds += Math.max(0, durationMs) / 1000;
     const statusClass = `${Math.floor(status / 100)}xx`;
     const normalizedMethod = method.toUpperCase().slice(0, 16);
-    const normalizedRoute = route.slice(0, 160) || "unknown";
+    const normalizedRoute = redactPath(route).slice(0, 160) || "unknown";
     const key = `${normalizedMethod}\n${normalizedRoute}\n${statusClass}`;
     const existing = this.#counters.get(key);
     if (existing) {

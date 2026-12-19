@@ -1,10 +1,12 @@
-import type { DashboardResponse } from "../packages/contracts/src/api.js";
 import type { Inventory } from "../packages/contracts/src/inventory.js";
+import { isCredentialField, SECRET_PLACEHOLDER } from "../packages/contracts/src/credential-fields.js";
+import { fail } from "./errors.js";
+import { redactConfig, redactDiagnostic, redactPath } from "./secret-redaction.js";
 
-/** Value shown to clients when a secret exists but must not be disclosed. */
-export const SECRET_PLACEHOLDER = "********";
+export { SECRET_PLACEHOLDER };
 
-const SECRET_KEY = /^(?:password|aokeys|birdprivatekey|privatekey|remotepublickey|sharedsecret|secret)$/i;
+const CONFIG_KEY = /^(?:config|birdConfig|sessionConfig|generatedConfig|previousConfig|diff|unified)$/;
+const DIAGNOSTIC_KEY = /^(?:error|errors|message|detail|stderr|stdout|diagnostic|reason|userAgent|raw|output|diagnostics)$/;
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
@@ -15,19 +17,14 @@ export function redactPayload<T>(value: T): T {
   return redactValue(value) as T;
 }
 
-function redactConfig(value: string): string {
-  // Preserve the useful config preview while hiding quoted credentials.
-  return value
-    .replace(/(\b(?:password|secret|bird private key|remote public key)\s+)("(?:\\[\s\S]|[^"\\])*"|'(?:\\[\s\S]|[^'\\])*')/gi,
-      (_match, prefix: string, quoted: string) => `${prefix}${quoted[0]}${SECRET_PLACEHOLDER}${quoted[0]}`);
-}
-
 function redactValue(value: unknown, key = ""): unknown {
   if (typeof value === "string") {
-    if (key === "config" || key === "sessionConfig" || key === "generatedConfig" || key === "previousConfig" || key === "diff" || key === "unified") return redactConfig(value);
-    return SECRET_KEY.test(key) && value.length > 0 ? SECRET_PLACEHOLDER : value;
+    if (key === "path") return redactPath(value);
+    if (CONFIG_KEY.test(key)) return redactConfig(value);
+    if (DIAGNOSTIC_KEY.test(key)) return redactDiagnostic(value);
+    return isCredentialField(key) && value.length > 0 ? SECRET_PLACEHOLDER : value;
   }
-  if (Array.isArray(value)) return value.map((item) => redactValue(item));
+  if (Array.isArray(value)) return value.map((item) => redactValue(item, key));
   if (!isRecord(value)) return value;
   return Object.fromEntries(Object.entries(value).map(([childKey, childValue]) => [
     childKey,
@@ -35,45 +32,58 @@ function redactValue(value: unknown, key = ""): unknown {
   ]));
 }
 
-/** Restore redacted fields submitted back by a client from the authoritative record. */
-export function restoreSecretPlaceholders<T>(incoming: T, previous: unknown): T {
-  return restoreValue(incoming, previous, "") as T;
+/** An OSPF link keeps its identity across Area changes. Virtual links can
+ * share a Router ID across both transit Areas and originating nodes. */
+function credentialIdentity(item: unknown, collection: string): string | undefined {
+  if (!isRecord(item)) return;
+  if (item.id !== undefined) {
+    return collection === "virtualLinks"
+      ? JSON.stringify(["virtualLink", item.nodeId, item.area, item.id])
+      : JSON.stringify(["id", item.id]);
+  }
+  if (item.nodeId !== undefined) return JSON.stringify(["node", item.nodeId]);
 }
 
-function restoreValue(incoming: unknown, previous: unknown, key: string): unknown {
+/** Restore redacted fields from the authoritative record. Partial restoration
+ * is used while assembling a candidate from more than one source. */
+export function restoreSecretPlaceholders<T>(incoming: T, previous: unknown): T {
+  return restoreValue(incoming, previous, "", false) as T;
+}
+
+/** Never write a UI placeholder into a new or no-longer-matching record. */
+export function resolveSubmittedSecrets<T>(incoming: T, previous: unknown): T {
+  return restoreValue(incoming, previous, "", true) as T;
+}
+
+function restoreValue(incoming: unknown, previous: unknown, key: string, requireSource: boolean): unknown {
   if (typeof incoming === "string") {
-    return SECRET_KEY.test(key) && incoming === SECRET_PLACEHOLDER && typeof previous === "string"
-      ? previous
-      : incoming;
+    if (!isCredentialField(key) || incoming !== SECRET_PLACEHOLDER) return incoming;
+    if (typeof previous === "string" && previous) return previous;
+    if (requireSource) fail(400, "未找到隐藏凭据对应的原配置，请重新输入密码或密钥", "CREDENTIAL_SOURCE_MISSING");
+    return incoming;
   }
   if (Array.isArray(incoming)) {
     const oldItems = Array.isArray(previous) ? previous : [];
+    const byId = new Map<string, unknown>();
+    for (const item of oldItems) {
+      const id = credentialIdentity(item, key);
+      if (id !== undefined) byId.set(id, item);
+    }
     return incoming.map((item, index) => {
-      // A newly inserted/reordered record must never inherit another
-      // record's secret just because it occupies the same array position.
-      // Virtual links share a Router ID across transit areas, so both fields
-      // form their identity.
-      const hasIdentity = isRecord(item) && (item.id !== undefined || item.nodeId !== undefined);
-      const old = hasIdentity
-        ? oldItems.find((candidate) => isRecord(candidate) && (item.id !== undefined
-          ? candidate.id === item.id && (item.area === undefined || candidate.area === item.area)
-          : candidate.nodeId === item.nodeId))
-        : oldItems[index];
-      return restoreValue(item, old, "");
+      const id = credentialIdentity(item, key);
+      const old = id !== undefined ? byId.get(id)
+        : credentialIdentity(oldItems[index], key) === undefined ? oldItems[index] : undefined;
+      return restoreValue(item, old, "", requireSource);
     });
   }
   if (!isRecord(incoming)) return incoming;
   const oldRecord = isRecord(previous) ? previous : {};
   return Object.fromEntries(Object.entries(incoming).map(([childKey, childValue]) => [
     childKey,
-    restoreValue(childValue, oldRecord[childKey], childKey),
+    restoreValue(childValue, oldRecord[childKey], childKey, requireSource),
   ]));
 }
 
 export function redactInventory(inventory: Inventory): Inventory {
   return redactPayload(inventory);
-}
-
-export function redactDashboardResponse(response: DashboardResponse): DashboardResponse {
-  return redactPayload(response);
 }

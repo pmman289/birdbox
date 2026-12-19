@@ -23,6 +23,7 @@ export default defineConfig({
     env: { BIRDBOX_PORT: String(port) },
     url: `http://127.0.0.1:${port}/api/health`,
     timeout: 60_000,
+    gracefulShutdown: { signal: "SIGTERM", timeout: 15_000 },
     reuseExistingServer: false,
   },
 });

@@ -11,9 +11,9 @@
 
 ## P1
 
-- [x] **P1-1 Agent 升级**：服务端固定 URL、目标路径、服务名和摘要，校验架构、下载前探测并保留 `.prev` 回退。证据：`src/agent-release.ts`、`src/http/mutation-routes.ts`、`agent/client.go`。
-- [x] **P1-2 版本 GC**：Agent 只保留活动、candidate、rollback 引用的版本文件，并在连续 stage 后保持数量有界。证据：`agent/bird.go` 的 `gcBirdVersions`、`agent/bird_test.go`。
-- [x] **P1-3 删除回滚**：删除资源前保存 rollback，失败时恢复所有资源。证据：`agent/bird.go`、部署生命周期测试。
+- [x] **P1-1 Agent 升级**：服务端固定 URL、目标路径、服务名和摘要，校验架构和完整发布包、切换前探测并保留 `.prev` 备份。证据：`src/agent-release.ts`、`src/http/mutation-routes.ts`、`agent/upgrade.go`、`agent/upgrade_test.go`。
+- [x] **P1-2 版本 GC**：Agent 只保留活动、candidate、rollback 引用的版本文件，并在连续 stage 后保持数量有界。证据：`agent/bird_files.go` 的 `gcBirdVersions`、`agent/bird_test.go`。
+- [x] **P1-3 删除回滚**：删除资源前保存 rollback，失败时恢复所有资源。证据：`agent/bird_transaction.go`、`agent/bird_transaction_test.go`、部署生命周期测试。
 - [x] **P1-4 长轮询断线**：请求取消会移除 waiter，任务投递到已断开的连接会重新入队。证据：`src/agent-broker.ts`、`src/http/agent-routes.ts`、`test/agent-broker.test.js`。
 - [x] **P1-5 长请求**：Fastify 不设置固定请求/连接超时，Agent 任务仍受任务级 deadline 约束。证据：`src/http/application.ts`、`test/http-timeout.test.js`。
 - [x] **P1-6 OpenWrt 架构**：支持 armv5/armv6、mips/mipsle、mips64/mips64le、softfloat 和 ELF 大小端识别；发布镜像包含 10 个 Agent 二进制。证据：`Dockerfile`、`scripts/docker-release.sh`、`src/agent-release.ts`、`test/agent-release.test.js`、接入脚本。
@@ -37,7 +37,7 @@
 
 - [x] **P3-1 Agent 主循环**：不重复注册；401 退避重试不触发重启风暴；过期任务回传 `TASK_EXPIRED`，只读任务遵守 deadline。证据：`agent/client_test.go`、`test/agent-broker.test.js`、`test/agent-release.test.js`。
 - [x] **P3-2 原子写入**：临时文件、目录和关键 rename 路径执行 fsync。
-- [x] **P3-3 预检隔离**：SSH Include 与 Agent Include 预检均写入候选版本并通过临时主配置/生成文件执行 `bird -p -c`，不切换活动 generated/resource 链接；apply 才切换活动链接。证据：`src/bird-runtime.ts`、`agent/bird.go`、`agent/bird_test.go`、`test/bird.test.js`。
+- [x] **P3-3 预检隔离**：SSH Include 与 Agent Include 预检均写入候选版本并通过临时主配置/生成文件执行 `bird -p -c`，不切换活动 generated/resource 链接；apply 才切换活动链接。证据：`src/bird-runtime.ts`、`agent/bird_config.go`、`agent/bird_test.go`、`test/bird.test.js`。
 - [x] **P3-4 离线快速失败**：后台只读 Agent RPC 在节点离线时立即返回 `AGENT_OFFLINE`。
 - [x] **P3-5 密钥回显**：Dashboard、资源响应和配置预览中的密码/密钥统一脱敏；客户端回传占位符时服务端从权威库存恢复原值。证据：`src/inventory-redaction.ts` 及其单测。
 - [x] **P3-6 持久审计与 metrics**：MySQL/内存数据库保存有界 HTTP 变更审计；登录用户可查 `/api/audit/events`；`/metrics` 提供 Prometheus 文本指标并可用 `BIRDBOX_METRICS_TOKEN` 保护；Agent 高频轮询不写入审计表。证据：`src/observability.ts`、`src/database.ts`、`src/http/audit-routes.ts`、`test/observability.test.js`。
@@ -59,10 +59,11 @@
 npm ci
 npm run typecheck:server
 npm run typecheck:web
+npm run typecheck:demos
 npm test
 (cd agent && go vet ./... && go test ./...)
 npm audit --omit=dev --audit-level=high
 npm run build
 ```
 
-所有审计项均已完成代码闭环；生产发布仍必须执行下方门槛，并对真实节点进行灰度验证。
+上面的勾选项记录代码和回归测试的覆盖范围。生产发布前还需按[开发规范](development.md)完成数据库、浏览器和容器验收，并对真实节点进行灰度验证。

@@ -11,9 +11,10 @@ test("updates the selected session control state immediately after stopping and 
   const session = { id: "session_peer", nodeId: "node_a", peerId: "peer_a", protocolName: "peer_bgp", enabled: true };
   const peer = { id: "peer_a", nodeId: "node_a", name: "Peer", address: "192.0.2.2", asn: 65002, port: 179, session, protocol };
   const dashboard = {
+    node: { id: "node_a", name: "Node A" },
     inventory: { sessions: [session] },
     peers: [peer], selectedPeer: peer,
-    runtime: { protocols: [protocol] },
+    runtime: { nodeId: "node_a", reachable: true, bird2: true, protocols: [protocol] },
     established: true,
     health: { status: "ready", totalNodes: 1, onlineNodes: 1, activeSessions: 1, normalSessions: 1, abnormalSessions: 0 },
   };

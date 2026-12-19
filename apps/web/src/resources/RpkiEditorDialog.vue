@@ -8,6 +8,7 @@ import { loadDashboard, useDashboardStore } from "../dashboard/dashboard-store";
 import MultiNodeScopeField from "../shared/MultiNodeScopeField.vue";
 import NullableNumberInput from "../shared/NullableNumberInput.vue";
 import OptionalTextInput from "../shared/OptionalTextInput.vue";
+import { credentialSafeSummary, SECRET_PLACEHOLDER } from "@birdbox/contracts/credential-fields";
 import { api, ApiError } from "../shared/api-client";
 import { deploymentSummary } from "../shared/deployment";
 import { dispatchToast } from "../shared/events";
@@ -233,7 +234,6 @@ let previewController: AbortController | null = null;
 function invalidate() { previewGeneration++; previewController?.abort(); previewController = null; preview.value = null; previewPending.value = false; }
 watch(signature, invalidate, { flush: "sync" });
 function canSwitch() { return !pending.value && !(dialog.value?.open && dirty.value && !window.confirm("放弃尚未保存的 RPKI 修改？")); }
-function safeSummary(value: unknown): string { return JSON.stringify(value, (key, v) => /^(password|birdPrivateKey|remotePublicKey)$/i.test(key) && v ? "********" : v, 2); }
 async function loadContext(compare = false) {
   const request = ++contextGeneration; contextPending.value = true; editorError.value = "";
   try {
@@ -253,8 +253,8 @@ function resolveConflict(keep: boolean) {
   if (!latest.resource) {
     editingId.value = null; baseline.value = ""; existingPassword.value = false;
     // Deleted resources no longer have server-side credentials to restore.
-    if (draft.birdPrivateKey === "********") draft.birdPrivateKey = null;
-    if (draft.remotePublicKey === "********") draft.remotePublicKey = null;
+    if (draft.birdPrivateKey === SECRET_PLACEHOLDER) draft.birdPrivateKey = null;
+    if (draft.remotePublicKey === SECRET_PLACEHOLDER) draft.remotePublicKey = null;
   }
   conflict.value = false; comparison.value = null; editorError.value = ""; invalidate();
 }
@@ -339,7 +339,7 @@ onBeforeUnmount(() => {
       <div class="rpki-editor-content">
         <p v-if="contextPending" role="status">正在加载最新编辑版本…</p>
         <p v-if="editorError" class="protocol-notice protocol-error" role="alert">{{ editorError }}</p>
-        <section v-if="conflict || (revision === null && !contextPending)" class="protocol-notice" aria-label="RPKI 库存冲突对比"><h3>草稿已保留</h3><button type="button" class="secondary-button" :disabled="contextPending || pending" @click="loadContext(true)">加载最新版本并对比</button><template v-if="comparison"><details><summary>打开时的配置</summary><pre>{{ safeSummary(initial) }}</pre></details><details open><summary>服务端最新配置</summary><pre>{{ comparison.resource ? safeSummary(comparison.resource) : '资源已被删除' }}</pre></details><details><summary>本地草稿</summary><pre>{{ safeSummary(payload()) }}</pre></details><button v-if="comparison.resource" class="secondary-button" type="button" @click="resolveConflict(false)">使用最新配置</button><button class="secondary-button" type="button" @click="resolveConflict(true)">{{ comparison.resource ? '保留草稿，重新预检' : '保留草稿，作为新资源预检' }}</button></template></section>
+        <section v-if="conflict || (revision === null && !contextPending)" class="protocol-notice" aria-label="RPKI 库存冲突对比"><h3>草稿已保留</h3><button type="button" class="secondary-button" :disabled="contextPending || pending" @click="loadContext(true)">加载最新版本并对比</button><template v-if="comparison"><details><summary>打开时的配置</summary><pre>{{ credentialSafeSummary(initial) }}</pre></details><details open><summary>服务端最新配置</summary><pre>{{ comparison.resource ? credentialSafeSummary(comparison.resource) : '资源已被删除' }}</pre></details><details><summary>本地草稿</summary><pre>{{ credentialSafeSummary(payload()) }}</pre></details><button v-if="comparison.resource" class="secondary-button" type="button" @click="resolveConflict(false)">使用最新配置</button><button class="secondary-button" type="button" @click="resolveConflict(true)">{{ comparison.resource ? '保留草稿，重新预检' : '保留草稿，作为新资源预检' }}</button></template></section>
         <fieldset class="rpki-fields" :disabled="pending || contextPending || revision === null || conflict">
           <section class="protocol-section"><div class="protocol-section-title"><span>1</span><div><h3>来源与下发节点</h3><p>RPKI-RTR 自动获取验证缓存；本地文件适合已维护 ROA 文件的节点。</p></div></div><div class="dialog-grid">
             <div class="field"><label for="rpkiLabel">显示名称</label><input id="rpkiLabel" v-model.trim="draft.label" maxlength="80" required @input="syncNames"></div>

@@ -36,10 +36,10 @@ export function parseRoaEntries(raw: string, family: AddressFamily, limit = 200)
   return { entries, truncated, limit };
 }
 
-export async function inspectRoaTable(node: ManagedNode, tableInput: string, family: AddressFamily) {
+export async function inspectRoaTable(node: ManagedNode, tableInput: string, family: AddressFamily, signal?: AbortSignal) {
   const table = normalizeId(tableInput, "ROA Table");
-  const result = node.transport === "agent" ? await executeNodeRpc(node, "bird.routes", { socketPath: node.socketPath, table }, 25_000)
-    : await executeNodeCommand(node, `birdc -s '${node.socketPath}' 'show route table ${table} all' 2>&1`, { timeout: 20_000, maxBuffer: 2 * 1024 * 1024 });
+  const result = node.transport === "agent" ? await executeNodeRpc(node, "bird.routes", { socketPath: node.socketPath, table }, 25_000, signal)
+    : await executeNodeCommand(node, `birdc -s '${node.socketPath}' 'show route table ${table} all' 2>&1`, { timeout: 20_000, maxBuffer: 2 * 1024 * 1024, signal });
   if (!result.ok) throw new Error(result.stderr || result.stdout || "无法查询 ROA Table");
   if (/^(?:\d{4}[- ])?(?:syntax error|No such|No valid|Table .*not found)/im.test(result.stdout)) throw new Error(result.stdout.trim());
   return parseRoaEntries(result.stdout, family);

@@ -92,13 +92,13 @@ filter rpki_import_v4
 
 作用域从多个节点缩小时，Birdbox 会同时预检旧、新作用域，确保被移除节点能安全撤下对应声明。指定节点列表不能为空。
 
-Function、Filter 或 Static 自定义源码引用 ROA Table 时，其作用域必须完全包含在 RPKI 资源作用域内。Birdbox 会沿 Function 等中间资源递归检查；即使 Filter 没有直接写出 Table 名称，也不能通过间接 Function 绕过作用域限制。新增节点同样会重新检查全局策略的完整依赖链。
+Function、Filter、Static 自定义源码或协议内联 Filter 引用 ROA Table 时，其作用域必须完全包含在 RPKI 资源作用域内。Birdbox 会沿 Function 等中间资源递归检查；即使 Filter 没有直接写出 Table 名称，也不能通过间接 Function 绕过作用域限制。新增节点同样会重新检查全局策略的完整依赖链。
 
-如果 Function、Filter、Define 或 Static 自定义源码引用 RPKI 名称或 ROA Table，Birdbox 会阻止删除或危险改名。先更新引用者，再修改 RPKI 资源。
+删除 RPKI 来源、改名或撤下 ROA Table 前，先检查编辑器列出的引用，包括协议中直接编写的规则。只有使用该来源的节点才会限制这些操作。其他节点上独立的同名表可以单独管理。
 
 ## 保存与验证
 
-保存 RPKI 会对所有受影响节点执行完整配置预检和部署。预检能发现 BIRD 语法、文件 Include 和标识符问题，但不能保证：
+保存 RPKI 时只对配置发生变化的节点执行完整配置预检和部署。预检能发现 BIRD 语法、文件 Include 和标识符问题，但不能保证：
 
 - 本地 ROA 文件会持续更新；
 - RPKI Cache 长期可达；

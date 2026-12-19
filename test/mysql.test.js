@@ -10,12 +10,7 @@ import { InventoryStore } from "../src/store.js";
 
 const mysqlUrl = process.env.BIRDBOX_TEST_MYSQL_URL;
 
-test("persists inventory, revision conflicts, and multi-session auth in MySQL", {
-  skip: !mysqlUrl,
-}, async (context) => {
-  const root = await fs.mkdtemp(path.join(os.tmpdir(), "birdbox-mysql-"));
-  context.after(() => fs.rm(root, { recursive: true, force: true }));
-
+async function openDatabase(context) {
   const database = createDatabaseFromEnvironment({
     NODE_ENV: "integration",
     BIRDBOX_DATABASE_URL: mysqlUrl,
@@ -26,6 +21,71 @@ test("persists inventory, revision conflicts, and multi-session auth in MySQL", 
   context.after(() => database.close());
   await database.initialize();
   assert.equal(database.connectionLimit, 2);
+  return database;
+}
+
+test("MySQL commits inventory, journal and draft together even when the last row conflicts", {
+  skip: !mysqlUrl,
+}, async (context) => {
+  const database = await openDatabase(context);
+  const suffix = process.pid + "_" + Date.now();
+  // The draft sorts last, so a conflict forces InnoDB to undo two updates.
+  const inventoryKey = "inventory_" + suffix;
+  const journalKey = "deployment_" + suffix;
+  const draftKey = "ospf_" + suffix;
+  const inventory = await database.createState(inventoryKey, { metric: 10 });
+  const journal = await database.createState(journalKey, { direction: "rollback" });
+  const draft = await database.createState(draftKey, { savedAt: 42 });
+  const advance = { key: journalKey, expectedRevision: journal.revision, value: { direction: "forward" } };
+  const clear = { key: draftKey, expectedRevision: draft.revision, value: {} };
+  const next = { metric: 20 };
+  await assert.rejects(
+    database.replaceState(inventoryKey, inventory.revision, next, { ...clear, expectedRevision: draft.revision + 1 }, advance),
+    { code: "STATE_CONFLICT" },
+  );
+  assert.deepEqual(await database.readState(inventoryKey), inventory);
+  assert.deepEqual(await database.readState(journalKey), journal);
+  assert.deepEqual(await database.readState(draftKey), draft);
+
+  await database.replaceState(inventoryKey, inventory.revision, next, clear, advance);
+  assert.deepEqual(await database.readState(inventoryKey), { revision: inventory.revision + 1, value: next });
+  assert.deepEqual(await database.readState(journalKey), { revision: journal.revision + 1, value: advance.value });
+  assert.deepEqual(await database.readState(draftKey), { revision: draft.revision + 1, value: clear.value });
+});
+
+test("MySQL commit confirmation waits for the previous writer instead of reading its old snapshot", {
+  skip: !mysqlUrl,
+}, async (context) => {
+  const database = await openDatabase(context);
+  const key = "confirm_" + process.pid + "_" + Date.now();
+  const before = await database.createState(key, { phase: "before" });
+  const after = { phase: "after" };
+  const session = await database.pool.getConnection();
+  try {
+    await session.beginTransaction();
+    await session.execute(
+      "UPDATE birdbox_state SET document = ?, revision = revision + 1 WHERE state_key = ?",
+      [JSON.stringify(after), key],
+    );
+    assert.deepEqual(await database.readState(key), before);
+    const confirmation = database.readState(key, { waitForWriter: true });
+    const waiting = Symbol("waiting");
+    const early = await Promise.race([confirmation, new Promise(resolve => setTimeout(resolve, 50, waiting))]);
+    await session.commit();
+    assert.deepEqual(await confirmation, { revision: before.revision + 1, value: after });
+    assert.equal(early, waiting);
+  } finally {
+    await session.rollback();
+    session.release();
+  }
+});
+
+test("persists inventory, revision conflicts, and multi-session auth in MySQL", {
+  skip: !mysqlUrl,
+}, async (context) => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "birdbox-mysql-"));
+  context.after(() => fs.rm(root, { recursive: true, force: true }));
+  const database = await openDatabase(context);
 
   const stateKey = `it_${process.pid}_${Date.now()}`;
   await database.createState(stateKey, { count: 0 });
@@ -58,6 +118,15 @@ test("persists inventory, revision conflicts, and multi-session auth in MySQL", 
     () => database.replaceState(stateKey, initial.revision, { count: 99 }),
     (error) => error.code === "STATE_CONFLICT" && error.status === 409,
   );
+
+  const journalKey = "companion_" + stateKey;
+  const journal = await database.createState(journalKey, { direction: "rollback" });
+  const advance = { key: journalKey, expectedRevision: journal.revision, value: { direction: "forward" } };
+  await assert.rejects(database.replaceState(stateKey, initial.revision, { count: 99 }, advance), { code: "STATE_CONFLICT" });
+  assert.deepEqual(await database.readState(journalKey, { waitForWriter: true }), journal);
+  const updated = await database.replaceState(stateKey, concurrent.revision, { count: 100 }, advance);
+  assert.deepEqual(await database.readState(stateKey), updated);
+  assert.deepEqual(await database.readState(journalKey), { revision: journal.revision + 1, value: advance.value });
 
   let signalLocked;
   let releaseLock;
@@ -146,4 +215,70 @@ test("persists inventory, revision conflicts, and multi-session auth in MySQL", 
     await incompatibleDatabase?.close();
     await database.pool.execute("DELETE FROM birdbox_schema_migrations WHERE version = ?", [futureVersion]);
   }
+});
+
+test("MySQL HTTP deployment rolls back a node failure and confirms a lost commit response without reapplying", {
+  skip: !mysqlUrl, timeout: 30_000,
+}, async t => {
+  const { setupResourceApi } = await import("./helpers/resource-api.js");
+  const db = await openDatabase(t);
+  // Use the real deployment lock and JSON records, with private names for this
+  // test so an existing integration database keeps its own inventory and journal.
+  const prefix = `deploy_${process.pid}_${Date.now()}_`;
+  const reads = [];
+  let lostResponse = false;
+  const database = {
+    initialize: () => db.initialize(),
+    ping: () => db.ping(),
+    withLock: (name, ...args) => db.withLock(prefix + name, ...args),
+    createState: (key, ...args) => db.createState(prefix + key, ...args),
+    mutateState: (key, ...args) => db.mutateState(prefix + key, ...args),
+    readState(key, options) {
+      if (lostResponse && options?.waitForWriter) reads.push(key);
+      return db.readState(prefix + key, options);
+    },
+    async replaceState(key, revision, value, ...companions) {
+      const changes = companions.map(item => ({ ...item, key: prefix + item.key }));
+      const result = await db.replaceState(prefix + key, revision, value, ...changes);
+      if (!lostResponse && key === "inventory" && companions.some(item => item.key === "deployment_journal")) {
+        lostResponse = true;
+        throw new Error("test connection closed after COMMIT");
+      }
+      return result;
+    },
+  };
+  const h = await setupResourceApi(t, { database });
+  const before = await database.readState("inventory");
+  const preview = await h.request("POST", "/api/defines/preview", {
+    name: "HTTP_NET", label: "全局前缀", nodeIds: null, type: "cidr4", entries: ["203.0.113.0/24"],
+  });
+  assert.equal(preview.statusCode, 200, preview.body);
+  const { resource, previewId, inventoryRevision, candidateHash, valid } = preview.json();
+  assert.equal(valid, true);
+  const save = () => h.request("POST", "/api/defines", {
+    ...resource, mode: "apply", previewId, inventoryRevision, candidateHash,
+  });
+  const targets = method => h.calls.filter(call => call.method === method).map(call => call.nodeId);
+  h.failures.set("two:bird.apply", "reload failed");
+  assert.equal((await save()).statusCode, 502);
+  assert.deepEqual(targets("bird.rollback"), ["two", "one"]);
+  assert.deepEqual(await database.readState("inventory"), before);
+  assert.equal((await h.deploymentService.readJournal()).active, null);
+  assert.equal(lostResponse, false);
+
+  h.failures.clear();
+  h.calls.length = 0;
+  const applied = await save();
+  assert.equal(applied.statusCode, 201, applied.body);
+  assert.equal(lostResponse, true);
+  assert.deepEqual(reads, ["inventory", "deployment_journal"]);
+  assert.deepEqual(targets("bird.apply"), ["one", "two"]);
+  assert.deepEqual(targets("bird.rollback"), []);
+  const durable = await database.readState("inventory");
+  assert.equal(durable.revision, before.revision + 1);
+  assert.deepEqual(durable.value.defines, [resource]);
+  assert.equal((await h.deploymentService.readJournal()).active, null);
+  h.calls.length = 0;
+  assert.equal((await save()).statusCode, 409);
+  assert.equal(h.calls.length, 0);
 });

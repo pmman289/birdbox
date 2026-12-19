@@ -138,19 +138,6 @@ test("OSPF 桌面工作区覆盖拓扑、链路、策略、预览、详情和失
   await expect(page.locator(".ospf-topology-node")).toHaveCount(4);
   await expect(page.locator(".ospf-link")).toHaveCount(2);
   await expect(page.locator(".ospf-topology-canvas")).not.toHaveCSS("display", "none");
-  if (testInfo.project.name === "mobile") {
-    const canvas = page.locator(".ospf-topology-canvas");
-    await canvas.scrollIntoViewIfNeeded();
-    const canvasBox = await canvas.boundingBox();
-    if (!canvasBox) throw new Error("OSPF topology canvas is not visible");
-    // The large topology intentionally supports panning. On a narrow viewport
-    // the first link is initially left of the viewport, so exercise the same
-    // blank-canvas pan a user would perform before editing it.
-    await page.mouse.move(canvasBox.x + canvasBox.width * 0.8, canvasBox.y + canvasBox.height * 0.8);
-    await page.mouse.down();
-    await page.mouse.move(canvasBox.x + canvasBox.width * 0.8 + 220, canvasBox.y + canvasBox.height * 0.8, { steps: 5 });
-    await page.mouse.up();
-  }
   await page.screenshot({ path: testInfo.outputPath("ospf-workspace.png"), fullPage: true });
 
   await page.getByRole("button", { name: /编辑 local 到 edge 的 OSPF 链路/ }).click();
@@ -201,29 +188,35 @@ test("OSPF 桌面工作区覆盖拓扑、链路、策略、预览、详情和失
   await expect(page.locator(".ospf-runtime-dialog")).toContainText("198.18.0.1/32");
   await page.getByRole("button", { name: "关闭 OSPF 运行详情" }).click();
 
+  // Auto-fit depends on the available canvas width.
+  const zoom = page.locator(".ospf-topology-zoom span");
+  const initialZoom = Number.parseInt(await zoom.innerText(), 10);
   await page.getByRole("button", { name: "放大拓扑" }).click();
-  await expect(page.locator(".ospf-topology-zoom")).toContainText("110%");
-  if (testInfo.project.name === "mobile") {
-    const canvas = page.locator(".ospf-topology-canvas");
-    await canvas.scrollIntoViewIfNeeded();
-    const canvasBox = await canvas.boundingBox();
-    if (!canvasBox) throw new Error("OSPF topology canvas is not visible");
-    await page.mouse.move(canvasBox.x + canvasBox.width * 0.8, canvasBox.y + canvasBox.height * 0.8);
-    await page.mouse.down();
-    await page.mouse.move(canvasBox.x + canvasBox.width * 0.8 + 260, canvasBox.y + canvasBox.height * 0.8, { steps: 5 });
-    await page.mouse.up();
+  await expect(zoom).toHaveText(`${initialZoom + 10}%`);
+  await page.locator(".ospf-topology-zoom").getByRole("button", { name: "重置" }).click();
+  await expect(zoom).toHaveText(`${initialZoom}%`);
+  const canvas = page.locator(".ospf-topology-canvas");
+  await canvas.evaluate(element => element.scrollIntoView({ block: "center", behavior: "instant" }));
+  for (const node of await page.locator(".ospf-topology-node").all()) {
+    await expect(node).toBeInViewport({ ratio: 0.98 });
   }
   const topologyNode = page.locator(".ospf-topology-node").first();
-  await topologyNode.scrollIntoViewIfNeeded();
   const nodeBefore = await topologyNode.boundingBox();
   if (!nodeBefore) throw new Error("OSPF node is not visible");
   const layoutPatchesBeforeDrag = requests.filter((item) => item === "PATCH /api/ospf/layout").length;
-  await page.mouse.move(nodeBefore.x + 20, nodeBefore.y + 20);
+  const dragX = nodeBefore.x + nodeBefore.width / 2;
+  const dragY = nodeBefore.y + nodeBefore.height / 2;
+  const patch = page.waitForRequest(request => request.method() === "PATCH" && new URL(request.url()).pathname === "/api/ospf/layout");
+  await page.mouse.move(dragX, dragY);
   await page.mouse.down();
-  await page.mouse.move(nodeBefore.x + 90, nodeBefore.y + 60, { steps: 4 });
+  await page.mouse.move(dragX + 45, dragY + 35, { steps: 4 });
   await page.mouse.up();
   await expect.poll(() => requests.filter((item) => item === "PATCH /api/ospf/layout").length).toBe(layoutPatchesBeforeDrag + 1);
-  await expect(page.locator(".ospf-topology-node").first()).toBeVisible();
+  const nodeAfter = await topologyNode.boundingBox();
+  if (!nodeAfter) throw new Error("dragged OSPF node is not visible");
+  expect(Math.abs(nodeAfter.x - nodeBefore.x - 45)).toBeLessThan(2);
+  expect(Math.abs(nodeAfter.y - nodeBefore.y - 35)).toBeLessThan(2);
+  expect(Object.keys((await patch).postDataJSON().layout)).toEqual(["local"]);
   expect(pageErrors).toEqual([]);
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= document.documentElement.clientWidth)).toBe(true);
 });
@@ -393,9 +386,13 @@ test("OSPF 20 节点 100 链路拓扑保持可交互", async ({ page }, testInfo
   await expect(page.locator("#ospfWorkspace")).toBeVisible();
   await expect(page.locator(".ospf-topology-node")).toHaveCount(20);
   await expect(page.locator(".ospf-link")).toHaveCount(100);
+  // Auto-fit depends on the available canvas width.
+  const zoom = page.locator(".ospf-topology-zoom span");
+  const initialZoom = Number.parseInt(await zoom.innerText(), 10);
   await page.getByRole("button", { name: "放大拓扑" }).click();
+  await expect(zoom).toHaveText(`${initialZoom + 10}%`);
   await page.getByRole("button", { name: "缩小拓扑" }).click();
-  await expect(page.locator(".ospf-topology-zoom")).toContainText("100%");
+  await expect(zoom).toHaveText(`${initialZoom}%`);
   expect(Date.now() - started).toBeLessThan(10_000);
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= document.documentElement.clientWidth)).toBe(true);
   expect(pageErrors).toEqual([]);
@@ -461,5 +458,335 @@ test("OSPF 320/375/390/430px 移动布局不重叠且关键操作可见", async 
     await expect(page.getByRole("button", { name: "保存并应用" })).toBeVisible();
     await expect(page.getByRole("button", { name: "查询路径" })).toBeVisible();
     await page.screenshot({ path: testInfo.outputPath(`ospf-mobile-${width}.png`), fullPage: true });
+  }
+});
+
+type ReviewedOspfRequest = {
+  name: string;
+  inventoryRevision: number;
+  draftSavedAt: string | null;
+  useActiveCredentials?: boolean;
+  layout?: typeof domain.layout;
+  previewId?: string;
+};
+
+function reviewedOspfResponse() {
+  return {
+    valid: true, previewId: "review-local", candidateHash: "candidate-local", inventoryRevision: 9,
+    configs: ["local", "edge"].map(nodeId => ({
+      nodeId, config: `protocol ospf ` + nodeId,
+      checked: nodeId === "local", diff: { changed: nodeId === "local", added: 1, removed: 0 }, validation: { ok: true },
+    })),
+  };
+}
+
+test("OSPF 切换域独立恢复版本，移动节点不撤销预检，应用仅列出变化节点", async ({ page }) => {
+  const other = { ...domain, id: "saved", name: "旧版本草稿" };
+  const requests: ReviewedOspfRequest[] = [];
+  const runtimeRequests: string[] = [];
+  await page.route("**/api/dashboard*", route => route.fulfill({ json: dashboardPayload() }));
+  await page.route("**/api/ospf", route => route.fulfill({ json: {
+    domains: [domain, other], inventory: { ...inventory, ospfDomains: [domain] }, inventoryRevision: 9, layout: domain.layout,
+    drafts: { saved: { domain: other, inventoryRevision: 8, savedAt: "2026-01-21T12:00:00.000Z" } },
+  } }));
+  await page.route("**/api/ospf/*/runtime", route => {
+    runtimeRequests.push(new URL(route.request().url()).pathname);
+    return route.fulfill({ json: runtime });
+  });
+  await page.route("**/api/nodes/*/interfaces", route => route.fulfill({ json: { interfaces: ["bbtest23"] } }));
+  await page.route("**/api/ospf/preview", route => {
+    requests.push(route.request().postDataJSON());
+    return route.fulfill({ json: reviewedOspfResponse() });
+  });
+  await page.route("**/api/ospf/layout", route => route.fulfill({ json: route.request().postDataJSON() }));
+  await authenticate(page);
+  await openOspfWorkspace(page);
+  const picker = page.locator(".ospf-domain-picker select");
+  await expect(picker).toHaveValue(domain.id);
+  await picker.selectOption(other.id);
+  await expect(page.locator(".ospf-conflict-panel")).toContainText("库存已变化");
+  await expect(page.locator(".ospf-domain-name")).toHaveValue(other.name);
+  await picker.selectOption(domain.id);
+  await expect(page.locator(".ospf-conflict-panel")).toHaveCount(0);
+  await expect(page.locator(".ospf-domain-name")).toHaveValue(domain.name);
+  expect(runtimeRequests).not.toContain("/api/ospf/saved/runtime");
+
+  await page.getByRole("button", { name: "预检配置", exact: true }).click();
+  await page.getByRole("button", { name: "关闭 OSPF 配置预览" }).click();
+  expect(requests[0]).toMatchObject({ inventoryRevision: 9, draftSavedAt: null, name: domain.name });
+  expect(requests[0]).not.toHaveProperty("layout");
+  const canvas = page.locator(".ospf-topology-canvas");
+  await canvas.evaluate(element => element.scrollIntoView({ block: "center", behavior: "instant" }));
+  const node = await canvas.locator(".ospf-topology-node").first().boundingBox();
+  if (!node) throw new Error("OSPF 节点未加载");
+  const patch = page.waitForRequest(request => request.method() === "PATCH" && request.url().endsWith("/api/ospf/layout"));
+  const x = node.x + node.width / 2, y = node.y + node.height / 2;
+  await page.mouse.move(x, y);
+  await page.mouse.down();
+  await page.mouse.move(x + 30, y + 20, { steps: 4 });
+  await page.mouse.up();
+  expect(Object.keys((await patch).postDataJSON().layout)).toEqual(["local"]);
+  await page.getByRole("button", { name: "保存并应用", exact: true }).click();
+  const rows = page.locator(".ospf-apply-list .ospf-apply-row");
+  await expect(rows).toHaveCount(1);
+  await expect(rows).toContainText("E2E Router Alpha");
+  expect(requests).toHaveLength(1);
+});
+
+test("OSPF 保留内容相同的旧版草稿后切换域无需丢弃修改", async ({ page }) => {
+  const saved = {
+    ...domain, id: "saved", name: "已保存草稿",
+    links: domain.links.map(link => ({
+      ...link, areaId: "backbone",
+      endpoints: [
+        { nodeId: link.fromNodeId, interfaceName: link.localInterface },
+        { nodeId: link.toNodeId, interfaceName: link.remoteInterface },
+      ],
+    })),
+  };
+  await page.route("**/api/dashboard*", route => route.fulfill({ json: dashboardPayload() }));
+  await page.route("**/api/ospf", route => route.fulfill({ json: {
+    domains: [domain, saved], inventory: { ...inventory, ospfDomains: [domain] }, inventoryRevision: 9,
+    drafts: { saved: { domain: saved, inventoryRevision: 8, savedAt: "2026-01-21T12:00:00.000Z" } },
+  } }));
+  await page.route("**/api/ospf/*/runtime", route => route.fulfill({ json: runtime }));
+  await page.route("**/api/nodes/*/interfaces", route => route.fulfill({ json: { interfaces: ["bbtest23"] } }));
+  await page.route("**/api/ospf/preview", route => route.fulfill({ json: reviewedOspfResponse() }));
+  await authenticate(page);
+  await openOspfWorkspace(page);
+  const picker = page.locator(".ospf-domain-picker select");
+  await picker.selectOption(saved.id);
+  await page.getByRole("button", { name: "加载最新版本并对比" }).click();
+  await page.getByRole("button", { name: "保留草稿并重新预检" }).click();
+  await page.getByRole("button", { name: "关闭 OSPF 配置预览" }).click();
+  const prompts: string[] = [];
+  page.on("dialog", async dialog => {
+    prompts.push(dialog.message());
+    await dialog.dismiss();
+  });
+  await picker.selectOption(domain.id);
+  expect(prompts).toEqual([]);
+  await expect(picker).toHaveValue(domain.id);
+});
+
+test("OSPF 两个窗口并发保存时可对比生效配置和新草稿，保留本地编辑后重新预检", async ({ page, context }) => {
+  const stamp = "2026-01-21T12:00:00.008Z";
+  let draft: ReviewedOspfRequest | undefined;
+  const previewRequests: ReviewedOspfRequest[] = [];
+  const writes: ReviewedOspfRequest[] = [];
+  await context.route("**/api/dashboard*", route => route.fulfill({ json: dashboardPayload() }));
+  await context.route("**/api/ospf", route => route.fulfill({ json: {
+    domains: [domain], inventory: { ...inventory, ospfDomains: [domain] }, inventoryRevision: 9, layout: domain.layout,
+    drafts: draft ? { [domain.id]: { domain: draft, inventoryRevision: 9, savedAt: stamp } } : {},
+  } }));
+  await context.route("**/api/ospf/ospf_e2e", route => {
+    const body: ReviewedOspfRequest = route.request().postDataJSON();
+    writes.push(body);
+    if (draft && body.draftSavedAt !== stamp) {
+      return route.fulfill({ status: 409, json: { code: "STATE_CONFLICT", error: "OSPF 草稿已被其他操作修改" } });
+    }
+    draft = body;
+    return route.fulfill({ json: { domain: draft, inventoryRevision: 9, draft: true } });
+  });
+  await context.route("**/api/ospf/*/runtime", route => route.fulfill({ json: runtime }));
+  await context.route("**/api/nodes/*/interfaces", route => route.fulfill({ json: { interfaces: ["bbtest23"] } }));
+  await context.route("**/api/ospf/render", route => route.fulfill({ json: { configs: [] } }));
+  await context.route("**/api/ospf/preview", route => {
+    previewRequests.push(route.request().postDataJSON());
+    return route.fulfill({ json: reviewedOspfResponse() });
+  });
+  await authenticate(page);
+  await openOspfWorkspace(page);
+  const other = await context.newPage();
+  await other.goto("/");
+  await openOspfWorkspace(other);
+  await expect(other.locator(".ospf-domain-name")).toHaveValue(domain.name);
+  await page.locator(".ospf-domain-name").fill("窗口一的编辑");
+  await page.getByRole("button", { name: /编辑 local 到 edge 的 OSPF 链路/ }).click();
+  await page.locator(".ospf-link-advanced > summary").click();
+  await page.locator(".ospf-link-advanced").getByLabel("认证密码").fill("typed-in-window-one");
+  await other.locator(".ospf-domain-name").fill("窗口二的草稿");
+  await other.getByRole("button", { name: "保存草稿", exact: true }).click();
+  await expect(other.locator(".ospf-health-grid")).toContainText("草稿已保存，尚未应用");
+  await page.getByRole("button", { name: "保存草稿", exact: true }).click();
+  await page.getByRole("button", { name: "加载最新版本并对比" }).click();
+  const comparison = page.locator(".ospf-conflict-comparison");
+  await expect(comparison).toContainText("窗口二的草稿");
+  await expect(comparison).toContainText(domain.name);
+  await expect(comparison).toContainText("沿用最新生效配置");
+  await expect(comparison).toContainText("********");
+  await expect(comparison).not.toContainText("typed-in-window-one");
+  await expect(page.locator(".ospf-domain-name")).toHaveValue("窗口一的编辑");
+  await comparison.getByRole("button", { name: "保留草稿并重新预检" }).click();
+  await expect(page.locator(".ospf-preview-dialog")).toBeVisible();
+  expect(writes.map(row => row.draftSavedAt)).toEqual([null, null]);
+  expect(previewRequests).toHaveLength(1);
+  expect(previewRequests[0]).toMatchObject({
+    name: "窗口一的编辑", draftSavedAt: stamp, useActiveCredentials: true, inventoryRevision: 9,
+  });
+  await other.close();
+});
+
+test("离开 OSPF 工作区可取消长时间预检，迟到的结果不会打开应用确认框", async ({ page }) => {
+  await page.route("**/api/dashboard*", route => route.fulfill({ json: dashboardPayload() }));
+  await page.route("**/api/ospf", route => route.fulfill({ json: { domains: [domain], layout: domain.layout, inventory } }));
+  await page.route("**/api/ospf/*/runtime", route => route.fulfill({ json: runtime }));
+  await page.route("**/api/nodes/*/interfaces", route => route.fulfill({ json: { interfaces: ["bbtest23"] } }));
+  let resume!: () => void;
+  const held = new Promise<void>(resolve => { resume = resolve; });
+  let checks = 0;
+  await page.route("**/api/ospf/preview", async route => {
+    checks++;
+    if (checks === 1) await held;
+    await route.fulfill({ json: reviewedOspfResponse() });
+  });
+  await authenticate(page);
+  await openOspfWorkspace(page);
+  const apply = page.getByRole("button", { name: "保存并应用", exact: true });
+  await expect(apply).toBeEnabled();
+  try {
+    await apply.click();
+    await expect.poll(() => checks).toBe(1);
+    await page.locator("#sessionWorkspaceTab").click();
+    await expect(page.locator("#sessionWorkspace")).toBeVisible();
+    await openOspfWorkspace(page);
+    await expect(apply).toBeEnabled();
+  } finally {
+    resume();
+  }
+  await apply.click();
+  await expect(page.locator(".ospf-apply-dialog")).toBeVisible();
+  await expect(page.locator(".ospf-preview-dialog")).not.toBeVisible();
+  expect(checks).toBe(2);
+});
+
+test("OSPF 查询路径切换目标会取消旧查询，保留中途失败前的每一跳", async ({ page }, testInfo) => {
+  await page.route("**/api/dashboard*", route => route.fulfill({ json: dashboardPayload() }));
+  await page.route("**/api/ospf", route => route.fulfill({ json: { domains: [domain], layout: domain.layout, inventory } }));
+  await page.route("**/api/ospf/*/runtime", route => route.fulfill({ json: runtime }));
+  await page.route("**/api/nodes/*/interfaces", route => route.fulfill({ json: { interfaces: ["bbtest23"] } }));
+  const calls: string[] = [];
+  let release!: () => void;
+  const held = new Promise<void>(resolve => { release = resolve; });
+  await page.route("**/api/nodes/*/route-path?*", async route => {
+    const uri = new URL(route.request().url());
+    const nodeId = uri.pathname.split("/").at(-2)!;
+    const target = uri.searchParams.get("target")!;
+    calls.push(`${nodeId}-${target}`);
+    if (target === "10.0.0.9") await held;
+    if (nodeId === "edge" && target === "10.0.0.8") {
+      return route.fulfill({ json: { node: { id: nodeId }, target, routes: [], error: "读取 BIRD 失败", reachable: false } });
+    }
+    const via = nodeId === "local" ? "bbtest23" : nodeId === "edge" ? "bbtest24" : null;
+    return route.fulfill({ json: {
+      node: { id: nodeId }, target, reachable: true, error: null,
+      routes: [{ prefix: `${target}/32`, summary: via ? "unicast" : "dev lo", details: "",
+        nextHops: via ? [{ address: "192.0.2.2", interface: via }] : [{ address: null, interface: "lo" }] }],
+    } });
+  });
+  await authenticate(page);
+  await openOspfWorkspace(page);
+  await expect(page.locator(".ospf-link")).toHaveCount(2);
+  await page.getByRole("button", { name: "查询路径", exact: true }).click();
+  const dialog = page.locator(".ospf-path-dialog");
+  const start = dialog.locator("select");
+  const target = dialog.locator("input");
+  const send = dialog.locator("button[type=submit]");
+  await start.selectOption("local");
+  await target.fill("10.0.0.9");
+  await send.click();
+  await expect.poll(() => calls).toContain("local-10.0.0.9");
+  try {
+    await target.fill("10.0.0.8");
+    await expect(send).toBeEnabled({ timeout: 3000 });
+    await send.click();
+    await expect(dialog.locator(".ospf-path-error")).toContainText("读取 BIRD 失败");
+    await expect(dialog.locator(".ospf-path-step-list li")).toHaveCount(1);
+    await expect(dialog.locator(".ospf-path-arrow")).toHaveCount(1);
+  } finally {
+    release();
+  }
+  await target.fill("10.0.0.7");
+  await expect(dialog.locator(".ospf-path-error")).toHaveCount(0);
+  await expect(dialog.locator(".ospf-path-step-list")).toHaveCount(0);
+  await send.click();
+  await expect(dialog.locator(".ospf-path-step-list li")).toHaveCount(3);
+  await expect(dialog.locator(".ospf-path-arrow")).toHaveCount(2);
+  await expect(dialog.locator(".ospf-path-node.active")).toHaveCount(3);
+  await expect(dialog).not.toContainText("10.0.0.9");
+  expect(calls).not.toContain("edge-10.0.0.9");
+  await expect.poll(() => dialog.locator(".ospf-path-viewport").evaluate(view => {
+    const frame = view.getBoundingClientRect();
+    return [...view.querySelectorAll(".ospf-path-node")].every(card => {
+      const box = card.getBoundingClientRect();
+      return box.left >= frame.left && box.right <= frame.right && box.top >= frame.top && box.bottom <= frame.bottom;
+    });
+  })).toBe(true);
+  const viewport = dialog.locator(".ospf-path-viewport");
+  await viewport.scrollIntoViewIfNeeded();
+  expect(await viewport.evaluate(view => {
+    const frame = view.getBoundingClientRect();
+    const toolbar = view.parentElement!.querySelector(".ospf-path-viewport-tools")!.getBoundingClientRect();
+    const legend = view.parentElement!.querySelector(".ospf-path-legend")!.getBoundingClientRect();
+    return toolbar.bottom <= frame.top && legend.top >= frame.bottom;
+  })).toBe(true);
+  await dialog.locator(".ospf-path-topology").screenshot({ path: testInfo.outputPath("ospf-route-path.png") });
+  const zoom = dialog.locator(".ospf-path-viewport-tools span");
+  const scale = Number.parseInt(await zoom.innerText(), 10);
+  await dialog.getByRole("button", { name: "放大路径拓扑" }).click();
+  await expect(zoom).toHaveText(`${scale + 10}%`);
+  await dialog.getByRole("button", { name: "重置路径拓扑视口" }).click();
+  await expect(zoom).toHaveText(`${scale}%`);
+  expect(await dialog.evaluate(element => element.scrollWidth <= element.clientWidth)).toBe(true);
+  await start.selectOption("edge");
+  await expect(dialog.locator(".ospf-path-step-list")).toHaveCount(0);
+  await dialog.getByRole("button", { name: "关闭 OSPF 路径查询" }).click();
+  await expect(dialog).not.toBeVisible();
+});
+
+test("OSPF 只查询编辑中的端点，慢速接口发现保留手动输入，双栈邻居按链路合并", async ({ page }) => {
+  const calls: string[] = [];
+  const local = Promise.withResolvers<void>();
+  await page.route("**/api/dashboard*", route => route.fulfill({ json: dashboardPayload() }));
+  await page.route("**/api/ospf", route => route.fulfill({ json: { domains: [domain], layout: domain.layout, inventory } }));
+  await page.route("**/api/ospf/*/runtime", route => route.fulfill({ json: runtime }));
+  await page.route("**/api/nodes/*/interfaces", async route => {
+    const id = new URL(route.request().url()).pathname.split("/").at(-2)!;
+    calls.push(id);
+    if (id === "local") await local.promise;
+    await route.fulfill({ json: { interfaces: [id + "0", id + "0", "invalid name"] } });
+  });
+  await authenticate(page);
+  await openOspfWorkspace(page);
+  await expect(page.locator(".ospf-runtime .runtime-summary-card strong").first()).toHaveText("2");
+  expect(calls).toEqual([]);
+
+  const fields = page.locator(".ospf-link-endpoints");
+  try {
+    await page.getByRole("button", { name: /编辑 local 到 edge 的 OSPF 链路/ }).click();
+    await expect(fields.locator("select")).toContainText("edge0");
+    await expect(fields.locator("select")).not.toContainText("invalid name");
+    const manual = fields.locator("input");
+    await manual.fill("manual0");
+    const loaded = page.waitForResponse(response => response.url().endsWith("/api/nodes/local/interfaces"));
+    local.resolve();
+    await loaded;
+    await expect(manual).toBeFocused();
+    await expect(manual).toHaveValue("manual0");
+    await manual.blur();
+    const first = fields.locator("select").first();
+    await expect(first).toHaveValue("manual0");
+    await expect(first).toContainText("local0");
+    await expect(first).not.toContainText("edge0");
+    await expect(first.locator('option[value="local0"]')).toHaveCount(1);
+    await expect(fields).toContainText("手动指定或回退输入");
+    await first.selectOption("local0");
+    await expect(fields.locator("div").first()).toContainText("已自动发现");
+    expect([...calls].sort()).toEqual(["edge", "local"]);
+    await page.getByRole("button", { name: /编辑 edge 到 core 的 OSPF 链路/ }).click();
+    await expect(fields.locator("select").last()).toContainText("core0");
+    expect([...calls].sort()).toEqual(["core", "edge", "local"]);
+  } finally {
+    local.resolve();
   }
 });

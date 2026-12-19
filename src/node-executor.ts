@@ -1,6 +1,7 @@
-import { execFile, type ExecFileException, type ExecFileOptionsWithStringEncoding } from "node:child_process";
+import { AsyncLocalStorage } from "node:async_hooks";
 import path from "node:path";
 
+import { nodeProcess, type NodeProcessError } from "./node-process.js";
 import type { ManagedNode } from "../packages/contracts/src/inventory.js";
 import { assertValidation, normalizeNode } from "./bird-normalize-common.js";
 import type { AgentBroker } from "./agent-broker.js";
@@ -20,12 +21,14 @@ export interface NodeExecutorOptions {
   timeout?: number;
   maxBuffer?: number;
   input?: string;
-  /** Cancels the controller-side wait and expires the Agent task. */
+  /** Cancels a disposable check, including the local or SSH child process. */
   signal?: AbortSignal;
 }
 
 export interface NodeCommandResult {
   ok: boolean;
+  /** The staged node can restore this deployment, including an untouched staged-only state. */
+  rollbackPrepared?: true;
   stdout: string;
   stderr: string;
   code?: string | number;
@@ -43,17 +46,24 @@ export async function executeNodeRpc(
   timeout = 120_000,
   signal?: AbortSignal,
 ): Promise<NodeCommandResult> {
+  signal?.throwIfAborted();
   const input = nodeInput && typeof nodeInput === "object" ? nodeInput as Partial<ManagedNode> : null;
   assertValidation(input?.kind === "managed-node", "RPC 只能在受管节点执行");
   const node = normalizeNode(nodeInput);
   assertValidation(node.transport === "agent", "结构化 RPC 只能用于 Agent 节点");
+  const { agentBroker } = connections();
   assertValidation(agentBroker !== null, "Agent 通信服务尚未初始化");
   const startedAt = Date.now();
   logger.info("开始执行 Agent 操作", { nodeId: node.id, method, timeoutMs: timeout });
   try {
     const result = await agentBroker.dispatch(node.id, method, params, timeout, { signal });
-    const normalized = {
+    signal?.throwIfAborted();
+    const rollbackPrepared = method === "bird.stage" && result.ok
+      && typeof params.deploymentId === "string" && !!params.deploymentId
+      && (result.result as { rollbackPrepared?: unknown } | null)?.rollbackPrepared === params.deploymentId;
+    const normalized: NodeCommandResult = {
       ok: result.ok,
+      ...(rollbackPrepared && { rollbackPrepared: true }),
       stdout: String(result.stdout ?? "").trim(),
       stderr: String(result.stderr ?? "").trim(),
       ...(result.code === undefined ? {} : { code: result.code }),
@@ -67,14 +77,10 @@ export async function executeNodeRpc(
     });
     return normalized;
   } catch (error) {
+    signal?.throwIfAborted();
     logger.error("Agent 操作异常", { nodeId: node.id, method, durationMs: Date.now() - startedAt, ...errorContext(error) });
     throw error;
   }
-}
-
-interface ExecError extends ExecFileException {
-  stdout?: string;
-  stderr?: string;
 }
 
 interface ManagedSshConfiguration {
@@ -95,11 +101,27 @@ const REMOTE_SHELL_INFORMATION_LINES = [
   /^(?:bash|sh): warning: setlocale.*cannot change locale/i,
 ];
 
-let managedSshConfiguration: ManagedSshConfiguration = { identityFile: null, knownHostsFile: null };
-let agentBroker: AgentBroker | null = null;
+interface NodeConnections {
+  ssh: ManagedSshConfiguration;
+  runNodeProcess?: typeof nodeProcess.run;
+  agentBroker: AgentBroker | null;
+}
+
+function emptyConnections(): NodeConnections {
+  return { ssh: { identityFile: null, knownHostsFile: null }, agentBroker: null };
+}
+
+// Standalone callers can still configure an executor. Each HTTP controller,
+// its background jobs and requests inherit their own SSH identity and broker.
+const standalone = emptyConnections();
+const controller = new AsyncLocalStorage<NodeConnections>();
+const connections = () => controller.getStore() ?? standalone;
+export function withNodeConnections<Result>(operation: () => Result, runNodeProcess?: typeof nodeProcess.run): Result {
+  return controller.run({ ...emptyConnections(), runNodeProcess }, operation);
+}
 
 /** Install the controller-side broker used by nodes configured with transport=agent. */
-export function configureAgentBroker(broker: AgentBroker): void { agentBroker = broker; }
+export function configureAgentBroker(broker: AgentBroker | null): void { connections().agentBroker = broker; }
 
 function commandStderr(node: ManagedNode, value: unknown): string {
   const stderr = String(value ?? "").replace(/\r\n/g, "\n");
@@ -130,6 +152,7 @@ function validateExecutionOptions(command: string, options: NodeExecutorOptions)
 }
 
 function sshArgs(node: ManagedNode, remoteCommand: string): string[] {
+  const managedSshConfiguration = connections().ssh;
   const args = [
     "-o", "BatchMode=yes",
     "-o", "ConnectTimeout=8",
@@ -167,32 +190,8 @@ function sshArgs(node: ManagedNode, remoteCommand: string): string[] {
   return args;
 }
 
-function execFileWithInput(
-  executable: string,
-  args: string[],
-  options: ExecFileOptionsWithStringEncoding,
-  input?: string,
-): Promise<{ stdout: string; stderr: string }> {
-  return new Promise((resolve, reject) => {
-    const child = execFile(executable, args, options, (error, stdout, stderr) => {
-      if (error) {
-        const execError = error as ExecError;
-        execError.stdout = stdout;
-        execError.stderr = stderr;
-        reject(execError);
-        return;
-      }
-      resolve({ stdout, stderr });
-    });
-    if (input !== undefined) {
-      child.stdin?.on("error", () => {});
-      child.stdin?.end(input);
-    }
-  });
-}
-
 export function configureManagedSsh({ identityFile, knownHostsFile }: { identityFile: string; knownHostsFile: string }): void {
-  managedSshConfiguration = {
+  connections().ssh = {
     identityFile: path.resolve(identityFile),
     knownHostsFile: path.resolve(knownHostsFile),
   };
@@ -210,6 +209,7 @@ export async function executeNodeCommand(
   command: string,
   options: NodeExecutorOptions = {},
 ): Promise<NodeCommandResult> {
+  options.signal?.throwIfAborted();
   const input = nodeInput && typeof nodeInput === "object" ? nodeInput as Partial<ManagedNode> : null;
   assertValidation(input?.kind === "managed-node", "命令只能在受管节点执行");
   const node = normalizeNode(nodeInput);
@@ -224,7 +224,7 @@ export async function executeNodeCommand(
       input: options.input ?? null,
       timeoutMs: timeout,
       maxBuffer,
-    }, timeout + 10_000);
+    }, timeout + 10_000, options.signal);
     return result;
   }
   const startedAt = Date.now();
@@ -239,16 +239,19 @@ export async function executeNodeCommand(
       // honored by non-interactive bash for the test/runtime environment.
       ? ["-c", command]
       : sshArgs(node, command);
-    const result = await execFileWithInput(executable, args, {
+    const run = connections().runNodeProcess ?? nodeProcess.run;
+    const result = await run(executable, args, {
       timeout,
       maxBuffer,
+      signal: options.signal,
       encoding: "utf8",
     }, options.input);
     const normalized = { ok: true, stdout: result.stdout.trim(), stderr: commandStderr(node, result.stderr) };
     logger.info("节点命令完成", { nodeId: node.id, transport: node.transport, ok: true, durationMs: Date.now() - startedAt });
     return normalized;
   } catch (error) {
-    const execError = error as ExecError;
+    options.signal?.throwIfAborted();
+    const execError = error as NodeProcessError;
     const normalized = {
       ok: false,
       stdout: String(execError.stdout ?? "").trim(),

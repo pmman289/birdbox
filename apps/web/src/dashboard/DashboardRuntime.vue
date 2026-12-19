@@ -68,9 +68,9 @@ function selectTab(tab: RuntimeTab): void {
 function moveTabFocus(event: KeyboardEvent, tab: RuntimeTab): void {
   if (!["ArrowRight", "ArrowDown", "ArrowLeft", "ArrowUp", "Home", "End"].includes(event.key)) return;
   event.preventDefault();
-  const next = event.key === "ArrowLeft" || event.key === "ArrowUp" || event.key === "Home"
-    ? "config"
-    : "events";
+  const next = event.key === "Home" ? "config"
+    : event.key === "End" ? "events"
+    : tab === "events" ? "config" : "events";
   selectTab(next);
   document.querySelector<HTMLButtonElement>(next === "config" ? "#localConfigTab" : "#eventLogTab")?.focus();
 }

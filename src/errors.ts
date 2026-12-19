@@ -1,3 +1,14 @@
+import { redactDiagnostic } from "./secret-redaction.js";
+
+export interface BirdboxError extends Error {
+  status: number;
+  code: string;
+}
+
+export function codedError(status: number, code: string, message: string): BirdboxError {
+  return Object.assign(new Error(message), { status, code });
+}
+
 export interface PublicError extends Error {
   status?: number;
   statusCode?: number;
@@ -8,10 +19,8 @@ export interface PublicError extends Error {
 export type UnknownRecord = Record<string, unknown>;
 
 export function fail(status: number, message: string, code?: string): never {
-  const error = new Error(message) as PublicError;
-  error.status = status;
-  if (code) error.code = code;
-  throw error;
+  if (code) throw codedError(status, code, message);
+  throw Object.assign(new Error(message), { status });
 }
 
 export function isPublicError(error: unknown): error is PublicError {
@@ -21,7 +30,7 @@ export function isPublicError(error: unknown): error is PublicError {
 }
 
 export function safeErrorMessage(error: unknown): string {
-  return isPublicError(error) ? error.message : "服务器内部错误";
+  return isPublicError(error) ? redactDiagnostic(error.message) : "服务器内部错误";
 }
 
 export function record(value: unknown, message: string): UnknownRecord {

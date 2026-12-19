@@ -1,6 +1,5 @@
-import { promises as fs } from "node:fs";
-import { createHash } from "node:crypto";
-import path from "node:path";
+import type { WithNodeLock } from "../deployment-coordinator.js";
+import { staticFiles } from "./static-files.js";
 
 import Fastify, { type FastifyReply, type FastifyRequest } from "fastify";
 
@@ -11,7 +10,7 @@ import { fail, isPublicError, safeErrorMessage, type PublicError } from "../erro
 import type { InventoryStore } from "../store.js";
 import { logger } from "../logger.js";
 import { authRoutes } from "./auth-routes.js";
-import { requestSessionToken } from "./auth-routes.js";
+import { wasAuthenticated } from "./request-session.js";
 import type { AgentBroker } from "../agent-broker.js";
 import { MemoryDatabase, type StateDatabase } from "../database.js";
 import { AuditWriter, MetricsRegistry } from "../observability.js";
@@ -21,20 +20,20 @@ import { dashboardRoutes } from "./dashboard-routes.js";
 import { mutationRoutes } from "./mutation-routes.js";
 import { sessionRuntimeRoutes } from "./session-runtime-routes.js";
 import { inspectOspfRuntime } from "../bird.js";
-import { redactPayload } from "../inventory-redaction.js";
+import { jsonReply, readCancelled } from "./admin-json.js";
 
 interface HttpApplicationOptions {
   publicDirectory: string;
   appVersion: string;
   authStore: AuthStore;
+  setupToken?: string | null;
   store: InventoryStore;
   secureCookieSetting: boolean | null;
   ping(): Promise<unknown>;
   isDeploymentLocked(): boolean;
   recoveryState?: () => "idle" | "pending" | "failed";
   loadDashboard(nodeId: string | null, peerId: string | null): Promise<DashboardResponse>;
-  withDeploymentLock<Result>(operation: () => Promise<Result> | Result, options?: { allowPendingJournal?: boolean; waitForActive?: boolean }): Promise<Result>;
-  withNodeOperationLock<Result>(nodeId: string, operation: () => Promise<Result> | Result): Promise<Result>;
+  withNodeOperationLock: WithNodeLock;
   mutationService: MutationService;
   addEvent(level: string, message: unknown, nodeId?: string | null): ChangeEvent;
   getEvents(): ChangeEvent[];
@@ -43,7 +42,7 @@ interface HttpApplicationOptions {
   agentPublicUrl?: string;
   database?: StateDatabase;
   metricsToken?: string | null;
-  trustProxy?: boolean | string | number;
+  trustProxy?: boolean | string;
   inspectOspfRuntime?: typeof inspectOspfRuntime;
   ospfRuntimeTimeoutMs?: number;
 }
@@ -57,14 +56,6 @@ const SECURITY_HEADERS = Object.freeze({
   "x-content-type-options": "nosniff",
   "x-frame-options": "DENY",
 });
-
-const MIME_TYPES: Record<string, string> = {
-  ".html": "text/html; charset=utf-8",
-  ".css": "text/css; charset=utf-8",
-  ".js": "text/javascript; charset=utf-8",
-  ".mjs": "text/javascript; charset=utf-8",
-  ".svg": "image/svg+xml",
-};
 
 function applySecurityHeaders(reply: FastifyReply): void {
   for (const [name, value] of Object.entries(SECURITY_HEADERS)) reply.header(name, value);
@@ -88,61 +79,6 @@ function assertSameOrigin(request: FastifyRequest): void {
   }
 }
 
-function sendJson(
-  reply: FastifyReply,
-  status: number,
-  payload: unknown,
-  headers: Record<string, string> = {},
-): FastifyReply {
-  return reply.code(status).headers({
-    "content-type": "application/json; charset=utf-8",
-    "cache-control": "no-store",
-    "x-content-type-options": "nosniff",
-    ...headers,
-  }).send(payload);
-}
-
-async function serveStatic(
-  reply: FastifyReply,
-  publicDirectory: string,
-  pathname: string,
-  appVersion: string,
-): Promise<FastifyReply> {
-  let requested: string;
-  try {
-    requested = decodeURIComponent(pathname === "/" ? "index.html" : pathname.slice(1));
-  } catch {
-    return reply.code(404).send();
-  }
-  const normalized = path.normalize(requested);
-  const root = path.resolve(publicDirectory);
-  const fullPath = path.resolve(root, normalized);
-  if (fullPath !== root && !fullPath.startsWith(`${root}${path.sep}`)) return reply.code(403).send();
-  try {
-    const stat = await fs.stat(fullPath);
-    if (!stat.isFile()) return reply.code(404).send();
-    let content = await fs.readFile(fullPath);
-    if (normalized === "index.html") {
-      content = Buffer.from(content.toString("utf8").replaceAll("__BIRDBOX_VERSION__", encodeURIComponent(appVersion)));
-    }
-    const etag = `"${createHash("sha256").update(content).digest("hex").slice(0, 32)}"`;
-    const immutable = normalized !== "index.html"
-      && (normalized === "styles.css" || normalized.startsWith("migrated/") || normalized.startsWith("vendor/"));
-    const cacheControl = immutable ? "public, max-age=31536000, immutable" : "no-cache";
-    if (String(reply.request.headers["if-none-match"] ?? "") === etag) {
-      return reply.code(304).header("etag", etag).header("cache-control", cacheControl).send();
-    }
-    return reply
-      .type(MIME_TYPES[path.extname(normalized)] ?? "application/octet-stream")
-      .header("etag", etag)
-      .header("cache-control", cacheControl)
-      .send(content);
-  } catch (error) {
-    const code = (error as NodeJS.ErrnoException).code;
-    return reply.code(code === "ENOENT" || code === "EISDIR" ? 404 : 500).send();
-  }
-}
-
 export async function createHttpApplication(options: HttpApplicationOptions) {
   const app = Fastify({
     bodyLimit: 128 * 1024,
@@ -159,16 +95,14 @@ export async function createHttpApplication(options: HttpApplicationOptions) {
     keepAliveTimeout: 5000,
     maxRequestsPerSocket: 0,
     logger: false,
-    // Fastify supports a numeric hop count at runtime, but its v5 declaration
-    // omits that legacy-compatible form. Keep the public environment contract
-    // while constraining the compile-time option to the accepted union.
-    trustProxy: options.trustProxy as boolean | string | string[] | undefined ?? false,
+    trustProxy: options.trustProxy ?? false,
   });
 
   app.server.maxHeadersCount = 100;
   const metrics = new MetricsRegistry();
   const auditDatabase = options.database ?? new MemoryDatabase();
   const audit = new AuditWriter(auditDatabase);
+  app.addHook("onClose", () => audit.flush());
   const requestStartedAt = new WeakMap<FastifyRequest, number>();
   app.decorateRequest("loginReservation", null);
   app.removeContentTypeParser("application/json");
@@ -192,21 +126,18 @@ export async function createHttpApplication(options: HttpApplicationOptions) {
     const startedAt = requestStartedAt.get(request) ?? Date.now();
     const pathname = new URL(request.raw.url ?? "/", "http://localhost").pathname;
     // Route templates keep metric cardinality bounded even for resource IDs.
-    const route = request.routeOptions?.url ?? pathname.replace(/\/[A-Za-z0-9_-]{12,}(?=\/|$)/g, "/:id");
+    const route = request.routeOptions?.url ?? "unknown";
     metrics.observeRequest(request.method, route, reply.statusCode, Date.now() - startedAt);
-    // Agent poll/heartbeat/result traffic is machine-generated and can be
-    // very frequent. Keep it in request metrics, but do not turn it into a
-    // high-volume human audit stream; registration and failed controller
-    // operations remain visible through structured logs and metrics.
+    // Keep high-volume Agent RPC traffic out of the human audit stream.
+    const adminUpgrade = route === "/api/agent/upgrades/batch" || route === "/api/agent/nodes/:nodeId/upgrade";
     const auditableApiRequest = pathname.startsWith("/api/")
       && pathname !== "/api/ospf/render"
-      && !pathname.startsWith("/api/agent/")
+      && (!pathname.startsWith("/api/agent/") || adminUpgrade)
       && !["GET", "HEAD", "OPTIONS"].includes(request.method);
     if (auditableApiRequest) {
-      const authenticated = await options.authStore.isAuthenticated(requestSessionToken(request)).catch(() => false);
       audit.record({
         requestId: request.id,
-        actor: authenticated ? "admin" : "anonymous",
+        actor: wasAuthenticated(request) ? "admin" : "anonymous",
         method: request.method,
         path: pathname,
         status: reply.statusCode,
@@ -220,15 +151,12 @@ export async function createHttpApplication(options: HttpApplicationOptions) {
   app.route({
     method: ["GET", "HEAD"],
     url: "/*",
-    handler: async (request, reply) => {
-      const url = new URL(request.raw.url ?? "/", "http://localhost");
-      return serveStatic(reply, options.publicDirectory, url.pathname, options.appVersion);
-    },
+    handler: staticFiles(options.publicDirectory, options.appVersion),
   });
   app.setErrorHandler(async (error, request, reply) => {
+    if (readCancelled(reply)) return reply.hijack();
     const publicError = error as PublicError;
     const pathname = new URL(request.raw.url ?? "/", "http://localhost").pathname;
-    const authPath = pathname.startsWith("/api/auth/");
     const healthPath = pathname === "/api/health";
     if (publicError.code === "FST_ERR_CTP_BODY_TOO_LARGE") {
       publicError.status = 413;
@@ -241,38 +169,34 @@ export async function createHttpApplication(options: HttpApplicationOptions) {
       publicError.message = "JSON 请求体必须是合法对象";
     }
     const unexpected = !isPublicError(publicError);
-    const unauthenticatedPrefix = pathname.startsWith("/api/agent/")
-      || pathname.startsWith("/api/nodes/setup-script/")
-      || pathname.startsWith("/api/auth/")
-      || healthPath;
-    const authenticated = !unauthenticatedPrefix && publicError.code !== "AUTH_REQUIRED"
-      ? await options.authStore.isAuthenticated(requestSessionToken(request)).catch(() => false)
-      : false;
+    const authenticated = wasAuthenticated(request) && publicError.code !== "AUTH_REQUIRED" && !pathname.startsWith("/api/auth/");
+    const message = safeErrorMessage(publicError);
     // Invalid drafts are normal during typing. Rendering is read-only and
     // must not fill the global change stream with every incomplete edit.
-    if (authenticated && pathname !== "/api/ospf/render") options.addEvent("error", safeErrorMessage(publicError));
-    if (healthPath) return sendJson(reply, 503, { status: "error" });
+    if (authenticated && pathname !== "/api/ospf/render") options.addEvent("error", message);
+    if (healthPath) return jsonReply(reply, 503, { status: "error" });
     if (unexpected || (publicError.status ?? publicError.statusCode ?? 500) >= 500) {
       logger.error("HTTP 请求处理失败", {
         requestId: request.id,
         method: request.method,
         path: pathname,
         status: publicError.status ?? publicError.statusCode ?? 500,
-        ...({ error: safeErrorMessage(publicError) }),
+        error: message,
       });
     }
-    const payload: ApiErrorResponse = { error: unexpected ? "服务器内部错误" : publicError.message };
+    const payload: ApiErrorResponse = { error: message };
     if (!unexpected && publicError.code) payload.code = publicError.code;
-    if (authenticated && publicError.deployment) payload.deployment = redactPayload(publicError.deployment);
+    if (authenticated && publicError.deployment) payload.deployment = publicError.deployment;
     if (authenticated) payload.events = options.getEvents();
     if (!reply.sent) {
-      return sendJson(reply, publicError.status ?? publicError.statusCode ?? 500, payload);
+      return jsonReply(reply, publicError.status ?? publicError.statusCode ?? 500, payload);
     }
     reply.raw.destroy();
   });
 
   await app.register(authRoutes, {
     authStore: options.authStore,
+    setupToken: options.setupToken,
     secureCookieSetting: options.secureCookieSetting,
   });
   await app.register(agentRoutes, { broker: options.agentBroker, binaryPath: options.agentBinaryPath });
@@ -289,7 +213,6 @@ export async function createHttpApplication(options: HttpApplicationOptions) {
     authStore: options.authStore,
     secureCookieSetting: options.secureCookieSetting,
     store: options.store,
-    withDeploymentLock: options.withDeploymentLock,
     withNodeOperationLock: options.withNodeOperationLock,
     addEvent: options.addEvent,
     getEvents: options.getEvents,

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -Eeuo pipefail
 
-ROOT_DIR=$(CDPATH= cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
+ROOT_DIR=$(CDPATH='' cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 IMAGE_REPOSITORY=${RELEASE_IMAGE:-pmman/birdbox}
 BUILDER=${RELEASE_BUILDER:-birdbox-builder}
 SMOKE_PORT=${RELEASE_SMOKE_PORT:-33100}
@@ -138,6 +138,7 @@ run docker buildx inspect --builder "$BUILDER" --bootstrap >/dev/null
 
 run npm ci
 if ((SKIP_TESTS == 0)); then
+  run npm run typecheck:demos
   run npm test
 else
   note 'npm test skipped'

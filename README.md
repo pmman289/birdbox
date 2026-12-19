@@ -12,7 +12,7 @@ Birdbox 适合希望通过浏览器完成以下工作的网络管理员：
 
 ## 工作方式
 
-Birdbox 不替换目标机器上的 BIRD 主配置，也不需要日常使用远程 root 登录。首次接入时，由管理员在目标节点以 root 执行一次准备脚本；之后 Birdbox 使用专用的非特权 SSH 用户，只维护自己的生成配置文件。
+新节点由管理员在目标机器以 root 执行一次准备脚本，之后由 Agent 主动连接控制器。旧 SSH 节点可以继续使用原有身份。Include 模式保留用户的 BIRD 主配置，由 Birdbox 维护生成配置和资源片段。
 
 准备脚本会自动在 BIRD 主配置中加入 Birdbox 文件：
 
@@ -20,7 +20,7 @@ Birdbox 不替换目标机器上的 BIRD 主配置，也不需要日常使用远
 include "/var/lib/birdbox/generated.conf";
 ```
 
-Birdbox 会在写入库存前使用目标节点上的原生 `bird -p` 校验完整配置。远程部署期间会使用数据库锁和持久恢复记录，服务重启后能够继续完成提交或回滚。
+Birdbox 比较节点主生成配置和独立资源片段，只在实际变化的节点上执行原生 `bird -p` 校验和下发。系统源路由规则单独比较。控制器用持久恢复日志记录远端变更，并在同一笔数据库事务中提交库存和恢复方向。
 
 ## 快速部署
 
@@ -185,13 +185,13 @@ sh birdbox-node-setup.sh
 5. 点击“预检”，确认生成的完整 BIRD 配置通过校验。
 6. 点击“应用”，等待节点接受配置并查看 Established 状态。
 
-预检或部署失败时，Birdbox 不会提交库存变更；已经完成的节点会尝试回滚。重复提交前应先刷新状态，确认远端和库存是否已经完成变更。
+预检失败时库存保持不变。应用期间发生故障时，控制器按逆序尝试回滚。提交结果未知时先刷新库存和运行状态。如果提示“已提交，等待清理”，请等待控制器自动恢复，避免重复下发。详见[部署恢复说明](docs/docker-deployment.md)。
 
 eBGP 会话预检通过后仍保留未应用标记，刷新状态不会清空草稿。Import/Export 和路由数量限制默认显示摘要，展开后分别编辑。应用先展示当前预检配置的确认；库存变化时可对比最新配置并保留草稿重新预检。完整流程及真实 Agent + BIRD 双版本测试见 [eBGP 验收记录](docs/ebgp-verification.md)。
 
 ## 用户操作手册与界面预览
 
-iBGP 域支持独立双端配置与连接启停。先“预检并查看变更”，检查新旧成员的配置差异及逐节点结果，再确认应用；失败与冲突会保留草稿，空域也可保存。测试和适用边界见 [iBGP 验收记录](docs/ibgp-verification.md)。
+iBGP 域支持独立双端配置与连接启停。点击“保存域”打开保存前预检，检查新旧成员的配置差异及逐节点结果，再确认应用。失败与冲突会保留草稿，空域也可保存。测试和适用边界见 [iBGP 验收记录](docs/ibgp-verification.md)。
 
 完整的中文用户教程、部署步骤、eBGP/iBGP/OSPF 全流程、资源用途、故障处理和最佳实践见 [Birdbox 用户操作手册](docs/user-guide.md)。
 
@@ -306,16 +306,20 @@ docker compose ps
 需要 Node.js 24 或更高版本。应用默认使用 MySQL；测试使用内存数据库：
 
 ```bash
-npm install
+npm ci
+npm run build
 NODE_ENV=test BIRDBOX_DATABASE_URL=memory: npm test
-npm start
 ```
+
+完成 MySQL 和环境配置后用 `npm start` 启动构建产物。浏览器测试使用独立的临时数据目录。
 
 真实 MySQL 集成测试：
 
 ```bash
 BIRDBOX_TEST_MYSQL_URL='mysql://用户:密码@主机:3306/测试库' npm test
 ```
+
+只使用专用测试库。本机 MySQL 也可通过 Unix 套接字连接，例如 `mysql://用户:密码@localhost/测试库?socketPath=/run/mysqld/mysqld.sock`。设置 `socketPath` 时使用指定文件，连接失败不会改用 TCP。运行服务的 `BIRDBOX_DATABASE_URL` 支持同样的格式。用户名和密码中的特殊字符需按 URL 规则编码。
 
 节点安装脚本实测（需要 Docker、网络访问及运行特权容器的权限，用于启动真实 systemd；只操作临时容器，不修改宿主机服务）：
 

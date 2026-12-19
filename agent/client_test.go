@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -12,6 +13,10 @@ import (
 	"testing"
 	"time"
 )
+
+func executeTask(ctx context.Context, work task) result {
+	return NewClient(Config{}).executeTask(ctx, work)
+}
 
 func TestLoadConfigRequiresAllValues(t *testing.T) {
 	t.Setenv("BIRDBOX_CONTROLLER_URL", "")
@@ -215,18 +220,114 @@ func TestExecuteTaskRejectsMappedIPv6IPRule(t *testing.T) {
 }
 
 func TestUpgradeTaskDefersRestartUntilAfterResultDelivery(t *testing.T) {
-	payload := []byte("#!/bin/sh\nexit 0\n")
+	payload := []byte("fake release data")
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, request *http.Request) {
 		_, _ = w.Write(payload)
 	}))
 	defer server.Close()
 	sum := sha256.Sum256(payload)
 	target := filepath.Join(t.TempDir(), "birdbox-agent")
-	r := executeTask(context.Background(), task{
+	r := NewClient(Config{}).upgradeTask(context.Background(), task{
 		TaskID: "upgrade", NodeID: "node", Method: "agent.self_upgrade",
 		Params: map[string]any{"url": server.URL, "sha256": hex.EncodeToString(sum[:]), "targetPath": target, "service": "birdbox-agent", "version": "test"},
-	})
+	}, result{}, func(context.Context, string) error { return nil })
 	if !r.OK || r.restartService != "birdbox-agent" {
 		t.Fatalf("upgrade should defer service restart: %#v", r)
+	}
+}
+
+type controllerTransport func(*http.Request) (*http.Response, error)
+
+func (transport controllerTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	return transport(r)
+}
+
+func TestRunPollHonorsDeadlineWhileDeliveringResult(t *testing.T) {
+	deadline := time.Now().Add(2 * time.Second).UTC()
+	client := NewClient(Config{NodeID: "node", ControllerURL: "http://controller.test"})
+	posted := false
+	transport := controllerTransport(func(req *http.Request) (*http.Response, error) {
+		var response string
+		if req.URL.Path == "/api/agent/tasks/poll" {
+			payload, err := json.Marshal(pollResponse{Task: &task{
+				TaskID: "bounded", NodeID: "node", Method: "system.info", DeadlineAt: deadline.Format(time.RFC3339Nano),
+			}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			response = string(payload)
+		} else {
+			posted = true
+			if got, ok := req.Context().Deadline(); !ok || got.After(deadline) {
+				t.Fatalf("delivery deadline %v must not exceed task deadline %v", got, deadline)
+			}
+		}
+		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(response))}, nil
+	})
+	client.http.Transport, client.upload.Transport = transport, transport
+	if err := client.RunPoll(context.Background()); err != nil || !posted {
+		t.Fatalf("result not posted: %v", err)
+	}
+}
+
+func TestRunPollRejectsTaskWithMismatchedIdentity(t *testing.T) {
+	for _, invalid := range []task{{TaskID: "foreign", NodeID: "different"}, {TaskID: "", NodeID: "node"}, {TaskID: "not/an/id", NodeID: "node"}} {
+		client := NewClient(Config{NodeID: "node", ControllerURL: "http://controller.test"})
+		transport := controllerTransport(func(req *http.Request) (*http.Response, error) {
+			if req.URL.Path != "/api/agent/tasks/poll" {
+				t.Fatalf("unexpected request %s", req.URL.Path)
+			}
+			invalid.DeadlineAt = time.Now().Add(time.Minute).Format(time.RFC3339Nano)
+			invalid.Method = "system.info"
+			payload, err := json.Marshal(pollResponse{Task: &invalid})
+			if err != nil {
+				t.Fatal(err)
+			}
+			return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(string(payload)))}, nil
+		})
+		client.http.Transport, client.upload.Transport = transport, transport
+		if err := client.RunPoll(context.Background()); err == nil {
+			t.Fatalf("accepted invalid task %v", invalid)
+		}
+	}
+}
+
+func TestControllerRedirectsPreserveOriginAndMethod(t *testing.T) {
+	for _, tc := range []struct {
+		location string
+		status   int
+		follow   bool
+	}{
+		{"/rpc/register", 307, true}, {"https://other.test/rpc", 307, false}, {"http://controller.test/rpc", 307, false},
+		{"https://controller.test:8443/rpc", 308, false}, {"/login", 302, false},
+	} {
+		t.Run(tc.location, func(t *testing.T) {
+			calls := 0
+			client := NewClientWithTransport(Config{ControllerURL: "https://controller.test", Token: "test-token"}, controllerTransport(func(req *http.Request) (*http.Response, error) {
+				calls++
+				if calls == 1 {
+					return &http.Response{StatusCode: tc.status, Header: http.Header{"Location": {tc.location}}, Body: http.NoBody}, nil
+				}
+				if req.Method != "POST" || req.URL.Host != "controller.test" || req.URL.Scheme != "https" || req.Header.Get("Authorization") != "Bearer test-token" {
+					t.Error("registration sent to an unexpected destination")
+				}
+				return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader("{}"))}, nil
+			}))
+			err := client.Register(context.Background(), "test")
+			if tc.follow && (err != nil || calls != 2) || !tc.follow && (err == nil || calls != 1) {
+				t.Errorf("calls=%d err=%v", calls, err)
+			}
+		})
+	}
+}
+
+func TestReleaseRedirectRefusesDowngrade(t *testing.T) {
+	secure, _ := http.NewRequest("GET", "https://controller.test/file", nil)
+	insecure, _ := http.NewRequest("GET", "http://mirror.test/file", nil)
+	if releaseRedirect(insecure, []*http.Request{secure}) == nil {
+		t.Fatal("HTTPS downgrade followed")
+	}
+	if err := releaseRedirect(secure, []*http.Request{insecure}); err != nil {
+		t.Fatal(err)
 	}
 }

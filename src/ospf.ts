@@ -1,17 +1,16 @@
+import { normalizeLayout } from "./topology-layout.js";
 import { createHash } from "node:crypto";
 import net from "node:net";
-import { isDeepStrictEqual } from "node:util";
-import type { ChannelPolicy, OspfArea, OspfAreaOptions, OspfDomain, OspfInterfaceOptions, OspfLink, OspfLinkEndpoint, OspfNodeConfig, OspfPasswordOptions, OspfProtocolOptions, OspfVersion, OspfVirtualLink } from "../packages/contracts/src/inventory.js";
+import { adaptStructuredDomain, ospfRecord as record, toOspfDomainModel } from "./ospf-model.js";
+import type { ChannelPolicy, OspfArea, OspfAreaOptions, OspfDomain, OspfInterfaceOptions, OspfLink, OspfNodeConfig, OspfPasswordOptions, OspfProtocolOptions, OspfVersion, OspfVirtualLink } from "../packages/contracts/src/inventory.js";
 import { assertValidation, normalizeId, normalizeLabel } from "./bird-normalize-common.js";
 import { normalizeBirdBlockSource } from "./bird-source.js";
+
+export { toOspfDomainModel };
 
 type RecordValue = Record<string, unknown>;
 const versions: OspfVersion[] = ["ospfv2", "ospfv3"];
 
-function record(value: unknown, label: string): RecordValue {
-  assertValidation(value && typeof value === "object" && !Array.isArray(value), `${label}必须是对象`);
-  return value as RecordValue;
-}
 function policy(value: unknown, defaultAction: "all" | "none"): ChannelPolicy {
   const input = value == null ? {} : record(value, "OSPF 策略");
   const mode = input.mode === "custom" || input.mode === "combined" ? input.mode : "form";
@@ -114,143 +113,6 @@ function validatePasswordForVersion(options: OspfPasswordOptions, authentication
   if (versions.includes("ospfv3")) {
     assertValidation(options.algorithm == null || String(options.algorithm).startsWith("hmac-"), `${label} OSPFv3 只能使用 HMAC 算法`);
   }
-}
-
-/**
- * Accept the topology-first OSPF shape at the service boundary. The renderer
- * still consumes the compact nodeConfigs/links shape, so this adapter keeps
- * both API generations deterministic while domains are assembled in the UI.
- */
-function adaptStructuredDomain(input: RecordValue): RecordValue {
-  if (!Array.isArray(input.members) && !Array.isArray(input.areas)) return input;
-  const rawMembers = Array.isArray(input.members) ? input.members : [];
-  const rawAreas = Array.isArray(input.areas) ? input.areas : [];
-  // API responses carry the original node records alongside the topology
-  // projection. An unchanged Area must retain its node-specific legacy values.
-  const previousConfigs = Array.isArray(input.nodeConfigs) ? input.nodeConfigs.map(nodeConfig) : [];
-  const previousAreas = toOspfDomainModel({ id: "", name: "", nodeConfigs: previousConfigs, links: [], layout: {} }).areas ?? [];
-  const areaById = new Map<string, RecordValue>();
-  for (const [index, raw] of rawAreas.entries()) {
-    const area = record(raw, `OSPF Area ${index + 1}`);
-    const id = String(area.id ?? `area_${index + 1}`).trim();
-    assertValidation(id.length > 0, `OSPF Area ${index + 1} ID 不能为空`);
-    assertValidation(!areaById.has(id), `OSPF Area ID ${id} 重复`);
-    const type = area.type ?? "normal";
-    assertValidation(type === "normal" || type === "stub" || type === "nssa", `OSPF Area ${index + 1} 类型无效`);
-    areaById.set(id, area);
-  }
-  const memberVirtualLinks = new Map<string, OspfVirtualLink[]>();
-  for (const raw of rawAreas) {
-    const area = record(raw, "OSPF Area");
-    const areaName = String(area.area ?? "").trim();
-    assertValidation(net.isIP(areaName) === 4, `OSPF Area ${areaName} 必须是 IPv4 Area ID`);
-    for (const rawLink of Array.isArray(area.virtualLinks) ? area.virtualLinks : []) {
-      const link = record(rawLink, "OSPF 虚链路");
-      const nodeId = String(link.nodeId ?? "").trim();
-      if (!nodeId) continue;
-      const list = memberVirtualLinks.get(nodeId) ?? [];
-      list.push({ ...link, id: String(link.id ?? "").trim(), area: String(link.area ?? areaName).trim(), nodeId } as OspfVirtualLink);
-      memberVirtualLinks.set(nodeId, list);
-    }
-  }
-  const nodeConfigs = rawMembers.map((raw, index) => {
-    const member = record(raw, `OSPF 成员 ${index + 1}`);
-    const nodeId = String(member.nodeId ?? "").trim();
-    const previousConfig = previousConfigs.find(config => config.nodeId === nodeId);
-    const policies = member.policies && typeof member.policies === "object" && !Array.isArray(member.policies)
-      ? record(member.policies, `OSPF 成员 ${index + 1} 策略`)
-      : {};
-    const channel = (version: OspfVersion, direction: "import" | "export"): unknown => {
-      const versionPolicy = policies[version];
-      if (!versionPolicy || typeof versionPolicy !== "object" || Array.isArray(versionPolicy)) return undefined;
-      return (versionPolicy as RecordValue)[direction];
-    };
-    const define = (version: OspfVersion): unknown => {
-      const versionPolicy = policies[version];
-      return versionPolicy && typeof versionPolicy === "object" && !Array.isArray(versionPolicy)
-        ? (versionPolicy as RecordValue).exportDefineId
-        : undefined;
-    };
-    const areaOptions: Record<string, OspfAreaOptions> = {};
-    for (const rawArea of rawAreas) {
-      const area = record(rawArea, "OSPF Area");
-      const areaName = String(area.area ?? "").trim();
-      const previousArea = previousAreas.find(item => item.area === areaName);
-      const areaSettings = (item: RecordValue) => ({ type: item.type, options: item.options, prefixes: item.prefixes });
-      if (previousConfig && previousArea && isDeepStrictEqual(areaSettings(area), areaSettings(previousArea as unknown as RecordValue))) {
-        const original = previousConfig?.areaOptions?.[areaName];
-        if (original) areaOptions[areaName] = structuredClone(original);
-        continue;
-      }
-      const options = area.options && typeof area.options === "object" && !Array.isArray(area.options) ? record(area.options, "OSPF Area options") : {};
-      const prefixes = Array.isArray(area.prefixes) ? area.prefixes.filter((item) => item && typeof item === "object") as RecordValue[] : [];
-      const prefixList = (kind: string, key: string) => prefixes.filter((item) => item.kind === kind).map((item) => {
-        const saved = Array.isArray(options[key]) ? (options[key] as RecordValue[]).find(entry => entry.prefix === item.prefix) : undefined;
-        return { ...saved, ...item, prefix: String(item.prefix ?? "").trim() };
-      });
-      areaOptions[areaName] = {
-        ...options,
-        stub: area.type === "stub",
-        nssa: area.type === "nssa",
-        networks: prefixList("network", "networks"),
-        external: prefixList("external", "external"),
-        stubnets: prefixList("stubnet", "stubnets"),
-      } as OspfAreaOptions;
-    }
-    return {
-      nodeId,
-      enabled: member.enabled !== false,
-      versions: member.versions,
-      routerId: member.routerId,
-      bfd: member.bfd === true,
-      gracefulRestart: member.gracefulRestart === true,
-      redistributeStatic: member.redistributeStatic === true,
-      protocolOptions: member.protocolOptions,
-      importPolicies: { ospfv2: channel("ospfv2", "import"), ospfv3: channel("ospfv3", "import") },
-      exportPolicies: { ospfv2: channel("ospfv2", "export"), ospfv3: channel("ospfv3", "export") },
-      exportDefineIds: { ospfv2: define("ospfv2"), ospfv3: define("ospfv3") },
-      areaOptions,
-      virtualLinks: memberVirtualLinks.get(nodeId) ?? [],
-    };
-  });
-  const links = (Array.isArray(input.links) ? input.links : []).map((raw, index) => {
-    const link = record(raw, `OSPF 链路 ${index + 1}`);
-    const endpoints = Array.isArray(link.endpoints) ? link.endpoints : [];
-    assertValidation(endpoints.length === 2, `OSPF 链路 ${index + 1} 必须配置两个端点`);
-    const first = record(endpoints[0], `OSPF 链路 ${index + 1} 本端`);
-    const second = record(endpoints[1], `OSPF 链路 ${index + 1} 对端`);
-    const areaId = String(link.areaId ?? "").trim();
-    const area = areaById.get(areaId);
-    assertValidation(area !== undefined, `OSPF 链路 ${index + 1} 引用了不存在的 Area`);
-    const endpointValue = (endpoint: RecordValue): OspfLinkEndpoint => ({
-      nodeId: String(endpoint.nodeId ?? "").trim(),
-      interfaceName: String(endpoint.interfaceName ?? "").trim(),
-      interfaceSource: endpoint.interfaceSource === "discovered" ? "discovered" : "manual",
-      options: endpoint.options && typeof endpoint.options === "object" && !Array.isArray(endpoint.options) ? endpoint.options as OspfInterfaceOptions : {},
-    });
-    const left = endpointValue(first); const right = endpointValue(second);
-    const authInput = link.authentication;
-    const auth = typeof authInput === "string"
-      ? authInput
-      : authInput && typeof authInput === "object" && !Array.isArray(authInput)
-        ? String((authInput as RecordValue).mode ?? (authInput as RecordValue).type ?? (authInput as RecordValue).method ?? "none")
-        : "none";
-    return {
-      ...link,
-      area: String(area!.area ?? "").trim(),
-      fromNodeId: left.nodeId,
-      toNodeId: right.nodeId,
-      localInterface: left.interfaceName,
-      remoteInterface: right.interfaceName,
-      localOptions: left.options,
-      remoteOptions: right.options,
-      authentication: auth,
-      localInterfaceSource: left.interfaceSource,
-      remoteInterfaceSource: right.interfaceSource,
-      endpoints: [left, right],
-    };
-  });
-  return { ...input, nodeConfigs, links };
 }
 
 export function ospfLinkOptions(link: OspfLink, nodeId: string): OspfInterfaceOptions {
@@ -378,10 +240,37 @@ function nodeConfig(value: unknown, index: number): OspfNodeConfig {
   };
 }
 
+function validateNeighborFamily(
+  options: OspfInterfaceOptions,
+  config: OspfNodeConfig,
+  label: string,
+): void {
+  if (!config.enabled) return;
+  if (options.type !== "nbma" && options.type !== "ptmp") return;
+  for (const version of config.versions) {
+    const family = version === "ospfv2" ? 4 : 6;
+    const matching = options.neighbors?.some(neighbor => net.isIP(neighbor.address) === family);
+    // BIRD accepts an address from the other family syntactically, but it
+    // can never form an adjacency for that protocol. Reject that silent
+    // failure and require one address of the configured family for NBMA.
+    assertValidation(
+      (options.neighbors?.length ?? 0) === 0 || matching,
+      `${label} ${version} 邻居地址必须使用${family === 4 ? "IPv4" : "IPv6"}`,
+    );
+    assertValidation(
+      options.type !== "nbma" || matching,
+      `${label} ${version} NBMA 必须配置至少一个${family === 4 ? "IPv4" : "IPv6"}邻居地址`,
+    );
+  }
+}
+
 export function normalizeOspfDomain(inputValue: unknown): OspfDomain {
-  const input = adaptStructuredDomain(record(inputValue, "OSPF 域参数不能为空"));
+  const raw = record(inputValue, "OSPF 域参数不能为空");
+  const structured = Array.isArray(raw.members) || Array.isArray(raw.areas);
+  const input = structured ? adaptStructuredDomain(raw, Array.isArray(raw.nodeConfigs) ? raw.nodeConfigs.map(nodeConfig) : []) : raw;
   const nodeConfigs = (Array.isArray(input.nodeConfigs) ? input.nodeConfigs : []).map(nodeConfig);
-  assertValidation(new Set(nodeConfigs.map((item) => item.nodeId)).size === nodeConfigs.length, "OSPF 域节点配置不能重复");
+  const configById = new Map(nodeConfigs.map(config => [config.nodeId, config]));
+  assertValidation(configById.size === nodeConfigs.length, "OSPF 域节点配置不能重复");
   const links: OspfLink[] = (Array.isArray(input.links) ? input.links : []).map((value, index) => {
     const item = record(value, `OSPF 链路 ${index + 1}`);
     const cost = Number(item.cost ?? 10); const hello = Number(item.hello ?? 10); const dead = Number(item.dead ?? 40);
@@ -396,18 +285,20 @@ export function normalizeOspfDomain(inputValue: unknown): OspfDomain {
     const legacyOptions = item.options && typeof item.options === "object" && !Array.isArray(item.options) ? item.options : null;
     const localOptions = interfaceOptions(item.localOptions ?? legacyOptions, `OSPF 链路 ${index + 1} 本端接口`);
     const remoteOptions = interfaceOptions(item.remoteOptions ?? legacyOptions, `OSPF 链路 ${index + 1} 对端接口`);
-    const fromConfig = nodeConfigs.find((config) => config.nodeId === String(item.fromNodeId ?? item.from));
-    const toConfig = nodeConfigs.find((config) => config.nodeId === String(item.toNodeId ?? item.to));
+    const fromNodeId = normalizeId(item.fromNodeId ?? item.from, "OSPF 链路本端节点");
+    const toNodeId = normalizeId(item.toNodeId ?? item.to, "OSPF 链路对端节点");
+    const fromConfig = configById.get(fromNodeId);
+    const toConfig = configById.get(toNodeId);
     assertValidation(fromConfig && toConfig, `OSPF 链路 ${index + 1} 的链路两端节点必须加入当前域`);
-    if (fromConfig?.enabled !== false && fromConfig?.versions.includes("ospfv3") && fromConfig.protocolOptions?.rfc5838 !== false) {
+    if (fromConfig.enabled !== false && fromConfig.versions.includes("ospfv3") && fromConfig.protocolOptions?.rfc5838 !== false) {
       assertValidation(localOptions.instanceId == null || localOptions.instanceId <= 31, `OSPF 链路 ${index + 1} 本端 OSPFv3 Instance ID 必须在 0-31 范围内`);
     }
-    if (toConfig?.enabled !== false && toConfig?.versions.includes("ospfv3") && toConfig.protocolOptions?.rfc5838 !== false) {
+    if (toConfig.enabled !== false && toConfig.versions.includes("ospfv3") && toConfig.protocolOptions?.rfc5838 !== false) {
       assertValidation(remoteOptions.instanceId == null || remoteOptions.instanceId <= 31, `OSPF 链路 ${index + 1} 对端 OSPFv3 Instance ID 必须在 0-31 范围内`);
     }
     if (authentication !== "none") {
-      if (fromConfig?.enabled !== false) validatePasswordForVersion(localOptions.passwordOptions ?? {}, authentication, fromConfig!.versions, `OSPF 链路 ${index + 1} 本端`);
-      if (toConfig?.enabled !== false) validatePasswordForVersion(remoteOptions.passwordOptions ?? {}, authentication, toConfig!.versions, `OSPF 链路 ${index + 1} 对端`);
+      if (fromConfig.enabled !== false) validatePasswordForVersion(localOptions.passwordOptions ?? {}, authentication, fromConfig.versions, `OSPF 链路 ${index + 1} 本端`);
+      if (toConfig.enabled !== false) validatePasswordForVersion(remoteOptions.passwordOptions ?? {}, authentication, toConfig.versions, `OSPF 链路 ${index + 1} 对端`);
     }
     for (const [label, options] of [["本端", localOptions], ["对端", remoteOptions]] as const) {
       if (options.deadMode === "count") {
@@ -417,42 +308,18 @@ export function normalizeOspfDomain(inputValue: unknown): OspfDomain {
       }
     }
     if (authentication !== "none") {
-      const endpointEnabled = (nodeId: string) => nodeConfigs.find((config) => config.nodeId === nodeId)?.enabled !== false;
-      assertValidation(!endpointEnabled(String(item.fromNodeId ?? item.from)) || Boolean(localOptions.password), `OSPF 链路 ${index + 1} 启用认证时必须配置本端密码`);
-      assertValidation(!endpointEnabled(String(item.toNodeId ?? item.to)) || Boolean(remoteOptions.password), `OSPF 链路 ${index + 1} 启用认证时必须配置对端密码`);
+      assertValidation(!fromConfig.enabled || Boolean(localOptions.password), `OSPF 链路 ${index + 1} 启用认证时必须配置本端密码`);
+      assertValidation(!toConfig.enabled || Boolean(remoteOptions.password), `OSPF 链路 ${index + 1} 启用认证时必须配置对端密码`);
     }
-    if (authentication === "simple" && ((fromConfig?.enabled !== false && fromConfig?.versions.includes("ospfv3")) || (toConfig?.enabled !== false && toConfig?.versions.includes("ospfv3")))) {
+    if (authentication === "simple" && ((fromConfig.enabled !== false && fromConfig.versions.includes("ospfv3")) || (toConfig.enabled !== false && toConfig.versions.includes("ospfv3")))) {
       assertValidation(false, `OSPF 链路 ${index + 1} 在 OSPFv3 中不能使用 Simple 认证`);
     }
-    const validateNeighborFamily = (
-      options: OspfInterfaceOptions,
-      config: OspfNodeConfig | undefined,
-      label: string,
-    ): void => {
-      if (!config || config.enabled === false) return;
-      if (options.type !== "nbma" && options.type !== "ptmp") return;
-      for (const version of config.versions) {
-        const family = version === "ospfv2" ? 4 : 6;
-        const matching = (options.neighbors ?? []).filter((neighbor) => net.isIP(neighbor.address) === family);
-        // BIRD accepts an address from the other family syntactically, but it
-        // can never form an adjacency for that protocol. Reject that silent
-        // failure and require one address of the configured family for NBMA.
-        assertValidation(
-          (options.neighbors?.length ?? 0) === 0 || matching.length > 0,
-          `${label} ${version} 邻居地址必须使用${family === 4 ? "IPv4" : "IPv6"}`,
-        );
-        assertValidation(
-          options.type !== "nbma" || matching.length > 0,
-          `${label} ${version} NBMA 必须配置至少一个${family === 4 ? "IPv4" : "IPv6"}邻居地址`,
-        );
-      }
-    };
     validateNeighborFamily(localOptions, fromConfig, `OSPF 链路 ${index + 1} 本端`);
     validateNeighborFamily(remoteOptions, toConfig, `OSPF 链路 ${index + 1} 对端`);
     return {
       id: normalizeId(item.id, `OSPF 链路 ${index + 1} ID`),
-      fromNodeId: normalizeId(item.fromNodeId ?? item.from, "OSPF 链路本端节点"),
-      toNodeId: normalizeId(item.toNodeId ?? item.to, "OSPF 链路对端节点"),
+      fromNodeId,
+      toNodeId,
       area: String(item.area ?? "0.0.0.0").trim(),
       localInterface: String(item.localInterface ?? "").trim(),
       remoteInterface: String(item.remoteInterface ?? "").trim(),
@@ -479,21 +346,7 @@ export function normalizeOspfDomain(inputValue: unknown): OspfDomain {
     if (!config.virtualLinks?.length) continue;
     assertValidation(areasByNode.get(config.nodeId)?.has("0.0.0.0") === true, `OSPF 节点 ${config.nodeId} 配置虚链路时必须配置 Backbone Area 0.0.0.0`);
   }
-  const layoutInput = input.layout && typeof input.layout === "object" && !Array.isArray(input.layout) ? input.layout as RecordValue : {};
-  const nodeConfigIds = new Set(nodeConfigs.map((config) => config.nodeId));
-  // Layout is auxiliary UI state. Drop coordinates for nodes no longer in the
-  // domain so stale entries cannot make an otherwise valid inventory unreadable.
-  const layout = Object.fromEntries(Object.entries(layoutInput).flatMap(([id, value]) => {
-    if (!nodeConfigIds.has(id) || !value || typeof value !== "object" || Array.isArray(value)) return [];
-    const position = value as RecordValue;
-    const x = Number(position.x ?? 0);
-    const y = Number(position.y ?? 0);
-    // Layout is UI-only state. Ignore malformed coordinates instead of
-    // persisting NaN/Infinity, which JSON serializes as null and can break
-    // topology rendering on the next load.
-    if (!Number.isFinite(x) || !Number.isFinite(y)) return [];
-    return [[id, { x: Math.round(x), y: Math.round(y), locked: position.locked === true }]];
-  }));
+  const layout = normalizeLayout(input.layout, configById, "ospf");
   assertValidation(new Set(links.map((item) => item.id)).size === links.length, "OSPF 链路 ID 重复");
   const pairCosts = new Map<string, number>();
   const usedInterfaces = new Map<string, OspfLink>();
@@ -530,62 +383,10 @@ export function normalizeOspfDomain(inputValue: unknown): OspfDomain {
     }
   }
   const normalized = { id: normalizeId(input.id, "OSPF 域 ID"), name: normalizeLabel(input.name, "OSPF 域名称"), nodeConfigs, links, layout };
-  if (Array.isArray(input.members) || Array.isArray(input.areas)) {
+  if (structured) {
     return toOspfDomainModel({ ...normalized, areas: Array.isArray(input.areas) ? input.areas as unknown as OspfArea[] : undefined });
   }
   return normalized;
-}
-
-/** Project the renderer-friendly record into the topology-first API shape. */
-export function toOspfDomainModel(domain: OspfDomain): OspfDomain {
-  const suppliedAreas = domain.areas ?? [];
-  const areaNames = [...new Set([
-    ...domain.links.map((link) => link.area),
-    ...domain.nodeConfigs.flatMap((config) => Object.keys(config.areaOptions ?? {})),
-    ...domain.nodeConfigs.flatMap((config) => (config.virtualLinks ?? []).map((link) => link.area)),
-    ...suppliedAreas.map((area) => area.area),
-  ])].filter(Boolean);
-  const areas = areaNames.map((area) => {
-    const supplied = suppliedAreas.find((item) => item.area === area);
-    const source = supplied?.options ?? domain.nodeConfigs.find((config) => config.areaOptions?.[area])?.areaOptions?.[area] ?? {};
-    const prefixes = [
-      ...(source.networks ?? []).map((item) => ({ ...item, kind: "network" as const })),
-      ...(source.external ?? []).map((item) => ({ ...item, kind: "external" as const })),
-      ...(source.stubnets ?? []).map((item) => ({ ...item, kind: "stubnet" as const })),
-    ];
-    return {
-      id: supplied?.id ?? `area_${area.replace(/[^A-Za-z0-9]+/g, "_")}`,
-      area,
-      type: supplied?.type ?? (source.nssa ? "nssa" as const : source.stub ? "stub" as const : "normal" as const),
-      options: { ...source },
-      prefixes: supplied?.prefixes ?? prefixes,
-      virtualLinks: supplied?.virtualLinks?.length ? supplied.virtualLinks : domain.nodeConfigs.flatMap((config) => (config.virtualLinks ?? []).filter((link) => link.area === area).map((link) => ({ ...link, nodeId: config.nodeId }))),
-    };
-  });
-  const areaIds = new Map(areas.map((area) => [area.area, area.id]));
-  const members = domain.nodeConfigs.map((config) => ({
-    nodeId: config.nodeId,
-    enabled: config.enabled,
-    routerId: config.routerId,
-    versions: config.versions,
-    bfd: config.bfd,
-    gracefulRestart: config.gracefulRestart,
-    redistributeStatic: config.redistributeStatic,
-    protocolOptions: config.protocolOptions ?? {},
-    policies: {
-      ospfv2: { import: config.importPolicies.ospfv2, export: config.exportPolicies.ospfv2, exportDefineId: config.exportDefineIds.ospfv2 },
-      ospfv3: { import: config.importPolicies.ospfv3, export: config.exportPolicies.ospfv3, exportDefineId: config.exportDefineIds.ospfv3 },
-    },
-  }));
-  const links = domain.links.map((link) => ({
-    ...link,
-    areaId: areaIds.get(link.area) ?? `area_${link.area.replace(/[^A-Za-z0-9]+/g, "_")}`,
-    endpoints: [
-      { nodeId: link.fromNodeId, interfaceName: link.localInterface, interfaceSource: link.localInterfaceSource ?? "manual" as const, options: link.localOptions ?? link.options ?? {} },
-      { nodeId: link.toNodeId, interfaceName: link.remoteInterface, interfaceSource: link.remoteInterfaceSource ?? "manual" as const, options: link.remoteOptions ?? link.options ?? {} },
-    ] as [OspfLinkEndpoint, OspfLinkEndpoint],
-  }));
-  return { ...domain, members, areas, links };
 }
 
 export function ospfDomainNodeIds(domain: OspfDomain): string[] {

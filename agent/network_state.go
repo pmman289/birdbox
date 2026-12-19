@@ -8,13 +8,17 @@ import (
 	"io"
 	"log"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 )
 
 const maxManagedIPRules = 4096
+const maxIPRuleSnapshot = 8 * 1024 * 1024
+const fallbackIPRuleFile = "birdbox-source-policy-rules.json"
 
 var ipRulesMutex sync.Mutex
 
@@ -36,12 +40,62 @@ type ipRuleManager struct {
 func newIPRuleManager(nodeID string) ipRuleManager {
 	path := strings.TrimSpace(os.Getenv("BIRDBOX_IP_RULES_STATE_PATH"))
 	if path == "" {
-		// /var is volatile on OpenWrt. The installer already creates /etc/birdbox.
-		path = "/etc/birdbox/source-policy-rules.json"
+		path = defaultIPRulePath("/etc")
 	}
 	return ipRuleManager{path: path, nodeID: nodeID, run: func(ctx context.Context, args []string) commandResult {
 		return runCommand(ctx, "ip", args, 15*time.Second, 8*1024*1024)
 	}}
+}
+
+func protectedRuleStorage(info os.FileInfo) bool {
+	stat, ok := info.Sys().(*syscall.Stat_t)
+	return ok && int(stat.Uid) == os.Geteuid() && info.Mode().Perm()&0022 == 0
+}
+
+// A legacy SSH user may own /etc/birdbox. Keep new state in persistent
+// storage outside that directory, even if its permissions later change.
+// An existing unsafe snapshot must be reported, never treated as absent.
+func defaultIPRulePath(etc string) string {
+	dir := filepath.Join(etc, "birdbox")
+	primary := filepath.Join(dir, "source-policy-rules.json")
+	fallback := filepath.Join(etc, fallbackIPRuleFile)
+	if _, err := os.Lstat(fallback); !os.IsNotExist(err) {
+		return fallback
+	}
+	if info, err := os.Lstat(dir); err == nil && (!info.IsDir() || !protectedRuleStorage(info)) {
+		if _, err := os.Lstat(primary); os.IsNotExist(err) {
+			return fallback
+		}
+	}
+	return primary
+}
+
+func (m ipRuleManager) checkStorage() error {
+	if !absoluteSafePath(m.path) || m.nodeID == "" {
+		return fmt.Errorf("invalid policy rules state path or node ID")
+	}
+	dir := filepath.Dir(m.path)
+	info, err := os.Lstat(dir)
+	if os.IsNotExist(err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if !info.IsDir() || !protectedRuleStorage(info) {
+		return fmt.Errorf("unsafe policy rule state directory %s: verify owner, permissions and previous snapshot", dir)
+	}
+	info, err = os.Lstat(m.path)
+	if os.IsNotExist(err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if !info.Mode().IsRegular() || !protectedRuleStorage(info) || info.Size() > maxIPRuleSnapshot {
+		return fmt.Errorf("unsafe or oversized policy rule snapshot %s", m.path)
+	}
+	return nil
 }
 
 func uniqueIPRules(groups ...[]ipRuleInput) []ipRuleInput {
@@ -79,17 +133,24 @@ func validateSavedIPRules(rules []ipRuleInput, limit int) error {
 }
 
 func (m ipRuleManager) read() (ipRuleState, error) {
-	state := ipRuleState{Version: 1, NodeID: m.nodeID, Rules: []ipRuleInput{}}
-	file, err := os.Open(m.path)
+	state, err := m.readSaved()
 	if errors.Is(err, os.ErrNotExist) {
-		return state, nil
+		return ipRuleState{Version: 1, NodeID: m.nodeID, Rules: []ipRuleInput{}}, nil
 	}
+	return state, err
+}
+
+func (m ipRuleManager) readSaved() (ipRuleState, error) {
+	var state ipRuleState
+	if err := m.checkStorage(); err != nil {
+		return state, err
+	}
+	file, err := os.OpenFile(m.path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
 	if err != nil {
 		return state, err
 	}
 	defer file.Close()
-	state = ipRuleState{}
-	decoder := json.NewDecoder(io.LimitReader(file, 8*1024*1024))
+	decoder := json.NewDecoder(io.LimitReader(file, maxIPRuleSnapshot))
 	decoder.DisallowUnknownFields()
 	if err := decoder.Decode(&state); err != nil {
 		return state, fmt.Errorf("read saved policy rules: %w", err)
@@ -108,8 +169,8 @@ func (m ipRuleManager) read() (ipRuleState, error) {
 }
 
 func (m ipRuleManager) save(state ipRuleState) error {
-	if !absoluteSafePath(m.path) || m.nodeID == "" {
-		return fmt.Errorf("invalid policy rules state path or node ID")
+	if err := m.checkStorage(); err != nil {
+		return err
 	}
 	if err := validateSavedIPRules(state.Cleanup, maxManagedIPRules*4); err != nil {
 		return err
@@ -283,10 +344,10 @@ func (m ipRuleManager) apply(ctx context.Context, remove, desired []ipRuleInput)
 }
 
 func (m ipRuleManager) restore(ctx context.Context) error {
-	if _, err := os.Stat(m.path); errors.Is(err, os.ErrNotExist) {
+	state, err := m.readSaved()
+	if errors.Is(err, os.ErrNotExist) {
 		return nil
 	}
-	state, err := m.read()
 	if err != nil {
 		return err
 	}

@@ -538,10 +538,10 @@ async function save(): Promise<void> {
   } catch (error) {
     {
       invalidatePreview(); editorError.value = error instanceof Error ? error.message : "应用失败，草稿已保留";
-      if (error instanceof ApiError && (error.code === "STATE_CONFLICT" || error.unknownOutcome)) {
+      if (error instanceof ApiError && (error.code === "STATE_CONFLICT" || error.unknownOutcome || error.committed)) {
         conflict.value = true;
+        if (error.unknownOutcome || error.committed) reconciliationId.value = candidateId;
         if (error.unknownOutcome) {
-          reconciliationId.value = candidateId;
           editorError.value = "尚未收到应用结果，配置可能已生效。请加载最新版本核对结果，再决定采用已保存配置或保留草稿重新预检。";
         }
       }

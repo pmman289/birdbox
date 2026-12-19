@@ -1,22 +1,10 @@
 <script setup lang="ts">
 import { computed, nextTick, ref, watch } from "vue";
 
-import type { OspfProtocolRuntime } from "@birdbox/contracts/api";
+import type {
+  OspfNeighborRuntime, OspfProtocolRuntime, OspfRouteRuntime,
+} from "@birdbox/contracts/api";
 
-export interface RuntimeNeighbor {
-  version: "ospfv2" | "ospfv3";
-  routerId: string;
-  state: string;
-  interface: string;
-  address: string;
-  deadTime: number | null;
-}
-export interface RuntimeRoute {
-  version: "ospfv2" | "ospfv3";
-  prefix: string;
-  summary: string;
-  details: string;
-}
 export interface RuntimeArea {
   area: string;
   links: Array<{ id: string; localInterface: string; remoteInterface: string; cost: number; hello: number; dead: number; options?: { type?: string } }>;
@@ -28,8 +16,8 @@ const props = defineProps<{
   kind: "neighbors" | "routes" | "areas" | null;
   nodeName: string;
   routerId: string;
-  neighbors: RuntimeNeighbor[];
-  routes: RuntimeRoute[];
+  neighbors: OspfNeighborRuntime[];
+  routes: OspfRouteRuntime[];
   routesTruncated: boolean;
   neighborCount: number;
   routeCount: number;

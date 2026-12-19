@@ -9,6 +9,7 @@ import type {
   Peer,
   PolicyDefine,
   OspfDomain,
+  TopologyPosition,
 } from "../packages/contracts/src/inventory.js";
 
 import {
@@ -19,8 +20,20 @@ import {
   normalizeSession,
   validateInventory,
 } from "./bird.js";
-import type { BirdboxError, StateDatabase } from "./database.js";
+import type { BirdboxError, StateDatabase, StateReplacement } from "./database.js";
 import { assertExplicitProtocolResources } from "./inventory-safety.js";
+import type { OspfSavedDraft } from "../packages/contracts/src/api.js";
+import { fail } from "./errors.js";
+
+type OspfDrafts = Record<string, OspfSavedDraft>;
+
+function checkDraft(drafts: OspfDrafts, id: string, savedAt?: unknown): OspfSavedDraft | undefined {
+  const draft = Object.hasOwn(drafts, id) ? drafts[id] : undefined;
+  if (savedAt !== undefined && savedAt !== (draft?.savedAt ?? null)) {
+    fail(409, "OSPF 草稿已被其他操作修改，请对比后重新预检", "STATE_CONFLICT");
+  }
+  return draft;
+}
 
 type LegacyRecord = Record<string, unknown>;
 
@@ -68,16 +81,11 @@ const INVENTORY_STATE_KEY = "inventory";
 const CURRENT_INVENTORY_VERSION = 31;
 const NORMALIZATION_RETRIES = 3;
 
-function inventoryVersionError(version: number): BirdboxError {
-  const error = new Error(`库存版本 ${version} 高于当前 Birdbox 支持的版本 ${CURRENT_INVENTORY_VERSION}，拒绝降级写入`) as BirdboxError;
-  error.status = 409;
-  error.code = "INVENTORY_VERSION_TOO_NEW";
-  return error;
-}
-
 function assertSupportedInventoryVersion(input: LegacyRecord): void {
   const version = Number(input.version);
-  if (Number.isFinite(version) && version > CURRENT_INVENTORY_VERSION) throw inventoryVersionError(version);
+  if (Number.isFinite(version) && version > CURRENT_INVENTORY_VERSION) {
+    fail(409, `库存版本 ${version} 高于当前 Birdbox 支持的版本 ${CURRENT_INVENTORY_VERSION}，拒绝降级写入`, "INVENTORY_VERSION_TOO_NEW");
+  }
 }
 
 function safeLegacyId(prefix: string, value: unknown): string {
@@ -345,6 +353,10 @@ function upgradeInventory(input: unknown): LegacyRecord {
   };
 }
 
+type TopologyKind = "ospf" | "ibgp";
+type Layout = Record<string, TopologyPosition>;
+type Layouts = Record<string, Layout>;
+
 export class InventoryStore {
   private readonly database: StateDatabase;
   private readonly stateKey: string;
@@ -516,29 +528,36 @@ export class InventoryStore {
     return this.#track(normalized, written.revision);
   }
 
-  async replace(current: Inventory, value: unknown): Promise<Inventory> {
+  async replace(current: Inventory, value: unknown, ...companions: StateReplacement[]): Promise<Inventory> {
     await this.initialize();
     const revision = this.revisions.get(current);
-    if (!revision) {
-      const error = new Error("无法确认库存版本，请刷新后重试") as BirdboxError;
-      error.status = 409;
-      error.code = "STATE_CONFLICT";
-      throw error;
-    }
+    if (!revision) fail(409, "无法确认库存版本，请刷新后重试", "STATE_CONFLICT");
     const normalized = normalizeInventory(value);
     try {
-      const written = await this.database.replaceState<Inventory>(this.stateKey, revision, normalized);
+      const written = await this.database.replaceState<Inventory>(this.stateKey, revision, normalized, ...companions);
       return this.#track(normalized, written.revision);
     } catch (error) {
       // MySQL may commit the CAS before a lost connection hides its response.
       // Confirm the durable value so callers do not roll back a committed deploy.
       try {
-        const record = await this.database.readState<Inventory>(this.stateKey);
-        if (record && sameStoredValue(record.value, normalized)) {
+        const record = await this.database.readState<Inventory>(this.stateKey, { waitForWriter: true });
+        if (record && record.revision > revision && sameStoredValue(record.value, normalized)) {
+          // Equal inventory contents alone cannot prove this deployment won
+          // the CAS. Its own journal and draft changes must also be durable.
+          for (const companion of companions) {
+            const paired = await this.database.readState(companion.key, { waitForWriter: true });
+            if (paired?.revision !== companion.expectedRevision + 1 || !sameStoredValue(paired.value, companion.value)) {
+              throw new Error("库存已写入，但关联记录不匹配");
+            }
+          }
           return this.#track(normalized, record.revision);
         }
-      } catch {
-        // Preserve the original write error when confirmation is unavailable.
+      } catch (confirmationError) {
+        if ((error as Partial<BirdboxError>)?.code !== "STATE_CONFLICT") {
+          throw Object.assign(new Error("暂时无法确认库存是否已提交，请等待恢复后核对配置", {
+            cause: new AggregateError([error, confirmationError]),
+          }), { status: 503, code: "COMMIT_OUTCOME_UNKNOWN" });
+        }
       }
       throw error;
     }
@@ -546,36 +565,61 @@ export class InventoryStore {
 
   /** Candidate drafts live separately from active inventory, so unrelated
    * deployments cannot accidentally publish an unapplied OSPF change. */
-  async readOspfDrafts(): Promise<Record<string, { domain: OspfDomain; inventoryRevision: number | null; savedAt: string }>> {
-    return (await this.database.readState<Record<string, { domain: OspfDomain; inventoryRevision: number | null; savedAt: string }>>(`${this.stateKey}_ospf_drafts`))?.value ?? {};
+  async readOspfDrafts(): Promise<OspfDrafts> {
+    return (await this.database.readState<OspfDrafts>(`${this.stateKey}_ospf_drafts`))?.value ?? {};
+  }
+
+  async readOspfDraft(id: string, savedAt?: unknown): Promise<OspfSavedDraft | undefined> {
+    return checkDraft(await this.readOspfDrafts(), id, savedAt);
   }
 
   /** UI coordinates have their own CAS record and never invalidate a reviewed
    * routing candidate or wait for a remote deployment. */
-  async readOspfLayouts(): Promise<Record<string, OspfDomain["layout"]>> {
-    return (await this.database.readState<Record<string, OspfDomain["layout"]>>(`${this.stateKey}_ospf_layouts`))?.value ?? {};
+  async readTopologyLayouts(kind: TopologyKind): Promise<Layouts> {
+    return (await this.database.readState<Layouts>(`${this.stateKey}_${kind}_layouts`))?.value ?? {};
   }
 
-  async saveOspfLayout(scope: string, layout: OspfDomain["layout"]): Promise<OspfDomain["layout"]> {
-    const result = await this.database.mutateState<Record<string, OspfDomain["layout"]>, OspfDomain["layout"]>(`${this.stateKey}_ospf_layouts`, {}, layouts => {
+  async saveTopologyLayout(kind: TopologyKind, scope: string, layout: Layout): Promise<Layout> {
+    const record = await this.database.mutateState<Layouts, Layout>(`${this.stateKey}_${kind}_layouts`, {}, layouts => {
       const merged = { ...layouts[scope], ...layout };
       return { value: { ...layouts, [scope]: merged }, result: merged };
     });
-    return result.result ?? {};
+    return record.result ?? {};
   }
 
-  async saveOspfDraft(domain: OspfDomain, inventoryRevision: number | null): Promise<void> {
-    await this.database.mutateState<Record<string, { domain: OspfDomain; inventoryRevision: number | null; savedAt: string }>, void>(`${this.stateKey}_ospf_drafts`, {}, (drafts) => ({
-      value: { ...drafts, [domain.id]: { domain, inventoryRevision, savedAt: new Date().toISOString() } },
-    }));
-  }
-
-  async deleteOspfDraft(domainId: string): Promise<void> {
-    await this.database.mutateState<Record<string, { domain: OspfDomain; inventoryRevision: number | null; savedAt: string }>, void>(`${this.stateKey}_ospf_drafts`, {}, (drafts) => {
-      const next = { ...drafts };
-      delete next[domainId];
-      return { value: next };
+  async deleteTopologyLayout(kind: TopologyKind, domainId: string): Promise<void> {
+    await this.database.mutateState<Layouts, void>(`${this.stateKey}_${kind}_layouts`, {}, layouts => {
+      const scope = `domain:${domainId}`;
+      if (!Object.hasOwn(layouts, scope)) return {};
+      delete layouts[scope];
+      return { value: layouts };
     });
+  }
+
+  async saveOspfDraft(domain: OspfDomain, inventoryRevision: number | null, expected?: unknown): Promise<void> {
+    await this.database.mutateState<OspfDrafts, void>(`${this.stateKey}_ospf_drafts`, {}, drafts => {
+      const previous = checkDraft(drafts, domain.id, expected);
+      const earliest = previous ? Date.parse(previous.savedAt) + 1 : 0;
+      const savedAt = new Date(Math.max(Date.now(), earliest || 0)).toISOString();
+      return { value: { ...drafts, [domain.id]: { domain, inventoryRevision, savedAt } } };
+    });
+  }
+
+  /** Stash the expected revision before any remote work. Applying a domain
+   * consumes its draft in the same transaction as inventory and journal. */
+  async prepareOspfDraftRemoval(domainId: string, savedAt?: unknown): Promise<StateReplacement | undefined> {
+    const key = `${this.stateKey}_ospf_drafts`;
+    const record = await this.database.readState<OspfDrafts>(key);
+    if (!checkDraft(record?.value ?? {}, domainId, savedAt) || !record) return;
+    const next = { ...record.value };
+    delete next[domainId];
+    return { key, expectedRevision: record.revision, value: next };
+  }
+
+  async deleteOspfDraft(domainId: string, savedAt?: unknown): Promise<void> {
+    const removal = await this.prepareOspfDraftRemoval(domainId, savedAt);
+    if (!removal) fail(404, "OSPF 域不存在");
+    await this.database.replaceState(removal.key, removal.expectedRevision, removal.value);
   }
 
   async mutate<Result>(mutator: (draft: Inventory) => Promise<Result> | Result): Promise<{ state: Inventory; result: Result | undefined }> {

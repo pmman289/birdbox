@@ -5,7 +5,10 @@ async function fixture(page:Page){
  page.on('pageerror',e=>errors.push(e.message));
  await page.route('**/api/dashboard**',async r=>{const response=await r.fetch(),d=await response.json();if(saved===undefined){seed=structuredClone(d.inventory.sessions[0]);saved=structuredClone(seed);}d.inventory.sessions=saved?[saved]:[];d.peers=d.peers.map((p:any)=>({...p,session:p.id===seed.peerId?saved:null}));d.selectedPeer=d.peers.find((p:any)=>p.id===d.selection.peerId)??null;await r.fulfill({response,json:d});});
  await page.route('**/api/nodes/*/runtime',async r=>{const response=await r.fetch(),d=await response.json();d.sessions=saved?[saved]:[];await r.fulfill({response,json:d});});
- await page.route('**/api/sessions/editor-context*',r=>r.fulfill({json:{inventoryRevision:revision,session:saved??null}}));
+ await page.route('**/api/sessions/editor-context*',r=>r.fulfill({json:{
+   inventoryRevision:revision,session:saved??null,
+   matchesPreview:new URL(r.request().url()).searchParams.get('previewId') === 'preview' && revision > 1,
+ }} ));
  await page.route('**/api/sessions/preview',async r=>{const b=r.request().postDataJSON();previews.push(b);if(hold)await barrier;if(b.inventoryRevision!==revision)return r.fulfill({status:409,json:{code:'STATE_CONFLICT',error:'库存已变化，草稿已保留'}});const session={...seed,...b,id:saved?.id??'ebgp_new'};for(const k of['inventoryRevision','previewId','candidateHash','mode'])delete session[k];await r.fulfill({status:valid?200:422,json:{valid,inventoryRevision:revision,previewId:'preview',candidateHash:'hash',session,config:`protocol bgp ${b.protocolName} { local ${b.localAddress} as ${b.localAsn}; }`,sessionConfig:`protocol bgp ${b.protocolName} { local ${b.localAddress} as ${b.localAsn}; }`,previousConfig:'OLD',diff:'+ SERVER_REVIEWED_DIFF',validation:{ok:valid,stdout:'',stderr:valid?'':'原生预检失败'},error:valid?undefined:'原生预检失败',events:[]}});});
  await page.route('**/api/sessions/apply',async r=>{const b=r.request().postDataJSON();writes.push(b);if(failure){const code=failure;failure='';return r.fulfill({status:code==='STATE_CONFLICT'?409:500,json:{code,error:code==='STATE_CONFLICT'?'库存已变化，草稿已保留':'部署失败，已回滚'}});}saved={...b,id:saved?.id??'ebgp_new'};for(const k of['inventoryRevision','previewId','candidateHash','mode'])delete saved[k];revision++;if(loseResponse){loseResponse=false;return r.abort('connectionreset');}await r.fulfill({json:{applied:true,enabled:saved.enabled,established:false,session:saved,config:'APPLIED',sessionConfig:'APPLIED_SESSION',events:[]}});});
  await page.route(/\/api\/sessions\/[^/?]+$/,r=>{if(r.request().method()!=='DELETE')return r.fallback();writes.push({method:'DELETE',...r.request().postDataJSON()});saved=null;revision++;return r.fulfill({json:{inventory:{sessions:[]},events:[]}});});
@@ -66,7 +69,9 @@ test('eBGP discards stale preview, rejects invalid configuration, and remains wi
 });
 
 test('eBGP lost apply response reconciles saved server state without submitting twice',async({page})=>{
- const h=await fixture(page);await local(page).fill('192.0.2.44');await preflight(page);h.loseNext();
+ const h=await fixture(page);
+ await page.route('**/api/nodes/*/runtime', r => r.abort('connectionreset'));
+ await local(page).fill('192.0.2.44');await preflight(page);h.loseNext();
  await apply(page);expect(h.writes).toHaveLength(1);await expect(local(page)).toHaveValue('192.0.2.44');await expect(page.locator('.toast-region')).toContainText('会话变更已生效');expect(h.errors).toEqual([]);
 });
 test('eBGP policy summaries start collapsed, preserve both directions/families and reveal invalid hidden fields',async({page})=>{

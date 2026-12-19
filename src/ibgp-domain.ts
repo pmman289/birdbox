@@ -1,3 +1,4 @@
+import { normalizeLayout } from "./topology-layout.js";
 import type {
   BgpSession,
   IbgpAdjacency,
@@ -24,10 +25,6 @@ function record(value: unknown, label: string): RecordValue {
   return value as RecordValue;
 }
 
-function optionalRecord(value: unknown): RecordValue {
-  return value && typeof value === "object" && !Array.isArray(value) ? value as RecordValue : {};
-}
-
 export function normalizeIbgpDomain(inputValue: unknown): IbgpDomain {
   const input = record(inputValue, "iBGP 域参数不能为空");
   const membersInput = Array.isArray(input.members) ? input.members : [];
@@ -42,17 +39,9 @@ export function normalizeIbgpDomain(inputValue: unknown): IbgpDomain {
     };
   });
   assertValidation(new Set(members.map((item) => item.nodeId)).size === members.length, "iBGP 域成员不能重复");
-  const layoutInput = optionalRecord(input.layout);
-  const layout = Object.fromEntries(Object.entries(layoutInput).map(([nodeId, value]) => {
-    const position = optionalRecord(value);
-    const x = Number(position.x ?? 0);
-    const y = Number(position.y ?? 0);
-    assertValidation(Number.isFinite(x) && Number.isFinite(y), "拓扑坐标必须是数字");
-    return [nodeId, { x: Math.round(x), y: Math.round(y), locked: position.locked === true }];
-  }));
   const adjacenciesInput = Array.isArray(input.adjacencies) ? input.adjacencies : [];
   const memberIds = new Set(members.map((item) => item.nodeId));
-  assertValidation(Object.keys(layout).every((nodeId) => memberIds.has(nodeId)), "拓扑布局包含不属于域成员的节点");
+  const layout = normalizeLayout(input.layout, memberIds, "ibgp");
   const adjacencies: IbgpAdjacency[] = adjacenciesInput.map((value, index) => {
     const adjacency = record(value, `iBGP 邻接 ${index + 1}`);
     const leftNodeId = normalizeId(adjacency.leftNodeId, "邻接本端节点 ID");
@@ -148,6 +137,12 @@ export function expandIbgpDomain(
         managedBy: { kind: "ibgp-domain" as const, domainId: domain.id, adjacencyId: adjacency.id },
       } satisfies Peer;
       const old = existing.get(item.sessionId);
+      // Session templates include local addresses, policy and credentials. An
+      // explicit ID must still refer to the same endpoint before we reuse it.
+      assertValidation(
+        !old || (old.nodeId === item.local.nodeId && old.managedBy?.adjacencyId === adjacency.id),
+        `iBGP 会话 ${item.sessionId} 已属于其他节点或邻接，请为新端点使用独立的会话 ID`,
+      );
       const session = normalizeSession({
         ...(old ?? {}),
         id: item.sessionId,

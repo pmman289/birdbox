@@ -33,7 +33,13 @@ async function fixture(page: Page, irr = false) {
   if (method === 'DELETE') { resources = []; return route.fulfill({ json: {} }); }
   if (!['POST', 'PUT'].includes(method)) return route.continue();
   const body = route.request().postDataJSON(); writes.push(body); writeMethods.push(method);
-  if (failApply) { failApply = false; return route.fulfill({ status: 502, json: { error: '节点下发失败，已回滚' } }); }
+  if (failApply) {
+    failApply = false;
+    return route.fulfill({ status: 502, json: {
+      error: '节点下发失败，已回滚', events: [],
+      deployment: { applied: false, nodeResults: [{ nodeId: 'local', status: 'rolled_back' }], rollback: { attempted: true, succeeded: true } },
+    } });
+  }
   if (fail) { fail = false; revision++; resources[0].label = '服务端新备注'; return route.fulfill({ status: 409, json: { code: 'STATE_CONFLICT', error: '库存已变化，草稿保留' } }); }
   resources = [{ ...body, id: body.id ?? 'new_define' }]; revision++;
   if (loseResponse) { loseResponse = false; return route.fulfill({ status: 200, contentType: 'text/plain', body: 'response interrupted' }); }

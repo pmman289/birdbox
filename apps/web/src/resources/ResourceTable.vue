@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { defineReferences } from "@birdbox/contracts/define-references";
+import { indexPolicyReferences } from "@birdbox/contracts/define-references";
 import { computed, toRef } from "vue";
 
 import type {
@@ -16,7 +16,10 @@ import { nodeConnectionStatus } from "../shared/resource-list";
 import { resourceScopeCompactLabel, resourceScopeLabel } from "../shared/resource-scope";
 
 const props = defineProps<{ kind: ResourceEditKind; selectedNodeIds?: string[]; resourceIds?: string[]; reorderDisabled?: boolean }>();
-const emit = defineEmits<{ (event: "toggle-node", nodeId: string): void }>();
+const emit = defineEmits<{
+  "toggle-node": [nodeId: string];
+  move: [collection: "defines" | "functions", id: string, direction: "up" | "down"];
+}>();
 const kind = toRef(props, "kind");
 const { dashboard } = useDashboardStore();
 const inventory = computed<Inventory | null>(() => dashboard.value?.inventory ?? null);
@@ -39,39 +42,24 @@ function edit(kind: ResourceEditKind, id: string): void {
   window.dispatchEvent(new CustomEvent("birdbox:resource-edit", { detail: { kind, id } }));
 }
 
-function move(event: MouseEvent, collection: PolicyCollection, id: string, direction: "up" | "down"): void {
-  window.dispatchEvent(new CustomEvent("birdbox:resource-move", {
-    detail: { collection, id, direction, button: event.currentTarget as HTMLButtonElement },
-  }));
-}
-
 function status(resource: { enabled: boolean }, collection: PolicyCollection): string {
   if (!resource.enabled) return "已停用";
   if (collection === "functions" && "callable" in resource && resource.callable === false) return "仅源码引用";
   return "已启用";
 }
 
-function policyReferenceCount(collection: "functions" | "filters", resourceId: string): number {
-  if (!inventory.value) return 0;
-  const sessionCount = (inventory.value.sessions ?? []).reduce((count, session) => {
-    const policies = Object.values(session.channels).flatMap((channel) => [channel.importPolicy, channel.exportPolicy]);
-    return count + policies.filter((policy) => collection === "functions"
-      ? policy.steps.some((step) => step.type === "function" && step.functionId === resourceId)
-      : policy.filterId === resourceId).length;
-  }, 0);
-  const kernelCount = (inventory.value.kernelProtocols ?? []).reduce((count, resource) => {
-    const exportPolicies = resource.exportPolicies
-      ? Object.values(resource.exportPolicies).filter((item) => item.mode === "visual").map((item) => item.policy)
-      : [resource.exportPolicy];
-    const policies = [...Object.values(resource.importPolicies ?? { legacy: resource.importPolicy }), ...exportPolicies];
-    return count + policies.filter((policy) => collection === "functions"
-      ? policy.steps.some((step) => step.type === "function" && step.functionId === resourceId)
-      : policy.filterId === resourceId).length;
-  }, 0);
-  const pipeCount = (inventory.value.pipeProtocols ?? []).reduce((count, pipe) => count + [pipe.importPolicy, pipe.exportPolicy].filter((policy) => collection === "functions"
-    ? policy.steps.some((step) => step.type === "function" && step.functionId === resourceId) : policy.filterId === resourceId).length, 0);
-  return sessionCount + kernelCount + pipeCount;
-}
+// Count distinct consumers using the same references as the editor and preview.
+const referenceCounts = computed(() => {
+  const state = inventory.value;
+  const collection = kind.value;
+  const counts = new Map<string, number>();
+  if (!state || (collection !== "defines" && collection !== "functions" && collection !== "filters")) return counts;
+  const references = indexPolicyReferences(state);
+  for (const resource of visible<Inventory[PolicyCollection][number]>(state[collection])) {
+    counts.set(resource.id, references(resource, collection).length);
+  }
+  return counts;
+});
 
 function openPipeRuntime(id: string): void {
   window.dispatchEvent(new CustomEvent("birdbox:pipe-runtime-open", { detail: { id } }));
@@ -94,9 +82,6 @@ function kernelExportSummary(resource: Inventory["kernelProtocols"][number]): st
     .join(" / ");
 }
 
-function defineReferenceCount(resource: PolicyDefine): number {
-  return inventory.value ? defineReferences(inventory.value, resource).length : 0;
-}
 
 function defineType(resource: PolicyDefine): string {
   if (resource.type === "cidr4") return resource.entrySource.kind === "irr-as-set" ? "IPv4 · AS-SET" : "IPv4 CIDR";
@@ -164,10 +149,10 @@ function sourcePolicySources(resource: SourcePolicyEgress): number {
       <td>{{ defineOrder.get(resource.id) }}</td>
       <td><code class="entry-summary" :title="defineValue(resource)">{{ defineValue(resource) }}</code></td>
       <td><span class="resource-state" :class="resource.enabled ? 'enabled' : 'disabled'">{{ status(resource, 'defines') }}</span></td>
-      <td>{{ defineReferenceCount(resource) }}</td>
+      <td>{{ referenceCounts.get(resource.id) }}</td>
       <td><span class="resource-row-actions">
-        <button class="row-edit-button" type="button" title="上移 Define" :aria-label="`上移 Define ${resource.name}`" data-move-resource :disabled="reorderDisabled || defineOrder.get(resource.id) === 1" @click="move($event, 'defines', resource.id, 'up')">↑</button>
-        <button class="row-edit-button" type="button" title="下移 Define" :aria-label="`下移 Define ${resource.name}`" data-move-resource :disabled="reorderDisabled || defineOrder.get(resource.id) === inventory?.defines.length" @click="move($event, 'defines', resource.id, 'down')">↓</button>
+        <button class="row-edit-button" type="button" title="上移 Define" :aria-label="`上移 Define ${resource.name}`" data-move-resource :disabled="reorderDisabled || defineOrder.get(resource.id) === 1" @click="emit('move', 'defines', resource.id, 'up')">↑</button>
+        <button class="row-edit-button" type="button" title="下移 Define" :aria-label="`下移 Define ${resource.name}`" data-move-resource :disabled="reorderDisabled || defineOrder.get(resource.id) === inventory?.defines.length" @click="emit('move', 'defines', resource.id, 'down')">↓</button>
         <button class="row-edit-button" type="button" title="编辑 Define" :aria-label="`编辑 Define ${resource.name}`" @click="edit('defines', resource.id)">✎</button>
       </span></td>
     </tr>
@@ -230,10 +215,10 @@ function sourcePolicySources(resource: SourcePolicyEgress): number {
       <td :title="resourceScopeLabel(resource, nodeNames)">{{ resourceScopeCompactLabel(resource, nodeNames) }}</td>
       <td>{{ functionOrder.get(resource.id) }}</td>
       <td><span class="resource-state" :class="resource.enabled ? 'enabled' : 'disabled'">{{ status(resource, 'functions') }}</span></td>
-      <td>{{ policyReferenceCount('functions', resource.id) }}</td>
+      <td>{{ referenceCounts.get(resource.id) }}</td>
       <td><span class="resource-row-actions">
-        <button class="row-edit-button" type="button" title="上移 Function" :aria-label="`上移 Function ${resource.name}`" data-move-resource :disabled="reorderDisabled || functionOrder.get(resource.id) === 1" @click="move($event, 'functions', resource.id, 'up')">↑</button>
-        <button class="row-edit-button" type="button" title="下移 Function" :aria-label="`下移 Function ${resource.name}`" data-move-resource :disabled="reorderDisabled || functionOrder.get(resource.id) === inventory?.functions.length" @click="move($event, 'functions', resource.id, 'down')">↓</button>
+        <button class="row-edit-button" type="button" title="上移 Function" :aria-label="`上移 Function ${resource.name}`" data-move-resource :disabled="reorderDisabled || functionOrder.get(resource.id) === 1" @click="emit('move', 'functions', resource.id, 'up')">↑</button>
+        <button class="row-edit-button" type="button" title="下移 Function" :aria-label="`下移 Function ${resource.name}`" data-move-resource :disabled="reorderDisabled || functionOrder.get(resource.id) === inventory?.functions.length" @click="emit('move', 'functions', resource.id, 'down')">↓</button>
         <button class="row-edit-button" type="button" title="编辑 Function" :aria-label="`编辑 Function ${resource.name}`" @click="edit('functions', resource.id)">✎</button>
       </span></td>
     </tr>
@@ -245,7 +230,7 @@ function sourcePolicySources(resource: SourcePolicyEgress): number {
       <td><strong>{{ resource.label ?? resource.name }}</strong><small :title="`${resource.name} · ${resource.id}`">{{ resource.name }} · {{ resource.id }}</small></td>
       <td :title="resourceScopeLabel(resource, nodeNames)">{{ resourceScopeCompactLabel(resource, nodeNames) }}</td>
       <td><span class="resource-state" :class="resource.enabled ? 'enabled' : 'disabled'">{{ status(resource, 'filters') }}</span></td>
-      <td>{{ policyReferenceCount('filters', resource.id) }}</td>
+      <td>{{ referenceCounts.get(resource.id) }}</td>
       <td><button class="row-edit-button" type="button" title="编辑 Filter" :aria-label="`编辑 Filter ${resource.name}`" @click="edit('filters', resource.id)">✎</button></td>
     </tr>
   </template>

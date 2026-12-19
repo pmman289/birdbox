@@ -3,7 +3,8 @@ import { promises as fs } from "node:fs";
 import path from "node:path";
 import { isDeepStrictEqual } from "node:util";
 
-import type { BirdboxError, StateDatabase } from "./database.js";
+import type { StateDatabase } from "./database.js";
+import { codedError as authError } from "./errors.js";
 import { logger } from "./logger.js";
 
 interface ScryptParameters {
@@ -105,13 +106,6 @@ const MAX_ACTIVE_SESSIONS = 64;
 const MAX_STORED_SESSIONS = 128;
 const MAX_SESSION_ADDRESS_LENGTH = 128;
 const MAX_SESSION_USER_AGENT_LENGTH = 512;
-
-function authError(status: number, code: string, message: string): BirdboxError {
-  const error = new Error(message) as BirdboxError;
-  error.status = status;
-  error.code = code;
-  return error;
-}
 
 function normalizePassword(value: unknown, confirmation: unknown): string {
   const password = typeof value === "string" ? value : "";

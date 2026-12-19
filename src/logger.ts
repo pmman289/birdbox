@@ -1,13 +1,14 @@
+import { redactDiagnostic } from "./secret-redaction.js";
+
 type LogLevel = "debug" | "info" | "warn" | "error";
 
 export type LogContext = Record<string, string | number | boolean | null | undefined>;
 
 const MAX_LOG_VALUE_LENGTH = 2_000;
-const SENSITIVE_CONTEXT_KEY = /token|secret|password|private|credential|authorization/i;
-const SENSITIVE_TEXT = /(bearer\s+|(?:password|secret|token|private[_ -]?key|authorization)\s*[:=]\s*)[^\s,;]+/gi;
+const SENSITIVE_CONTEXT_KEY = /token|secret|password|private|credential|authorization|cookie|aokeys/i;
 
 function sanitizeString(value: string): string {
-  return value.replace(SENSITIVE_TEXT, "$1<redacted>").slice(0, MAX_LOG_VALUE_LENGTH);
+  return redactDiagnostic(value).slice(0, MAX_LOG_VALUE_LENGTH);
 }
 
 function sanitizeContext(context: LogContext): LogContext {

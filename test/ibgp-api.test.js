@@ -32,6 +32,7 @@ test('iBGP HTTP preview is readonly; reviewed dual-end edits, scope cleanup, dis
  assert.equal(h.calls.length, 0);
  assert.equal((await h.request('DELETE', '/api/ibgp-domains/core', { inventoryRevision: p.inventoryRevision })).json().code, 'STATE_CONFLICT');
  assert.equal((await h.request('DELETE', '/api/ibgp-domains/core')).statusCode, 200);
+ assert.equal(h.calls.length, 0, 'deleting a domain without adjacencies never contacts its former members');
  saved = await h.store.read(); assert.equal(saved.ibgpDomains.length, 0); assert.equal(saved.sessions.length, 0); assert.equal(saved.peers.length, 0);
  const empty = await preview(h, { ...candidate(), id: '', members: [], adjacencies: [] }); assert.ok(empty.valid); assert.ok(empty.domain.id);
  assert.equal((await h.request('POST', '/api/ibgp-domains', accepted(empty))).statusCode, 201);
@@ -65,17 +66,20 @@ test('iBGP full include preflight isolates node errors, failed apply rolls back 
 
 test('iBGP preview does not hold the global deployment lock while a node is slow', async t => {
  const h = await setupResourceApi(t);
- let release;
- const blocked = new Promise(resolve => { release = resolve; });
- h.failures.set('one:bird.stage', async () => { await blocked; return 'node slow'; });
- const previewPromise = preview(h, candidate()).catch(error => error);
- await new Promise(resolve => setTimeout(resolve, 10));
- // The deployment lock remains available while the read-only preview waits.
- const other = await h.request('GET', '/api/ibgp-domains');
- assert.equal(other.statusCode, 200);
- release();
- const result = await previewPromise;
+ const entered = Promise.withResolvers(), gate = Promise.withResolvers();
+ h.failures.set('one:bird.stage', async () => { entered.resolve(); await gate.promise; return 'node slow'; });
+ const pending = preview(h, candidate());
+ await entered.promise;
+ try {
+   assert.equal(h.coordinator.locked, false);
+   assert.equal(await h.lock(() => 42), 42);
+   await assert.rejects(h.coordinator.withRuntimeLock('one', () => 1), { status: 409 });
+ } finally {
+   gate.resolve();
+ }
+ const result = await pending;
  assert.equal(result.valid, false);
+ assert.equal(await h.coordinator.withRuntimeLock('one', () => 1), 1);
 });
 
 test('iBGP deployment reports timeout phase and code without losing the failed node result', async t => {
@@ -95,7 +99,7 @@ test('iBGP deployment reports timeout phase and code without losing the failed n
 test('iBGP deployment preserves explicit Agent timeout code in the node report', async t => {
  const h = await setupResourceApi(t);
  const p = await preview(h, candidate());
- h.failures.set('two:bird.apply', () => ({ ok: false, stdout: '', stderr: 'Agent 任务超时', code: 'AGENT_TIMEOUT' }));
+ h.failures.set('two:bird.apply', () => ({ ok: false, stdout: '', stderr: '无应答', code: 'AGENT_TIMEOUT' }));
  const failed = await h.request('POST', '/api/ibgp-domains', accepted(p));
  assert.equal(failed.statusCode, 502);
  const report = failed.json().deployment;
@@ -149,4 +153,146 @@ test('iBGP applies only nodes whose generated config changed', async t => {
  assert.equal(applied.statusCode, 200, applied.body);
  assert.deepEqual([...applied.json().deployment.nodeIds].sort(), ['one', 'two']);
  assert.deepEqual([...new Set(h.calls.map(call => call.nodeId))].sort(), ['one', 'two']);
+});
+
+test("partial iBGP layout writes merge during deployment without invalidating a reviewed candidate", async t => {
+  const h = await setupResourceApi(t);
+  const original = candidate();
+  original.layout = { one: { x: 9, y: 19, locked: false } };
+  const initial = await preview(h, original);
+  const created = await h.request("POST", "/api/ibgp-domains", accepted(initial));
+  assert.equal(created.statusCode, 201);
+  const before = await h.store.read();
+  const reviewed = await preview(h, { ...initial.domain, adjacencies: initial.domain.adjacencies.map(pair => ({ ...pair, enabled: false })) });
+  const patch = async (id, x, y) => {
+    const r = await h.request("PATCH", "/api/ibgp-domains/core/layout", { layout: { [id]: { x, y } } });
+    assert.equal(r.statusCode, 200, r.body);
+    assert.equal(r.json().inventoryRevision, reviewed.inventoryRevision);
+    return r.json().domain;
+  };
+  h.calls.length = 0;
+  assert.deepEqual((await patch("two", 16, 44)).layout.one, original.layout.one);
+  assert.deepEqual(await h.store.read(), before);
+  assert.equal(h.calls.length, 0);
+  h.failures.set("one:bird.apply", async () => {
+    const current = await patch("one", 21, 48);
+    assert.equal(current.layout.two.y, 44);
+  });
+  const saved = await h.request("PUT", "/api/ibgp-domains/core", accepted(reviewed));
+  assert.equal(saved.statusCode, 200, saved.body);
+  assert.equal(saved.json().domain.layout.one.x, 21);
+  assert.equal(saved.json().domain.layout.two.y, 44);
+  assert.equal(h.calls.filter(call => call.method === "bird.apply").length, 2);
+  const listed = (await h.request("GET", "/api/ibgp-domains")).json();
+  assert.deepEqual(listed.domains[0].layout, saved.json().domain.layout);
+  assert.equal(listed.inventoryRevision, reviewed.inventoryRevision + 1);
+  const invalid = await h.request("PATCH", "/api/ibgp-domains/core/layout", { layout: { unknown: { x: 0, y: 1 } } });
+  assert.equal(invalid.statusCode, 400);
+  h.failures.clear();
+  assert.equal((await h.request("DELETE", "/api/ibgp-domains/core")).statusCode, 200);
+  assert.deepEqual(await h.store.readTopologyLayouts("ibgp"), {});
+});
+
+test("iBGP reconciles a lost apply response against both reviewed endpoints before masking passwords", async t => {
+  const h = await setupResourceApi(t);
+  const initial = await preview(h, { ...candidate(), id: "" });
+  const request = { ...initial.domain, sessionUpdates: initial.sessions };
+  request.sessionUpdates[0].bgp.authentication = "md5";
+  request.sessionUpdates[0].bgp.password = "original-saved-key";
+  const p = await preview(h, request);
+  const compare = async (id = p.previewId) => (await h.request("GET", `/api/ibgp-domains?previewId=${id}`)).json();
+  assert.equal((await compare()).matchesPreview, false);
+  assert.equal((await h.request("POST", "/api/ibgp-domains", accepted(p))).statusCode, 201);
+  const current = await compare();
+  assert.equal(current.matchesPreview, true);
+  assert.doesNotMatch(JSON.stringify(current), /original-saved-key/);
+  await h.request("PATCH", `/api/ibgp-domains/${p.domain.id}/layout`, { layout: { one: { x: 123, y: 321 } } });
+  assert.equal((await compare()).matchesPreview, true);
+  assert.equal((await compare("expired")).matchesPreview, null);
+  const second = { ...p.domain, sessionUpdates: p.sessions };
+  second.sessionUpdates[0].bgp.password = "later-saved-key";
+  const replacement = await preview(h, second);
+  const changed = await h.request("PUT", `/api/ibgp-domains/${p.domain.id}`, accepted(replacement));
+  assert.equal(changed.statusCode, 200, changed.body);
+  assert.equal((await compare()).matchesPreview, false);
+  assert.equal((await compare(replacement.previewId)).matchesPreview, true);
+});
+
+test("malformed iBGP adjacency input produces a request error before node preflight", async t => {
+  const h = await setupResourceApi(t);
+  for (const value of [null, [], 0, "pair"]) {
+    const response = await h.request("POST", "/api/ibgp-domains/preview", { ...candidate(), adjacencies: [value] });
+    assert.equal(response.statusCode, 400);
+    assert.match(response.json().error, /邻接 1 必须是对象/);
+  }
+  assert.equal(h.calls.length, 0);
+});
+
+test("iBGP keeps interleaved domains in place when editing only one side of an earlier pair", async t => {
+  const h = await setupResourceApi(t);
+  await h.store.mutate(draft => {
+    draft.nodes.push({ ...draft.nodes[0], id: "three", name: "three", routerId: "192.0.2.3" });
+  });
+  const first = await preview(h, candidate());
+  const create = async item => {
+    const created = await h.request("POST", "/api/ibgp-domains", accepted(item));
+    assert.equal(created.statusCode, 201, created.body);
+  };
+  await create(first);
+  await create(await preview(h, {
+    ...candidate(), id: "later", name: "Later",
+    members: [candidate().members[0], { nodeId: "three", address: "192.0.2.3" }],
+    adjacencies: [{ id: "later_pair", leftNodeId: "one", rightNodeId: "three" }],
+  }));
+  const before = await h.store.read();
+  h.calls.length = 0;
+  h.failures.set("one:bird.stage", "offline");
+  const p = await preview(h, { ...first.domain, sessionUpdates: [{ id: "right", protocolName: "new_right" }] });
+  assert.deepEqual(p.affectedNodeIds, ["two"]);
+  const changed = await h.request("PUT", "/api/ibgp-domains/core", accepted(p));
+  assert.equal(changed.statusCode, 200, changed.body);
+  assert.deepEqual(changed.json().deployment.nodeIds, ["two"]);
+  assert.ok(h.calls.every(call => call.nodeId === "two"));
+  const after = await h.store.read();
+  for (const key of ["ibgpDomains", "peers", "sessions"]) {
+    assert.deepEqual(after[key].map(item => item.id), before[key].map(item => item.id));
+  }
+});
+
+test("reversing an iBGP adjacency without explicit session IDs preserves endpoint settings and review", async t => {
+  const h = await setupResourceApi(t);
+  const first = await preview(h, { ...candidate(), sessionUpdates: [
+    { id: "left", localPort: 1179 }, { id: "right", localPort: 2179 },
+  ] });
+  assert.equal((await h.request("POST", "/api/ibgp-domains", accepted(first))).statusCode, 201);
+  h.calls.length = 0;
+  const reversed = await preview(h, {
+    ...first.domain, adjacencies: [{ leftNodeId: "two", rightNodeId: "one" }],
+  });
+  assert.equal(reversed.domain.adjacencies[0].leftSessionId, "right");
+  assert.equal(reversed.domain.adjacencies[0].rightSessionId, "left");
+  assert.deepEqual(reversed.affectedNodeIds, []);
+  const applied = await h.request("PUT", "/api/ibgp-domains/core", accepted(reversed));
+  assert.equal(applied.statusCode, 200, applied.body);
+  const state = await h.store.read();
+  assert.deepEqual(state.sessions.map(s => [s.nodeId, s.localPort]), [["one", 1179], ["two", 2179]]);
+  const check = await h.request("GET", `/api/ibgp-domains?previewId=${reversed.previewId}`);
+  assert.equal(check.json().matchesPreview, true);
+  assert.equal(h.calls.length, 0);
+});
+
+test("explicit iBGP session IDs cannot transfer settings to the opposite endpoint", async t => {
+  const h = await setupResourceApi(t);
+  const first = await preview(h, candidate());
+  assert.equal((await h.request("POST", "/api/ibgp-domains", accepted(first))).statusCode, 201);
+  const before = await h.store.read();
+  h.calls.length = 0;
+  const response = await h.request("POST", "/api/ibgp-domains/preview", {
+    ...first.domain,
+    adjacencies: [{ ...first.domain.adjacencies[0], leftNodeId: "two", rightNodeId: "one" }],
+  });
+  assert.equal(response.statusCode, 400);
+  assert.match(response.json().error, /会话 .*已属于其他节点或邻接/);
+  assert.equal(h.calls.length, 0);
+  assert.deepEqual(await h.store.read(), before);
 });

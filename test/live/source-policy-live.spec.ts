@@ -1,4 +1,4 @@
-import { expect, test } from '@playwright/test';
+import { expect, test } from '../helpers/demo-browser.js';
 test.afterEach(async ({ page }) => { await page.request.post('/api/auth/logout'); });
 test('source mapping real HTTP: readonly preflight → reviewed apply → reopen/edit → disable/enable → delete', async ({ page }, info) => {
  const label = `源出口验收 ${info.project.name} ${Date.now()}`, errors: string[] = [];

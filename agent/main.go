@@ -4,11 +4,10 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
-	"encoding/json"
-	"errors"
 	"fmt"
 	"log"
 	"net/http"
+	"net/url"
 	"os"
 	"os/signal"
 	"runtime"
@@ -44,52 +43,11 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
-	upgradeHTTPClient = &http.Client{Timeout: 10 * time.Minute, Transport: transport}
 	client := NewClientWithTransport(cfg, transport)
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 	restoreIPRulesOnStartup(ctx, cfg.NodeID)
-	backoff := time.Second
-	registered := false
-	unauthorized := 0
-	for ctx.Err() == nil {
-		if !registered {
-			if err := client.Register(ctx, version); err != nil {
-				if errors.Is(err, ErrUnauthorized) {
-					unauthorized++
-					// Keep retrying instead of exiting into a systemd/procd restart
-					// loop while the controller is recovering or credentials rotate.
-					if unauthorized == 1 || unauthorized%20 == 0 {
-						log.Printf("controller rejected agent credentials; retrying (attempt %d)", unauthorized)
-					}
-				}
-				log.Printf("controller unavailable: %v", err)
-				if !sleepContext(ctx, backoff) {
-					return
-				}
-				if backoff < 30*time.Second {
-					backoff *= 2
-				}
-				continue
-			}
-			registered = true
-			unauthorized = 0
-			backoff = time.Second
-		}
-		if err := client.RunPoll(ctx); err != nil {
-			registered = false
-			if errors.Is(err, ErrUnauthorized) {
-				log.Printf("agent unauthorized; retrying with backoff: %v", err)
-			}
-			log.Printf("polling stopped: %v", err)
-			if !sleepContext(ctx, backoff) {
-				return
-			}
-			if backoff < 30*time.Second {
-				backoff *= 2
-			}
-		}
-	}
+	client.serve(ctx, version, sleepContext)
 }
 
 func reportedArchitecture() string {
@@ -128,7 +86,10 @@ func sleepContext(ctx context.Context, duration time.Duration) bool {
 	}
 }
 
-type Config struct{ ControllerURL, NodeID, Token string }
+type Config struct {
+	ControllerURL, NodeID, Token string
+	RequireHTTPS                 bool
+}
 
 func loadConfig() (Config, error) {
 	get := func(name string) string { return strings.TrimSpace(os.Getenv(name)) }
@@ -136,13 +97,13 @@ func loadConfig() (Config, error) {
 	if cfg.ControllerURL == "" || cfg.NodeID == "" || cfg.Token == "" {
 		return cfg, fmt.Errorf("BIRDBOX_CONTROLLER_URL, BIRDBOX_NODE_ID and BIRDBOX_AGENT_TOKEN are required")
 	}
-	if !strings.HasPrefix(cfg.ControllerURL, "http://") && !strings.HasPrefix(cfg.ControllerURL, "https://") {
-		return cfg, fmt.Errorf("BIRDBOX_CONTROLLER_URL must use http or https")
+	base, err := url.Parse(cfg.ControllerURL)
+	if err != nil || (base.Scheme != "https" && base.Scheme != "http") || base.Hostname() == "" || base.User != nil || base.ForceQuery || base.RawQuery != "" || strings.Contains(cfg.ControllerURL, "#") {
+		return cfg, fmt.Errorf("BIRDBOX_CONTROLLER_URL must be an HTTP(S) base URL without credentials, query or fragment")
 	}
-	if strings.EqualFold(strings.TrimSpace(os.Getenv("BIRDBOX_AGENT_REQUIRE_HTTPS")), "true") && !strings.HasPrefix(cfg.ControllerURL, "https://") {
+	cfg.RequireHTTPS = strings.EqualFold(get("BIRDBOX_AGENT_REQUIRE_HTTPS"), "true")
+	if cfg.RequireHTTPS && base.Scheme != "https" {
 		return cfg, fmt.Errorf("BIRDBOX_CONTROLLER_URL must use https when BIRDBOX_AGENT_REQUIRE_HTTPS=true")
 	}
 	return cfg, nil
 }
-
-func jsonString(v any) string { b, _ := json.Marshal(v); return string(b) }

@@ -8,19 +8,21 @@ import type {
 } from "@birdbox/contracts/inventory";
 import type {
   ChangeEvent,
-  SessionMutationRequest,
+  SessionEditorContext,
   SessionApplyResponse,
   SessionDeleteResponse,
   SessionPreviewResponse,
 } from "@birdbox/contracts/api";
 import type { BgpSession } from "@birdbox/contracts/inventory";
 
+import { editorSessionSnapshot } from "../dashboard/session-control-state";
 import { loadDashboard, refreshDashboardRuntime, setDashboardSnapshot, useDashboardStore } from "../dashboard/dashboard-store";
 import { isEbgpDashboardPeer } from "../dashboard/peer-kind";
 import NullableNumberInput from "../shared/NullableNumberInput.vue";
 import OptionalTextInput from "../shared/OptionalTextInput.vue";
 import ProtocolWorkflow from "../shared/ProtocolWorkflow.vue";
 import { api, ApiError } from "../shared/api-client";
+import { readCommittedState } from "../shared/reconcile-write";
 import { dispatchToast } from "../shared/events";
 import BgpOptionsEditor from "./BgpOptionsEditor.vue";
 import ChannelEditor from "./ChannelEditor.vue";
@@ -65,6 +67,7 @@ const contextPending = ref(false);
 const stateConflict = ref(false);
 const comparisonOpen = ref(false);
 const reviewedPreview = ref<SessionPreviewResponse | null>(null);
+const lifetime = new AbortController();
 let contextGeneration = 0;
 let autoPreviewTimer: number | null = null;
 let autoPreviewQueued = false;
@@ -98,6 +101,12 @@ function comparisonSummary(value: BgpSession | typeof draft.value) {
   return value ? JSON.stringify({ protocolName: value.protocolName, enabled: value.enabled, localAddress: value.localAddress, localAsn: value.localAsn, localPort: value.localPort, channels: value.channels, bgp: { connectionMode: value.bgp.connectionMode, authentication: value.bgp.authentication, bfd: value.bgp.bfd } }, null, 2) : "会话尚未配置";
 }
 
+function readEditorContext(nodeId: string, peerId: string, previewId?: string, signal = lifetime.signal) {
+  const params = new URLSearchParams({ nodeId, peerId });
+  if (previewId) params.set("previewId", previewId);
+  return api<SessionEditorContext>(`/api/sessions/editor-context?${params}`, { signal });
+}
+
 async function loadEditorContext(compare = false): Promise<void> {
   const key = contextKey.value, nodeId = node.value?.id, peerId = peer.value?.id;
   if (!key || !nodeId || !peerId) return;
@@ -106,15 +115,11 @@ async function loadEditorContext(compare = false): Promise<void> {
   contextPending.value = true;
   try {
     if (compare) await loadDashboard(nodeId, peerId);
-    const result = await api<{ inventoryRevision: number | null; session: BgpSession | null }>(`/api/sessions/editor-context?nodeId=${encodeURIComponent(nodeId)}&peerId=${encodeURIComponent(peerId)}`);
+    const result = await readEditorContext(nodeId, peerId);
     if (request !== contextGeneration || key !== contextKey.value) return;
     inventoryRevision.value = result.inventoryRevision;
     if (compare && dashboard.value && isEbgpDashboardPeer(dashboard.value.selectedPeer)) {
-      const current = dashboard.value;
-      const sessions = current.inventory.sessions.filter(s => !(s.nodeId === nodeId && s.peerId === peerId));
-      if (result.session) sessions.push(result.session);
-      const peers = current.peers.map(p => p.id === peerId ? { ...p, session: result.session } : p);
-      setDashboardSnapshot({ ...current, inventory: { ...current.inventory, sessions }, peers, selectedPeer: peers.find(p => p.id === peerId) ?? null });
+      setDashboardSnapshot(editorSessionSnapshot(dashboard.value, peerId, result.session));
       comparisonOpen.value = true;
     } else if (JSON.stringify(result.session) !== JSON.stringify(existingSession.value)) {
       stateConflict.value = true;
@@ -271,93 +276,23 @@ function currentPayloadSignature(): string | null {
   }
 }
 
-function storedSessionSignature(session: BgpSession | null): string | null {
-  if (!session) return null;
-  const { id: _id, managedBy: _managedBy, ...payload } = session;
-  return stableSignature(payload);
-}
-
-function stableSignature(value: unknown): string {
-  const normalize = (item: unknown): unknown => {
-    if (Array.isArray(item)) return item.map(normalize);
-    if (!item || typeof item !== "object") return item;
-    return Object.fromEntries(
-      Object.entries(item as Record<string, unknown>)
-        .sort(([left], [right]) => left.localeCompare(right))
-        .map(([key, child]) => [key, normalize(child)]),
-    );
-  };
-  return JSON.stringify(normalize(value));
-}
-
 async function reconcileAppliedSession(
-  payload: SessionMutationRequest,
+  reviewed: SessionPreviewResponse,
   nodeId: string,
   peerId: string,
 ): Promise<boolean> {
-  const expected = stableSignature(payload);
-  for (let attempt = 0; attempt < 6; attempt += 1) {
-    if (attempt > 0) await new Promise((resolve) => window.setTimeout(resolve, 1_500));
-    try {
-      const snapshot = await refreshDashboardRuntime();
-      if (snapshot?.node?.id === nodeId
-        && snapshot.selectedPeer?.id === peerId
-        && storedSessionSignature(snapshot.selectedPeer.session) === expected) return true;
-    } catch {
-      // Retry while the controller or reverse proxy recovers.
-    }
-  }
-  return false;
-}
-
-function commitAppliedSession(result: SessionApplyResponse): void {
-  const current = dashboard.value;
-  if (!current) return;
-  const sessions = current.inventory.sessions.some((session) => session.id === result.session.id)
-    ? current.inventory.sessions.map((session) => session.id === result.session.id ? result.session : session)
-    : [...current.inventory.sessions, result.session];
-  const peers = current.peers.map((item) => item.id === result.session.peerId
-    ? {
-        ...item,
-        session: result.session,
-        protocol: result.session.enabled ? {
-          name: result.session.protocolName,
-          configured: true,
-          disabled: false,
-          state: "Starting",
-          established: false,
-          neighbor: item.address,
-          neighborAs: item.asn,
-          imported: null,
-          exported: null,
-        } : null,
-      }
-    : item);
-  const selectedPeer = peers.find((item) => item.id === current.selectedPeer?.id) ?? null;
-  const activeSessions = sessions.filter((session) => session.enabled).length;
-  const wasEstablished = current.peers.find((item) => item.id === result.session.peerId)?.protocol?.established === true;
-  const normalSessions = Math.min(
-    Math.max(0, current.health.normalSessions - (wasEstablished ? 1 : 0)),
-    activeSessions,
+  const current = () => !lifetime.signal.aborted && node.value?.id === nodeId && peer.value?.id === peerId;
+  const saved = await readCommittedState(
+    reviewed.inventoryRevision, lifetime.signal,
+    signal => readEditorContext(nodeId, peerId, reviewed.previewId, signal),
+    result => current() ? result.matchesPreview : null,
   );
-  setDashboardSnapshot({
-    ...current,
-    inventory: { ...current.inventory, sessions },
-    peers,
-    selectedPeer,
-    config: result.config,
-    events: result.events,
-    health: {
-      ...current.health,
-      activeSessions,
-      normalSessions,
-      abnormalSessions: activeSessions - normalSessions,
-      status: current.health.onlineNodes < current.health.totalNodes
-        ? "error"
-        : activeSessions > normalSessions ? "warning" : "ready",
-    },
-  });
-  resetDraft(false);
+  if (!current() || !dashboard.value || !saved?.session) return false;
+  setDashboardSnapshot(editorSessionSnapshot(dashboard.value, peerId, saved.session));
+  inventoryRevision.value = saved.inventoryRevision;
+  resetDraft();
+  void refreshDashboardRuntime().catch(() => {});
+  return true;
 }
 
 async function preview(silent = false): Promise<boolean> {
@@ -476,8 +411,7 @@ async function applySession(): Promise<void> {
   if (applyPending.value || hasConflict.value || !validateDraft(true)) return;
   const reviewed = currentPreview.value;
   if (!reviewed?.valid) { closeApplyDialog(); await preview(false); return; }
-  const payload = sessionPayload();
-  if (!payload || !node.value || !peer.value) return;
+  if (!node.value || !peer.value) return;
   previewController.value?.abort();
   applyDialog.value?.close();
   applyPending.value = true;
@@ -486,26 +420,29 @@ async function applySession(): Promise<void> {
   const peerId = peer.value.id;
   try {
     const result = await api<SessionApplyResponse>("/api/sessions/apply", { method: "POST", body: JSON.stringify({ ...reviewed.session, mode: "apply", inventoryRevision: reviewed.inventoryRevision, previewId: reviewed.previewId, candidateHash: reviewed.candidateHash }) });
-    commitAppliedSession(result);
+    if (!dashboard.value || nodeId !== node.value?.id || peerId !== peer.value?.id) return;
+    setDashboardSnapshot(editorSessionSnapshot(dashboard.value, peerId, result.session, result));
+    resetDraft(false);
     reviewedPreview.value = null;
     await loadEditorContext();
     dispatchToast(result.enabled === false
       ? "会话已停用"
       : result.established ? "BGP 会话已建立" : "配置已应用，正在等待远端 Peer", result.enabled === false || result.established ? "success" : "");
-    void refreshDashboardRuntime();
+    void refreshDashboardRuntime().catch(() => {});
   } catch (error) {
-    if (error instanceof ApiError && error.unknownOutcome) {
+    if (lifetime.signal.aborted || nodeId !== node.value?.id || peerId !== peer.value?.id
+      || (error instanceof ApiError && error.status === 401)) return;
+    reviewedPreview.value = null;
+    if (error instanceof ApiError && (error.unknownOutcome || error.committed)) {
       dispatchToast(error.message);
-      if (await reconcileAppliedSession(payload, nodeId, peerId)) {
-        resetDraft();
-        reviewedPreview.value = null; await loadEditorContext();
-        dispatchToast("会话变更已生效，最新运行状态已同步", "success");
-      } else {
-        await presentError("连接中断，暂时无法确认会话变更结果；后台状态刷新仍会继续", false);
+      if (await reconcileAppliedSession(reviewed, nodeId, peerId)) {
+        dispatchToast(error.committed ? error.message : "会话变更已生效，已核对保存的配置", error.committed ? "" : "success");
+      } else if (!lifetime.signal.aborted && nodeId === node.value?.id && peerId === peer.value?.id) {
+        stateConflict.value = true;
+        await presentError(error.committed ? error.message : "暂时无法确认会话变更结果，请加载最新版本并对比", false);
       }
       return;
     }
-    reviewedPreview.value = null;
     if (error instanceof ApiError && error.code === "STATE_CONFLICT") stateConflict.value = true;
     await loadDashboard(nodeId, peerId).catch(() => {});
     await presentError(error instanceof Error ? error.message : "应用会话失败");
@@ -580,6 +517,7 @@ function protectUnload(event: BeforeUnloadEvent): void {
 window.addEventListener("beforeunload", protectUnload);
 
 onBeforeUnmount(() => {
+  lifetime.abort();
   contextGeneration++;
   window.removeEventListener("beforeunload", protectUnload);
   if (autoPreviewTimer !== null) window.clearTimeout(autoPreviewTimer);

@@ -1,4 +1,4 @@
-import { expect, test } from "@playwright/test";
+import { expect, test, type Page, type TestInfo } from "@playwright/test";
 test.afterEach(async ({ page }) => { await page.unrouteAll({ behavior: 'ignoreErrors' }); await page.request.post('/api/auth/logout'); });
 
 // Long-running topology pressure harness.  It authenticates once and keeps a
@@ -40,13 +40,16 @@ const links = Array.from({ length: 100 }, (_, i) => {
     options: { type: "ptp", deadMode: "count", checkLink: true, ttlSecurity: "off", neighbors: [] },
   };
 });
+const policy = (formAction: "all" | "none") => ({
+  mode: "form", formAction, steps: [{ type: "form" }], filterId: null, inlineFilterSource: null,
+});
 const nodeConfigs = nodes.map((node) => ({
   nodeId: node.id,
   enabled: true,
   versions: ["ospfv2", "ospfv3"],
   routerId: node.routerId,
-  importPolicies: { ospfv2: { mode: "form", formAction: "all" }, ospfv3: { mode: "form", formAction: "all" } },
-  exportPolicies: { ospfv2: { mode: "form", formAction: "none" }, ospfv3: { mode: "form", formAction: "none" } },
+  importPolicies: { ospfv2: policy("all"), ospfv3: policy("all") },
+  exportPolicies: { ospfv2: policy("none"), ospfv3: policy("none") },
   exportDefineIds: { ospfv2: null, ospfv3: null },
   bfd: false,
   gracefulRestart: true,
@@ -68,16 +71,25 @@ const dashboard = {
 };
 
 // This is an intentionally long soak test. Keep it out of the normal release
-// gate; run it explicitly with BIRDBOX_RUN_LONG_E2E=1.
-test.skip(process.env.BIRDBOX_RUN_LONG_E2E !== "1", "一小时压力测试仅在显式设置 BIRDBOX_RUN_LONG_E2E=1 时运行");
+// gate. The shorter variant keeps geometry and interaction checks in CI.
+test.use({ trace: "off" });
+
+test("OSPF 大型拓扑反复缩放和平移后保持布局", async ({ page }, testInfo) => {
+  await exerciseTopology(page, testInfo, 6);
+});
 
 test("OSPF 拓扑单会话一小时压力循环", async ({ page }, testInfo) => {
-  // The loop intentionally runs for one hour; override Playwright's 45s default.
+  test.skip(process.env.BIRDBOX_RUN_LONG_E2E !== "1", "一小时压力测试仅在显式设置 BIRDBOX_RUN_LONG_E2E=1 时运行");
   test.setTimeout(4_000_000);
+  await exerciseTopology(page, testInfo, 360, 10_000);
+});
+
+async function exerciseTopology(page: Page, testInfo: TestInfo, rounds: number, intervalMs = 0) {
   const errors: string[] = [];
   page.on("pageerror", (error) => errors.push(error.message));
   await page.route("**/api/dashboard*", async (route) => route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(dashboard) }));
   await page.route("**/api/ospf", async (route) => route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ domains: [domain], layout, inventory }) }));
+  await page.route("**/api/ospf/render", route => route.fulfill({ json: { configs: [] } }));
   await page.route("**/api/ospf/*/runtime", async (route) => route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ nodes: nodes.map((node) => ({ nodeId: node.id, name: node.name, runtime: { reachable: true, error: null, v2: { state: "Full/PtP", neighbors: 5, routes: 10 }, v3: { state: "Full/PtP", neighbors: 5, routes: 10 }, neighbors: [], routes: [], routesTruncated: false, interfaces: [] } })) }) }));
   await page.route("**/api/nodes/*/interfaces", async (route) => route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ interfaces: ["eth0", "pressure0"] }) }));
   await page.route("**/api/ospf/layout", async (route) => route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ layout, inventory }) }));
@@ -90,29 +102,69 @@ test("OSPF 拓扑单会话一小时压力循环", async ({ page }, testInfo) => 
   await page.locator("#authSubmitButton").click();
   await expect(page.locator("#appMain")).toBeVisible();
   await page.locator("#ospfWorkspaceTab").click();
+  const warning = page.locator("#ospfWarningDialog");
+  if (await warning.isVisible()) await warning.getByRole("button", { name: "我已了解风险，继续" }).click();
   await expect(page.locator("#ospfWorkspace")).toBeVisible();
   await expect(page.locator(".ospf-topology-node")).toHaveCount(20);
   await expect(page.locator(".ospf-link")).toHaveCount(100);
   const canvas = page.locator(".ospf-topology-canvas");
-  const box = await canvas.boundingBox();
-  if (!box) throw new Error("topology canvas is not visible");
+  await expect(page.getByRole("button", { name: "预检配置", exact: true })).toBeEnabled();
+  await canvas.evaluate(element => element.scrollIntoView({ block: "center", behavior: "instant" }));
+  const panX = () => canvas.locator(".ospf-topology-world").evaluate(world =>
+    new DOMMatrixReadOnly(getComputedStyle(world).transform).m41);
+  const initialX = await panX();
+  const assertFit = async () => {
+    const outside = await canvas.evaluate(element => {
+      const bounds = element.getBoundingClientRect();
+      return Array.from(element.querySelectorAll(".ospf-topology-node, .ospf-topology-zoom")).filter(item => {
+        const rect = item.getBoundingClientRect();
+        return rect.left < bounds.left || rect.right > bounds.right || rect.top < bounds.top || rect.bottom > bounds.bottom;
+      }).length;
+    });
+    expect(outside).toBe(0);
+  };
+  const zoom = page.locator(".ospf-topology-zoom span");
+  const initialZoom = Number.parseInt(await zoom.innerText(), 10);
   const started = Date.now();
-  const rounds = 360;
+  await expect(page.locator(".ospf-load-status.error")).toHaveCount(0, { timeout: 1000 });
+  await expect(page.locator(".ospf-health-grid")).not.toContainText("有待应用修改", { timeout: 1000 });
+  await assertFit();
   for (let round = 0; round < rounds; round += 1) {
     await page.getByRole("button", { name: "放大拓扑" }).click();
+    if (round % 10 === 0) await expect(zoom).toHaveText(`${initialZoom + 10}%`);
     await page.getByRole("button", { name: "缩小拓扑" }).click();
-    await page.mouse.move(box.x + box.width * 0.8, box.y + box.height * 0.8);
+    // Scrolling a zoom button into view can move the canvas. Find real
+    // empty space after each zoom instead of dragging a node or the page.
+    const point = await canvas.evaluate(element => {
+      const rect = element.getBoundingClientRect();
+      for (let y = Math.min(innerHeight - 10, rect.bottom - 20); y > Math.max(0, rect.top); y -= 20) {
+        for (let x = Math.ceil(rect.left + 60); x < rect.right - 60; x += 40) {
+          const target = document.elementFromPoint(x, y);
+          if (target && element.contains(target) && !target.closest("button, .ospf-topology-zoom, .ospf-link-hit, .ospf-link-label")) {
+            return { x, y };
+          }
+        }
+      }
+      throw new Error("找不到可平移的画布空白区域");
+    });
+    await page.mouse.move(point.x, point.y);
     await page.mouse.down();
-    await page.mouse.move(box.x + box.width * 0.8 + (round % 2 ? 40 : -40), box.y + box.height * 0.8, { steps: 2 });
+    await page.mouse.move(point.x + (round % 2 ? 40 : -40), point.y, { steps: 2 });
     await page.mouse.up();
+    expect(await panX()).toBeCloseTo(initialX - (round % 2 ? 0 : 40), 1);
     if (round % 10 === 0) {
+      await expect(zoom).toHaveText(`${initialZoom}%`);
       await expect(page.locator(".ospf-topology-node")).toHaveCount(20);
       await expect(page.locator(".ospf-link")).toHaveCount(100);
+      expect(errors).toEqual([]);
     }
-    await new Promise((resolve) => setTimeout(resolve, 10_000));
+    if (intervalMs) await new Promise((resolve) => setTimeout(resolve, intervalMs));
   }
+  await assertFit();
+  await expect(page.locator(".ospf-health-grid")).not.toContainText("有待应用修改");
+  await expect(page.locator(".ospf-load-status.error")).toHaveCount(0);
   await page.screenshot({ path: testInfo.outputPath("ospf-topology-pressure-final.png"), fullPage: true });
-  expect(Date.now() - started).toBeGreaterThanOrEqual(3_590_000);
+  if (intervalMs) expect(Date.now() - started).toBeGreaterThanOrEqual(3_590_000);
   expect(errors).toEqual([]);
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= document.documentElement.clientWidth)).toBe(true);
-});
+}

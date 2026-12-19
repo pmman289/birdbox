@@ -3,6 +3,11 @@ test.afterEach(async ({ page }) => { await page.unrouteAll({ behavior: 'ignoreEr
 
 test("Vue 认证壳完成认证、退出和重新登录", async ({ page }, testInfo) => {
   const pageErrors: string[] = [];
+  const topologyReads: string[] = [];
+  page.on("request", request => {
+    const path = new URL(request.url()).pathname;
+    if (path === "/api/ibgp-domains" || path === "/api/ospf") topologyReads.push(path);
+  });
   page.on("pageerror", (error) => pageErrors.push(error.message));
   await page.goto("/");
 
@@ -26,6 +31,7 @@ test("Vue 认证壳完成认证、退出和重新登录", async ({ page }, testI
   await expect(page.locator("#appHeader")).toBeVisible();
   await expect(page.locator("#appMain")).toBeVisible();
   await expect(authView).toBeHidden();
+  await expect(page.locator("#authPassword")).toHaveValue("");
   await expect(page.locator("#globalState")).not.toHaveText("正在连接");
   await expect(page.locator("#dashboardOverviewApp #ebgpOverviewTitle")).toHaveText("Peer 会话总览");
   await expect(page.locator("#dashboardOverviewApp #nodeSelect")).toContainText("E2E Router");
@@ -50,6 +56,13 @@ test("Vue 认证壳完成认证、退出和重新登录", async ({ page }, testI
   await localAddress.fill("192.0.2.10");
   await expect.poll(() => sessionPreviewRequests).toBeGreaterThan(0);
   await expect(localAddress).toBeFocused();
+  await page.locator("#ospfWorkspaceTab").click();
+  const warning = page.locator("#ospfWarningDialog");
+  await expect(warning).toBeVisible();
+  await warning.getByRole("button", { name: "返回" }).click();
+  await expect(localAddress).toHaveValue("192.0.2.10");
+  await expect(page.getByTestId("session-draft-state")).toHaveText("有未应用修改");
+  expect(topologyReads).toEqual([]);
   await page.locator("#dashboardRuntimeApp #localConfigTab").click();
   await expect(page.locator("#dashboardRuntimeApp #localConfig")).toContainText("local 192.0.2.10");
   await page.locator("#sessionEditorApp .afi-tab").filter({ hasText: "IPv6" }).click();
@@ -60,6 +73,10 @@ test("Vue 认证壳完成认证、退出和重新登录", async ({ page }, testI
   await page.locator("#sessionEditorApp .policy-action-dialog .secondary-button").click();
   await page.locator("#dashboardRuntimeApp #eventLogTab").click();
   await expect(page.locator("#dashboardRuntimeApp #eventLog")).toHaveClass(/active/);
+  await page.locator("#eventLogTab").press("ArrowRight");
+  await expect(page.locator("#localConfigTab")).toBeFocused();
+  await page.locator("#localConfigTab").press("ArrowLeft");
+  await expect(page.locator("#eventLogTab")).toBeFocused();
   await page.locator("#dashboardRuntimeApp #localConfigTab").click();
   await expect(page.locator("#dashboardRuntimeApp #localConfig")).toHaveClass(/active/);
   page.once("dialog", dialog => dialog.accept());
@@ -76,10 +93,13 @@ test("Vue 认证壳完成认证、退出和重新登录", async ({ page }, testI
   await page.locator("#logoutButton").click();
   await expect(authView).toBeVisible();
   await expect(page.locator("#authTitle")).toHaveText("登录 Birdbox");
+  await expect(page.locator("#appMain, #passwordDialog, #nodeDialog")).toHaveCount(0);
 
   await page.locator("#authPassword").fill(password);
   await page.locator("#authSubmitButton").click();
   await expect(page.locator("#appHeader")).toBeVisible();
   await expect(authView).toBeHidden();
+  await expect(page.locator("#sessionEditorApp #protocolName")).toHaveValue("e2e_peer");
+  await expect(localAddress).not.toHaveValue("192.0.2.10");
   expect(pageErrors).toEqual([]);
 });

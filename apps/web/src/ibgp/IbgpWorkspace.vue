@@ -1,8 +1,12 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
+import { SECRET_PLACEHOLDER } from "@birdbox/contracts/credential-fields";
+import { useWorkspaceRuntime } from "../shared/use-workspace-runtime";
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, useTemplateRef, watch } from "vue";
 
 import type {
   DeploymentReport,
+  IbgpDomainListResponse,
+  IbgpDomainMutationResponse,
   IbgpDomainPreviewResponse,
   IbgpPreviewSide,
 } from "@birdbox/contracts/api";
@@ -12,7 +16,6 @@ import type {
   ChannelPolicy,
   IbgpAdjacency,
   IbgpDomain,
-  IbgpMember,
   Inventory,
   ManagedNode,
   Peer,
@@ -22,8 +25,13 @@ import type { NodeRuntime } from "@birdbox/contracts/api";
 
 import { useDashboardStore } from "../dashboard/dashboard-store";
 import { api, ApiError } from "../shared/api-client";
+import { dispatchToast } from "../shared/events";
+import { needsReconciliation, reconcileDomain } from "../shared/reconcile-write";
 import { cloneReactive } from "../shared/clone-reactive";
 import { uniqueBirdName } from "../shared/resource-names";
+import { canvasMembers, configuredDomain, memberLayout, setMemberAddress } from "./domain-draft";
+import { useIbgpCanvas } from "./use-ibgp-canvas";
+import IbgpCandidatePreview from "./IbgpCandidatePreview.vue";
 import ProtocolWorkflow from "../shared/ProtocolWorkflow.vue";
 import PolicyActionDialog from "../sessions/PolicyActionDialog.vue";
 import { defaultBgpOptions, defaultChannel } from "../sessions/session-draft";
@@ -45,9 +53,6 @@ const layoutSaving = ref(false);
 const error = ref("");
 const connectionSelectionStep = ref<"idle" | "a" | "b" | "config">("idle");
 const connectionSelectionFirstNodeId = ref<string | null>(null);
-const canvas = ref<HTMLElement | null>(null);
-const canvasViewportWidth = ref(0);
-const dragging = ref<{ nodeId: string; dx: number; dy: number; moved?: boolean } | null>(null);
 const previewPending = ref(false);
 const previewValid = ref<boolean | null>(null);
 const previewError = ref("");
@@ -55,7 +60,10 @@ const previewSides = ref<IbgpPreviewSide[]>([]);
 const inventoryRevision = ref<number | null | undefined>(undefined);
 const reviewed = ref<{ signature: string; response: IbgpDomainPreviewResponse } | null>(null);
 const conflict = ref(false);
-const latestContext = ref<{ domains: IbgpDomain[]; inventory: Inventory; inventoryRevision?: number | null } | null>(null);
+const latestContext = ref<IbgpDomainListResponse | null>(null);
+const comparedDomain = computed(() => latestContext.value?.domains.find(item => item.id === (selectedDomainId.value || draft.value?.id)));
+const lifetime = new AbortController();
+let comparisonController: AbortController | null = null;
 const deploymentResult = ref<DeploymentReport | null>(null);
 const reviewOpen = ref(false);
 const inventorySnapshot = ref<Inventory | null>(null);
@@ -63,7 +71,7 @@ const runtimeByNodeId = ref<Record<string, NodeRuntime>>({});
 const draftDirty = ref(false);
 const leftSideColumn = ref<HTMLElement | null>(null);
 const rightSideColumn = ref<HTMLElement | null>(null);
-let runtimeTimer: number | null = null;
+const props = defineProps<{ active: boolean }>();
 const policyActionDialog = ref<InstanceType<typeof PolicyActionDialog> | null>(
   null,
 );
@@ -74,8 +82,6 @@ const policyActionContext = ref<{
 } | null>(null);
 let previewAbort: AbortController | null = null;
 let adjacencySequence = 0;
-let domainLoadSequence = 0;
-let runtimeRefreshSequence = 0;
 let mounted = false;
 let suppressDraftDirty = false;
 
@@ -92,6 +98,24 @@ const selectedAdjacency = computed(
     draft.value?.adjacencies.find(
       (item) => item.id === selectedAdjacencyId.value,
     ) ?? null,
+);
+// The workspace stays mounted between tabs. Only a clean draft may take a
+// fresh snapshot automatically. Dirty editors retain the revision they read.
+watch(() => props.active, (active, _, onCleanup) => {
+  if (!active || draftDirty.value || saving.value || layoutSaving.value) return;
+  const controller = new AbortController();
+  onCleanup(() => {
+    controller.abort();
+    loading.value = false;
+  });
+  void loadDomains(controller.signal);
+}, { immediate: true });
+
+useWorkspaceRuntime(
+  () => props.active && !loading.value && !!selectedAdjacency.value,
+  10_000,
+  readIbgpRuntimes,
+  () => selectedAdjacency.value,
 );
 const selectedPairSessions = computed(() => {
   const adjacency = selectedAdjacency.value;
@@ -189,14 +213,12 @@ function sessionStatusClass(session: BgpSession | null): string {
   return "status-unknown";
 }
 
-async function refreshIbgpRuntimes(): Promise<void> {
-  const domain = draft.value;
-  if (!domain || !domain.members.length) return;
-  const requestId = ++runtimeRefreshSequence;
-  const domainId = domain.id;
-  const nodeIds = domain.members.map((member) => member.nodeId);
+async function readIbgpRuntimes(signal: AbortSignal): Promise<void> {
+  const pair = selectedAdjacency.value;
+  if (!pair) return;
+  const nodeIds = [pair.leftNodeId, pair.rightNodeId];
   const results = await Promise.allSettled(
-    nodeIds.map((nodeId) => api<{ runtime: NodeRuntime }>(`/api/nodes/${encodeURIComponent(nodeId)}/runtime`)),
+    nodeIds.map((nodeId) => api<{ runtime: NodeRuntime }>(`/api/nodes/${encodeURIComponent(nodeId)}/runtime`, { signal })),
   );
   const next: Record<string, NodeRuntime> = {};
   results.forEach((result, index) => {
@@ -205,7 +227,7 @@ async function refreshIbgpRuntimes(): Promise<void> {
       if (nodeId) next[nodeId] = result.value.runtime;
     }
   });
-  if (!mounted || requestId !== runtimeRefreshSequence || draft.value?.id !== domainId) return;
+  if (signal.aborted || selectedAdjacency.value !== pair) return;
   runtimeByNodeId.value = next;
 }
 
@@ -246,8 +268,12 @@ async function focusPairSide(side: "left" | "right"): Promise<void> {
   if (window.matchMedia("(max-width: 1099px)").matches) panel?.scrollIntoView({ block: "start" });
 }
 
+const configuredMemberCount = computed(() => {
+  const domain = draft.value;
+  return domain ? configuredDomain(domain, storedDomain(domain.id)).members.length : 0;
+});
 const workflowSteps = computed(() => [
-  { id: "domain", title: "域与节点", detail: `${draft.value?.members.length ?? 0} 个成员 · AS${draft.value?.asn ?? '未设置'}` },
+  { id: "domain", title: "域与节点", detail: `${configuredMemberCount.value} 个成员 · AS${draft.value?.asn ?? '未设置'}` },
   { id: "connections", title: "连接与双端", detail: draft.value?.adjacencies.length ? `${draft.value.adjacencies.length} 条连接 · 分端编辑` : "在拓扑中选择端点 A 和端点 B" },
   { id: "review", title: "预检与应用", detail: previewValid.value ? "当前草稿已通过预检" : "保存时检查实际变更节点", disabled: previewPending.value },
 ]);
@@ -266,65 +292,14 @@ function clone<T>(value: T): T {
   return cloneReactive(value);
 }
 
-function domainNodes(domain: IbgpDomain): ManagedNode[] {
-  const memberIds = new Set(domain.members.map((member) => member.nodeId));
-  return nodes.value.filter((node) => memberIds.has(node.id));
-}
-
-function defaultLayoutFor(index: number): {
-  x: number;
-  y: number;
-  locked: boolean;
-} {
-  return {
-    x: 36 + (index % 4) * 190,
-    y: 40 + Math.floor(index / 4) * 140,
-    locked: false,
-  };
-}
-
-function layoutFor(
-  nodeId: string,
-  index: number,
-): { x: number; y: number; locked: boolean } {
-  const saved = draft.value?.layout[nodeId] ?? defaultLayoutFor(index);
-  // Keep the topology readable on narrow screens without changing the
-  // persisted desktop coordinates. On narrow screens all nodes use a compact
-  // two-column presentation so the saved desktop layout cannot crop them.
-  // The canvas is mounted after the draft is loaded. During that first
-  // render its clientWidth can still be zero, so fall back to the viewport
-  // width and apply the compact presentation immediately on mobile.
-  const viewportWidth =
-    canvasViewportWidth.value ||
-    (typeof window !== "undefined" ? window.innerWidth : 0);
-  if (viewportWidth > 0 && viewportWidth < 620) {
-    return {
-      ...saved,
-      x: 24 + (index % 2) * 166,
-      y: 36 + Math.floor(index / 2) * 122,
-    };
-  }
-  return saved;
-}
-
-function refreshCanvasViewport(): void {
-  canvasViewportWidth.value = canvas.value?.clientWidth ?? 0;
-}
-
-function layoutForId(nodeId: string): { x: number; y: number; locked: boolean } {
-  const index = draft.value ? domainNodes(draft.value).findIndex(node => node.id === nodeId) : 0;
-  return layoutFor(nodeId, Math.max(0, index));
-}
+const { canvasNodes, layoutForId, startDrag, dragNode, stopDrag, shouldSelect } = useIbgpCanvas(
+  useTemplateRef<HTMLElement>("canvas"), draft, nodes,
+  () => !props.active || saving.value || layoutSaving.value,
+  nodeId => void saveLayout(nodeId),
+);
 
 function makeDraft(): IbgpDomain {
-  const members = nodes.value.map(
-    (node): IbgpMember => ({
-      nodeId: node.id,
-      // Router ID is an identifier, not a transport endpoint. New domains
-      // require an explicit IGP address (or the user can set it on the node).
-      address: node.igpAddress ?? "",
-    }),
-  );
+  const members = canvasMembers(nodes.value);
   return {
     id: "",
     name: "新 iBGP 域",
@@ -335,9 +310,7 @@ function makeDraft(): IbgpDomain {
       : 65000,
     members,
     adjacencies: [],
-    layout: Object.fromEntries(
-      members.map((member, index) => [member.nodeId, defaultLayoutFor(index)]),
-    ),
+    layout: {},
   };
 }
 
@@ -411,36 +384,37 @@ function ensureAdjacencySessions(adjacency: IbgpAdjacency): void {
   }
 }
 
+function storedDomain(id: string) {
+  return currentInventory.value?.ibgpDomains.find(domain => domain.id === id);
+}
+
 function domainPayload(value: IbgpDomain): Record<string, unknown> {
   return {
-    ...clone(value),
+    ...clone(configuredDomain(value, storedDomain(value.id))),
     sessionUpdates: Object.values(sessionDrafts.value).map(clone),
   };
 }
 
-async function loadDomains(): Promise<void> {
-  const requestId = ++domainLoadSequence;
+async function loadDomains(signal: AbortSignal): Promise<void> {
   loading.value = true;
   error.value = "";
   try {
-    const response = await api<{ domains: IbgpDomain[]; inventory: Inventory; inventoryRevision?: number | null }>("/api/ibgp-domains");
-    if (!mounted || requestId !== domainLoadSequence) return;
+    const response = await api<IbgpDomainListResponse>("/api/ibgp-domains", { signal });
+    if (signal.aborted) return;
     if (draftDirty.value || saving.value) return;
     inventoryRevision.value = response.inventoryRevision;
     inventorySnapshot.value = response.inventory;
     domains.value = response.domains;
-    if (
-      selectedDomainId.value &&
-      response.domains.some((domain) => domain.id === selectedDomainId.value)
-    )
-      selectDomain(selectedDomainId.value, true);
+    const existing = response.domains.find(domain => domain.id === selectedDomainId.value);
+    if (existing) selectDomain(existing.id, true);
+    else if (draft.value && !selectedDomainId.value) newDomain();
     else if (response.domains[0]) selectDomain(response.domains[0].id, true);
-    await refreshIbgpRuntimes();
+    else if (draft.value) newDomain();
   } catch (cause) {
-    if (!mounted || requestId !== domainLoadSequence) return;
+    if (signal.aborted) return;
     error.value = cause instanceof Error ? cause.message : "无法加载 iBGP 域";
   } finally {
-    if (requestId === domainLoadSequence) loading.value = false;
+    if (!signal.aborted) loading.value = false;
   }
 }
 
@@ -450,10 +424,11 @@ function selectDomain(domainId: string, reload = false): void {
   if (domain.id === selectedDomainId.value && !reload) return;
   if (!confirmDiscardDraft()) return;
   resetReview();
-  runtimeRefreshSequence += 1;
+  runtimeByNodeId.value = {};
   selectedDomainId.value = domainId;
   draft.value = clone(domain);
-  selectedNodeId.value = domain.members[0]?.nodeId ?? null;
+  draft.value.members = canvasMembers(nodes.value, storedDomain(domain.id)?.members ?? domain.members);
+  selectedNodeId.value = draft.value.members[0]?.nodeId ?? null;
   selectedAdjacencyId.value = domain.adjacencies[0]?.id ?? null;
   const authoritativeSessions = inventorySnapshot.value?.sessions
     ?? dashboard.value?.inventory.sessions
@@ -473,13 +448,12 @@ function selectDomain(domainId: string, reload = false): void {
   draftDirty.value = false;
   connectionSelectionStep.value = "idle";
   connectionSelectionFirstNodeId.value = null;
-  void refreshIbgpRuntimes();
 }
 
 function newDomain(): void {
   if (!confirmDiscardDraft()) return;
   resetReview();
-  runtimeRefreshSequence += 1;
+  runtimeByNodeId.value = {};
   selectedDomainId.value = null;
   draft.value = makeDraft();
   selectedNodeId.value = draft.value.members[0]?.nodeId ?? null;
@@ -496,6 +470,8 @@ function newDomain(): void {
 }
 
 function resetReview(): void {
+  comparisonController?.abort();
+  comparisonController = null;
   previewAbort?.abort();
   previewAbort = null;
   previewPending.value = false;
@@ -504,6 +480,7 @@ function resetReview(): void {
   previewSides.value = [];
   previewError.value = "";
   conflict.value = false;
+  error.value = "";
   latestContext.value = null;
   reviewOpen.value = false;
   deploymentResult.value = null;
@@ -511,31 +488,51 @@ function resetReview(): void {
 }
 
 async function compareLatest(): Promise<void> {
+  comparisonController?.abort();
+  const controller = new AbortController();
+  comparisonController = controller;
+  latestContext.value = null;
   try {
-    latestContext.value = await api("/api/ibgp-domains");
-  } catch (cause) { error.value = cause instanceof Error ? cause.message : "读取最新版本失败"; }
+    const context = await api<IbgpDomainListResponse>("/api/ibgp-domains", { signal: controller.signal });
+    if (!controller.signal.aborted && conflict.value) latestContext.value = context;
+  } catch (cause) {
+    if (!controller.signal.aborted) error.value = cause instanceof Error ? cause.message : "读取最新版本失败";
+  } finally {
+    if (comparisonController === controller) comparisonController = null;
+  }
 }
 function rebaseDraft(useLatest: boolean): void {
   const context = latestContext.value;
   if (!context || !draft.value) return;
-  const latest = context.domains.find(item => item.id === selectedDomainId.value);
+  const latest = comparedDomain.value;
   domains.value = context.domains;
   inventorySnapshot.value = context.inventory;
   inventoryRevision.value = context.inventoryRevision;
   conflict.value = false;
+  error.value = "";
   latestContext.value = null;
   reviewed.value = null;
   if (useLatest) {
     draftDirty.value = false;
     if (latest) selectDomain(latest.id, true);
     else newDomain();
-  } else if (selectedDomainId.value && !latest) {
+  } else if (latest) {
+    selectedDomainId.value = latest.id;
+    // Keep edited endpoints while making newly managed nodes selectable.
+    const known = new Set(draft.value.members.map(member => member.nodeId));
+    for (const member of canvasMembers(nodes.value, storedDomain(latest.id)?.members ?? latest.members)) {
+      if (known.has(member.nodeId)) continue;
+      draft.value.members.push(clone(member));
+      const position = latest.layout[member.nodeId];
+      if (position) draft.value.layout[member.nodeId] = clone(position);
+    }
+  } else if (selectedDomainId.value || draft.value.id) {
     selectedDomainId.value = null;
     draft.value.id = "";
     // A deleted session cannot restore masked credentials from the server.
     for (const session of Object.values(sessionDrafts.value)) {
-      if (session.bgp.password === "********") session.bgp.password = "";
-      if (session.bgp.aoKeys === "********") session.bgp.aoKeys = "";
+      if (session.bgp.password === SECRET_PLACEHOLDER) session.bgp.password = "";
+      if (session.bgp.aoKeys === SECRET_PLACEHOLDER) session.bgp.aoKeys = "";
     }
   }
   if (!useLatest && !conflict.value) void openReview();
@@ -561,22 +558,45 @@ async function applyReviewedDomain(): Promise<void> {
   if (!accepted || !accepted.response.valid || accepted.signature !== previewSignature.value || conflict.value) return;
   saving.value = true;
   error.value = "";
+  const positions = draft.value.layout;
+  const layout = memberLayout(positions, accepted.response.domain.members);
+  const newPositions = !selectedDomainId.value && Object.keys(positions).length > Object.keys(layout).length;
+  const restorePositions = () => {
+    if (!draft.value) return;
+    draft.value.layout = { ...positions, ...draft.value.layout };
+    if (newPositions) void saveLayout();
+  };
   try {
     const path = selectedDomainId.value ? `/api/ibgp-domains/${selectedDomainId.value}` : "/api/ibgp-domains";
-    const response = await api<{ domain: IbgpDomain; inventory: Inventory; inventoryRevision?: number | null; deployment?: typeof deploymentResult.value }>(path, {
+    const response = await api<IbgpDomainMutationResponse & { domain: IbgpDomain }>(path, {
       method: selectedDomainId.value ? "PUT" : "POST",
-      body: JSON.stringify({ ...accepted.response.domain, layout: draft.value.layout, sessionUpdates: accepted.response.sessions,
+      body: JSON.stringify({ ...accepted.response.domain, layout, sessionUpdates: accepted.response.sessions,
         inventoryRevision: accepted.response.inventoryRevision, mode: "apply", previewId: accepted.response.previewId, candidateHash: accepted.response.candidateHash }),
     });
-    domains.value = [...domains.value.filter(item => item.id !== response.domain.id), response.domain];
-    inventorySnapshot.value = response.inventory;
-    inventoryRevision.value = response.inventoryRevision;
-    draftDirty.value = false;
-    saving.value = false;
-    selectDomain(response.domain.id, true);
+    const domainsById = new Map(domains.value.map(item => [item.id, item]));
+    domainsById.set(response.domain.id, response.domain);
+    acceptSavedDomains({ ...response, domains: [...domainsById.values()] }, response.domain.id);
+    restorePositions();
     deploymentResult.value = response.deployment ?? null;
     window.dispatchEvent(new CustomEvent("birdbox:dashboard-selection", { detail: { nodeId: selectedNodeId.value, peerId: null } }));
   } catch (cause) {
+    if (needsReconciliation(cause)) {
+      const { domain, previewId, inventoryRevision: revision } = accepted.response;
+      const saved = await reconcileDomain<IbgpDomainListResponse>(
+        "/api/ibgp-domains", domain.id, revision, { kind: "apply", previewId }, lifetime.signal,
+      );
+      if (!mounted) return;
+      if (saved) {
+        acceptSavedDomains(saved, domain.id);
+        restorePositions();
+        dispatchToast(cause.committed ? cause.message : "已确认服务端 iBGP 配置与预检一致，请查看节点运行态");
+        return;
+      }
+      // A create request gets its stable ID from the reviewed candidate.
+      // Keep it for comparison even if the controller lost its ticket cache.
+      if (!selectedDomainId.value && draft.value) draft.value.id = domain.id;
+      conflict.value = true;
+    }
     error.value = cause instanceof Error ? cause.message : "保存 iBGP 域失败";
     if (cause instanceof ApiError && cause.data && typeof cause.data === "object" && "deployment" in cause.data) {
       deploymentResult.value = (cause.data as { deployment?: DeploymentReport }).deployment ?? null;
@@ -590,6 +610,17 @@ async function applyReviewedDomain(): Promise<void> {
   }
 }
 
+function acceptSavedDomains(response: IbgpDomainListResponse, selectedId?: string): void {
+  inventorySnapshot.value = response.inventory;
+  inventoryRevision.value = response.inventoryRevision;
+  domains.value = response.domains;
+  draftDirty.value = false;
+  saving.value = false;
+  const target = selectedId ?? response.domains[0]?.id;
+  if (target) selectDomain(target, true);
+  else newDomain();
+}
+
 async function removeDomain(): Promise<void> {
   if (
     saving.value ||
@@ -597,21 +628,26 @@ async function removeDomain(): Promise<void> {
     !window.confirm("删除该 iBGP 域及其全部双向会话？")
   )
     return;
+  const removedId = selectedDomainId.value;
   saving.value = true;
   try {
     const response = await api<{ inventory: Inventory; inventoryRevision?: number | null }>(`/api/ibgp-domains/${selectedDomainId.value}`, {
       method: "DELETE", body: JSON.stringify({ inventoryRevision: inventoryRevision.value }),
     });
-    inventorySnapshot.value = response.inventory;
-    inventoryRevision.value = response.inventoryRevision;
-    domains.value = domains.value.filter(
-      (domain) => domain.id !== selectedDomainId.value,
-    );
-    draftDirty.value = false;
-    saving.value = false;
-    if (domains.value[0]) selectDomain(domains.value[0].id);
-    else newDomain();
+    acceptSavedDomains({ ...response, domains: domains.value.filter(domain => domain.id !== removedId) });
   } catch (cause) {
+    if (needsReconciliation(cause)) {
+      const saved = await reconcileDomain<IbgpDomainListResponse>(
+        "/api/ibgp-domains", removedId, inventoryRevision.value, { kind: "delete" }, lifetime.signal,
+      );
+      if (!mounted) return;
+      if (saved) {
+        acceptSavedDomains(saved);
+        dispatchToast(cause.committed ? cause.message : "已确认服务端不再包含该 iBGP 域");
+        return;
+      }
+      conflict.value = true;
+    }
     error.value = cause instanceof Error ? cause.message : "删除 iBGP 域失败";
     if (cause instanceof ApiError && cause.code === "STATE_CONFLICT") conflict.value = true;
   } finally {
@@ -619,22 +655,25 @@ async function removeDomain(): Promise<void> {
   }
 }
 
-async function saveLayout(): Promise<void> {
-  if (!selectedDomainId.value || !draft.value || saving.value) return;
+async function saveLayout(nodeId?: string): Promise<void> {
+  if (!selectedDomainId.value || !draft.value || saving.value || layoutSaving.value) return;
   const domainId = selectedDomainId.value;
-  const revision = inventoryRevision.value;
+  const layout = nodeId ? { [nodeId]: draft.value.layout[nodeId]! } : draft.value.layout;
   layoutSaving.value = true;
   try {
-    const response = await api<{ inventoryRevision?: number | null }>(`/api/ibgp-domains/${domainId}/layout`, {
+    const response = await api<{ domain?: IbgpDomain }>(`/api/ibgp-domains/${domainId}/layout`, {
       method: "PATCH",
-      body: JSON.stringify({ layout: draft.value.layout }),
+      body: JSON.stringify({ layout }),
+      mutationWait: false,
     });
-    if (selectedDomainId.value === domainId && typeof revision === "number" && response.inventoryRevision === revision + 1) inventoryRevision.value = response.inventoryRevision;
-    reviewed.value = null;
-    previewValid.value = null;
-    previewSides.value = [];
+    const target = domains.value.find(domain => domain.id === domainId);
+    if (target) target.layout = response.domain?.layout ?? { ...target.layout, ...layout };
+    // A coordinate patch cannot change the routing revision or invalidate a preview.
+    if (selectedDomainId.value === domainId && draft.value && response.domain) {
+      draft.value.layout = { ...draft.value.layout, ...response.domain.layout };
+    }
   } catch (cause) {
-    error.value = cause instanceof Error ? cause.message : "保存拓扑位置失败";
+    if (selectedDomainId.value === domainId) error.value = cause instanceof Error ? cause.message : "保存拓扑位置失败";
   } finally {
     layoutSaving.value = false;
   }
@@ -684,35 +723,6 @@ function selectConnectionSelectionStep(step: "a" | "b" | "config"): void {
   }
   if (connectionSelectionFirstNodeId.value) connectionSelectionStep.value = "b";
   if (step === "config" && selectedAdjacency.value) connectionSelectionStep.value = "config";
-}
-
-function startDrag(event: PointerEvent, nodeId: string): void {
-  if (!draft.value || draft.value.layout[nodeId]?.locked) return;
-  const rect = (event.currentTarget as HTMLElement).getBoundingClientRect();
-  dragging.value = {
-    nodeId,
-    dx: event.clientX - rect.left,
-    dy: event.clientY - rect.top,
-  };
-  (event.currentTarget as HTMLElement).setPointerCapture(event.pointerId);
-}
-
-function dragNode(event: PointerEvent): void {
-  if (!dragging.value || !canvas.value || !draft.value) return;
-  const rect = canvas.value.getBoundingClientRect();
-  dragging.value.moved = true;
-  draft.value.layout[dragging.value.nodeId] = {
-    ...(draft.value.layout[dragging.value.nodeId] ?? { locked: false }),
-    x: Math.max(8, Math.round(event.clientX - rect.left - dragging.value.dx)),
-    y: Math.max(8, Math.round(event.clientY - rect.top - dragging.value.dy)),
-  };
-}
-
-function stopDrag(): void {
-  if (!dragging.value) return;
-  const moved = dragging.value.moved;
-  dragging.value = null;
-  if (moved) void saveLayout();
 }
 
 function connectionTo(nodeId: string): IbgpAdjacency | null {
@@ -772,11 +782,11 @@ function removeConnection(adjacency: IbgpAdjacency): void {
 function updateSessionDraft(sessionId: string, session: BgpSession): void {
   if (!draft.value) return;
   markDraftDirty();
+  const previous = sessionDrafts.value[sessionId];
   sessionDrafts.value[sessionId] = session;
+  if (previous?.localAddress === session.localAddress) return;
   const member = draft.value.members.find((item) => item.nodeId === session.nodeId);
-  if (member) {
-    member.address = session.localAddress ?? "";
-  }
+  if (member) setMemberAddress(member, sessionDrafts.value, session.localAddress ?? "");
 }
 
 function openPolicyAction(
@@ -822,6 +832,7 @@ const previewSignature = computed(() => {
 
 function invalidateReview(): void {
   previewAbort?.abort();
+  previewError.value = "";
   reviewed.value = null;
   previewValid.value = null;
   previewSides.value = [];
@@ -846,7 +857,7 @@ async function runPreview(): Promise<void> {
     const response = await api<IbgpDomainPreviewResponse>("/api/ibgp-domains/preview", {
       method: "POST", body: JSON.stringify({ ...domainPayload(draft.value), inventoryRevision: revision }), mutationWait: false, signal: controller.signal,
     });
-    if (!mounted) return;
+    if (!mounted || controller.signal.aborted || previewAbort !== controller) return;
     if (signature !== previewSignature.value || domainId !== selectedDomainId.value || revision !== inventoryRevision.value) return;
     // Keep typed credentials and unsaved fields. The normalized candidate lives only in the reviewed snapshot.
     reviewed.value = { signature, response };
@@ -871,12 +882,15 @@ async function runPreview(): Promise<void> {
 function beforeUnload(event: BeforeUnloadEvent): void {
   if (draftDirty.value || saving.value) { event.preventDefault(); event.returnValue = ""; }
 }
-function confirmLeave(): boolean {
-  return !saving.value && (!draftDirty.value || window.confirm("当前 iBGP 域有未应用修改，是否离开？草稿会保留在当前页面中。"));
+function confirmLeave(logout = false): boolean {
+  return !saving.value && (!draftDirty.value || window.confirm(logout
+    ? "退出登录会丢弃尚未应用的 iBGP 修改，是否继续？"
+    : "当前 iBGP 域有未应用修改，是否离开？草稿会保留在当前页面中。"));
 }
 defineExpose({ confirmLeave });
 
 watch(previewSignature, invalidateReview);
+watch(selectedAdjacency, () => { runtimeByNodeId.value = {}; });
 watch([selectedAdjacencyId, selectedNodeId], () => { endpointView.value = selectedAdjacency.value?.rightNodeId === selectedNodeId.value ? "right" : "left"; });
 watch(
   sessionDrafts,
@@ -885,37 +899,17 @@ watch(
   },
   { deep: true, flush: "sync" },
 );
-watch(
-  () => dashboard.value?.inventory.nodes,
-  () => {
-    if (draft.value && !draft.value.id && !draft.value.members.length)
-      draft.value = makeDraft();
-  },
-  { deep: true },
-);
-watch(draft, () => void nextTick(refreshCanvasViewport), { flush: "post" });
-
-function handleAppReady(): void {
-  void loadDomains();
-}
 
 onMounted(() => {
   mounted = true;
-  window.addEventListener("birdbox:app-ready", handleAppReady);
   window.addEventListener("beforeunload", beforeUnload);
-  window.addEventListener("resize", refreshCanvasViewport);
-  void nextTick(refreshCanvasViewport);
-  runtimeTimer = window.setInterval(() => void refreshIbgpRuntimes(), 10000);
 });
 onBeforeUnmount(() => {
   mounted = false;
-  domainLoadSequence += 1;
-  runtimeRefreshSequence += 1;
-  window.removeEventListener("birdbox:app-ready", handleAppReady);
+  comparisonController?.abort();
+  lifetime.abort();
   window.removeEventListener("beforeunload", beforeUnload);
-  window.removeEventListener("resize", refreshCanvasViewport);
   previewAbort?.abort();
-  if (runtimeTimer !== null) window.clearInterval(runtimeTimer);
 });
 </script>
 
@@ -929,7 +923,7 @@ onBeforeUnmount(() => {
           域内节点默认不建立连接；点击“添加连接”，再在拓扑中选择端点 A 和端点 B。
         </p>
       </div>
-      <div class="ibgp-toolbar">
+      <div class="ibgp-toolbar" :inert="loading">
         <select
           :disabled="saving"
           :value="selectedDomainId ?? ''"
@@ -956,13 +950,17 @@ onBeforeUnmount(() => {
       </div>
     </div>
     <ProtocolWorkflow v-if="draft" label="iBGP 配置步骤" :steps="workflowSteps" :disabled="saving" @select="focusWorkflowStep" />
-    <div v-if="draft" class="protocol-context-strip" role="status"><strong>{{ draft.name || '未命名域' }}</strong><span>{{ draftDirty ? '有未保存修改' : selectedDomainId ? '已保存' : '新域 · 尚未应用' }}</span><span>影响范围：{{ draft.members.length }} 个成员；保存域会预检并下发配置</span></div>
+    <div v-if="draft" class="protocol-context-strip" role="status">
+      <strong>{{ draft.name || '未命名域' }}</strong>
+      <span>{{ draftDirty ? '有未保存修改' : selectedDomainId ? '已保存' : '新域 · 尚未应用' }}</span>
+      <span>{{ configuredMemberCount }} 个域成员 · 仅下发配置有变化的节点</span>
+    </div>
     <p v-if="error" class="form-error" role="alert">{{ error }}</p>
     <section v-if="conflict" class="ibgp-status-notice" role="alert">
       <p>库存已变化，当前双端草稿已保留。请读取最新配置，对比后重新预检。</p>
       <button class="secondary-button" type="button" @click="compareLatest">加载最新版本并对比</button>
       <template v-if="latestContext">
-        <p>本地：{{ draft?.name }} · {{ draft?.adjacencies.length }} 条邻接；最新：{{ latestContext.domains.find(item => item.id === selectedDomainId)?.name ?? '域已删除' }} · {{ latestContext.domains.find(item => item.id === selectedDomainId)?.adjacencies.length ?? 0 }} 条邻接</p>
+        <p>本地：{{ draft?.name }} · {{ draft?.adjacencies.length }} 条邻接；最新：{{ comparedDomain?.name ?? '域已删除' }} · {{ comparedDomain?.adjacencies.length ?? 0 }} 条邻接</p>
         <button class="secondary-button" type="button" @click="rebaseDraft(true)">采用最新配置</button>
         <button class="secondary-button" type="button" @click="rebaseDraft(false)">保留本地草稿并重新预检</button>
       </template>
@@ -1034,7 +1032,7 @@ onBeforeUnmount(() => {
           <div>
             <h3>iBGP 拓扑</h3>
             <small
-              >{{ draft.members.length }} 个节点 ·
+              >{{ canvasNodes.length }} 个可选节点 ·
               {{ draft.adjacencies.length }} 条双向连接</small
             >
           </div>
@@ -1042,7 +1040,7 @@ onBeforeUnmount(() => {
             class="secondary-button compact-button"
             type="button"
             :disabled="layoutSaving || !selectedDomainId"
-            @click="saveLayout"
+            @click="saveLayout()"
           >
             {{ layoutSaving ? "保存中" : "保存位置" }}
           </button>
@@ -1053,6 +1051,7 @@ onBeforeUnmount(() => {
           @pointermove="dragNode"
           @pointerup="stopDrag"
           @pointercancel="stopDrag"
+          @lostpointercapture="stopDrag"
         >
           <svg class="ibgp-edges" aria-hidden="true">
             <line
@@ -1066,7 +1065,7 @@ onBeforeUnmount(() => {
             />
           </svg>
           <button
-            v-for="(node, index) in domainNodes(draft)"
+            v-for="node in canvasNodes"
             :key="node.id"
             class="ibgp-node"
             :class="{
@@ -1076,26 +1075,17 @@ onBeforeUnmount(() => {
             }"
             type="button"
             :style="{
-              left: `${layoutFor(node.id, index).x}px`,
-              top: `${layoutFor(node.id, index).y}px`,
+              left: `${layoutForId(node.id).x}px`,
+              top: `${layoutForId(node.id).y}px`,
             }"
             @pointerdown="startDrag($event, node.id)"
-            @click="selectNode(node.id)"
+            @click="shouldSelect($event, node.id) && selectNode(node.id)"
           >
             <span v-if="connectionSelectionStep === 'b' && connectionSelectionFirstNodeId === node.id" class="ibgp-node-endpoint-badge ibgp-node-endpoint-a">A</span>
             <span v-else-if="connectionSelectionStep === 'config' && selectedAdjacency && (selectedAdjacency.leftNodeId === node.id || selectedAdjacency.rightNodeId === node.id)" class="ibgp-node-endpoint-badge ibgp-node-endpoint-b">{{ connectionSelectionFirstNodeId === node.id ? 'A' : 'B' }}</span>
-            <strong>{{ node.name }}</strong
-            ><span
-              >{{
-                draft.adjacencies.filter(
-                  (item) =>
-                    item.leftNodeId === node.id || item.rightNodeId === node.id,
-                ).length
-              }}
-              条连接</span
-            ><small>{{
-              draft.members.find((member) => member.nodeId === node.id)?.address
-            }}</small>
+            <strong>{{ node.name }}</strong>
+            <span>{{ node.connectionCount }} 条连接</span>
+            <small>{{ node.address || "待设置 IGP 地址" }}</small>
           </button>
         </div>
       </section>
@@ -1148,9 +1138,9 @@ onBeforeUnmount(() => {
             }"
             >{{
               previewPending
-                ? "正在实时预检"
+                ? "正在预检当前草稿"
                 : previewValid === true
-                  ? "双方检查通过"
+                  ? "草稿预检通过"
                   : previewValid === false
                     ? "候选配置有误"
                     : "等待预检"
@@ -1181,21 +1171,7 @@ onBeforeUnmount(() => {
                 )
               "
             />
-            <details class="ibgp-preview-section">
-              <summary>查看 {{ leftNode.name }} 的候选配置</summary>
-              <div class="tabs ibgp-preview-tabs" role="tablist">
-                <button class="tab active" type="button" role="tab" aria-selected="true">
-                  节点配置
-                </button>
-                <span>{{ leftPreview?.validation.ok ? "检查通过" : "等待检查" }}</span>
-              </div>
-              <div class="tab-panels ibgp-preview-panels">
-                <pre class="tab-panel active">{{ leftPreview?.config || "# 正在生成候选配置" }}</pre>
-              </div>
-              <small v-if="leftPreview && !leftPreview.validation.ok" class="ibgp-preview-error">{{
-                leftPreview.validation.stderr || leftPreview.validation.stdout
-              }}</small>
-            </details>
+            <IbgpCandidatePreview :node-name="leftNode.name" :preview="leftPreview" :pending="previewPending" />
           </div>
 
           <div v-if="rightSession && rightPeer && rightNode" v-show="endpointView !== 'left'" ref="rightSideColumn" class="ibgp-side-column">
@@ -1217,21 +1193,7 @@ onBeforeUnmount(() => {
                 )
               "
             />
-            <details class="ibgp-preview-section">
-              <summary>查看 {{ rightNode.name }} 的候选配置</summary>
-              <div class="tabs ibgp-preview-tabs" role="tablist">
-                <button class="tab active" type="button" role="tab" aria-selected="true">
-                  节点配置
-                </button>
-                <span>{{ rightPreview?.validation.ok ? "检查通过" : "等待检查" }}</span>
-              </div>
-              <div class="tab-panels ibgp-preview-panels">
-                <pre class="tab-panel active">{{ rightPreview?.config || "# 正在生成候选配置" }}</pre>
-              </div>
-              <small v-if="rightPreview && !rightPreview.validation.ok" class="ibgp-preview-error">{{
-                rightPreview.validation.stderr || rightPreview.validation.stdout
-              }}</small>
-            </details>
+            <IbgpCandidatePreview :node-name="rightNode.name" :preview="rightPreview" :pending="previewPending" />
           </div>
         </div>
         <p v-if="!leftSession || !rightSession" class="field-help">
@@ -1240,7 +1202,7 @@ onBeforeUnmount(() => {
       </section>
     </div>
     <div v-if="draft" class="protocol-action-bar" role="region" aria-label="iBGP 配置操作">
-      <span class="protocol-action-state">{{ draftDirty ? '有待应用修改' : '当前配置' }} · {{ previewValid ? '预检通过' : '保存时预检实际变更节点' }} · {{ draft.members.length }} 个成员</span>
+      <span class="protocol-action-state">{{ draftDirty ? '有待应用修改' : '当前配置' }} · {{ previewValid ? '预检通过' : '保存时预检实际变更节点' }} · {{ configuredMemberCount }} 个成员</span>
       <div class="form-actions">
         <button
           class="primary-button"

@@ -15,6 +15,7 @@ import type {
   KernelProtocol,
   PipeProtocol,
   OspfDomain,
+  OspfVersion,
 } from "./inventory.js";
 import type { DefineReference } from "./define-references.js";
 
@@ -22,7 +23,7 @@ export type SystemProtocolKind = "directs" | "kernels";
 export interface RpkiEditorContext {
   inventoryRevision: number | null;
   resource: RpkiSource | null;
-  references: Array<{ kind: "defines" | "functions" | "filters" | "statics"; id: string; label: string; symbols: string[] }>;
+  references: Array<{ kind: Exclude<DefineReference["kind"], "sourcePolicies">; id: string; label: string; symbols: string[] }>;
 }
 export interface RpkiPreviewResponse extends RpkiEditorContext {
   valid: boolean;
@@ -192,6 +193,8 @@ export interface DashboardPeer extends Peer {
 }
 
 export interface DashboardResponse {
+  /** Revision at the last complete inventory load. Runtime refreshes do not advance it. */
+  inventoryRevision: number | null;
   inventory: Inventory;
   selection: { nodeId: string | null; peerId: string | null };
   node: ManagedNode | null;
@@ -246,8 +249,24 @@ export interface NodeCommandResponse {
   code?: string | number;
 }
 
+export interface OspfSavedDraft {
+  domain: OspfDomain;
+  inventoryRevision: number | null;
+  savedAt: string;
+}
+
+export interface OspfDomainListResponse {
+  matchesPreview?: boolean | null;
+  domains: OspfDomain[];
+  drafts: Record<string, OspfSavedDraft>;
+  layout: Inventory["ospfLayout"];
+  inventory: Inventory;
+  inventoryRevision: number | null;
+}
+
 export interface OspfPreviewNode {
   nodeId: string;
+  checked: boolean;
   config: string;
   diff: { changed: boolean; added: number; removed: number; unified: string };
   validation: NodeCommandResponse;
@@ -255,15 +274,59 @@ export interface OspfPreviewNode {
 
 export interface OspfPreviewResponse {
   valid: boolean;
+  inventoryRevision: number | null;
+  previewId: string;
+  candidateHash: string;
   domain: OspfDomain;
   configs: OspfPreviewNode[];
   diagnostics: Array<{ nodeId: string; message: string; code: string | number | null }>;
 }
 
+export interface OspfVersionRuntime {
+  state: string | null;
+  neighbors: number;
+  routes: number | null;
+  configured?: boolean;
+  error?: string | null;
+  protocol?: OspfProtocolRuntime;
+}
+
+export interface OspfRuntimeResult {
+  reachable: boolean;
+  error: string | null;
+  v2: OspfVersionRuntime;
+  v3: OspfVersionRuntime;
+  neighbors: OspfNeighborRuntime[];
+  routes: OspfRouteRuntime[];
+  routesTruncated: boolean;
+  interfaces: string[];
+}
+
+export interface OspfNeighborRuntime {
+  version: OspfVersion;
+  routerId: string;
+  priority: number | null;
+  state: string;
+  deadTime: number | null;
+  interface: string;
+  address: string;
+}
+
+export interface OspfRouteRuntime extends RouteDetail {
+  version: OspfVersion;
+}
+
 export interface OspfRuntimeResponse {
   domainId: string;
   lastCheckedAt: string;
-  nodes: Array<{ nodeId: string; name: string; runtime: unknown }>;
+  nodes: Array<{ nodeId: string; name: string; runtime: OspfRuntimeResult }>;
+}
+
+export interface SessionEditorContext {
+  inventoryRevision: number | null;
+  session: BgpSession | null;
+  /** Omitted for normal reads, null when the preview is no longer available. */
+  matchesPreview?: boolean | null;
 }
 
 export interface SessionPreviewResponse {
@@ -412,7 +475,7 @@ export interface NodeOnboardingRpkiRequirement {
 export interface NodeSetupScriptResponse {
   script: string;
   includeLine: string;
-  /** Short-lived capability URL for `bash <(curl -fsSL ...)` execution. */
+  /** Short-lived capability URL for downloading the complete setup script. */
   setupScriptUrl?: string;
   publicKey: string;
   /** Returned only once for Agent onboarding; do not persist in inventory responses. */
@@ -471,6 +534,8 @@ export interface AgentBatchUpgradeResponse {
 
 export interface NodeTestResponse {
   ok: true;
+  /** Returned for a new Agent after validating the candidate and its registration. */
+  onboardingPreviewId?: string;
   node: Pick<ManagedNode, "name" | "sshHost" | "sshPort" | "sshUser">;
   runtime: Pick<NodeRuntime, "version" | "bird2">;
 }
@@ -489,6 +554,7 @@ export interface ResourceDeleteResponse {
 }
 
 export interface IbgpDomainListResponse {
+  matchesPreview?: boolean | null;
   inventoryRevision?: number | null;
   domains: IbgpDomain[];
   inventory: Inventory;
@@ -569,11 +635,7 @@ export interface RoutePathResponse {
   limit: number;
 }
 
-export interface PipePreviewResponse {
-  valid: boolean;
-  resource: PipeProtocol;
-  configs: Array<{ nodeId: string; config: string; validation: NodeCommandResponse }>;
-}
+export interface PipePreviewResponse extends RouteProtocolPreview<PipeProtocol> {}
 export interface PipeChannelRuntime {
   table: string | null;
   state: string | null;
@@ -605,11 +667,14 @@ export interface PipeRoutesResponse {
   limit: number;
 }
 
-export interface StaticPreviewResponse {
+export interface StaticPreviewResponse extends RouteProtocolPreview<StaticProtocol> {}
+
+interface RouteProtocolPreview<Resource> {
   valid: boolean;
   previewId: string;
+  candidateHash: string;
   inventoryRevision: number | null;
-  resource: StaticProtocol;
+  resource: Resource;
   configs: Array<{ nodeId: string; config: string; previousConfig: string; diff: string; validation: NodeCommandResponse }>;
 }
 export interface StaticRuntimeResponse {

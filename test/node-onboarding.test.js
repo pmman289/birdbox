@@ -1,3 +1,4 @@
+import { setupResourceApi } from "./helpers/resource-api.js";
 import test from "node:test";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
@@ -11,8 +12,11 @@ import {
 } from "../src/node-onboarding-service.js";
 import { validateInventory } from "../src/bird.js";
 import { expandIbgpDomain, normalizeIbgpDomain } from "../src/ibgp-domain.js";
-import { normalizeOspfDomain } from "../src/ospf.js";
+import { normalizeOspfDomain, toOspfDomainModel } from "../src/ospf.js";
 import { AgentBroker } from "../src/agent-broker.js";
+import { ensureAgentControllerUrl } from "../src/agent-setup-script.js";
+import { setupCommand } from "../packages/contracts/src/setup-command.js";
+import { DeploymentService } from "../src/deployment-service.js";
 import { MemoryDatabase } from "../src/database.js";
 
 const globalFileRpki = {
@@ -116,6 +120,29 @@ test("adds actionable global RPKI file requirements to node onboarding", async (
   assert.equal(syntax.code, 0, syntax.stderr);
 });
 
+test("Agent setup distinguishes an unreachable production loopback URL from an invalid URL", () => {
+  const production = { NODE_ENV: "production" };
+  for (const host of ["127.0.0.1", "localhost", "localhost.", "[::1]", "[::ffff:127.0.0.1]"]) {
+    const url = "http://" + host + ":3000";
+    assert.throws(() => ensureAgentControllerUrl(url, production), { code: "PUBLIC_URL_LOOPBACK", status: 409 });
+    ensureAgentControllerUrl(url, { ...production, BIRDBOX_ALLOW_LOOPBACK_PUBLIC_URL: "true" });
+  }
+  for (const url of ["http://0.0.0.0", "https://[::]", "https://user@host", "https://host?a", "https://host\n/path"]) {
+    assert.throws(() => ensureAgentControllerUrl(url, production), { code: "PUBLIC_URL_INVALID", status: 500 });
+  }
+  ensureAgentControllerUrl("https://controller.example/box", production);
+});
+
+test("one-line setup quotes the full URL and requires a complete, syntactically valid download", async () => {
+  const command = setupCommand("https://controller.example/branch's/$release/api/nodes/setup-script/test");
+  assert.ok(command.includes(`url='https://controller.example/branch'"'"'s/$release/api/nodes/setup-script/test'`));
+  assert.ok(command.includes('fi && sh -n "$file" && sh "$file"'));
+  assert.ok(command.includes(`trap 'rm -f "$file"' 0`));
+  assert.doesNotMatch(command, /\|\s*sh\b|\n/);
+  const syntax = await shellSyntax(command);
+  assert.equal(syntax.code, 0, syntax.stderr);
+});
+
 test("defaults new onboarding to an Agent installer with valid shell syntax", async () => {
   const broker = new AgentBroker({ database: new MemoryDatabase() });
   await broker.initialize();
@@ -148,27 +175,107 @@ test("defaults new onboarding to an Agent installer with valid shell syntax", as
   await assert.rejects(() => service.getSetupScript(deliveryToken), /准备脚本不存在或已过期/);
 });
 
-test("creates an Agent node after registration without requiring inbound SSH", async () => {
-  const broker = new AgentBroker({ database: new MemoryDatabase() });
-  await broker.initialize();
-  let inventory = inventoryWithRpki([]);
-  const service = new NodeOnboardingService({
-    store: {
-      read: async () => inventory,
-      mutate: async (mutator) => { const draft = structuredClone(inventory); const result = await mutator(draft); inventory = validateInventory(draft); return { state: inventory, result }; },
-    }, deploymentService: { runWithNodeLocks: async (_ids, operation) => operation() }, withDeploymentLock: async (operation) => operation(), controllerPublicKey: () => "",
-    makeId: () => "agent_created", addEvent: () => ({ timestamp: "", level: "info", message: "", nodeId: null }), getEvents: () => [], agentBroker: broker,
-  });
-  const payload = { name: "Created Agent", transport: "agent", routerId: "192.0.2.11", id: "agent_created" };
-  await service.createSetupScript(payload);
-  const token = (await service.createSetupScript(payload)).payload.agentToken;
-  await broker.register({ nodeId: "agent_created", token, agentVersion: "test", protocolVersion: 1 });
-  const tested = await service.test(payload);
+async function registerNewAgent(h) {
+  const node = { name: "Added", transport: "agent", routerId: "192.0.2.11", id: "agent_created" };
+  const { payload: setup } = await h.service.createSetupScript(node);
+  const registration = { nodeId: node.id, token: setup.agentToken, agentVersion: "agent-only", protocolVersion: 1 };
+  await h.broker.register(registration);
+  h.outputs.set(node.id + ":bird.inspect", "BIRD version 2.17.5\n---BIRDBOX---\n");
+  return { node, registration };
+}
+
+test("Agent onboarding inspects the actual BIRD version and validates without requiring inbound SSH", async t => {
+  const h = await agentOnboarding(t);
+  const { node } = await registerNewAgent(h);
+  const tested = await h.service.test(node);
   assert.equal(tested.payload.ok, true);
-  const created = await service.create(payload);
+  assert.equal(tested.payload.runtime.version, "BIRD version 2.17.5");
+  assert.ok(tested.payload.onboardingPreviewId);
+  assert.deepEqual(h.calls.map(call => call.method), ["bird.access", "bird.inspect", "bird.stage"]);
+  const created = await h.service.create(node);
   assert.equal(created.payload.node.transport, "agent");
   assert.equal(created.payload.deployment.applied, false);
+  assert.equal(h.calls.length, 3, "legacy creation without an explicit preview remains inventory-only");
 });
+
+test("an online Agent alone cannot certify a broken BIRD control socket, version or generated include", async t => {
+  const h = await agentOnboarding(t);
+  const { node } = await registerNewAgent(h);
+  h.failures.set(node.id + ":bird.access", "BIRD socket missing");
+  await assert.rejects(h.service.test(node), /socket missing/);
+  h.failures.clear();
+  h.outputs.set(node.id + ":bird.inspect", "BIRD version 1.6.8\n---BIRDBOX---\n");
+  await assert.rejects(h.service.test(node), /BIRD 2/);
+  assert.equal(h.calls.some(call => call.method === "bird.stage"), false);
+  h.outputs.set(node.id + ":bird.inspect", "BIRD version 2.17.5\n---BIRDBOX---\n");
+  h.failures.set(node.id + ":bird.stage", "missing active include");
+  await assert.rejects(h.service.test(node), /missing active include/);
+  assert.equal((await h.store.read()).nodes.length, 2);
+});
+
+test("a tested Agent without inherited resources joins without replacing a preinstalled config", async t => {
+  const h = await agentOnboarding(t);
+  const { node, registration } = await registerNewAgent(h);
+  const { onboardingPreviewId } = (await h.service.test(node)).payload;
+  h.calls.length = 0;
+  const { payload } = await h.service.create({ ...node, onboardingPreviewId });
+  assert.deepEqual(payload.deployment.nodeIds, []);
+  assert.deepEqual(h.calls, []);
+  assert.equal(h.broker.authenticate(node.id, registration.token), true);
+  assert.equal((await h.store.read()).nodes.length, 3);
+  await assert.rejects(h.service.create({ ...node, onboardingPreviewId }), { code: "ONBOARDING_PREVIEW_STALE" });
+});
+
+test("Agent onboarding reviews bind form fields, registration and the inventory snapshot", async t => {
+  const h = await agentOnboarding(t);
+  const { node, registration } = await registerNewAgent(h);
+  const { onboardingPreviewId } = (await h.service.test(node)).payload;
+  const request = { ...node, onboardingPreviewId };
+  const stale = { status: 409, code: "ONBOARDING_PREVIEW_STALE" };
+  await assert.rejects(h.service.create({ ...request, routerId: "192.0.2.12" }), stale);
+  await h.broker.register(registration);
+  await assert.rejects(h.service.create(request), stale);
+  const second = (await h.service.test(node)).payload;
+  await h.store.mutate(draft => { draft.nodes[0].name = "Renamed"; });
+  await assert.rejects(h.service.create({ ...node, onboardingPreviewId: second.onboardingPreviewId }), stale);
+  assert.equal((await h.store.read()).nodes.length, 2);
+  assert.equal(h.calls.some(call => call.method === "bird.apply"), false);
+});
+
+for (const failRules of [false, true]) {
+  test(`a new Agent inherits global BIRD and system rules atomically (rule failure: ${failRules})`, async t => {
+    const h = await agentOnboarding(t);
+    const preview = await h.request("POST", "/api/source-policies/preview", {
+      label: "Global mapping", nodeIds: null, groups: [{ egressAddress: "192.0.2.100", sources: ["198.18.10.0/24"] }],
+      copyInternalRoutes: false, internalDefineIds: [], enabled: true,
+    });
+    assert.equal(preview.statusCode, 200, preview.body);
+    const { resource } = preview.json();
+    await h.store.mutate(draft => { draft.sourcePolicies.push(resource); });
+    const { node, registration } = await registerNewAgent(h);
+    const { onboardingPreviewId } = (await h.service.test(node)).payload;
+    h.calls.length = 0;
+    if (failRules) h.failures.set(node.id + ":network.ip_rules", params => params.rules.length ? "rules rejected" : null);
+    const operation = h.service.create({ ...node, onboardingPreviewId });
+    if (failRules) {
+      await assert.rejects(operation, /rules rejected/);
+      assert.equal((await h.store.read()).nodes.length, 2);
+      assert.deepEqual(h.calls.map(call => call.method), ["bird.stage", "bird.apply", "network.ip_rules", "bird.rollback", "network.ip_rules"]);
+      assert.deepEqual(h.calls[4].params.rules, []);
+      assert.deepEqual(h.calls[4].params.removeRules, h.calls[2].params.rules);
+      assert.equal(h.calls[3].params.deploymentId, h.calls[1].params.deploymentId);
+    } else {
+      const { payload } = await operation;
+      assert.deepEqual(payload.deployment.nodeIds, [node.id]);
+      assert.deepEqual(h.calls.map(call => call.method), ["bird.stage", "bird.apply", "network.ip_rules"]);
+      assert.equal((await h.store.read()).nodes.length, 3);
+    }
+    assert.ok(h.calls.every(call => call.nodeId === node.id));
+    assert.ok(h.calls[2].params.rules.length);
+    assert.equal(h.broker.authenticate(node.id, registration.token), true);
+    assert.equal((await h.deploymentService.readJournal()).active, null);
+  });
+}
 
 test("keeps the existing node ID in an Agent upgrade script", async () => {
   const broker = new AgentBroker({ database: new MemoryDatabase() });
@@ -374,6 +481,17 @@ test("rejects onboarding before SSH when a global policy depends on scoped RPKI"
   );
 });
 
+function offlineRemovalService(inventory) {
+  const store = { read: async () => inventory, revisionOf: () => 1, replace: async (_current, next) => { inventory = next; return next; } };
+  const deploymentService = new DeploymentService({
+    store, database: new MemoryDatabase(),
+    withNodeOperationLock: async (_id, operation) => operation(),
+    configForNode: () => assert.fail("offline removal must have no remote targets"),
+    emptyConfigForNode: () => assert.fail("offline removal must have no remote targets"),
+  });
+  return new NodeOnboardingService({ store, deploymentService, withDeploymentLock: async operation => operation() });
+}
+
 test("force-forgetting a node narrows multi-node Filter and RPKI scopes", async () => {
   let inventory = validateInventory({
     nodes: [
@@ -404,22 +522,7 @@ test("force-forgetting a node narrows multi-node Filter and RPKI scopes", async 
     sessions: [],
     ibgpDomains: [],
   });
-  const service = new NodeOnboardingService({
-    store: {
-      read: async () => inventory,
-      replace: async (_current, replacement) => {
-        inventory = replacement;
-        return replacement;
-      },
-    },
-    deploymentService: { runWithNodeLocks: async (_ids, operation) => operation() },
-    withDeploymentLock: async (operation) => operation(),
-    controllerPublicKey: () => "",
-    makeId: () => "unused",
-    addEvent: () => ({ timestamp: "", level: "info", message: "", nodeId: null }),
-    getEvents: () => [],
-  });
-
+  const service = offlineRemovalService(inventory);
   const result = await service.decommission("left", true);
 
   assert.deepEqual(result.state.nodes.map((node) => node.id), ["right"]);
@@ -452,7 +555,7 @@ test("normal node deletion explains OSPF membership before remote cleanup", asyn
     ibgpDomains: [], ospfDomains: [ospf], ospfLayout: {},
   });
   const service = new NodeOnboardingService({
-    store: { read: async () => inventory, replace: async (_current, replacement) => { inventory = replacement; return replacement; } },
+    store: { read: async () => inventory, revisionOf: () => 1, replace: async (_current, replacement) => { inventory = replacement; return replacement; } },
     deploymentService: { runWithNodeLocks: async (_ids, operation) => operation() },
     withDeploymentLock: async (operation) => operation(),
     controllerPublicKey: () => "",
@@ -483,18 +586,36 @@ test("force-forgetting an OSPF node removes virtual links targeting it", async (
     staticProtocols: [], directProtocols: [], kernelProtocols: [], sourcePolicies: [], sessions: [],
     ibgpDomains: [], ospfDomains: [ospf], ospfLayout: {},
   });
-  const service = new NodeOnboardingService({
-    store: { read: async () => inventory, replace: async (_current, replacement) => { inventory = replacement; return replacement; } },
-    deploymentService: { runWithNodeLocks: async (_ids, operation) => operation() },
-    withDeploymentLock: async (operation) => operation(),
-    controllerPublicKey: () => "",
-    makeId: () => "unused",
-    addEvent: () => ({ timestamp: "", level: "info", message: "", nodeId: null }),
-    getEvents: () => [],
-  });
-
+  const service = offlineRemovalService(inventory);
   const result = await service.decommission("offline", true);
   assert.equal(result.state.ospfDomains[0]?.nodeConfigs[0]?.virtualLinks?.length, 0);
+});
+
+test("forced removal keeps structured OSPF members and virtual links consistent without changing unrelated domains", async () => {
+  const nodes = [
+    { id: "left", name: "Left", transport: "agent", routerId: "192.0.2.1" },
+    { id: "offline", name: "Offline", transport: "agent", routerId: "192.0.2.2" },
+  ];
+  const member = (nodeId, routerId, neighbor) => ({
+    nodeId, routerId, enabled: true, versions: ["ospfv2"], areaOptions: { "0.0.0.0": {} },
+    virtualLinks: [{ id: neighbor, area: "1.1.1.1" }],
+  });
+  const left = member("left", "192.0.2.1", "198.51.100.2");
+  const offline = member("offline", "198.51.100.2", "192.0.2.1");
+  const domain = toOspfDomainModel(normalizeOspfDomain({
+    id: "structured", name: "Structured", nodeConfigs: [left, offline], links: [],
+    layout: { left: { x: 0, y: 0 }, offline: { x: 1, y: 1 } },
+  }));
+  const other = normalizeOspfDomain({ id: "independent", name: "Independent", nodeConfigs: [left], links: [] });
+  const inventory = validateInventory({ nodes, ospfDomains: [domain, other] });
+  const result = await offlineRemovalService(inventory).decommission("offline", true);
+  const [updated, unchanged] = validateInventory(result.state).ospfDomains;
+  assert.deepEqual(updated.members.map(member => member.nodeId), ["left"]);
+  assert.deepEqual(updated.nodeConfigs.map(member => member.nodeId), ["left"]);
+  assert.deepEqual(updated.nodeConfigs[0].virtualLinks, []);
+  assert.deepEqual(updated.areas.flatMap(area => area.virtualLinks), []);
+  assert.equal(Object.hasOwn(updated.layout, "offline"), false);
+  assert.deepEqual(unchanged, inventory.ospfDomains[1]);
 });
 
 test("force-forgetting an offline iBGP member detaches its domain resources atomically", async () => {
@@ -514,19 +635,7 @@ test("force-forgetting an offline iBGP member detaches its domain resources atom
     staticProtocols: [], directProtocols: [], kernelProtocols: [], sourcePolicies: [], sessions: expanded.sessions,
     ibgpDomains: [domain], ospfDomains: [], ospfLayout: {},
   });
-  const service = new NodeOnboardingService({
-    store: {
-      read: async () => inventory,
-      replace: async (_current, replacement) => { inventory = replacement; return replacement; },
-    },
-    deploymentService: { runWithNodeLocks: async (_ids, operation) => operation() },
-    withDeploymentLock: async (operation) => operation(),
-    controllerPublicKey: () => "",
-    makeId: () => "unused",
-    addEvent: () => ({ timestamp: "", level: "info", message: "", nodeId: null }),
-    getEvents: () => [],
-  });
-
+  const service = offlineRemovalService(inventory);
   const result = await service.decommission("offline", true);
 
   assert.equal(result.forced, true);
@@ -541,12 +650,232 @@ test("node decommission acquires the node operation lock before remote cleanup",
   const nodes = [{ id: "locked", name: "Locked", transport: "agent", routerId: "192.0.2.1", deploymentMode: "include", mainConfigPath: "/etc/bird/bird.conf", generatedConfigPath: "/var/lib/birdbox/generated.conf", socketPath: "/run/bird/bird.ctl" }];
   let inventory = validateInventory({ version: 28, nodes, peers: [], defines: [], functions: [], filters: [], rpki: [], staticProtocols: [], directProtocols: [], kernelProtocols: [], sourcePolicies: [], sessions: [], ibgpDomains: [], ospfDomains: [], ospfLayout: {} });
   const locked = [];
+  const store = { read: async () => inventory, revisionOf: () => 1, replace: async () => assert.fail("unexpected commit") };
+  const deploymentService = new DeploymentService({
+    store, database: new MemoryDatabase(),
+    withNodeOperationLock: async (id, operation) => { locked.push(id); return operation(); },
+    configForNode: () => ({ main: "current", resources: [] }),
+    emptyConfigForNode: () => ({ main: "", resources: [] }),
+    validationError: (_config, diagnostic) => String(diagnostic),
+  });
   const service = new NodeOnboardingService({
-    store: { read: async () => inventory, replace: async (_current, replacement) => { inventory = replacement; return replacement; } },
-    deploymentService: { runWithNodeLocks: async (ids, operation) => { locked.push(...ids); return operation(); }, beginJournal: async () => ({ id: "journal", before: inventory, after: inventory, forwardTargets: [], rollbackTargets: [] }), clearJournal: async () => {} },
+    store, deploymentService,
     withDeploymentLock: async (operation) => operation(),
     controllerPublicKey: () => "", makeId: () => "unused", addEvent: () => ({ timestamp: "", level: "info", message: "", nodeId: null }), getEvents: () => [],
   });
   await assert.rejects(() => service.decommission("locked", false), /节点删除配置检查失败|Agent/);
   assert.deepEqual(locked, ["locked"]);
+});
+
+async function agentOnboarding(t, credentials = new MemoryDatabase()) {
+  const broker = new AgentBroker({ database: credentials });
+  await broker.initialize();
+  const h = await setupResourceApi(t, { database: credentials, revokeAgent: id => broker.revokeRemovedNode(id) });
+  const service = new NodeOnboardingService({
+    store: h.store, deploymentService: h.deploymentService, withDeploymentLock: h.lock,
+    agentBroker: broker, agentControllerUrl: "https://controller.example",
+    getEvents: () => [], addEvent: () => {},
+  });
+  return { ...h, service, broker };
+}
+
+test("script downloads expire after fifteen minutes even if used shortly before expiry", async t => {
+  const { service } = await agentOnboarding(t);
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: 100_000 });
+  const { payload } = await service.createSetupScript({ id: "another", name: "New", routerId: "192.0.2.99" });
+  const token = new URL(payload.setupScriptUrl).pathname.split("/").at(-1);
+  t.mock.timers.tick(15 * 60_000 - 1);
+  assert.equal(await service.getSetupScript(token), payload.script);
+  t.mock.timers.tick(1);
+  await assert.rejects(service.getSetupScript(token), { status: 404 });
+});
+
+test("a busy node rejects rotation while reinstall preserves downloads and rotation invalidates old links", async t => {
+  const { broker, coordinator, service, store } = await agentOnboarding(t);
+  const node = (await store.read()).nodes[0];
+  const issue = () => service.createSetupScript({ ...node, rotateCredential: true });
+  const delivery = response => service.getSetupScript(new URL(response.payload.setupScriptUrl).pathname.split("/").at(-1));
+  const first = await issue();
+  await broker.register({ nodeId: node.id, token: first.payload.agentToken, agentVersion: "test", protocolVersion: 1 });
+  await coordinator.withRuntimeLock(node.id, async () => {
+    await assert.rejects(issue(), { code: "TASK_BUSY" });
+    assert.equal(broker.status(node.id).connected, true);
+  });
+  const reinstall = await service.createReinstallScript(node.id);
+  assert.equal(await delivery(first), first.payload.script);
+  assert.equal(await delivery(reinstall), reinstall.payload.script);
+  const rotated = await issue();
+  await assert.rejects(delivery(first), { status: 404 });
+  await assert.rejects(delivery(reinstall), { status: 404 });
+  assert.equal(await delivery(rotated), rotated.payload.script);
+  await service.decommission(node.id, true);
+  await assert.rejects(delivery(rotated), { status: 404 });
+  assert.equal(broker.hasCredential(node.id), false);
+});
+
+test("failed Agent creation publishes no new credential and keeps existing setup credentials", async t => {
+  const { broker, store, service } = await agentOnboarding(t);
+  const node = { id: "new_agent", name: "New Agent", routerId: "192.0.2.77", transport: "agent" };
+  t.mock.method(store, "replace", async () => { throw new Error("inventory write failed"); });
+  await assert.rejects(service.create(node), /inventory write failed/);
+  assert.equal(broker.hasCredential(node.id), false);
+  const token = await broker.issueToken(node.id);
+  await assert.rejects(service.create(node), /inventory write failed/);
+  assert.equal(broker.authenticate(node.id, token), true);
+  assert.equal((await store.read()).nodes.length, 2);
+});
+
+test("promotion is based on a single locked inventory snapshot and is idempotent for Agents", async t => {
+  const { broker, store, service, calls } = await agentOnboarding(t);
+  await store.mutate(draft => {
+    Object.assign(draft.nodes[0], { transport: "ssh", sshHost: "router.example", sshPort: 22, sshUser: "birdbox", sshIdentity: "managed" });
+  });
+  const token = await broker.issueToken("one");
+  await broker.register({ nodeId: "one", token, agentVersion: "test", protocolVersion: 1 });
+  const first = await service.promoteToAgent("one");
+  assert.equal(first.payload.deployment.applied, true);
+  assert.equal(first.payload.node.transport, "agent");
+  assert.equal(first.payload.node.sshHost, null);
+  assert.deepEqual(calls.map(call => call.method), ["bird.stage", "bird.apply"]);
+  const second = await service.promoteToAgent("one");
+  assert.equal(second.payload.deployment.applied, false);
+  assert.equal(calls.length, 2);
+});
+
+test("committed removal blocks all credentials and pending polls during a credential database failure", async t => {
+  const credentials = new MemoryDatabase();
+  const { broker, service, store, deploymentService } = await agentOnboarding(t, credentials);
+  const node = (await store.read()).nodes[0];
+  const first = (await service.createSetupScript({ ...node, rotateCredential: true })).payload;
+  const other = (await service.createReinstallScript(node.id)).payload;
+  await broker.register({ nodeId: node.id, token: first.agentToken, agentVersion: "test", protocolVersion: 1 });
+  const pending = broker.poll(node.id, first.agentToken, 5000);
+  const write = credentials.mutateState.bind(credentials);
+  const failure = t.mock.method(credentials, "mutateState", async (key, ...args) => {
+    if (key === "agent_credentials") throw new Error("write unavailable");
+    return write(key, ...args);
+  });
+  await assert.rejects(service.decommission(node.id, true), { code: "DEPLOYMENT_CLEANUP_PENDING" });
+  assert.equal(await pending, null);
+  assert.equal(broker.status(node.id), null);
+  assert.equal(broker.hasCredential(node.id), false);
+  for (const delivery of [first, other]) {
+    assert.equal(broker.authenticate(node.id, delivery.agentToken), false);
+    await assert.rejects(service.getSetupScript(new URL(delivery.setupScriptUrl).pathname.split("/").at(-1)), { status: 404 });
+  }
+  await assert.rejects(broker.issueToken(node.id), { code: "DEPLOYMENT_RECOVERY_PENDING" });
+  failure.mock.restore();
+  await deploymentService.recover();
+  const reloaded = new AgentBroker({ database: credentials });
+  await reloaded.initialize();
+  assert.equal(reloaded.authenticate(node.id, first.agentToken), false);
+  assert.equal(reloaded.authenticate(node.id, other.agentToken), false);
+  const fresh = await broker.issueToken(node.id);
+  assert.equal(broker.authenticate(node.id, fresh), true);
+  assert.equal(broker.authenticate(node.id, first.agentToken), false);
+});
+
+test("omitting the default Agent transport retains the identity and credential from setup", async t => {
+  const { service, broker } = await agentOnboarding(t);
+  const node = { name: "Added", id: "default_agent", routerId: "192.0.2.3" };
+  const { payload: setup } = await service.createSetupScript(node);
+  const { payload: created } = await service.create(node);
+  assert.equal(created.node.transport, "agent");
+  assert.equal(created.node.id, setup.nodeId);
+  assert.equal(created.agentToken, undefined);
+  assert.equal(broker.authenticate(created.node.id, setup.agentToken), true);
+});
+
+for (const committed of [false, true]) {
+  test(`new Agent credentials and inventory persist together despite a lost database reply (committed: ${committed})`, async t => {
+    const { broker, database, service, store } = await agentOnboarding(t);
+    const node = { id: "unregistered", name: "Unregistered", routerId: "192.0.2.88", transport: "agent" };
+    const replace = database.replaceState.bind(database);
+    const writes = [];
+    t.mock.method(database, "replaceState", async (key, revision, value, ...paired) => {
+      writes.push([key, ...paired.map(item => item.key)]);
+      if (committed) await replace(key, revision, value, ...paired);
+      throw new Error("lost acknowledgement");
+    });
+    const operation = service.create(node);
+    let token;
+    if (committed) {
+      const response = await operation;
+      assert.equal(response.status, 201);
+      token = response.payload.agentToken;
+      assert.ok(token);
+      assert.equal(broker.authenticate(node.id, token), true);
+      assert.ok(!JSON.stringify((await database.readState("agent_credentials")).value).includes(token));
+    } else {
+      await assert.rejects(operation, /lost acknowledgement/);
+      assert.equal(broker.hasCredential(node.id), false);
+    }
+    const restarted = new AgentBroker({ database });
+    await restarted.initialize();
+    assert.deepEqual(writes, [["inventory", "agent_credentials"]]);
+    assert.equal((await store.read()).nodes.some(item => item.id === node.id), committed);
+    assert.equal(restarted.hasCredential(node.id), committed);
+    if (token) assert.ok(restarted.authenticate(node.id, token));
+  });
+}
+
+test("onboarding rejects colliding paths before rotating an existing token or accepting an Agent", async t => {
+  const { broker, service } = await agentOnboarding(t);
+  const node = { id: "protected", name: "Protected", routerId: "192.0.2.99", transport: "agent" };
+  const token = await broker.issueToken(node.id);
+  for (const generatedConfigPath of [
+    "/etc/bird/bird.conf", "/run/bird/bird.ctl", "/etc/birdbox/agent.env", "/etc/birdbox-agent.env", "/usr/local/bin/birdbox-agent", "/usr/local/bin/birdbox-agent.prev",
+    "/etc/birdbox/source-policy-rules.json", "/etc/birdbox-source-policy-rules.json",
+  ]) {
+    await assert.rejects(service.createSetupScript({ ...node, generatedConfigPath, rotateCredential: true }), { status: 400 });
+    await assert.rejects(service.create({ ...node, generatedConfigPath }), { status: 400 });
+    assert.ok(broker.authenticate(node.id, token));
+  }
+  const generatedConfigPath = "/var/lib/birdbox/generated.conf";
+  for (const mainConfigPath of [generatedConfigPath + ".candidate", generatedConfigPath + ".rollback.json"]) {
+    const input = { ...node, generatedConfigPath, mainConfigPath };
+    await assert.rejects(service.createSetupScript({ ...input, rotateCredential: true }), { status: 400 });
+    await assert.rejects(service.create(input), { status: 400 });
+    assert.ok(broker.authenticate(node.id, token));
+  }
+});
+
+test("Agent installers check dependencies and BIRD before replacing any program, service or credential", async t => {
+  const { store, service } = await agentOnboarding(t);
+  await store.mutate(draft => draft.rpki.push(structuredClone(globalFileRpki)));
+  const { payload } = await service.createSetupScript({ id: "script", name: "Script", routerId: "192.0.2.77" });
+  const { script } = payload;
+  const sequence = [
+    "RPKI_MISSING=0", 'test -f "$MAIN_CONFIG"', 'test -S "$SOCKET_PATH"', 'download "$AGENT_URL"',
+    "Agent 下载校验失败", 'chmod 0755 "$TMP"', 'chmod 0600 "$ENV_TMP"',
+    "has_active_include() {", 'birdc -s "$SOCKET_PATH" \'configure check\'',
+    'mv -f "$TMP" /usr/local/bin/birdbox-agent', 'mv -f "$ENV_TMP" "$ENV_FILE"', 'mv -f "$SERVICE_TMP" "$SERVICE"',
+    "systemctl restart birdbox-agent",
+  ];
+  let previous = -1;
+  for (const line of sequence) {
+    const offset = script.indexOf(line);
+    assert.ok(offset > previous, line);
+    previous = offset;
+  }
+  assert.match(script, /restore_main_config\(\)/);
+  assert.match(script, /trap 'cleanup' 0/);
+  assert.match(script, /ENV_FILE=\/etc\/birdbox-agent\.env/);
+  assert.doesNotMatch(script, /ln -sfn|chmod 0750 "\$CONFIG_DIR"|chmod 0640 "\$GENERATED_CONFIG"/);
+  const syntax = await shellSyntax(script);
+  assert.equal(syntax.code, 0, syntax.stderr);
+  const procd = script.split("<<'BIRDBOX_PROCD'\n")[1]?.split("\nBIRDBOX_PROCD")[0];
+  assert.ok(procd);
+  assert.match(procd, /BIRDBOX_CONTROLLER_CA_FILE="\$\{BIRDBOX_CONTROLLER_CA_FILE:-\}"/);
+  assert.equal((await shellSyntax(procd)).code, 0);
+});
+
+test("a stale node editor cannot force deletion after the inventory changes", async t => {
+  const h = await agentOnboarding(t);
+  const inventoryRevision = h.store.revisionOf(await h.store.read());
+  await h.store.mutate(draft => { draft.nodes[0].name = "Another operator"; });
+  await assert.rejects(h.service.decommission("one", true, { inventoryRevision }), { status: 409, code: "STATE_CONFLICT" });
+  assert.equal((await h.store.read()).nodes[0].name, "Another operator");
+  assert.equal((await h.deploymentService.readJournal()).active, null);
+  assert.deepEqual(h.calls, []);
 });

@@ -19,7 +19,13 @@ for (const kind of ['functions', 'filters']) test(`${kind}: HTTP readonly prefli
  assert.equal((await h.request('PUT', url, accepted(p))).json().code, 'STATE_CONFLICT');
  const loaded = (await h.request('GET', `/api/${kind}/editor-context?id=${id}`)).json(); assert.equal(loaded.resource.name, p.resource.name);
  const changed = await preview(h, kind, { ...p.resource, nodeIds: ['two'], inventoryRevision: loaded.inventoryRevision }); assert.equal(changed.configs.length, 2); assert.match(changed.configs.find(c => c.nodeId === 'one').diff, /^---/);
- h.calls.length = 0; assert.equal((await h.request('PUT', url, accepted(changed))).statusCode, 200); assert.ok(h.calls.some(c => c.method === 'bird.apply' && c.nodeId === 'one'));
+ h.calls.length = 0;
+ const wrongDestination = await h.request('POST', `/api/${kind}`, accepted(changed));
+ assert.equal(wrongDestination.statusCode, 409);
+ assert.equal(wrongDestination.json().code, 'STATE_CONFLICT');
+ assert.deepEqual((await h.store.read())[kind], [p.resource]);
+ assert.equal(h.calls.length, 0);
+ assert.equal((await h.request('PUT', url, accepted(changed))).statusCode, 200); assert.ok(h.calls.some(c => c.method === 'bird.apply' && c.nodeId === 'one'));
  for (const enabled of [false, true]) { const stopped = await preview(h, kind, { ...changed.resource, enabled }); assert.ok(stopped.valid); assert.equal((await h.request('PUT', url, accepted(stopped))).statusCode, 200); assert.equal((await h.store.read())[kind][0].enabled, enabled); }
  assert.equal((await h.request('DELETE', url, { inventoryRevision: context.inventoryRevision })).json().code, 'STATE_CONFLICT');
  assert.equal((await h.request('DELETE', url)).statusCode, 200); assert.equal((await h.store.read())[kind].length, 0);
@@ -62,3 +68,34 @@ test('policy references track direct Function/Filter consumers and indirect depe
  assert.equal((await h.request('DELETE', `/api/functions/${fn.id}`)).statusCode, 409); assert.equal((await h.request('DELETE', `/api/filters/${filter.id}`)).statusCode, 409);
  assert.equal((await h.request('DELETE', `/api/pipes/${pipe.id}`)).statusCode, 200); assert.equal((await h.request('DELETE', `/api/filters/${filter.id}`)).statusCode, 200); assert.equal((await h.request('DELETE', `/api/functions/${fn.id}`)).statusCode, 200);
 });
+
+for (const collection of ["defines", "functions"]) {
+  test(`${collection} moves reject stale list positions before contacting nodes and accept legacy callers`, async t => {
+    const h = await setupResourceApi(t);
+    const path = "/api/" + collection;
+    const ids = [];
+    for (const name of ["first_item", "next_item", "final_item"]) {
+      const resource = collection === "defines"
+        ? { type: "expression", value: "42" }
+        : { source: `function ${name}() { bgp_local_pref = 120; }` };
+      const result = await h.request("POST", path, { ...resource, label: name, name, nodeIds: ["one"] });
+      assert.equal(result.statusCode, 201, result.body);
+      ids.push(result.json().resource.id);
+    }
+    const revision = (await h.request("GET", "/api/dashboard")).json().inventoryRevision;
+    const move = (id, body) => h.request("POST", `${path}/${id}/move`, body);
+    const applied = await move(ids[1], { direction: "up", inventoryRevision: revision });
+    assert.equal(applied.statusCode, 200, applied.body);
+    const previous = await h.store.read();
+    assert.deepEqual(previous[collection].map(item => item.id), [ids[1], ids[0], ids[2]]);
+    h.calls.length = 0;
+    const stale = await move(ids[2], { direction: "up", inventoryRevision: revision });
+    assert.equal(stale.statusCode, 409);
+    assert.equal(stale.json().code, "STATE_CONFLICT");
+    assert.equal(h.calls.length, 0);
+    assert.deepEqual(await h.store.read(), previous);
+    const legacy = await move(ids[0], { direction: "up" });
+    assert.equal(legacy.statusCode, 200, legacy.body);
+    assert.deepEqual((await h.store.read())[collection].map(item => item.id), ids);
+  });
+}

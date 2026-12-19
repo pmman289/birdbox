@@ -136,3 +136,106 @@ test('source policy interrupted journal recovers system rules without request-sc
  const rollback = await h.deploymentService.beginJournal(after, before, ['one', 'two']); await h.deploymentService.setJournalDirection(rollback, 'rollback');
  await h.deploymentService.recover(); assert.equal((await h.deploymentService.readJournal()).active, null);
 });
+
+test('source-only edits apply Agent rules without switching BIRD and can restore both nodes on failure', async t => {
+  const h = await setupResourceApi(t);
+  const created = await h.request('POST', '/api/source-policies', accepted(await preview(h, input())));
+  assert.equal(created.statusCode, 201, created.body);
+  const before = await h.store.read();
+  const original = created.json().resource;
+  const updated = { ...original, groups: [{ ...original.groups[0], sources: ['198.18.101.0/24'] }] };
+  const url = `/api/source-policies/${original.id}`;
+  h.calls.length = 0;
+  const review = await preview(h, updated);
+  assert.equal(review.valid, true);
+  assert.ok(review.configs.every(item => !item.checked));
+  assert.deepEqual(h.calls, []);
+  let attempts = 0;
+  h.failures.set('two:network.ip_rules', () => attempts++ === 0 ? 'failed to install source rule' : null);
+  const failed = await h.request('PUT', url, accepted(review));
+  assert.equal(failed.statusCode, 502, failed.body);
+  assert.deepEqual(await h.store.read(), before);
+  assert.equal((await h.deploymentService.readJournal()).active, null);
+  assert.deepEqual(h.calls.map(call => [call.nodeId, call.method, call.params.rules.find(r => r.kind === 'source')?.source]), [
+    ['one', 'network.ip_rules', '198.18.101.0/24'], ['two', 'network.ip_rules', '198.18.101.0/24'],
+    ['two', 'network.ip_rules', '198.18.100.0/24'], ['one', 'network.ip_rules', '198.18.100.0/24'],
+  ]);
+  h.calls.length = 0;
+  const saved = await h.request('PUT', url, accepted(review));
+  assert.equal(saved.statusCode, 200, saved.body);
+  assert.deepEqual(saved.json().deployment.nodeIds, ['one', 'two']);
+  assert.deepEqual(h.calls.map(call => call.method), ['network.ip_rules', 'network.ip_rules']);
+  assert.ok(h.calls.every(call => call.params.removeRules.some(rule => rule.source === '198.18.100.0/24')));
+  assert.deepEqual((await h.store.read()).sourcePolicies[0].groups, review.resource.groups);
+  h.calls.length = 0;
+  const unchanged = await preview(h, saved.json().resource);
+  assert.equal((await h.request('PUT', url, accepted(unchanged))).statusCode, 200);
+  assert.deepEqual(h.calls, []);
+});
+
+test('source-only recovery skips BIRD and excludes the local gateway node', async t => {
+  const h = await setupResourceApi(t);
+  await h.store.mutate(state => { state.nodes[0].igpAddress = '192.0.2.100'; });
+  const created = await h.request('POST', '/api/source-policies', input());
+  assert.equal(created.statusCode, 201, created.body);
+  const before = await h.store.read(), after = structuredClone(before);
+  after.sourcePolicies[0].groups[0].sources = ['198.18.101.0/24'];
+  await h.deploymentService.beginJournal(before, after, ['two']);
+  h.calls.length = 0;
+  await h.deploymentService.recover();
+  assert.deepEqual(h.calls.map(call => [call.nodeId, call.method]), [['two', 'network.ip_rules']]);
+  assert.deepEqual((await h.store.read()).sourcePolicies[0].groups, after.sourcePolicies[0].groups);
+  h.calls.length = 0;
+  const restore = await preview(h, before.sourcePolicies[0]);
+  const saved = await h.request('PUT', `/api/source-policies/${restore.resource.id}`, accepted(restore));
+  assert.equal(saved.statusCode, 200, saved.body);
+  assert.deepEqual(h.calls.map(call => [call.nodeId, call.method]), [['two', 'network.ip_rules']]);
+});
+
+test("legacy gateway overlap allows the original mapping but not a new gateway inside the same CIDR", async t => {
+  const h = await setupResourceApi(t);
+  const initial = await preview(h, input());
+  const result = await h.request("POST", "/api/source-policies", accepted(initial));
+  assert.equal(result.statusCode, 201, result.body);
+  await h.store.mutate(draft => {
+    // Simulate an older inventory that predates gateway checks.
+    draft.sourcePolicies[0].groups[0].egressAddress = "198.18.100.1";
+  });
+  const before = await h.store.read();
+  const legacy = before.sourcePolicies[0];
+  const path = "/api/source-policies";
+  const overlapping = { ...legacy, groups: [{ ...legacy.groups[0], egressAddress: "198.18.100.2" }] };
+  h.calls.length = 0;
+  for (const [method, url, body] of [
+    ["POST", path + "/preview", { ...overlapping, mode: "plan" }],
+    ["POST", path + "/preview", overlapping],
+    ["PUT", path + "/" + legacy.id, overlapping],
+  ]) {
+    const rejected = await h.request(method, url, body);
+    assert.equal(rejected.statusCode, 400);
+    assert.match(rejected.json().error, /198\.18\.100\.2 .*198\.18\.100\.0\/24/);
+  }
+  assert.equal(h.calls.length, 0);
+  assert.deepEqual(await h.store.read(), before);
+  const renamed = await preview(h, { ...legacy, label: "旧映射改名" });
+  assert.equal(renamed.valid, true);
+  const repaired = await preview(h, { ...legacy, groups: [{ ...legacy.groups[0], egressAddress: "192.0.2.102" }] });
+  assert.equal(repaired.valid, true);
+  const saved = await h.request("PUT", path + "/" + legacy.id, accepted(repaired));
+  assert.equal(saved.statusCode, 200, saved.body);
+});
+
+test("a reviewed source policy edit cannot be sent to the create endpoint", async t => {
+  const h = await setupResourceApi(t);
+  const create = await preview(h, input());
+  const path = "/api/source-policies";
+  assert.equal((await h.request("POST", path, accepted(create))).statusCode, 201);
+  const edit = await preview(h, { ...create.resource, label: "edited label" });
+  const before = await h.store.read();
+  h.calls.length = 0;
+  const rejected = await h.request("POST", path, accepted(edit));
+  assert.equal(rejected.statusCode, 409);
+  assert.equal(rejected.json().code, "STATE_CONFLICT");
+  assert.equal(h.calls.length, 0);
+  assert.deepEqual(await h.store.read(), before);
+});

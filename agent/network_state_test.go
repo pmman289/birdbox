@@ -360,3 +360,98 @@ func TestTextKernelRoutesRetainDefaultBlackholeAndMultipathDetails(t *testing.T)
 		t.Fatalf("route details lost: %s", routes)
 	}
 }
+
+func TestIPRuleStorageFallbackKeepsSnapshotAcrossPermissionChanges(t *testing.T) {
+	etc := t.TempDir()
+	dir := filepath.Join(etc, "birdbox")
+	primary := filepath.Join(dir, "source-policy-rules.json")
+	fallback := filepath.Join(etc, fallbackIPRuleFile)
+	if path := defaultIPRulePath(etc); path != primary {
+		t.Fatalf("unexpected default location %s", path)
+	}
+	if err := os.Mkdir(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(dir, 0770); err != nil {
+		t.Fatal(err)
+	}
+	m, kernel := setupIPRuleManager(t)
+	m.path = defaultIPRulePath(etc)
+	if m.path != fallback {
+		t.Fatalf("unsafe default location %s", m.path)
+	}
+	ctx := context.Background()
+	if err := m.apply(ctx, nil, []ipRuleInput{testSourceRule}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Lstat(primary); !os.IsNotExist(err) {
+		t.Fatal("created state in writable directory")
+	}
+	if err := os.Chmod(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	kernel.rules = nil
+	m.path = defaultIPRulePath(etc)
+	if err := m.restore(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if m.path != fallback || !reflect.DeepEqual(kernel.rules, []map[string]any{ruleJSON(testSourceRule)}) {
+		t.Fatalf("reinstall lost saved policy rules: %s %v", m.path, kernel.rules)
+	}
+}
+
+func TestIPRuleStorageRefusesUnsafeExistingSnapshots(t *testing.T) {
+	for _, kind := range []string{"symlink file", "dangling link", "symlink directory", "writable file", "writable directory", "oversized"} {
+		t.Run(kind, func(t *testing.T) {
+			etc := t.TempDir()
+			dir := filepath.Join(etc, "birdbox")
+			m, _ := setupIPRuleManager(t)
+			m.path = defaultIPRulePath(etc)
+			m.run = func(context.Context, []string) commandResult {
+				t.Fatal("unsafe snapshot reached the kernel")
+				return commandResult{}
+			}
+			state := ipRuleState{Version: 1, NodeID: m.nodeID, Rules: []ipRuleInput{testSourceRule}}
+			if err := m.save(state); err != nil {
+				t.Fatal(err)
+			}
+			must := func(err error) {
+				t.Helper()
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			switch kind {
+			case "symlink file", "dangling link":
+				must(os.Rename(m.path, m.path+".old"))
+				target := m.path + ".old"
+				if kind == "dangling link" {
+					target += ".missing"
+				}
+				must(os.Symlink(target, m.path))
+			case "symlink directory":
+				must(os.Rename(dir, dir+".old"))
+				must(os.Symlink(dir+".old", dir))
+			case "writable file":
+				must(os.Chmod(m.path, 0660))
+			case "writable directory":
+				must(os.Chmod(dir, 0770))
+			case "oversized":
+				must(os.Truncate(m.path, maxIPRuleSnapshot+1))
+			}
+			if defaultIPRulePath(etc) != m.path {
+				t.Fatal("silently abandoned existing state")
+			}
+			ctx := context.Background()
+			if err := m.restore(ctx); err == nil {
+				t.Fatal("untrusted state restored")
+			}
+			if err := m.apply(ctx, nil, nil); err == nil {
+				t.Fatal("untrusted state replaced")
+			}
+			if err := m.save(state); err == nil {
+				t.Fatal("state check bypassed by save")
+			}
+		})
+	}
+}

@@ -1,4 +1,4 @@
-import { expect, test } from '@playwright/test';
+import { expect, test } from '../helpers/demo-browser.js';
 test.afterEach(async({page})=>{await page.request.post('/api/auth/logout');});
 test('RPKI real HTTP create → preview without writes → apply → runtime/ROAs → edit/stop → delete',async({page},info)=>{
  page.on('dialog',d=>d.accept());const errors:string[]=[];page.on('pageerror',e=>errors.push(e.message));

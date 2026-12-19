@@ -7,7 +7,7 @@ async function fixture(page: Page, withDefines = false) {
   await route.fulfill({ response, json: data }); });
  await page.route(/\/api\/statics(?:[/?].*)?$/, async route => {
   const url = new URL(route.request().url()), method = route.request().method();
-  if (url.pathname.endsWith('/preview')) { const body = route.request().postDataJSON(); return route.fulfill({ json: { valid: true, previewId: 'preview', inventoryRevision: 1, resource: { ...body, id: body.id ?? 'saved_static' }, configs: [{ nodeId: 'local', config: `protocol static ${body.name} { ipv4; }`, diff: `+ route ${body.routes[0]?.prefix} blackhole;`, validation: { ok: true, stdout: 'Syntax OK', stderr: '' } }] } }); }
+  if (url.pathname.endsWith('/preview')) { const body = route.request().postDataJSON(); return route.fulfill({ json: { valid: true, previewId: 'preview', candidateHash: 'reviewed-static', inventoryRevision: 1, resource: { ...body, id: body.id ?? 'saved_static' }, configs: [{ nodeId: 'local', config: `protocol static ${body.name} { ipv4; }`, diff: `+ route ${body.routes[0]?.prefix} blackhole;`, validation: { ok: true, stdout: 'Syntax OK', stderr: '' } }] } }); }
   if (url.pathname.endsWith('/runtime')) return route.fulfill({ json: { state: 'up', table: 'business4', imported: 1, lastCheckedAt: new Date().toISOString(), raw: 'Static up' } });
   if (url.pathname.endsWith('/routes')) return route.fulfill({ json: { table: 'business4', routes: [{ prefix: '198.51.100.0/24', summary: 'blackhole [test_static] * (200)', details: 'Type: static univ' }], truncated: false } });
   if (method === 'DELETE') { statics = []; return route.fulfill({ json: {} }); }
@@ -35,7 +35,12 @@ test('Static direct routes, independent ECMP next hops, preflight/apply confirma
  await page.locator('#saveStaticButton').click(); await expect(page.locator('#staticServerPreview')).toContainText('预检通过'); expect(h.writes).toHaveLength(0);
  const afterPreview = await dialog.evaluate(e => ({ top: e.getBoundingClientRect().top, bottom: e.getBoundingClientRect().bottom, header: e.querySelector('.dialog-head')!.getBoundingClientRect().top, footer: e.querySelector('.dialog-actions')!.getBoundingClientRect().bottom })); expect(afterPreview.header).toBeGreaterThanOrEqual(afterPreview.top); expect(Math.abs(afterPreview.bottom - afterPreview.footer)).toBeLessThan(3);
  h.fail(true); await page.locator('#saveStaticButton').click(); await expect(page.locator('#staticLabel')).toHaveValue('业务静态路由'); await expect(page.locator('#staticServerPreview')).toHaveCount(0);
- h.fail(false); await page.locator('#saveStaticButton').click(); await expect(page.locator('#staticServerPreview')).toBeVisible(); await page.locator('#saveStaticButton').click(); await expect(dialog).not.toBeVisible();
+ h.fail(false);
+ await expect(page.locator('#saveStaticButton')).toBeDisabled();
+ await dialog.getByRole('button', { name: '加载最新版本并对比' }).click();
+ await dialog.getByRole('button', { name: '保留草稿，重新预检' }).click();
+ await expect(page.locator('#staticServerPreview')).toBeVisible(); await page.locator('#saveStaticButton').click(); await expect(dialog).not.toBeVisible();
+ expect(h.writes.at(-1)).toMatchObject({ mode: 'apply', previewId: 'preview', candidateHash: 'reviewed-static' });
  expect(h.writes.at(-1).routes[0].nextHops.map((hop: any) => hop.address)).toEqual(['192.0.2.1', '192.0.2.2']); expect(h.writes.at(-1).routes[0].nextHops[0].weight).toBe(2);
  await page.getByRole('button', { name: '查看 Static test_static 运行态', exact: true }).click(); const runtime = page.locator('#staticRuntimeDialog'); await expect(runtime).toContainText('运行中'); await expect(runtime).toContainText('198.51.100.0/24'); await runtime.getByRole('button', { name: '编辑配置' }).click(); await expect(dialog).toBeVisible();
  await expect(dialog.getByLabel('下一跳地址', { exact: true }).first()).toBeVisible();

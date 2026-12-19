@@ -33,10 +33,10 @@ func TestRequireActiveDeviceProtocolIgnoresComments(t *testing.T) {
 	}
 	for _, item := range cases {
 		t.Run(item.name, func(t *testing.T) {
-			if err := os.WriteFile(config, []byte(item.input), 0o600); err != nil {
+			if err := os.WriteFile(config, []byte(item.input+"\ninclude \"/etc/bird/generated.conf\";\n"), 0o600); err != nil {
 				t.Fatal(err)
 			}
-			err := requireActiveDeviceProtocol(config)
+			err := requireIncludeConfig(config, "/etc/bird/generated.conf")
 			if item.valid && err != nil {
 				t.Fatalf("expected active protocol device, got %v", err)
 			}
@@ -79,52 +79,69 @@ func TestGcBirdVersionsKeepsOnlyReferencedTargets(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, name := range []string{
-		"generated.conf.active.conf", "generated.conf.candidate.conf", "generated.conf.rollback.conf", "generated.conf.stale.conf",
+		"generated.conf.1111111111111111.conf", "generated.conf.2222222222222222.conf", "generated.conf.3333333333333333.conf", "generated.conf.deadbeefdeadbeef.conf",
 	} {
 		if err := os.WriteFile(filepath.Join(mainVersions, name), []byte(name), 0o640); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if err := os.Symlink("versions/generated.conf.active.conf", generated); err != nil {
+	if err := os.Symlink("versions/generated.conf.1111111111111111.conf", generated); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Symlink("versions/generated.conf.candidate.conf", generated+".candidate"); err != nil {
+	if err := os.Symlink("versions/generated.conf.2222222222222222.conf", generated+".candidate"); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Symlink("versions/generated.conf.rollback.conf", generated+".rollback"); err != nil {
+	if err := os.Symlink("versions/generated.conf.3333333333333333.conf", generated+".rollback"); err != nil {
 		t.Fatal(err)
 	}
-	for _, name := range []string{"define_demo.active.conf", "define_demo.candidate.conf", "define_demo.stale.conf"} {
+	for _, name := range []string{"define_demo.1111111111111111.conf", "define_demo.2222222222222222.conf", "define_demo.deadbeefdeadbeef.conf"} {
 		if err := os.WriteFile(filepath.Join(resourceVersions, name), []byte(name), 0o640); err != nil {
 			t.Fatal(err)
 		}
 	}
 	activeResource := filepath.Join(resourceDir, "define_demo.conf")
-	if err := os.Symlink("versions/define_demo.active.conf", activeResource); err != nil {
+	if err := os.Symlink("versions/define_demo.1111111111111111.conf", activeResource); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Symlink("versions/define_demo.candidate.conf", activeResource+".candidate"); err != nil {
+	if err := os.Symlink("versions/define_demo.2222222222222222.conf", activeResource+".candidate"); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Symlink("versions/define_demo.active.conf", activeResource+".rollback"); err != nil {
+	if err := os.Symlink("versions/define_demo.1111111111111111.conf", activeResource+".rollback"); err != nil {
 		t.Fatal(err)
 	}
 
+	unmanaged := []string{
+		filepath.Join(mainVersions, "generated.conf.manual.conf"),
+		filepath.Join(mainVersions, "generated.conf.archive.abcdef1234567890.conf"),
+		filepath.Join(mainVersions, "generated.conf.111111111111111x.conf"),
+		filepath.Join(resourceVersions, "define_demo.operator.conf"),
+		filepath.Join(resourceVersions, "define_other.temp.1111111111111111.conf"),
+	}
+	for _, file := range unmanaged {
+		if err := os.WriteFile(file, []byte("preserve"), 0o640); err != nil {
+			t.Fatal(err)
+		}
+	}
 	gcBirdVersions(generated, directory)
-	for _, name := range []string{"generated.conf.active.conf", "generated.conf.candidate.conf", "generated.conf.rollback.conf"} {
+	for _, file := range unmanaged {
+		if data, err := os.ReadFile(file); err != nil || string(data) != "preserve" {
+			t.Fatalf("unmanaged file affected by garbage collection: %s: %v", file, err)
+		}
+	}
+	for _, name := range []string{"generated.conf.1111111111111111.conf", "generated.conf.2222222222222222.conf", "generated.conf.3333333333333333.conf"} {
 		if _, err := os.Stat(filepath.Join(mainVersions, name)); err != nil {
 			t.Fatalf("referenced main version removed: %s: %v", name, err)
 		}
 	}
-	if _, err := os.Stat(filepath.Join(mainVersions, "generated.conf.stale.conf")); !os.IsNotExist(err) {
+	if _, err := os.Stat(filepath.Join(mainVersions, "generated.conf.deadbeefdeadbeef.conf")); !os.IsNotExist(err) {
 		t.Fatalf("stale main version remains: %v", err)
 	}
-	for _, name := range []string{"define_demo.active.conf", "define_demo.candidate.conf"} {
+	for _, name := range []string{"define_demo.1111111111111111.conf", "define_demo.2222222222222222.conf"} {
 		if _, err := os.Stat(filepath.Join(resourceVersions, name)); err != nil {
 			t.Fatalf("referenced resource version removed: %s: %v", name, err)
 		}
 	}
-	if _, err := os.Stat(filepath.Join(resourceVersions, "define_demo.stale.conf")); !os.IsNotExist(err) {
+	if _, err := os.Stat(filepath.Join(resourceVersions, "define_demo.deadbeefdeadbeef.conf")); !os.IsNotExist(err) {
 		t.Fatalf("stale resource version remains: %v", err)
 	}
 }
@@ -439,5 +456,192 @@ func TestOspfProtocolStateExtensionIsReadOnlyAndBackwardCompatible(t *testing.T)
 	}
 	if len(queries) != 5 {
 		t.Fatalf("invalid selectors reached the command executor: %v", queries)
+	}
+}
+
+func TestLegacyPreflightUsesStagedResourcesAndOnlyRewritesLiveIncludes(t *testing.T) {
+	for _, mode := range []string{"missing", "file", "symlink"} {
+		t.Run(mode, func(t *testing.T) {
+			base := t.TempDir()
+			generated := filepath.Join(base, "bird.conf")
+			name := "define_test.conf"
+			active := filepath.Join(base, "resources", name)
+			untouched := "# include \"" + active + "\";\n" + "define NOTE = \"" + active + "\";\n"
+			bundle := birdBundle{
+				Main:      untouched + "include \"" + active + "\";\n",
+				Resources: []birdResource{{RelativePath: name, Content: "define TEST = [ 192.0.2.0/24 ];\n"}},
+			}
+			if err := stageResources(bundle, base, -1); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := stageMain(bundle, generated, "legacy", -1); err != nil {
+				t.Fatal(err)
+			}
+			switch mode {
+			case "file":
+				if err := os.WriteFile(active, []byte("old"), 0600); err != nil {
+					t.Fatal(err)
+				}
+			case "symlink":
+				if err := os.Symlink("versions/old.conf", active); err != nil {
+					t.Fatal(err)
+				}
+			}
+			check, _, dir, err := prepareIncludeValidationConfig("", generated, bundle, base, -1)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer os.RemoveAll(dir)
+			candidate, err := filepath.EvalSymlinks(active + ".candidate")
+			if err != nil {
+				t.Fatal(err)
+			}
+			content, err := os.ReadFile(check)
+			if err != nil || string(content) != untouched+"include \""+candidate+"\";\n" {
+				t.Fatalf("wrong validation config: %q (%v)", content, err)
+			}
+			switch mode {
+			case "missing":
+				if _, err := os.Lstat(active); !os.IsNotExist(err) {
+					t.Fatal("new file became active during validation")
+				}
+			case "file":
+				if old, err := os.ReadFile(active); err != nil || string(old) != "old" {
+					t.Fatal("regular file was replaced")
+				}
+			case "symlink":
+				if target, err := os.Readlink(active); err != nil || target != "versions/old.conf" {
+					t.Fatal("link changed")
+				}
+			}
+			if err := os.WriteFile(generated+".candidate", []byte(untouched), 0600); err != nil {
+				t.Fatal(err)
+			}
+			if _, _, dir, err := prepareIncludeValidationConfig("", generated, bundle, base, -1); err == nil {
+				_ = os.RemoveAll(dir)
+				t.Fatal("resource mentioned only in comments and strings must not pass preflight")
+			}
+		})
+	}
+}
+
+func TestVersionCollectionResolvesParentsAndSkipsLinkedDirectories(t *testing.T) {
+	base := t.TempDir()
+	alias := filepath.Join(t.TempDir(), "birdbox")
+	if err := os.Symlink(base, alias); err != nil {
+		t.Fatal(err)
+	}
+	generated := filepath.Join(alias, "generated.conf")
+	const active = "generated.conf.1111111111111111.conf"
+	versions := filepath.Join(base, "versions")
+	if err := os.Mkdir(versions, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(versions, active), []byte("active"), 0o640); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join("versions", active), generated); err != nil {
+		t.Fatal(err)
+	}
+	gcBirdVersions(generated, alias)
+	if data, err := os.ReadFile(generated); err != nil || string(data) != "active" {
+		t.Fatalf("active version reached through an alias removed: %v", err)
+	}
+
+	external := t.TempDir()
+	owned := filepath.Join(external, "define_private.9999999999999999.conf")
+	if err := os.WriteFile(owned, []byte("preserve"), 0o640); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Join(base, "resources"), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(external, filepath.Join(base, "resources", "versions")); err != nil {
+		t.Fatal(err)
+	}
+	gcBirdVersions(generated, alias)
+	if _, err := os.Stat(owned); err != nil {
+		t.Fatalf("garbage collection crossed a directory symlink: %v", err)
+	}
+}
+
+func TestBirdPathPinsApplyToStatusAccessAndDeployment(t *testing.T) {
+	dir := t.TempDir()
+	params := map[string]any{
+		"deploymentMode": "include", "baseDirectory": dir, "mainConfigPath": filepath.Join(dir, "bird.conf"),
+		"generatedConfigPath": filepath.Join(dir, "generated.conf"), "socketPath": filepath.Join(dir, "bird.ctl"),
+	}
+	pins := map[string]string{
+		"mainConfigPath": "BIRDBOX_ALLOWED_MAIN_CONFIG", "generatedConfigPath": "BIRDBOX_ALLOWED_GENERATED_CONFIG",
+		"socketPath": "BIRDBOX_ALLOWED_SOCKET",
+	}
+	for key, setting := range pins {
+		t.Setenv(setting, params[key].(string))
+	}
+	if _, _, _, _, _, err := birdPaths(params); err != nil {
+		t.Fatal(err)
+	}
+	for key, setting := range pins {
+		original := params[key]
+		params[key] = filepath.Join(dir, "wrong")
+		if _, _, _, _, _, err := birdPaths(params); err == nil || !strings.Contains(err.Error(), setting) {
+			t.Fatalf("%s deployment check: %v", key, err)
+		}
+		methods := []string{"bird.access"}
+		if key == "socketPath" {
+			methods = append(methods, "bird.inspect", "bird.ospf", "bird.routes", "bird.protocol", "bird.protocol_state")
+		}
+		for _, method := range methods {
+			got := birdTaskStructured(context.Background(), method, params, result{})
+			if got.OK || !strings.Contains(got.Stderr, setting) || strings.Contains(got.Stderr, dir) {
+				t.Errorf("%s did not enforce %s before accessing the node: %+v", method, setting, got)
+			}
+		}
+		params[key] = original
+	}
+}
+
+func TestBirdManagedPathsCannotOverlapOperatorFiles(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("BIRDBOX_ALLOWED_MAIN_CONFIG", "")
+	t.Setenv("BIRDBOX_ALLOWED_GENERATED_CONFIG", "")
+	t.Setenv("BIRDBOX_ALLOWED_SOCKET", "")
+	generated := filepath.Join(dir, "generated.conf")
+	main := filepath.Join(dir, "bird.conf")
+	socket := filepath.Join(dir, "bird.ctl")
+	params := map[string]any{
+		"deploymentMode": "include", "baseDirectory": dir, "mainConfigPath": main,
+		"generatedConfigPath": generated, "socketPath": socket, "config": "reviewed",
+	}
+	for _, name := range []string{
+		"generated.conf", "generated.conf.candidate", "generated.conf.rollback", "generated.conf.rollback.json",
+		"versions/generated.conf.0123456789abcdef.conf",
+		"resources/define_local.conf", "resources/define_local.conf.candidate", "resources/define_local.conf.rollback",
+		"resources/versions/define_local.0123456789abcdef.conf.tmp",
+	} {
+		for _, key := range []string{"mainConfigPath", "socketPath"} {
+			original := params[key]
+			params[key] = filepath.Join(dir, name)
+			if _, _, _, _, _, err := birdPaths(params); err == nil {
+				t.Errorf("%s accepted colliding file %s", key, name)
+			}
+			params[key] = original
+		}
+	}
+	for _, name := range []string{
+		"generated.conf.example", "resources/define_local.conf.manual", "versions/other.conf.0123456789abcdef.conf",
+	} {
+		if err := checkIncludePaths(filepath.Join(dir, name), generated, socket); err != nil {
+			t.Errorf("unexpected conflict for %s: %v", name, err)
+		}
+	}
+	params["baseDirectory"] = filepath.Join(dir, "unexpected")
+	if _, _, _, _, _, err := birdPaths(params); err == nil {
+		t.Fatal("resource path unrelated to generated file")
+	}
+	for _, reserved := range []string{"/etc/birdbox/source-policy-rules.json", "/usr/local/bin/birdbox-agent.prev"} {
+		if err := checkIncludePaths(main, reserved, socket); err == nil {
+			t.Errorf("accepted Agent state file %s", reserved)
+		}
 	}
 }

@@ -1,11 +1,9 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from "vue";
 
-import type { PolicyCollection } from "@birdbox/contracts/inventory";
-
 import type { ResourceEditKind, ResourceWorkspaceTarget } from "../shared/events";
 import { loadDashboard, useDashboardStore } from "../dashboard/dashboard-store";
-import { api } from "../shared/api-client";
+import { api, ApiError } from "../shared/api-client";
 import { dispatchToast } from "../shared/events";
 import ResourceTable from "./ResourceTable.vue";
 import NodeEditorDialog from "./NodeEditorDialog.vue";
@@ -161,34 +159,30 @@ function create(kind: ResourceEditKind): void {
   window.dispatchEvent(new CustomEvent("birdbox:resource-create", { detail: { kind } }));
 }
 
-async function handleMove(event: CustomEvent<{
-  collection: PolicyCollection;
-  id: string;
-  direction: "up" | "down";
-  button: HTMLButtonElement;
-}>): Promise<void> {
-  if (event.detail.collection === "filters") return;
-  if (movePending.value) return;
+async function handleMove(collection: "defines" | "functions", id: string, direction: "up" | "down"): Promise<void> {
+  if (reorderDisabled.value || activeTab.value !== collection || !dashboard.value) return;
+  const inventoryRevision = dashboard.value.inventoryRevision ?? undefined;
   movePending.value = true;
-  const button = event.detail.button;
-  const previousText = button.textContent;
-  button.disabled = true;
-  button.textContent = "…";
+  let applied = false;
   try {
-    await api(`/api/${event.detail.collection}/${encodeURIComponent(event.detail.id)}/move`, {
+    await api(`/api/${collection}/${encodeURIComponent(id)}/move`, {
       method: "POST",
-      body: JSON.stringify({ direction: event.detail.direction }),
+      body: JSON.stringify({ direction, inventoryRevision }),
     });
+    applied = true;
     await loadDashboard(dashboard.value?.node?.id ?? null, dashboard.value?.selectedPeer?.id ?? null);
-    selectTab(event.detail.collection);
   } catch (error) {
-    dispatchToast(error instanceof Error ? error.message : "资源顺序调整失败", "error");
+    if (applied) {
+      dispatchToast("声明顺序已调整。列表刷新失败，请刷新后核对。", "error");
+    } else if (error instanceof ApiError && error.code === "STATE_CONFLICT") {
+      dispatchToast("库存已变化，未移动资源。请核对最新声明顺序。", "error");
+      await refresh();
+    } else {
+      dispatchToast(error instanceof Error ? error.message : "资源顺序调整失败", "error");
+      if (error instanceof ApiError && error.committed) await refresh();
+    }
   } finally {
     movePending.value = false;
-    if (button.isConnected) {
-      button.textContent = previousText;
-      button.disabled = false;
-    }
   }
 }
 
@@ -226,12 +220,10 @@ function moveTab(event: KeyboardEvent, index: number): void {
 onMounted(() => {
   window.addEventListener("birdbox:workspace-resource-open", handleOpen);
   window.addEventListener("birdbox:resource-tab-select", handleTabSelect);
-  window.addEventListener("birdbox:resource-move", handleMove);
 });
 onBeforeUnmount(() => {
   window.removeEventListener("birdbox:workspace-resource-open", handleOpen);
   window.removeEventListener("birdbox:resource-tab-select", handleTabSelect);
-  window.removeEventListener("birdbox:resource-move", handleMove);
 });
 </script>
 
@@ -248,7 +240,7 @@ onBeforeUnmount(() => {
       <p v-if="ordered" class="resource-order-hint">序号为真实声明顺序。{{ reorderDisabled && !movePending ? '清除筛选并选择“声明顺序”后，可使用上移、下移调整。' : '上移、下移会调整全局声明顺序，支持跨页移动。' }}</p>
       <div v-if="active.id === 'nodes'" class="resource-selection-toolbar"><label class="resource-page-selection"><input type="checkbox" :checked="allPageAgentsSelected" :indeterminate="somePageAgentsSelected" :disabled="!pageAgentIds.length" @change="togglePageAgents">选择本页 Agent</label><button class="secondary-button compact-command" type="button" :disabled="!matchingAgentIds.length" @click="selectAllAgents">选择全部筛选结果（{{ matchingAgentIds.length }} 个 Agent）</button><span class="selection-count">已选 {{ selectedNodeIds.length }} 个<span v-if="selectedNodeIds.length"> · 跨页保留<span v-if="offPageSelectionCount">（{{ offPageSelectionCount }} 个不在本页）</span></span></span><button v-if="selectedNodeIds.length" class="secondary-button compact-command" type="button" @click="clearSelectedNodes">清除选择</button><button class="secondary-button compact-command" type="button" :disabled="!selectedNodeIds.length" @click="openBatchUpgrade">批量升级 Agent</button></div>
       <p v-if="page.total" class="resource-table-hint">左右滑动查看更多字段，右侧可直接操作。</p>
-      <div ref="tableWrap" class="resource-table-wrap" :class="{ 'is-empty': !page.total }" :aria-busy="loading" tabindex="0" aria-label="可滚动的资源列表"><table :class="active.tableClass" :aria-label="`${active.label}资源列表`"><thead><tr><th v-for="column in active.columns" :key="column" scope="col">{{ column }}</th></tr></thead><tbody :id="rowsDomId(active.id)"><tr v-if="!page.total"><td :colspan="active.columns.length" class="resource-empty-cell"><div data-testid="resource-list-empty"><strong>{{ loading && !dashboard ? '正在加载资源…' : listItems.length ? '未找到匹配的资源' : emptyTitle }}</strong><p>{{ loading && !dashboard ? '请稍候，正在获取资源列表。' : listItems.length ? '尝试调整关键词或筛选条件。' : `点击“${active.addLabel}”开始配置。` }}</p><button v-if="listItems.length" class="secondary-button compact-command" type="button" @click="resetFilters">清除全部筛选</button></div></td></tr><ResourceTable v-else :kind="active.id" :resource-ids="visibleIds" :reorder-disabled="reorderDisabled" :selected-node-ids="selectedNodeIds" @toggle-node="toggleNode" /></tbody></table></div>
+      <div ref="tableWrap" class="resource-table-wrap" :class="{ 'is-empty': !page.total }" :aria-busy="loading || movePending" tabindex="0" aria-label="可滚动的资源列表"><table :class="active.tableClass" :aria-label="`${active.label}资源列表`"><thead><tr><th v-for="column in active.columns" :key="column" scope="col">{{ column }}</th></tr></thead><tbody :id="rowsDomId(active.id)"><tr v-if="!page.total"><td :colspan="active.columns.length" class="resource-empty-cell"><div data-testid="resource-list-empty"><strong>{{ loading && !dashboard ? '正在加载资源…' : listItems.length ? '未找到匹配的资源' : emptyTitle }}</strong><p>{{ loading && !dashboard ? '请稍候，正在获取资源列表。' : listItems.length ? '尝试调整关键词或筛选条件。' : `点击“${active.addLabel}”开始配置。` }}</p><button v-if="listItems.length" class="secondary-button compact-command" type="button" @click="resetFilters">清除全部筛选</button></div></td></tr><ResourceTable v-else :kind="active.id" :resource-ids="visibleIds" :reorder-disabled="reorderDisabled" :selected-node-ids="selectedNodeIds" @toggle-node="toggleNode" @move="handleMove" /></tbody></table></div>
       <ResourceListPagination :key="active.id" :page="page.page" :page-size="page.pageSize" :page-count="page.pageCount" :total="page.total" :start="page.start" :end="page.end" @page="changePage" @size="query.pageSize = $event" />
     </div>
   </section>

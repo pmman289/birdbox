@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 
-import { validateMySqlTableContract } from "../src/database.js";
+import { MySqlDatabase, validateMySqlTableContract } from "../src/database.js";
 
 function column(
   name,
@@ -161,4 +161,70 @@ test("rejects migration-table contract drift before migration rows are trusted",
   const wrongCollation = migrationTableMetadata();
   wrongCollation.tables[0].TABLE_COLLATION = "utf8mb4_0900_ai_ci";
   assertInvalid("birdbox_schema_migrations", wrongCollation);
+});
+
+test("migrations validate and record DDL on the session holding the named lock", async t => {
+  const database = new MySqlDatabase({});
+  t.after(() => database.close());
+  const tables = {
+    birdbox_schema_migrations: migrationTableMetadata(),
+    birdbox_state: stateTableMetadata(),
+    birdbox_audit_events: auditTableMetadata(),
+  };
+  const applied = [];
+  const calls = [];
+  let borrowed = 0;
+  let locked = false;
+  t.mock.method(database.pool, "query", () => assert.fail("schema escaped its session"));
+  t.mock.method(database.pool, "execute", () => assert.fail("validation escaped its session"));
+  t.mock.method(database.pool, "getConnection", async () => {
+    if (++borrowed === 1) return { release() {} }; // Startup readiness.
+    return {
+      async query(sql) {
+        assert.ok(locked);
+        if (sql.startsWith("SELECT version")) return [applied];
+        calls.push("create:" + sql.match(/CREATE TABLE IF NOT EXISTS (\w+)/)[1]);
+        return [[]];
+      },
+      async execute(sql, values) {
+        if (sql.includes("GET_LOCK")) {
+          assert.equal(locked, false);
+          locked = true;
+          calls.push("lock");
+          return [[{ acquired: 1 }]];
+        }
+        assert.ok(locked);
+        if (sql.includes("RELEASE_LOCK")) {
+          locked = false;
+          calls.push("unlock");
+          return [[{ released: 1 }]];
+        }
+        if (sql.startsWith("INSERT INTO birdbox_schema_migrations")) {
+          applied.push({ version: values[0], name: values[1] });
+          calls.push("record:" + values[0]);
+          return [[]];
+        }
+        const table = values[0];
+        if (sql.includes("information_schema.TABLES")) return [tables[table].tables];
+        if (sql.includes("information_schema.COLUMNS")) return [tables[table].columns];
+        assert.match(sql, /information_schema.STATISTICS/);
+        calls.push("verify:" + table);
+        return [tables[table].indexes];
+      },
+      release() { assert.equal(locked, false); },
+      destroy() { assert.fail("unexpected discard"); },
+    };
+  });
+
+  applied.push({ version: 999, name: "future" });
+  await assert.rejects(database.initialize(), { code: "DATABASE_SCHEMA_TOO_NEW" });
+  assert.deepEqual(calls, ["lock", "create:birdbox_schema_migrations", "verify:birdbox_schema_migrations", "unlock"]);
+  calls.length = 0;
+  applied.length = 0;
+  await Promise.all([database.initialize(), database.initialize()]);
+  assert.deepEqual(calls, [
+    "lock", "create:birdbox_schema_migrations", "verify:birdbox_schema_migrations",
+    "create:birdbox_state", "verify:birdbox_state", "record:1",
+    "create:birdbox_audit_events", "verify:birdbox_audit_events", "record:2", "unlock",
+  ]);
 });

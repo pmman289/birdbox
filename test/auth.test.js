@@ -1,3 +1,4 @@
+import { startTestController } from "./helpers/controller.js";
 import test from "node:test";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
@@ -12,26 +13,6 @@ async function requestJson(port, pathname, options = {}) {
     headers: { "content-type": "application/json", ...(options.headers ?? {}) },
   });
   return { status: response.status, body: await response.json(), headers: response.headers };
-}
-
-async function waitForHealth(port) {
-  for (let attempt = 0; attempt < 60; attempt += 1) {
-    try {
-      if ((await requestJson(port, "/api/health")).status === 200) return;
-    } catch {
-      // The server may still be creating its controller SSH identity.
-    }
-    await new Promise((resolve) => setTimeout(resolve, 50));
-  }
-  throw new Error("Birdbox auth test server did not start");
-}
-
-function stopProcess(child) {
-  if (child.exitCode !== null || child.signalCode !== null) return Promise.resolve();
-  return new Promise((resolve) => {
-    child.once("exit", resolve);
-    child.kill("SIGTERM");
-  });
 }
 
 function responseCookie(response) {
@@ -62,25 +43,7 @@ function openSlowLogin(port, body) {
 }
 
 test("supports password setup and manages multiple active admin sessions", async (context) => {
-  const root = await fs.mkdtemp(path.join(os.tmpdir(), "birdbox-auth-"));
-  context.after(() => fs.rm(root, { recursive: true, force: true }));
-  const dataDir = path.join(root, "data");
-  const port = 39000 + Math.floor(Math.random() * 1000);
-  const child = spawn(process.execPath, ["src/server.ts"], {
-    cwd: path.resolve(path.dirname(new URL(import.meta.url).pathname), ".."),
-    env: {
-      ...process.env,
-      NODE_ENV: "test",
-      BIRDBOX_DATABASE_URL: "memory:",
-      BIRDBOX_PORT: String(port),
-      BIRDBOX_DATA_DIR: dataDir,
-      BIRDBOX_NODES_FILE: path.join(root, "nodes.json"),
-      BIRDBOX_SECURE_COOKIE: "false",
-    },
-    stdio: "ignore",
-  });
-  context.after(() => stopProcess(child));
-  await waitForHealth(port);
+  const { port } = await startTestController(context);
 
   const documentResponse = await fetch(`http://127.0.0.1:${port}/`);
   assert.equal(documentResponse.status, 200);
@@ -327,8 +290,7 @@ test("refuses to rotate a missing controller SSH identity for an existing manage
   const root = await fs.mkdtemp(path.join(os.tmpdir(), "birdbox-ssh-identity-required-"));
   context.after(() => fs.rm(root, { recursive: true, force: true }));
   const dataDir = path.join(root, "data");
-  await fs.mkdir(dataDir, { recursive: true });
-  await fs.writeFile(path.join(dataDir, "inventory.json"), JSON.stringify({
+  const inventory = {
     version: 17,
     nodes: [{
       id: "node_existing",
@@ -346,28 +308,8 @@ test("refuses to rotate a missing controller SSH identity for an existing manage
       listenPort: 179,
     }],
     peers: [], defines: [], functions: [], filters: [], rpki: [], sessions: [],
-  }));
-  const child = spawn(process.execPath, ["src/server.ts"], {
-    cwd: path.resolve(path.dirname(new URL(import.meta.url).pathname), ".."),
-    env: {
-      ...process.env,
-      NODE_ENV: "test",
-      BIRDBOX_DATABASE_URL: "memory:",
-      BIRDBOX_PORT: "39998",
-      BIRDBOX_DATA_DIR: dataDir,
-      BIRDBOX_NODES_FILE: path.join(root, "nodes.json"),
-    },
-    stdio: ["ignore", "ignore", "pipe"],
-  });
-  let stderr = "";
-  child.stderr.setEncoding("utf8");
-  child.stderr.on("data", (chunk) => { stderr += chunk; });
-  const exitCode = await new Promise((resolve, reject) => {
-    child.once("error", reject);
-    child.once("exit", resolve);
-  });
-  assert.notEqual(exitCode, 0);
-  assert.match(stderr, /SSH 私钥缺失.*拒绝静默轮换身份/);
+  };
+  await assert.rejects(startTestController(context, { dataDirectory: dataDir, inventory }), /SSH 私钥缺失.*拒绝静默轮换身份/);
   await assert.rejects(() => fs.access(path.join(dataDir, "ssh", "id_ed25519")), (error) => error.code === "ENOENT");
 });
 

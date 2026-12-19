@@ -1,4 +1,4 @@
-import { test, expect } from '@playwright/test';
+import { test, expect } from '../helpers/demo-browser.js';
 test.afterEach(async ({ page }) => { await page.request.post('/api/auth/logout'); });
 for (const kind of ['directs', 'kernels'] as const) {
  test(`${kind} real HTTP create → preflight → confirm → reopen/edit → disabled runtime → enable → routes → delete`, async ({ page }, info) => {

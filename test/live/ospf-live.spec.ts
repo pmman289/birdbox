@@ -1,4 +1,4 @@
-import { expect, test } from '@playwright/test';
+import { expect, test } from '../helpers/demo-browser.js';
 
 test('OSPF real HTTP topology, independent endpoints, draft reload, reviewed apply, runtime and cleanup', async ({ page }, info) => {
  const errors: string[] = [];
@@ -22,12 +22,13 @@ test('OSPF real HTTP topology, independent endpoints, draft reload, reviewed app
   await expect(page.locator('.ospf-preview-diff-row')).toHaveCount(2);
   await page.getByRole('button', { name: '关闭 OSPF 配置预览', exact: true }).click();
  };
- const apply = async () => {
+ const apply = async (expectedNodes: string[]) => {
   await page.getByRole('button', { name: '保存并应用', exact: true }).click();
   const dialog = page.locator('.ospf-apply-dialog');
   await expect(dialog).toBeVisible();
+  await expect(dialog.locator('.ospf-apply-node small')).toHaveText(expectedNodes);
   await dialog.getByRole('button', { name: '确认应用', exact: true }).click();
-  await expect(dialog.locator('.status-success')).toHaveCount(2);
+  await expect(dialog.locator('.status-success .ospf-apply-node small')).toHaveText(expectedNodes);
   await dialog.getByRole('button', { name: '完成', exact: true }).click();
  };
  try {
@@ -64,7 +65,7 @@ test('OSPF real HTTP topology, independent endpoints, draft reload, reviewed app
   await expect(page.getByRole('textbox', { name: 'OSPF 域名称' })).toHaveValue(name);
   await preflight();
   stored = await read(); expect(stored.inventory.ospfDomains).toEqual(before.inventory.ospfDomains);
-  await apply();
+  await apply(['core_a', 'core_b']);
   stored = await read();
   const applied = stored.inventory.ospfDomains.find((d: any) => d.id === domainId);
   expect(applied.nodeConfigs.every((c: any) => c.versions.includes('ospfv3'))).toBe(true);
@@ -84,7 +85,7 @@ test('OSPF real HTTP topology, independent endpoints, draft reload, reviewed app
   await runtime.getByRole('button', { name: '关闭 OSPF 运行详情' }).click();
   for (const enabled of [false, true]) {
    await page.getByLabel('启用 OSPF', { exact: true }).setChecked(enabled);
-   await preflight(); await apply();
+   await preflight(); await apply(['core_a']);
    const current = (await read()).inventory.ospfDomains.find((d: any) => d.id === domainId);
    expect(current.nodeConfigs.find((c: any) => c.nodeId === 'core_a').enabled).toBe(enabled);
    const r = await (await page.request.get(`/api/ospf/${domainId}/runtime`)).json();

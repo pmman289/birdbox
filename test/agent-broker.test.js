@@ -49,6 +49,79 @@ test("Agent credential persistence failure leaves the working token and connecti
   assert.equal(reloaded.authenticate("durable_agent", token), true);
 });
 
+test("Agent credential changes with a lost commit response agree with a restarted controller", async t => {
+  const database = new MemoryDatabase();
+  const broker = new AgentBroker({ database });
+  await broker.initialize();
+  const nodeId = "lost_reply";
+  const other = await broker.issueToken("other");
+  const persist = database.mutateState.bind(database);
+  t.mock.method(database, "mutateState", async (...args) => {
+    await persist(...args);
+    throw new Error("connection lost after commit");
+  });
+  const reload = async () => {
+    const loaded = new AgentBroker({ database });
+    await loaded.initialize();
+    assert.equal(loaded.authenticate("other", other), true);
+    return [broker, loaded];
+  };
+  const token = await broker.issueToken(nodeId);
+  await broker.register({ nodeId, token, agentVersion: "test", protocolVersion: 1 });
+  const extra = await broker.issueToken(nodeId, { preserveExisting: true });
+  assert.equal(broker.status(nodeId).connected, true);
+  for (const instance of await reload()) {
+    assert.ok(instance.authenticate(nodeId, token));
+    assert.ok(instance.authenticate(nodeId, extra));
+  }
+  const rotated = await broker.rotateToken(nodeId);
+  assert.equal(broker.status(nodeId), null);
+  for (const instance of await reload()) {
+    assert.equal(instance.authenticate(nodeId, token), false);
+    assert.equal(instance.authenticate(nodeId, extra), false);
+    assert.ok(instance.authenticate(nodeId, rotated));
+  }
+  await broker.revoke(nodeId);
+  for (const instance of await reload()) assert.equal(instance.authenticate(nodeId, rotated), false);
+});
+
+for (const committed of [false, true]) {
+  test(`an ambiguous revocation blocks the cached token until the database recovers (committed: ${committed})`, async t => {
+    const database = new MemoryDatabase();
+    const broker = new AgentBroker({ database });
+    await broker.initialize();
+    const nodeId = "uncertain";
+    const token = await broker.issueToken(nodeId);
+    const input = { nodeId, token, agentVersion: "test", protocolVersion: 1 };
+    await broker.register(input);
+    const persist = database.mutateState.bind(database);
+    const loseResponse = t.mock.method(database, "mutateState", async (key, initial, mutate) => {
+      await persist(key, initial, async current => {
+        const result = await mutate(current);
+        if (!committed) throw new Error("connection lost before commit");
+        return result;
+      });
+      throw new Error("connection lost after commit");
+    });
+    const read = database.readState.bind(database);
+    const failedRead = t.mock.method(database, "readState", async (key, options) => {
+      if (options?.waitForWriter) throw new Error("private database message");
+      return read(key, options);
+    });
+    await assert.rejects(broker.revoke(nodeId), { status: 503, code: "COMMIT_OUTCOME_UNKNOWN" });
+    assert.equal(broker.authenticate(nodeId, token), false);
+    assert.equal(broker.status(nodeId), null);
+    await assert.rejects(broker.register(input), /凭据暂时无法确认/);
+    failedRead.mock.restore();
+    loseResponse.mock.restore();
+    if (committed) await assert.rejects(broker.register(input), /凭据无效/);
+    else await broker.register(input);
+    const reinstalled = await broker.issueToken(nodeId, { preserveExisting: true });
+    assert.equal(broker.authenticate(nodeId, token), !committed);
+    assert.equal(broker.authenticate(nodeId, reinstalled), true);
+  });
+}
+
 test("installation credentials preserve existing connections and survive restart until explicit revocation", async () => {
   const database = new MemoryDatabase();
   const broker = new AgentBroker({ database });
@@ -404,4 +477,157 @@ test("Agent batch upgrade records precomputed skip reasons without dispatching",
   assert.match(completed?.items[0]?.error ?? "", /已是最新版本/);
   assert.equal(await broker.poll("same_version_agent", token, 30), null);
   assert.equal(job.items[0]?.nodeId, "same_version_agent");
+});
+
+async function connectedBroker(nodeId) {
+  const broker = new AgentBroker({ database: new MemoryDatabase() });
+  await broker.initialize();
+  const token = await broker.issueToken(nodeId);
+  await broker.register({ nodeId, token, agentVersion: "test", protocolVersion: 1 });
+  return { broker, token };
+}
+
+test("waiting polls cannot take a second mutation, even when there are no reads", async () => {
+  const nodeId = "single_writer";
+  const { broker, token } = await connectedBroker(nodeId);
+  const stage = broker.dispatch(nodeId, "bird.stage", {}, 3000);
+  const first = await broker.poll(nodeId, token);
+  const waiter = broker.poll(nodeId, token, 1000);
+  const apply = broker.dispatch(nodeId, "bird.apply", {}, 3000);
+  assert.deepEqual(broker.pendingTasks(nodeId).map(task => task.delivered), [true, false]);
+  const read = broker.dispatch(nodeId, "bird.inspect", {}, 3000);
+  const inspection = await waiter;
+  assert.equal(inspection.method, "bird.inspect");
+  const waitingWriter = broker.poll(nodeId, token, 1000);
+  broker.result({ nodeId, taskId: inspection.taskId, ok: true }, token);
+  assert.equal(broker.stats().queued, 1);
+  broker.result({ nodeId, taskId: first.taskId, ok: true }, token);
+  const second = await waitingWriter;
+  assert.equal(second.method, "bird.apply");
+  broker.result({ nodeId, taskId: second.taskId, ok: true }, token);
+  assert.ok((await Promise.all([stage, read, apply])).every(result => result.ok));
+  assert.equal(broker.stats().pending, 0);
+});
+
+test("timeouts release queued payloads immediately and count once globally and by method", async t => {
+  const nodeId = "idle_agent";
+  const { broker, token } = await connectedBroker(nodeId);
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: Date.now() });
+  const pending = broker.dispatch(nodeId, "bird.stage", { config: "queued" }, 300);
+  t.mock.timers.tick(300);
+  const expired = await pending;
+  assert.equal(expired.code, "AGENT_TIMEOUT");
+  assert.equal(broker.stats().pending, 0);
+  assert.equal(broker.stats().queued, 0);
+  assert.equal(broker.stats().timeouts, 1);
+  assert.equal(broker.stats().byMethod["bird.stage"].timeout, 1);
+  broker.result({ nodeId, taskId: expired.taskId, ok: true }, token);
+  assert.equal(broker.stats().lateResults, 1);
+});
+
+test("requeue is idempotent and results for undelivered tasks cannot commit them", async () => {
+  const nodeId = "redelivery";
+  const { broker, token } = await connectedBroker(nodeId);
+  const pending = broker.dispatch(nodeId, "bird.apply", {}, 3000);
+  const task = await broker.poll(nodeId, token);
+  broker.requeue(task);
+  broker.requeue(task);
+  assert.equal(broker.stats().queued, 1);
+  broker.result({ nodeId, taskId: task.taskId, ok: true }, token);
+  assert.equal(broker.stats().pending, 1);
+  const redelivered = await broker.poll(nodeId, token, 500);
+  assert.equal(redelivered.taskId, task.taskId);
+  broker.result({ nodeId, taskId: task.taskId, ok: true, stdout: "current" }, token);
+  assert.equal((await pending).stdout, "current");
+  assert.equal(broker.stats().queued, 0);
+});
+
+test("an expired writer wakes an already waiting poll and drops its late acknowledgement", async t => {
+  const nodeId = "writer_deadline";
+  const { broker, token } = await connectedBroker(nodeId);
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: Date.now() });
+  const first = broker.dispatch(nodeId, "bird.stage", {}, 300);
+  const staged = await broker.poll(nodeId, token);
+  const next = broker.dispatch(nodeId, "bird.rollback", {}, 1500);
+  const waiting = broker.poll(nodeId, token, 1000);
+  assert.equal(broker.stats().queued, 1);
+  t.mock.timers.tick(300);
+  assert.equal((await first).code, "AGENT_TIMEOUT");
+  const rollback = await waiting;
+  assert.equal(rollback.method, "bird.rollback");
+  broker.result({ nodeId, taskId: staged.taskId, ok: true }, token);
+  assert.equal(broker.stats().lateResults, 1);
+  assert.equal(broker.stats().pending, 1);
+  broker.result({ nodeId, taskId: rollback.taskId, ok: true }, token);
+  assert.equal((await next).ok, true);
+});
+
+test("completing a self-upgrade releases queued callers until registration resumes", async () => {
+  const nodeId = "restarting";
+  const { broker, token } = await connectedBroker(nodeId);
+  const upgrade = broker.dispatch(nodeId, "agent.self_upgrade", {}, 2000);
+  const upgrading = await broker.poll(nodeId, token);
+  const queued = broker.dispatch(nodeId, "bird.stage", {}, 2000);
+  const waiting = broker.poll(nodeId, token, 1000);
+  broker.result({ nodeId, taskId: upgrading.taskId, ok: true }, token);
+  assert.equal((await upgrade).ok, true);
+  assert.equal(await waiting, null);
+  assert.equal((await queued).code, "AGENT_RESTARTING");
+  assert.equal(broker.stats().pending, 0);
+});
+
+test("re-registration invalidates queued and interrupted upgrade deliveries but leaves unrelated reads alone", async () => {
+  const nodeId = "new_registration";
+  const { broker, token } = await connectedBroker(nodeId);
+  const register = architecture => broker.register({ nodeId, token, agentVersion: "new", protocolVersion: 1, architecture });
+  const queued = broker.dispatch(nodeId, "agent.self_upgrade", {}, 2000);
+  const read = broker.dispatch(nodeId, "bird.inspect", {}, 2000);
+  await register("arm64");
+  assert.equal((await queued).code, "AGENT_REGISTRATION_CHANGED");
+  const inspection = await broker.poll(nodeId, token, 1000);
+  assert.equal(inspection.method, "bird.inspect");
+  broker.result({ nodeId, taskId: inspection.taskId, ok: true }, token);
+  assert.ok((await read).ok);
+  const interrupted = broker.dispatch(nodeId, "agent.self_upgrade", {}, 2000);
+  const unsent = await broker.poll(nodeId, token, 1000);
+  await register("mips");
+  broker.requeue(unsent);
+  assert.equal((await interrupted).code, "AGENT_REGISTRATION_CHANGED");
+  assert.equal(broker.stats().pending, 0);
+
+  const finishing = broker.dispatch(nodeId, "agent.self_upgrade", {}, 2000);
+  const sent = await broker.poll(nodeId, token, 1000);
+  await register("amd64");
+  assert.equal(broker.stats().pending, 1);
+  broker.result({ nodeId, taskId: sent.taskId, ok: true }, token);
+  assert.ok((await finishing).ok);
+  assert.equal(broker.status(nodeId).connected, true);
+  assert.equal(broker.stats().pending, 0);
+});
+
+test("closing the broker releases idle polls and pending reads without accepting new work", async () => {
+  const broker = new AgentBroker({ database: new MemoryDatabase() });
+  await broker.initialize();
+  const register = async nodeId => {
+    const token = await broker.issueToken(nodeId);
+    await broker.register({ nodeId, token, agentVersion: "test", protocolVersion: 1 });
+    return token;
+  };
+  const idleToken = await register("idle");
+  const busyToken = await register("busy");
+  const waiting = broker.poll("idle", idleToken);
+  const read = broker.dispatch("busy", "bird.inspect", {}, 25000);
+  const delivered = await broker.poll("busy", busyToken);
+  const queued = broker.dispatch("busy", "bird.routes", {}, 25000);
+  broker.close();
+  broker.close();
+  assert.equal(await waiting, null);
+  assert.equal((await read).taskId, delivered.taskId);
+  for (const result of [await read, await queued, await broker.dispatch("busy", "bird.inspect", {}, 25000)]) {
+    assert.equal(result.code, "CONTROLLER_STOPPING");
+    assert.equal(result.ok, false);
+  }
+  assert.equal(await broker.poll("busy", busyToken), null);
+  assert.equal(broker.stats().pending, 0);
+  assert.equal(broker.stats().timeouts, 0);
 });

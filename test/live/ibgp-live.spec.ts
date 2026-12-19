@@ -1,24 +1,79 @@
-import { expect, test } from '@playwright/test';
-test('iBGP real HTTP topology → independent endpoints → readonly preview → reviewed apply → edit/disable → delete', async ({ page }, info) => {
-  const errors: string[] = []; page.on('pageerror', e => errors.push(e.message)); page.on('dialog', d => d.accept());
-  await page.goto('/'); await page.locator('#authPassword').fill('demo-admin-password'); await page.locator('#authSubmitButton').click(); await expect(page.locator('#appMain')).toBeVisible();
-  await page.locator('#ibgpWorkspaceTab').click(); await expect(page.locator('#ibgpName')).toBeVisible();
-  await page.getByRole('button', { name: '新建域', exact: true }).click(); const name = `iBGP验收_${info.project.name}_${Date.now()}`; await page.locator('#ibgpName').fill(name);
-  await page.locator('.ibgp-node').filter({ hasText: 'Core Router A' }).click();
-  await page.locator('.quick-node').filter({ hasText: 'Core Router B' }).click();
-  await page.getByRole('button', { name: '同时查看双端', exact: true }).click();
-  const left = page.locator('.ibgp-side-editor').first(), right = page.locator('.ibgp-side-editor').nth(1);
-  await left.locator('input[pattern]').first().fill(`live_ibgp_${info.project.name}_left`); await right.locator('input[pattern]').first().fill(`live_ibgp_${info.project.name}_right`);
-  await left.locator('input[type=number]').first().fill('1179'); await right.locator('input[type=number]').first().fill('2179');
-  const before = await (await page.request.get('/api/ibgp-domains')).json();
-  const preflight = async () => { const b = page.getByRole('button', { name: /^保存域/ }).last(); await expect(b).toBeEnabled(); await b.click(); await expect(page.getByRole('dialog', { name: '保存前预检', exact: true })).toBeVisible(); await expect(page.getByRole('button', { name: /^确认应用/ })).toBeEnabled(); };
-  const apply = async () => { await page.getByRole('button', { name: /^确认应用/ }).click(); await expect(page.getByRole('dialog', { name: '保存前预检', exact: true })).not.toBeVisible(); await expect(page.getByRole('button', { name: /^保存域/ }).last()).toBeVisible(); };
-  await preflight(); const after = await (await page.request.get('/api/ibgp-domains')).json(); expect(after.inventory).toEqual(before.inventory); await apply();
-  let stored = await (await page.request.get('/api/ibgp-domains')).json(); const domain = stored.domains.find((d: any) => d.name === name); expect(domain).toBeTruthy(); let sessions = stored.inventory.sessions.filter((s: any) => s.managedBy?.domainId === domain.id); expect(sessions.map((s: any) => s.localPort)).toEqual([1179, 2179]);
-  await expect(left.locator('input[pattern]').first()).toHaveValue(`live_ibgp_${info.project.name}_left`);
-  await page.locator('label.compact-toggle').filter({ hasText: '启用当前连接' }).click(); await preflight(); await apply();
-  stored = await (await page.request.get('/api/ibgp-domains')).json(); sessions = stored.inventory.sessions.filter((s: any) => s.managedBy?.domainId === domain.id); expect(sessions.every((s: any) => !s.enabled)).toBe(true);
-  await Promise.all([page.waitForResponse(r => r.request().method() === 'DELETE' && r.url().endsWith(`/api/ibgp-domains/${domain.id}`) && r.ok()), page.locator('.ibgp-toolbar').getByRole('button', { name: '删除', exact: true }).click()]);
-  stored = await (await page.request.get('/api/ibgp-domains')).json(); expect(stored.domains.some((d: any) => d.id === domain.id)).toBe(false); expect(stored.inventory.sessions.some((s: any) => s.managedBy?.domainId === domain.id)).toBe(false); expect(errors).toEqual([]);
-  await page.request.post('/api/auth/logout');
+import type { IbgpDomainListResponse } from "../../packages/contracts/src/api.js";
+import { expect, test } from "../helpers/demo-browser.js";
+
+test.afterEach(async ({ page }) => { await page.request.post("/api/auth/logout"); });
+
+test("iBGP real HTTP topology → independent endpoints → readonly preview → reviewed apply → edit/disable → delete", async ({ page }, info) => {
+  const errors: string[] = [];
+  page.on("pageerror", error => errors.push(error.message));
+  page.on("dialog", dialog => dialog.accept());
+  const read = async (): Promise<IbgpDomainListResponse> => {
+    const response = await page.request.get("/api/ibgp-domains");
+    expect(response.ok()).toBe(true);
+    return response.json();
+  };
+
+  await page.goto("/");
+  await page.locator("#authPassword").fill("demo-admin-password");
+  await page.locator("#authSubmitButton").click();
+  await expect(page.locator("#appMain")).toBeVisible();
+  await page.locator("#ibgpWorkspaceTab").click();
+  await expect(page.locator("#ibgpName")).toBeVisible();
+  await page.getByRole("button", { name: "新建域", exact: true }).click();
+  const name = `iBGP验收_${info.project.name}_${Date.now()}`;
+  await page.locator("#ibgpName").fill(name);
+  await page.getByRole("button", { name: "添加连接", exact: true }).click();
+  const cards = page.locator(".ibgp-canvas .ibgp-node");
+  await cards.filter({ hasText: "Core Router A" }).click();
+  await expect(page.locator(".ibgp-node-endpoint-a")).toHaveText("A");
+  await cards.filter({ hasText: "Core Router B" }).click();
+  await page.getByRole("button", { name: "同时查看双端", exact: true }).click();
+  const editors = page.locator(".ibgp-side-editor");
+  await expect(editors).toHaveCount(2);
+  const left = editors.first();
+  const right = editors.nth(1);
+  const leftName = `live_ibgp_${info.project.name}_left`;
+  const rightName = `live_ibgp_${info.project.name}_right`;
+  await left.getByLabel("协议名称").fill(leftName);
+  await right.getByLabel("协议名称").fill(rightName);
+  await left.getByLabel("本地端口").fill("1179");
+  await right.getByLabel("本地端口").fill("2179");
+
+  const preview = page.getByRole("dialog", { name: "保存前预检", exact: true });
+  const save = page.getByRole("button", { name: /^保存域/ }).last();
+  const reviewAndApply = async () => {
+    const before = await read();
+    await expect(save).toBeEnabled();
+    await save.click();
+    await expect(preview).toBeVisible();
+    const confirm = preview.getByRole("button", { name: /^确认应用/ });
+    await expect(confirm).toBeEnabled();
+    expect((await read()).inventory).toEqual(before.inventory);
+    await confirm.click();
+    await expect(preview).not.toBeVisible();
+    await expect(save).toBeVisible();
+  };
+  await reviewAndApply();
+  const stored = await read();
+  const domain = stored.domains.find(item => item.name === name);
+  if (!domain) throw new Error("iBGP 域未保存");
+  const sessions = (snapshot: IbgpDomainListResponse) =>
+    snapshot.inventory.sessions.filter(item => item.managedBy?.domainId === domain.id);
+  expect(sessions(stored).map(item => [item.nodeId, item.protocolName, item.localPort])).toEqual([
+    ["core_a", leftName, 1179], ["core_b", rightName, 2179],
+  ]);
+  await expect(left.getByLabel("协议名称")).toHaveValue(leftName);
+  await page.locator("label.compact-toggle").filter({ hasText: "启用当前连接" }).click();
+  await reviewAndApply();
+  expect(sessions(await read()).map(item => item.enabled)).toEqual([false, false]);
+
+  await Promise.all([
+    page.waitForResponse(response => response.request().method() === "DELETE"
+      && response.url().endsWith(`/api/ibgp-domains/${domain.id}`) && response.ok()),
+    page.locator(".ibgp-toolbar").getByRole("button", { name: "删除", exact: true }).click(),
+  ]);
+  const removed = await read();
+  expect(removed.domains.some(item => item.id === domain.id)).toBe(false);
+  expect(sessions(removed)).toEqual([]);
+  expect(errors).toEqual([]);
 });

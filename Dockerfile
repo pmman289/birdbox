@@ -1,4 +1,6 @@
-FROM node:24-alpine@sha256:6a1c190e17215d844926b0677f4bf87273ff7d5e54db06d3b5b5863ab0b09a3d AS web-build
+# Both controller images share the compiled JS/CSS and all cross-compiled
+# Agents. Keep bgpq4 and the production dependencies on the target platform.
+FROM --platform=$BUILDPLATFORM node:24-alpine@sha256:6a1c190e17215d844926b0677f4bf87273ff7d5e54db06d3b5b5863ab0b09a3d AS web-build
 
 WORKDIR /app
 COPY package*.json ./
@@ -11,7 +13,7 @@ COPY public ./public
 COPY src ./src
 RUN npm run build
 
-FROM golang:1.24-alpine@sha256:8bee1901f1e530bfb4a7850aa7a479d17ae3a18beb6e09064ed54cfd245b7191 AS agent-build
+FROM --platform=$BUILDPLATFORM golang:1.24-alpine@sha256:8bee1901f1e530bfb4a7850aa7a479d17ae3a18beb6e09064ed54cfd245b7191 AS agent-build
 ARG BIRDBOX_VERSION=dev
 WORKDIR /src/agent
 COPY agent/go.mod ./

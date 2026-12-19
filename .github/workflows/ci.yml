@@ -35,6 +35,7 @@ jobs:
       - run: npm ci
       - run: npm run typecheck:server
       - run: npm run typecheck:web
+      - run: npm run typecheck:demos
       - name: Run npm test
         run: |
           set +e

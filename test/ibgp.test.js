@@ -22,7 +22,13 @@ test("lists newly managed nodes in legacy iBGP domains without creating adjacenc
     version: 28, nodes: [...nodes, { id: "new", kind: "managed-node", name: "New", transport: "ssh", sshHost: "192.0.2.3", sshUser: "bird", routerId: "192.0.2.3", igpAddress: "10.0.0.3", listenPort: 179 }],
     peers: [], defines: [], functions: [], filters: [], rpki: [], staticProtocols: [], sourcePolicies: [], sessions: [], ibgpDomains: [legacyDomain], ospfDomains: [], ospfLayout: {},
   };
-  const store = { read: async () => state, revisionOf: () => 1 };
+  const store = {
+    read: async () => state, revisionOf: () => 1,
+    async readTopologyLayouts(kind) {
+      assert.equal(kind, "ibgp");
+      return { "domain:legacy": { new: { x: 120, y: 180 }, removed: { x: 90, y: 60 } } };
+    },
+  };
   const service = createResourceApplicationService({
     store, deploymentService: { mutateAndApply: async () => { throw new Error("unused"); } }, nodeOnboarding: {}, sessions: {}, withDeploymentLock: async (operation) => operation(), makeId: (prefix) => `${prefix}_test`, addEvent: () => ({}), getEvents: () => [],
   });
@@ -30,6 +36,9 @@ test("lists newly managed nodes in legacy iBGP domains without creating adjacenc
   assert.deepEqual(response.payload.domains[0].members.map((member) => member.nodeId), ["rr", "client", "new"]);
   assert.equal(response.payload.domains[0].members.at(-1).address, "10.0.0.3");
   assert.equal(response.payload.domains[0].adjacencies.length, 0);
+  assert.deepEqual(response.payload.domains[0].layout, { new: { x: 120, y: 180 } });
+  assert.deepEqual(response.payload.inventory.ibgpDomains, [legacyDomain]);
+  assert.deepEqual(state.ibgpDomains[0].layout, {});
   assert.deepEqual(state.ibgpDomains[0].members.map((member) => member.nodeId), ["rr"]);
 });
 

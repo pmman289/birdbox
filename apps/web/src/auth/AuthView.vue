@@ -36,6 +36,9 @@ function showAuthentication(status: Pick<AuthStatusResponse, "configured" | "set
 }
 
 function dispatchAuthenticated(): void {
+  password.value = "";
+  confirmation.value = "";
+  setupToken.value = "";
   visible.value = false;
   window.dispatchEvent(new CustomEvent("birdbox:authenticated"));
 }
@@ -82,10 +85,6 @@ async function submit(): Promise<void> {
   }
 }
 
-function handleAuthRequired(): void {
-  showAuthentication({ configured: true, setupTokenRequired: false });
-}
-
 function handleAuthShow(event: CustomEvent<{ configured: boolean }>): void {
   showAuthentication(event.detail);
 }
@@ -95,14 +94,12 @@ function handleAppReady(): void {
 }
 
 onMounted(() => {
-  window.addEventListener("birdbox:auth-required", handleAuthRequired);
   window.addEventListener("birdbox:auth-show", handleAuthShow);
   window.addEventListener("birdbox:app-ready", handleAppReady);
   void initialize();
 });
 
 onBeforeUnmount(() => {
-  window.removeEventListener("birdbox:auth-required", handleAuthRequired);
   window.removeEventListener("birdbox:auth-show", handleAuthShow);
   window.removeEventListener("birdbox:app-ready", handleAppReady);
 });

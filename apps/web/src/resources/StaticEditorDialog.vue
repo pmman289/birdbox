@@ -18,9 +18,11 @@ import { api } from "../shared/api-client";
 import { cloneReactive } from "../shared/clone-reactive";
 import { deploymentSummary } from "../shared/deployment";
 import { dispatchToast } from "../shared/events";
-import { clearFormValidation, markFieldInvalid, presentFormError, validateForm } from "../shared/form-validation";
+import { clearFormValidation, presentFormError, validateForm } from "../shared/form-validation";
 import { uniqueBirdName } from "../shared/resource-names";
 import { resourceScopeShortLabel } from "../shared/resource-scope";
+import InventoryConflict from "./InventoryConflict.vue";
+import { useInventoryReview } from "./use-inventory-review";
 import StaticRoutesEditor from "./StaticRoutesEditor.vue";
 import PolicyEditor from "../sessions/PolicyEditor.vue";
 import { defineRoute, routeForwarding } from "../shared/static-route-sources";
@@ -40,6 +42,8 @@ interface ReferenceItem {
 const dialog = ref<HTMLDialogElement | null>(null);
 const form = ref<HTMLFormElement | null>(null);
 const editingId = ref<string | null>(null);
+const review = useInventoryReview(inventory => inventory.staticProtocols);
+const { conflict, revision } = review;
 const pending = ref(false);
 const nameEdited = ref(false);
 const routeEditorVersion = ref(0);
@@ -162,6 +166,7 @@ function open(resource: StaticProtocol | null): void {
     dispatchToast("请先添加受管节点", "error");
     return;
   }
+  review.begin(resource);
   invalidatePreview(); previewError.value = ""; routeEditorVersion.value++;
   // Populate all source snapshots before reactive readers can initialize route drafts.
   hydrating.value = true;
@@ -237,22 +242,31 @@ watch(signature, () => {
   invalidatePreview();
   for (const id of ["staticDefineId", "staticRaw"]) form.value?.querySelector<HTMLInputElement>(`#${id}`)?.setCustomValidity("");
 }, { flush: "sync" });
+function resolveConflict(saved: boolean) {
+  review.accept(saved, open, id => {
+    editingId.value = id;
+    invalidatePreview();
+    previewError.value = "";
+    void nextTick(inspect);
+  });
+}
 async function inspect(): Promise<boolean> {
+  if (conflict.value || pending.value) return false;
   if (!form.value || !validateForm(form.value)) return false;
   invalidatePreview(); const request = previewGeneration; previewController = new AbortController(); const signal = previewController.signal;
   previewPending.value = true; previewError.value = "";
   try {
-    const result = await api<StaticPreviewResponse>("/api/statics/preview", { method: "POST", body: JSON.stringify({ ...payload(), ...(editingId.value ? { id: editingId.value } : {}) }), signal, timeoutMs: 120_000, mutationWait: false });
+    const result = await api<StaticPreviewResponse>("/api/statics/preview", { method: "POST", body: JSON.stringify({ ...payload(), inventoryRevision: revision.value, ...(editingId.value ? { id: editingId.value } : {}) }), signal, timeoutMs: 120_000, mutationWait: false });
     if (request !== previewGeneration || signal.aborted) return false;
     serverPreview.value = result; await nextTick();
     const content = dialog.value?.querySelector<HTMLElement>(".static-content"), panel = dialog.value?.querySelector<HTMLElement>("#staticServerPreview");
     if (content && panel) content.scrollTop += panel.getBoundingClientRect().top - content.getBoundingClientRect().top; return result.valid;
-  } catch (error) { if (request === previewGeneration && !signal.aborted) { previewError.value = error instanceof Error ? error.message : "预检失败"; presentFormError(form.value!, error, fieldMappings); } return false; }
+  } catch (error) { if (request === previewGeneration && !signal.aborted) { review.recordConflict(error); previewError.value = error instanceof Error ? error.message : "预检失败"; presentFormError(form.value!, error, fieldMappings); } return false; }
   finally { if (request === previewGeneration) previewPending.value = false; }
 }
 
 async function save(): Promise<void> {
-  if (!form.value) return;
+  if (!form.value || conflict.value || pending.value || previewPending.value) return;
   const defineInput = form.value.querySelector<HTMLSelectElement>("#staticDefineId");
   const rawInput = form.value.querySelector<HTMLTextAreaElement>("#staticRaw");
   defineInput?.setCustomValidity(draft.defineId && !routeEntries.value.length && !draft.raw.trim() && !draft.routes?.length ? "所选 CIDR Define 没有可用于 Static 的完整 CIDR 条目" : "");
@@ -269,7 +283,7 @@ async function save(): Promise<void> {
   try {
     const result = await api<ResourceMutationResponse<StaticProtocol>>(id ? `/api/statics/${encodeURIComponent(id)}` : "/api/statics", {
       method: id ? "PUT" : "POST",
-      body: JSON.stringify({ ...(({ id: _id, ...rest }) => rest)(acceptedPreview.resource), previewId: acceptedPreview.previewId, inventoryRevision: acceptedPreview.inventoryRevision }),
+      body: JSON.stringify({ ...acceptedPreview.resource, mode: "apply", candidateHash: acceptedPreview.candidateHash, previewId: acceptedPreview.previewId, inventoryRevision: acceptedPreview.inventoryRevision }),
     });
     const peerId = dashboard.value?.node?.id === draft.nodeId ? dashboard.value.selectedPeer?.id ?? null : null;
     try { await loadDashboard(draft.nodeId, peerId); } catch { dispatchToast("Static 已应用，请刷新资源列表", "error"); }
@@ -278,6 +292,7 @@ async function save(): Promise<void> {
     dispatchToast(`Static 已${id ? "更新" : "添加"}，${deploymentSummary(result.deployment)}`, "success");
   } catch (error) {
     invalidatePreview();
+    review.recordConflict(error, acceptedPreview.resource.id);
     previewError.value = error instanceof Error ? error.message : "应用失败，编辑内容已保留";
     presentFormError(form.value, error, fieldMappings);
   } finally {
@@ -286,16 +301,20 @@ async function save(): Promise<void> {
 }
 
 async function remove(): Promise<void> {
+  if (conflict.value || pending.value) return;
   const resource = editingId.value ? inventory.value?.staticProtocols.find((item) => item.id === editingId.value) : null;
   if (!resource || !window.confirm(`删除 Static ${resource.name}？`)) return;
+  invalidatePreview();
   pending.value = true;
   try {
-    const result = await api<ResourceDeleteResponse>(`/api/statics/${encodeURIComponent(resource.id)}`, { method: "DELETE" });
+    const result = await api<ResourceDeleteResponse>(`/api/statics/${encodeURIComponent(resource.id)}`, { method: "DELETE", body: JSON.stringify({ inventoryRevision: revision.value }) });
     try { await loadDashboard(resource.nodeId, dashboard.value?.node?.id === resource.nodeId ? dashboard.value.selectedPeer?.id ?? null : null); } catch { dispatchToast("Static 已删除，请刷新资源列表", "error"); }
     window.dispatchEvent(new CustomEvent("birdbox:resource-tab-select", { detail: { target: "statics" } }));
     dialog.value?.close();
     dispatchToast(`Static 已删除，${deploymentSummary(result.deployment)}`, "success");
   } catch (error) {
+    review.recordConflict(error);
+    previewError.value = error instanceof Error ? error.message : "删除失败";
     presentFormError(form.value!, error, fieldMappings);
   } finally {
     pending.value = false;
@@ -328,7 +347,9 @@ onBeforeUnmount(() => {
   <dialog id="staticDialog" ref="dialog" class="editor-dialog static-editor-dialog static-dialog protocol-editor" aria-labelledby="staticDialogTitle" @cancel.prevent="close">
     <form id="staticForm" ref="form" novalidate :aria-busy="pending" @submit.prevent="save">
       <div class="dialog-head protocol-dialog-head"><span class="dialog-icon">S</span><div><p class="eyebrow">BIRD Static</p><h2 id="staticDialogTitle">{{ editing ? "编辑 Static 资源" : "添加 Static 资源" }}</h2><p class="protocol-description">选择节点与路由表，添加路由，预检后确认应用。</p></div><button type="button" class="secondary-button compact-command protocol-close" aria-label="关闭 Static 编辑器" :disabled="pending" @click="close">关闭</button></div>
-      <div class="static-content"><fieldset class="static-fields" :disabled="pending">
+      <div class="static-content">
+      <InventoryConflict v-if="conflict" :conflict="conflict" @compare="review.compare" @accept="resolveConflict" />
+      <fieldset class="static-fields" :disabled="pending || !!conflict">
         <section class="protocol-section" aria-labelledby="staticBasicsTitle">
           <div class="protocol-section-title"><span>1</span><div><h3 id="staticBasicsTitle">基本信息</h3><p>此资源只应用到所选节点。</p></div></div>
           <div class="dialog-grid">
@@ -362,7 +383,7 @@ onBeforeUnmount(() => {
       <p v-if="previewError" role="alert" class="protocol-notice">{{ previewError }}</p>
       <section v-if="serverPreview" id="staticServerPreview" class="protocol-preview"><h3>{{ serverPreview.valid ? '预检通过' : '预检未通过' }}</h3><p>受影响节点：{{ nodes.find(node => node.id === draft.nodeId)?.name }}。{{ draft.enabled ? '' : '当前为停用配置；已额外检查启用后的合法性。' }}</p><article v-for="item in serverPreview.configs" :key="item.nodeId"><pre>{{ item.validation.stdout }}{{ item.validation.stderr }}</pre><details open><summary>配置变更</summary><pre>{{ item.diff }}</pre></details><details><summary>服务端生成的完整配置</summary><pre>{{ item.config }}</pre></details></article></section>
       </fieldset></div>
-      <div class="dialog-actions protocol-editor-actions"><button v-if="editing" id="deleteStaticButton" class="text-danger-button" type="button" :disabled="pending" @click="remove">删除 Static</button><span class="protocol-save-hint">{{ pending ? '正在下发配置，请稍候' : serverPreview?.valid ? '预检通过 · 等待确认应用' : signature !== savedSignature ? '有未保存修改 · 请先预检' : editing ? '已保存 · 修改后需重新预检' : '新建资源 · 请先预检' }}</span><button class="secondary-button" type="button" data-close="staticDialog" :disabled="pending" @click.stop="close">取消</button><button v-if="serverPreview" class="secondary-button" type="button" :disabled="pending || previewPending" @click="inspect">{{ previewPending ? "预检中…" : "重新预检" }}</button><button id="saveStaticButton" class="primary-button" type="submit" :disabled="pending || previewPending">{{ pending ? "正在应用…" : previewPending ? "预检中…" : serverPreview?.valid ? "保存并应用" : "预检并查看变更" }}</button></div>
+      <div class="dialog-actions protocol-editor-actions"><button v-if="editing" id="deleteStaticButton" class="text-danger-button" type="button" :disabled="pending || !!conflict" @click="remove">删除 Static</button><span class="protocol-save-hint">{{ pending ? '正在下发配置，请稍候' : serverPreview?.valid ? '预检通过 · 等待确认应用' : signature !== savedSignature ? '有未保存修改 · 请先预检' : editing ? '已保存 · 修改后需重新预检' : '新建资源 · 请先预检' }}</span><button class="secondary-button" type="button" data-close="staticDialog" :disabled="pending" @click.stop="close">取消</button><button v-if="serverPreview" class="secondary-button" type="button" :disabled="pending || previewPending || !!conflict" @click="inspect">{{ previewPending ? "预检中…" : "重新预检" }}</button><button id="saveStaticButton" class="primary-button" type="submit" :disabled="pending || previewPending || !!conflict">{{ pending ? "正在应用…" : previewPending ? "预检中…" : serverPreview?.valid ? "保存并应用" : "预检并查看变更" }}</button></div>
     </form>
   </dialog>
 </template>

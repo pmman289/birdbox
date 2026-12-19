@@ -1,0 +1,419 @@
+import { NodeOnboardingService } from "../src/node-onboarding-service.js";
+import { DeploymentService } from "../src/deployment-service.js";
+import { SshTargets, sshFileLocks } from "../src/ssh-targets.js";
+import { configBundleForNode } from "../src/inventory-domain.js";
+import { validateInventory } from "../src/bird.js";
+import test from "node:test";
+import assert from "node:assert/strict";
+import childProcess, { spawnSync } from "node:child_process";
+import { PassThrough } from "node:stream";
+import { syncBuiltinESMExports } from "node:module";
+import { nodeProcess } from "../src/node-process.js";
+import { setupResourceApi } from "./helpers/resource-api.js";
+import {
+  applyStagedConfig, rollbackNode, stageAndValidate, configureManagedSsh, normalizeNode, RUNTIME,
+} from "../src/bird.js";
+
+const node = normalizeNode({ id: "local", name: "Local", transport: "local", routerId: "192.0.2.1" });
+
+function mockNodeCommands(context, respond = () => ({})) {
+  const calls = [];
+  const mock = context.mock.method(childProcess, "execFile", (executable, args, options, callback) => {
+    const call = { executable, args, command: args.at(-1), options, input: "" };
+    calls.push(call);
+    const stdin = new PassThrough();
+    stdin.on("data", chunk => { call.input += chunk; });
+    queueMicrotask(async () => {
+      call.stdinEnded = stdin.writableEnded;
+      const { error = null, stdout = "", stderr = "" } = await respond(call);
+      callback(error, stdout, stderr);
+    });
+    return { stdin };
+  });
+  syncBuiltinESMExports();
+  context.after(() => {
+    mock.mock.restore();
+    syncBuiltinESMExports();
+  });
+  return calls;
+}
+
+test("node processes receive EOF even without a payload and preserve diagnostics on failure", async context => {
+  const calls = mockNodeCommands(context, call => call.executable === "ssh"
+    ? { error: Object.assign(new Error("failed"), { code: 15 }), stdout: "partial", stderr: "unavailable" }
+    : { stdout: "ready" });
+  const options = { encoding: "utf8" };
+  assert.deepEqual(await nodeProcess.run("bash", [], options), { stdout: "ready", stderr: "" });
+  await assert.rejects(nodeProcess.run("ssh", [], options, "candidate\n"), {
+    code: 15, stdout: "partial", stderr: "unavailable",
+  });
+  assert.deepEqual(calls.map(call => [call.input, call.stdinEnded]), [["", true], ["candidate\n", true]]);
+});
+
+for (const deploymentMode of ["include", "legacy"]) {
+  test(`generates isolated ${deploymentMode} preflight and verifies every backup before switching paths`, async context => {
+    const calls = mockNodeCommands(context);
+    configureManagedSsh({ identityFile: "/tmp/unused-identity", knownHostsFile: "/tmp/unused-known-hosts" });
+    const include = deploymentMode === "include";
+    const directory = include ? "/var/lib/birdbox" : RUNTIME.baseDir;
+    const managedNode = normalizeNode({
+      id: "regular_generated", name: "Regular generated config",
+      transport: include ? "ssh" : "local", sshHost: "router.example", sshUser: "birdbox",
+      sshIdentity: include ? "managed" : "default", deploymentMode, routerId: "192.0.2.1",
+    });
+    const bundle = {
+      main: `include "${directory}/resources/define_new.conf";\n# test-only main\n`,
+      resources: [{ relativePath: "define_new.conf", content: "define TEST_ONLY_CONTENT = 1;\n" }],
+      removedResources: ["define_old.conf"],
+    };
+    const options = { deploymentId: "transaction-1", signal: new AbortController().signal };
+    const staged = await stageAndValidate(managedNode, bundle, options);
+    assert.equal(staged.ok, true);
+    assert.equal(staged.rollbackPrepared, true);
+    assert.ok(calls.every(({ options: child }) => child.signal === options.signal));
+    const stage = calls.at(-1);
+    assert.equal(stage.input, bundle.main);
+    assert.equal(calls.at(-2).input, bundle.resources[0].content);
+    assert.match(stage.command, /check_dir=\$\(mktemp -d/);
+    assert.match(stage.command, /bird -p -c/);
+    assert.match(stage.command, /awk -v targets=.*define_new\.conf/);
+    if (include) assert.match(stage.command, /awk -v target=.*-v replacement=/);
+    for (const call of calls) {
+      assert.doesNotMatch(call.command, /\beval\b|\.switch\b|sed "s\|/);
+      if (call.command.includes("current_file=")) {
+        assert.match(call.command, /rollback_file=/);
+        const glob = call.command.split("\n").find(line => line.startsWith("for file in "));
+        assert.ok(glob.includes("[0123456789abcdef]".repeat(16) + ".conf"));
+        assert.doesNotMatch(glob, /\*/);
+        assert.match(call.command, /\[ ! -L "\$file" \]/);
+      }
+    }
+
+    const beforeApply = calls.length;
+    assert.equal((await applyStagedConfig(managedNode, bundle, options)).ok, true);
+    assert.equal(calls.length, beforeApply + 1);
+    const apply = calls.at(-1).command;
+    const switchStart = apply.indexOf("\nswitching=1\n");
+    assert.ok(switchStart > 0);
+    if (include) {
+      const prerequisite = apply.indexOf("BIRD 主配置缺少活动 Include");
+      assert.ok(prerequisite > apply.indexOf("trap finish 0"));
+      assert.ok(prerequisite < apply.indexOf('do save_path "$active"'));
+      assert.ok(apply.includes("BIRD 主配置缺少活动 protocol device"));
+      assert.ok(apply.includes("target='" + managedNode.generatedConfigPath + "'"));
+    } else {
+      assert.doesNotMatch(apply, /BIRD 主配置缺少活动 Include/);
+    }
+    const prepare = apply.slice(0, switchStart);
+    assert.match(prepare, /files='.*define_new\.conf .*define_old\.conf .*\.conf'/);
+    assert.match(prepare, /check_candidate '.*define_new\.conf' 'versions\/define_new\.[a-f0-9]{16}\.conf'/);
+    assert.match(prepare, /for active in \$files; do save_path "\$active" "\$active.rollback"/);
+    assert.match(prepare, /test -f "\$1" && cp -p/);
+    assert.match(prepare, /if \[ -L "\$1" \]/);
+    assert.match(prepare, /: > "\$2.missing"/);
+    assert.match(prepare, /trap finish 0/);
+    assert.match(prepare, /restore_path "\$active" "\$active.rollback"/);
+    assert.match(apply.slice(switchStart), /rm -f '.*define_old\.conf'/);
+    const stamp = prepare.match(/'([a-f0-9]{64})' > "\$marker"/)?.[1];
+    const marker = stage.command.match(/'(staged-[a-f0-9]{64})' > "\$marker"/)?.[1];
+    assert.ok(marker);
+    assert.ok(stage.command.indexOf(marker) > stage.command.indexOf("bird -p -c"));
+    assert.ok(prepare.indexOf('mv -f "$marker"') > prepare.indexOf('do save_path "$active"'));
+    const digests = prepare.indexOf('backup_digests >> "$marker"');
+    assert.ok(digests > prepare.indexOf('do save_path "$active"'));
+    assert.ok(digests < prepare.indexOf('mv -f "$marker"'));
+    assert.ok(prepare.includes('digest=$(sha256sum < "$backup_file")'));
+    assert.ok(prepare.includes('link_value=$(readlink "$backup_file")'));
+    assert.ok(stamp);
+    assert.equal((await rollbackNode(managedNode, bundle, options)).ok, true);
+    const rollback = calls.at(-1).command;
+    assert.ok(rollback.includes(stamp));
+    assert.ok(rollback.includes(marker));
+    assert.ok(rollback.indexOf(marker) < rollback.indexOf('do check_backup'));
+    assert.ok(rollback.indexOf("check_backup \"$active.rollback\"") < rollback.indexOf("\nswitching=1\n"));
+    assert.ok(rollback.includes("v2-" + stamp));
+    const rejectChanged = rollback.indexOf("回滚文件内容已变化");
+    assert.ok(rejectChanged > rollback.indexOf("actual=$(backup_digests)"));
+    assert.ok(rejectChanged < rollback.indexOf('do save_path "$active"'));
+    assert.match(rollback, /restore_path "\$active" "\$active.recovery"/);
+    await rollbackNode(managedNode, bundle, { deploymentId: "transaction-2" });
+    assert.ok(!calls.at(-1).command.includes(stamp));
+    for (const { command } of calls) {
+      assert.doesNotMatch(command, /test-only main|TEST_ONLY_CONTENT|transaction-1/);
+      const parsed = spawnSync("/bin/sh", ["-n"], { input: command, encoding: "utf8" });
+      assert.equal(parsed.status, 0, parsed.stderr);
+    }
+  });
+}
+
+test("a failed candidate check is distinguishable from a failed switch or lost reply", async context => {
+  let stderr = "changed candidate\nBIRDBOX_APPLY_NOT_STARTED";
+  mockNodeCommands(context, () => ({ error: Object.assign(new Error("failed"), { code: 1 }), stderr }));
+  const failed = await applyStagedConfig(node, "test");
+  assert.equal(failed.code, "APPLY_NOT_STARTED");
+  assert.equal(failed.stderr, "changed candidate");
+  stderr = "connection lost";
+  const unknown = await applyStagedConfig(node, "test");
+  assert.notEqual(unknown.code, "APPLY_NOT_STARTED");
+});
+
+test("cancelling preflight prevents later file transfers and never starts an aborted RPC", async context => {
+  const controller = new AbortController();
+  const calls = mockNodeCommands(context, () => {
+    controller.abort();
+    return {};
+  });
+  const bundle = {
+    main: "test",
+    resources: ["first", "second"].map(name => ({ relativePath: `define_${name}.conf`, content: name })),
+  };
+  const options = { signal: controller.signal };
+  await assert.rejects(stageAndValidate(node, bundle, options), { name: "AbortError" });
+  assert.equal(calls.length, 1);
+  await assert.rejects(stageAndValidate({ ...node, transport: "agent" }, bundle, options), { name: "AbortError" });
+  assert.equal(calls.length, 1);
+});
+
+test("SSH onboarding stages external resources under the node lock and rejects a stale inspection", async t => {
+  let revision = 5;
+  let changeDuringStage = false;
+  const locks = new Set();
+  const current = validateInventory({ nodes: [], defines: [{
+    id: "irr", name: "IRR_V4", label: "IRR", type: "cidr4", nodeIds: null, enabled: true,
+    entries: ["203.0.113.0/24"], entrySource: {
+      kind: "irr-as-set", asSet: "AS-LAB", server: "rr.example", databases: [],
+      refreshIntervalSeconds: 900, prefixLimit: 100, allowMoreSpecific: false,
+    },
+  }] });
+  const store = { read: async () => current, revisionOf: () => revision };
+  const withDeploymentLock = () => assert.fail("a connectivity check must not acquire the global deployment lock");
+  const deploymentService = new DeploymentService({ store, withDeploymentLock,
+    withPreviewLock: async (nodeId, run) => {
+      locks.add(nodeId);
+      try { return await run(); } finally { locks.delete(nodeId); }
+    },
+  });
+  const calls = mockNodeCommands(t, call => {
+    if (call.command.includes("---BIRDBOX---")) {
+      assert.equal(locks.size, 0);
+      return { stdout: "BIRD version 2.17.5\n---BIRDBOX---\n" };
+    }
+    if (call.command.includes("bird -p")) {
+      assert.deepEqual([...locks], [
+        "edge", "ssh:edge.example:22:/var/lib/birdbox/generated.conf",
+        "ssh:edge.example:22:/var/lib/birdbox/resources/define_irr.conf",
+      ]);
+      if (changeDuringStage) revision++;
+    }
+    return {};
+  });
+  configureManagedSsh({ identityFile: "/tmp/unused-identity", knownHostsFile: "/tmp/unused-known-hosts" });
+  const service = new NodeOnboardingService({ store, deploymentService, withDeploymentLock });
+  const body = { id: "edge", name: "New router", transport: "ssh", sshHost: "edge.example", sshUser: "birdbox", routerId: "192.0.2.2" };
+  const { signal } = new AbortController();
+  assert.equal((await service.test(body, signal)).status, 200);
+  assert.ok(calls.every(call => call.options.signal === signal));
+  assert.ok(calls.some(call => call.input.includes("IRR_V4") && call.input.includes("203.0.113.0/24")));
+  assert.match(calls.at(-1).input, /include ".*\/resources\/define_irr.conf";/);
+  changeDuringStage = true;
+  await assert.rejects(service.test(body), { status: 409, code: "STATE_CONFLICT" });
+  assert.equal(locks.size, 0);
+});
+
+test("new SSH probes and creation exclude a shared path across temporary IDs, other targets proceed", async t => {
+  const { store, deploymentService, lock, coordinator } = await setupResourceApi(t, {
+    inventory: validateInventory({ nodes: [] }),
+  });
+  const stageStarted = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  let staged = 0;
+  mockNodeCommands(t, async ({ command }) => {
+    if (command.includes("---BIRDBOX---")) return { stdout: "BIRD version 2.17.5\n---BIRDBOX---\n" };
+    if (command.includes("bird -p") && ++staged === 1) {
+      stageStarted.resolve();
+      await release.promise;
+    }
+    return {};
+  });
+  configureManagedSsh({ identityFile: "/tmp/mock-identity", knownHostsFile: "/tmp/mock-known-hosts" });
+  let ids = 0;
+  const service = new NodeOnboardingService({
+    store, deploymentService, withDeploymentLock: lock,
+    makeId: () => "node_" + ++ids, addEvent: () => {}, getEvents: () => [],
+  });
+  const body = { name: "Test", transport: "ssh", sshHost: "edge.example", sshUser: "birdbox", routerId: "192.0.2.3" };
+  const active = service.test(body);
+  await stageStarted.promise;
+  try {
+    assert.equal(coordinator.locked, false);
+    const busy = { code: "TASK_BUSY", status: 409 };
+    await assert.rejects(service.create({ ...body, sshHost: "EDGE.example" }), busy);
+    await assert.rejects(service.test({ ...body, id: "another_id", sshHost: "edge.example." }), busy);
+    assert.equal(staged, 1);
+    for (const change of [{ sshHost: "another.example" }, { sshPort: 2200 }, { generatedConfigPath: "/etc/bird/extra.conf" }]) {
+      assert.equal((await service.test({ ...body, ...change })).status, 200);
+    }
+    assert.equal(staged, 4);
+    assert.deepEqual((await store.read()).nodes, []);
+    assert.equal((await deploymentService.readJournal()).active, null);
+  } finally {
+    release.resolve();
+  }
+  assert.equal((await active).status, 200);
+  const created = await service.create(body);
+  assert.equal(created.status, 201);
+  assert.deepEqual(created.payload.deployment.nodeIds, [created.payload.node.id]);
+  assert.equal(staged, 5);
+});
+
+test("only an SSH target change or explicit resync reapplies unchanged files, always over the confirmed connection", async t => {
+  const edge = normalizeNode({
+    id: "edge", name: "Remote", transport: "ssh", sshIdentity: "managed", sshHost: "edge.example",
+    sshUser: "birdbox", routerId: "192.0.2.2", deploymentMode: "include",
+  });
+  const h = await setupResourceApi(t, { inventory: validateInventory({ nodes: [edge] }) });
+  configureManagedSsh({ identityFile: "/tmp/mock-identity", knownHostsFile: "/tmp/mock-known-hosts" });
+  const calls = mockNodeCommands(t, ({ command }) => command.includes("---BIRDBOX---")
+    ? { stdout: "BIRD version 2.17.5\n---BIRDBOX---\n" }
+    : {});
+  const renamed = await h.service.updateNode("edge", { name: "Updated name" });
+  assert.deepEqual(renamed.payload.deployment.nodeIds, []);
+  assert.deepEqual(calls, []);
+  const moved = await h.service.updateNode("edge", { sshPort: 2200, sshHost: "replacement.example" });
+  assert.deepEqual(moved.payload.deployment.nodeIds, [edge.id]);
+  assert.ok(calls.length >= 3);
+  for (const { executable, args } of calls) {
+    assert.equal(executable, "ssh");
+    assert.equal(args[args.indexOf("-p") + 1], "2200");
+    assert.ok(args.includes("birdbox@replacement.example"));
+    assert.ok(args.includes("ControlMaster=auto"));
+    assert.ok(args.includes("UserKnownHostsFile=/tmp/mock-known-hosts"));
+  }
+  const validation = calls.find(call => call.command.includes("bird -p -c"));
+  assert.match(validation.input, /included by the system BIRD configuration/);
+  assert.doesNotMatch(validation.command, /mv -f [^\n]*generated\.conf['"]?\s*$/m);
+  assert.ok(calls.some(call => call.command.includes("switching=1")));
+  calls.length = 0;
+  const resync = await h.service.updateNode("edge", { resync: true });
+  assert.deepEqual(resync.payload.deployment.nodeIds, [edge.id]);
+  assert.ok(calls.some(call => call.command.includes("switching=1")));
+});
+
+test("equivalent SSH hosts cannot share an active configuration across saved node IDs", async t => {
+  const first = normalizeNode({
+    id: "edge", name: "Edge", transport: "ssh", sshHost: "edge.example.", sshUser: "birdbox",
+    deploymentMode: "include", routerId: "192.0.2.1",
+  });
+  const second = normalizeNode({ ...first, id: "ipv6", sshHost: "2001:db8::1", routerId: "192.0.2.2" });
+  const h = await setupResourceApi(t, { inventory: validateInventory({ nodes: [first, second] }) });
+  const calls = mockNodeCommands(t, () => ({ stdout: "BIRD version 2.17.5\n---BIRDBOX---\n" }));
+  configureManagedSsh({ identityFile: "/tmp/mock-identity", knownHostsFile: "/tmp/mock-known-hosts" });
+  const service = new NodeOnboardingService({
+    store: h.store, deploymentService: h.deploymentService, withDeploymentLock: h.lock,
+    makeId: () => "new_node", controllerPublicKey: () => "fixture", addEvent: () => {}, getEvents: () => [],
+  });
+  const conflict = { status: 409, code: "SSH_TARGET_CONFLICT" };
+  for (const sshHost of ["EDGE.EXAMPLE", "2001:0db8:0:0:0:0:0:1"]) {
+    const body = { name: "New", transport: "ssh", sshHost, sshUser: "other", routerId: "192.0.2.3" };
+    await assert.rejects(service.test(body), conflict);
+    await assert.rejects(service.create(body), conflict);
+    await assert.rejects(service.createSetupScript(body), conflict);
+  }
+  await assert.rejects(h.service.updateNode("ipv6", { sshHost: "EDGE.EXAMPLE" }), conflict);
+  assert.deepEqual(calls, []);
+  assert.equal((await h.store.read()).nodes.length, 2);
+  assert.equal((await h.deploymentService.readJournal()).active, null);
+});
+
+test("legacy aliased targets stay readable and repairable, without staging or clearing the shared file", async t => {
+  const first = normalizeNode({ id: "a", name: "A", transport: "ssh", sshHost: "bird@old.example", routerId: "192.0.2.1" });
+  const second = normalizeNode({
+    ...first, id: "b", name: "B", sshHost: "old.example.", generatedConfigPath: "/etc/bird/ignored.conf", routerId: "192.0.2.2",
+  });
+  const h = await setupResourceApi(t, { inventory: validateInventory({ nodes: [first, second] }) });
+  const calls = mockNodeCommands(t);
+  const state = await h.store.read();
+  assert.equal(state.nodes.length, 2);
+  const conflict = { status: 409, code: "SSH_TARGET_CONFLICT" };
+  await assert.rejects(h.service.updateNode("a", { resync: true }), conflict);
+  const service = new NodeOnboardingService({
+    store: h.store, deploymentService: h.deploymentService, withDeploymentLock: h.lock,
+    makeId: () => "unused", addEvent: () => {}, getEvents: () => [],
+  });
+  await assert.rejects(service.decommission("b"), conflict);
+  const result = await service.decommission("b", true);
+  assert.deepEqual(result.state.nodes.map(node => node.id), ["a"]);
+  assert.deepEqual(calls, []);
+});
+
+test("include deployments preserve operator files even when old inventories alias managed paths", async t => {
+  const calls = mockNodeCommands(t);
+  const saved = normalizeNode({
+    id: "edge", name: "Edge", transport: "ssh", deploymentMode: "include", sshHost: "edge.example", sshUser: "birdbox",
+    generatedConfigPath: "/etc/bird/generated.conf", routerId: "192.0.2.1",
+  });
+  for (const file of [
+    "generated.conf.candidate", "generated.conf.rollback", "generated.conf.rollback.id", "generated.conf.rollback.json",
+    "generated.conf.recovery.missing", "generated.conf.switch", "versions/generated.conf.0123456789abcdef.conf",
+    "resources/define_local.conf", "resources/define_local.conf.candidate", "resources/define_local.conf.rollback",
+    "resources/versions/define_local.0123456789abcdef.conf.tmp",
+  ]) {
+    for (const field of ["mainConfigPath", "socketPath"]) {
+      const node = normalizeNode({ ...saved, [field]: "/etc/bird/" + file });
+      for (const operation of [stageAndValidate, applyStagedConfig, rollbackNode]) {
+        await assert.rejects(operation(node, "reviewed"), { status: 400, message: /不能占用/ });
+      }
+    }
+  }
+  assert.equal(calls.length, 0);
+  for (const file of ["generated.conf.example", "resources/define_local.conf.manual", "versions/other.conf.0123456789abcdef.conf"]) {
+    const node = normalizeNode({ ...saved, mainConfigPath: "/etc/bird/" + file });
+    assert.equal((await stageAndValidate(node, "reviewed")).ok, true);
+  }
+});
+
+test("shared SSH directories allow independent includes but protect other nodes' live and rollback paths", async t => {
+  const a = normalizeNode({
+    id: "east", name: "East", transport: "ssh", sshHost: "edge.example.", sshUser: "birdbox",
+    deploymentMode: "include", routerId: "192.0.2.1", generatedConfigPath: "/var/lib/birdbox/east.conf",
+  });
+  const b = normalizeNode({
+    ...a, id: "west", name: "West", sshHost: "EDGE.EXAMPLE", routerId: "192.0.2.2",
+    generatedConfigPath: "/var/lib/birdbox/west.conf",
+  });
+  const shared = {
+    id: "prefixes", name: "PREFIXES", label: "IRR", type: "cidr4", nodeIds: null, enabled: true,
+    entries: ["203.0.113.0/24"], entrySource: {
+      kind: "irr-as-set", asSet: "AS-LAB", server: "rr.example", databases: [],
+      refreshIntervalSeconds: 900, prefixLimit: 100, allowMoreSpecific: false,
+    },
+  };
+  const current = validateInventory({ nodes: [a, b], defines: [{ ...shared, nodeIds: [a.id] }] });
+  const owners = new SshTargets(current);
+  owners.check(a);
+  owners.check(b);
+  const conflict = { status: 409, code: "SSH_TARGET_CONFLICT" };
+  for (const target of [
+    { ...b, generatedConfigPath: a.generatedConfigPath + ".rollback" },
+    { ...b, mainConfigPath: a.generatedConfigPath + ".candidate" },
+    { ...b, socketPath: a.generatedConfigPath },
+    { ...b, generatedConfigPath: a.mainConfigPath },
+    { ...b, generatedConfigPath: "/var/lib/birdbox/resources/define_prefixes.conf" },
+  ]) assert.throws(() => owners.check(target), conflict);
+
+  const candidate = validateInventory({ nodes: [a, b], defines: [shared] });
+  const h = await setupResourceApi(t, { inventory: current });
+  const calls = mockNodeCommands(t);
+  const lockKeys = (node, state) => sshFileLocks(node, configBundleForNode(state, node));
+  const keys = lockKeys(a, current);
+  assert.equal(lockKeys(b, current).some(key => keys.includes(key)), false);
+  const overlap = lockKeys(b, candidate).filter(key => keys.includes(key));
+  assert.deepEqual(overlap, ["ssh:edge.example:22:/var/lib/birdbox/resources/define_prefixes.conf"]);
+  await assert.rejects(h.deploymentService.applyPrepared(current, candidate, [b.id]), conflict);
+  const removed = validateInventory({ nodes: [a, b], defines: [] });
+  await assert.rejects(h.deploymentService.applyPrepared(candidate, removed, [a.id, b.id]), conflict);
+  assert.deepEqual(calls, []);
+  assert.equal((await h.deploymentService.readJournal()).active, null);
+  const separate = { ...b, generatedConfigPath: "/var/lib/west/west.conf" };
+  new SshTargets(candidate).check(separate);
+});

@@ -1,7 +1,7 @@
 import { expect, test, type Page } from '@playwright/test';
 test.afterEach(async ({ page }) => { await page.unrouteAll({ behavior: 'ignoreErrors' }); await page.request.post('/api/auth/logout'); });
 
-async function fixture(page: Page, staticCount = 47) {
+async function fixture(page: Page, staticCount = 47, withReferences = false) {
  const statics = Array.from({ length: staticCount }, (_, offset) => {
   const i = offset + 1, family = i % 2 ? 'ipv4' : 'ipv6';
   return { id: `list_static_${i}`, nodeId: i <= 30 ? 'local' : 'edge', name: `list_static_${i}`, label: `业务路由 ${String(i).padStart(2, '0')}`, family, defineId: null, action: null, routeActions: {}, routeFilters: {}, import: 'all', export: 'none', raw: '', enabled: i % 3 !== 0, importPolicy: { mode: 'form', formAction: 'all', steps: [], filterId: null }, table: { name: family === 'ipv4' ? 'master4' : 'master6', source: 'existing' }, routes: [{ id: `r${i}`, prefix: family === 'ipv4' ? `198.18.${i}.0/24` : `2001:db8:${i}::/48`, type: 'blackhole', nextHops: [], recursiveVia: null, enabled: true, filter: { operations: [], custom: '' } }] };
@@ -9,20 +9,32 @@ async function fixture(page: Page, staticCount = 47) {
  const defines = Array.from({ length: 25 }, (_, offset) => {
   const i = offset + 1; return { id: `list_define_${i}`, name: `LIST_PREFIX_${i}`, label: `前缀 ${String(i).padStart(2, '0')}`, nodeIds: i % 3 === 0 ? null : ['local'], type: 'cidr4', enabled: true, entries: [`203.0.${i}.0/24`], entrySource: { kind: 'manual' }, sync: { status: 'never' } };
  });
- const moves: any[] = [], writes: any[] = [], errors: string[] = [];
+ const moves: { id: string; direction: 'up' | 'down'; inventoryRevision: number }[] = [];
+ const writes: unknown[] = [], errors: string[] = [];
+ let revision = 17;
  let snapshot: Promise<any> | null = null;
  page.on('pageerror', e => errors.push(e.message));
  await page.route('**/api/nodes/*/interfaces', route => route.fulfill({ json: { interfaces: [] } }));
  await page.route('**/api/dashboard**', async route => {
   snapshot ??= route.fetch().then(response => response.json());
   const data = structuredClone(await snapshot);
+  data.inventoryRevision = revision;
   const agents = Array.from({ length: 25 }, (_, i) => ({ ...data.inventory.nodes[0], id: `list_agent_${i + 1}`, name: `Agent ${String(i + 1).padStart(2, '0')}`, transport: 'agent', routerId: `192.0.2.${i + 40}` }));
   data.inventory.nodes.push(...agents); data.inventory.staticProtocols = statics; data.staticProtocols = statics; data.inventory.defines = defines;
+  if (withReferences) {
+    data.inventory.functions.push({ id: 'fn_ref', name: 'fn_ref', label: '引用测试', source: 'function fn_ref() { return true; }', enabled: true, nodeIds: null });
+    data.inventory.filters.push({ id: 'filter_ref', name: 'filter_ref', label: '过滤测试', source: 'filter filter_ref { if fn_ref() then accept; }', enabled: true, nodeIds: null });
+    data.inventory.staticProtocols[0] = { ...statics[0], importPolicy: { mode: 'custom', filterId: 'filter_ref' } };
+    data.inventory.staticProtocols[1] = { ...statics[1], importPolicy: { mode: 'custom', inlineFilterSource: 'if fn_ref() then accept;' } };
+    data.inventory.staticProtocols[2] = { ...statics[2], importPolicy: { mode: 'custom', inlineFilterSource: 'print "fn_ref"; # fn_ref()' } };
+  }
   data.health.nodeStatuses = [...(data.health.nodeStatuses ?? []), ...agents.filter((_, i) => i % 3 !== 0).map((node, i) => ({ nodeId: node.id, reachable: i % 2 === 0, bird2: true, status: 'ready' }))];
   await route.fulfill({ json: data });
  });
  await page.route(/\/api\/defines\/[^/]+\/move$/, async route => {
   const id = new URL(route.request().url()).pathname.split('/').at(-2), body = route.request().postDataJSON(); moves.push({ id, ...body });
+  if (body.inventoryRevision !== revision) return route.fulfill({ status: 409, json: { code: 'STATE_CONFLICT', error: '库存已变化' } });
+  revision++;
   const index = defines.findIndex(d => d.id === id), target = index + (body.direction === 'down' ? 1 : -1); [defines[index], defines[target]] = [defines[target]!, defines[index]!];
   await route.fulfill({ json: {} });
  });
@@ -38,7 +50,10 @@ async function fixture(page: Page, staticCount = 47) {
  });
  await page.goto('/'); const title = page.locator('#authTitle'); await expect(title).toHaveText(/^(设置管理密码|登录 Birdbox)$/);
  await page.locator('#authPassword').fill('playwright-admin-password'); if (await title.textContent() === '设置管理密码') await page.locator('#authConfirmation').fill('playwright-admin-password'); await page.locator('#authSubmitButton').click(); await expect(page.locator('#appMain')).toBeVisible(); await page.locator('#resourceWorkspaceTab').click();
- return { statics, defines, moves, writes, errors };
+ return { statics, defines, moves, writes, errors, moveElsewhere() {
+   [defines[10], defines[11]] = [defines[11], defines[10]];
+   revision++;
+ } };
 }
 
 test('resource list combines filters, pages, sort, reset, refresh and independent tab queries', async ({ page }) => {
@@ -72,9 +87,33 @@ test('last-page edit/delete clamps pagination and a newly created resource is re
 test('declaration positions and moves stay global across pages and are protected in filtered views', async ({ page }) => {
  const h = await fixture(page); await page.locator('#resourceDefinesTab').click(); await page.locator('#resourcePageSize').selectOption('10'); await page.getByRole('button', { name: '下一页', exact: true }).click();
  const first = page.locator('#managementDefineRows > tr').first(); await expect(first.locator('td').nth(3)).toHaveText('11'); await expect(first.getByRole('button', { name: '上移 Define LIST_PREFIX_11', exact: true })).toBeEnabled();
- await first.getByRole('button', { name: '上移 Define LIST_PREFIX_11', exact: true }).click(); await expect(page.locator('#managementDefineRows > tr').first()).toHaveAttribute('data-resource-id', 'list_define_10'); expect(h.moves).toEqual([{ id: 'list_define_11', direction: 'up' }]);
+ await first.getByRole('button', { name: '上移 Define LIST_PREFIX_11', exact: true }).click(); await expect(page.locator('#managementDefineRows > tr').first()).toHaveAttribute('data-resource-id', 'list_define_10'); expect(h.moves).toEqual([{ id: 'list_define_11', direction: 'up', inventoryRevision: 17 }]);
  await page.locator('#resourceKeyword').fill('LIST_PREFIX_11'); await expect(page.locator('#managementDefineRows > tr')).toHaveCount(1); await expect(page.locator('#managementDefineRows td').nth(3)).toHaveText('10'); await expect(page.getByRole('button', { name: '上移 Define LIST_PREFIX_11', exact: true })).toBeDisabled();
  await page.getByRole('button', { name: '重置筛选', exact: true }).click(); await page.locator('#resourceSort').selectOption('name-desc'); await expect(page.locator('#managementDefineRows [data-move-resource]:enabled')).toHaveCount(0); expect(h.errors).toEqual([]);
+});
+
+test('conflicting declaration move refreshes the same page and never replays the stale action', async ({ page }) => {
+  const h = await fixture(page);
+  await page.locator('#resourceDefinesTab').click();
+  await page.locator('#resourcePageSize').selectOption('10');
+  await page.getByRole('button', { name: '下一页', exact: true }).click();
+  h.moveElsewhere();
+  await page.getByRole('button', { name: '上移 Define LIST_PREFIX_11', exact: true }).click();
+  await expect(page.locator('#toastRegion')).toContainText('库存已变化，未移动资源');
+  await expect(page.locator('#managementDefineRows > tr').first()).toHaveAttribute('data-resource-id', 'list_define_12');
+  expect(h.moves).toEqual([{ id: 'list_define_11', direction: 'up', inventoryRevision: 17 }]);
+  await page.getByRole('button', { name: '上移 Define LIST_PREFIX_11', exact: true }).click();
+  await expect(page.locator('#managementDefineRows > tr').first()).toHaveAttribute('data-resource-id', 'list_define_11');
+  expect(h.moves.at(-1)?.inventoryRevision).toBe(18);
+});
+
+test('policy counts include indirect and inline Static references but ignore comments and strings', async ({ page }) => {
+  const h = await fixture(page, 3, true);
+  await page.locator('#resourceFunctionsTab').click();
+  await expect(page.locator('#managementFunctionRows [data-resource-id="fn_ref"] td').nth(4)).toHaveText('3');
+  await page.locator('#resourceFiltersTab').click();
+  await expect(page.locator('#managementFilterRows [data-resource-id="filter_ref"] td').nth(3)).toHaveText('1');
+  expect(h.errors).toEqual([]);
 });
 
 test('node selections distinguish this page and all filtered Agents, retain hidden selections and can be cleared', async ({ page }) => {
@@ -124,4 +163,78 @@ test('batch Agent upgrade survives dialog close, restores completed status and f
  await expect(page.getByRole('dialog', { name: '批量升级 Agent' })).toContainText('已是最新版本');
  expect(await page.getByRole('dialog', { name: '批量升级 Agent' }).evaluate(el => el.scrollWidth <= el.clientWidth + 1)).toBe(true);
  expect(h.errors).toEqual([]);
+});
+
+test("batch Agent dialog separates overlapping selections and stops following a replaced job", async ({ page }) => {
+  const h = await fixture(page);
+  const nodeId = "list_agent_1";
+  const starts: string[][] = [];
+  let reads = 0;
+  const completed = {
+    id: "previous", status: "completed", currentNodeId: null,
+    items: [nodeId, "list_agent_2"].map(id => ({ nodeId: id, status: "failed", error: "unrelated job" })),
+  };
+  await page.route("**/api/agent/status", route => route.fulfill({
+    json: { agents: [{ nodeId, connected: true, architecture: "mips64el", agentVersion: "old" }] },
+  }));
+  await page.route("**/api/agent/upgrades/batch", route => {
+    if (route.request().method() === "POST") {
+      const body = route.request().postDataJSON() as { nodes: { nodeId: string }[] };
+      starts.push(body.nodes.map(node => node.nodeId));
+      return route.fulfill({ status: 202, json: { job: {
+        id: "mine", status: "running", currentNodeId: nodeId, items: [{ nodeId, status: "running" }],
+      } } });
+    }
+    reads++;
+    return route.fulfill({ json: { job: completed } });
+  });
+  await page.locator("#managementNodeRows tr").filter({ hasText: "Agent 01" }).getByRole("checkbox").check();
+  await page.getByRole("button", { name: "批量升级 Agent", exact: true }).click();
+  const dialog = page.getByRole("dialog", { name: "批量升级 Agent" });
+  await expect(dialog).toContainText("Agent 在线");
+  await expect(dialog).not.toContainText("unrelated job");
+  await dialog.getByRole("button", { name: "开始批量升级" }).click();
+  await expect(dialog).toContainText("升级中");
+  await expect(dialog.getByRole("alert")).toContainText("无法返回原任务");
+  await expect(dialog).not.toContainText("unrelated job");
+  expect(starts).toEqual([[nodeId]]);
+  expect(reads).toBe(2);
+  await dialog.getByRole("button", { name: "刷新状态" }).click();
+  await expect(dialog).toContainText("Agent 在线");
+  await dialog.getByRole("button", { name: "取消" }).click();
+  expect(starts).toHaveLength(1);
+  expect(h.errors).toEqual([]);
+});
+
+test("closing a loading batch dialog cannot start background status polls from a late read", async ({ page }) => {
+  const h = await fixture(page);
+  let reads = 0;
+  let release!: () => void;
+  const held = new Promise<void>(resolve => { release = resolve; });
+  await page.route("**/api/agent/status", route => route.fulfill({ json: { agents: [] } }));
+  await page.route("**/api/agent/upgrades/batch", async route => {
+    reads++;
+    await held;
+    await route.fulfill({ json: { job: {
+      id: "previous", status: "running", currentNodeId: "list_agent_1", items: [{ nodeId: "list_agent_1", status: "running" }],
+    } } });
+  });
+  await page.locator("#managementNodeRows tr").filter({ hasText: "Agent 01" }).getByRole("checkbox").check();
+  const open = page.getByRole("button", { name: "批量升级 Agent", exact: true });
+  const dialog = page.getByRole("dialog", { name: "批量升级 Agent" });
+  try {
+    await open.click();
+    await expect.poll(() => reads).toBe(1);
+    await expect(dialog.getByRole("button", { name: "开始批量升级" })).toBeDisabled();
+    await dialog.getByRole("button", { name: "取消" }).click();
+  } finally {
+    release();
+  }
+  await expect(dialog).not.toBeVisible();
+  await page.waitForTimeout(2300);
+  expect(reads).toBe(1);
+  await open.click();
+  await expect(dialog).toContainText("升级中");
+  await dialog.getByRole("button", { name: "关闭，后台继续" }).click();
+  expect(h.errors).toEqual([]);
 });

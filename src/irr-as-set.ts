@@ -68,7 +68,8 @@ export function parseBgpq4Json(output: string, requestInput: IrrResolveRequest):
   };
 }
 
-export async function resolveIrrAsSet(requestInput: IrrResolveRequest, timeoutMs = 45_000): Promise<IrrResolveResult> {
+export async function resolveIrrAsSet(requestInput: IrrResolveRequest, timeoutMs = 45_000, signal?: AbortSignal): Promise<IrrResolveResult> {
+  signal?.throwIfAborted();
   const request = normalizeIrrResolveRequest(requestInput);
   const startedAt = Date.now();
   logger.info("开始展开 IRR AS-SET", { asSet: request.asSet, family: request.family, server: request.server, timeoutMs });
@@ -77,7 +78,7 @@ export async function resolveIrrAsSet(requestInput: IrrResolveRequest, timeoutMs
   args.push(request.family === 4 ? "-4" : "-6", "-j", "-l", "birdbox_prefixes", request.asSet);
   try {
     const output = await new Promise<string>((resolve, reject) => {
-      const child = spawn("bgpq4", args, { stdio: ["ignore", "pipe", "pipe"] });
+      const child = spawn("bgpq4", args, { stdio: ["ignore", "pipe", "pipe"], signal });
       const chunks: Buffer[] = [];
       const errors: Buffer[] = [];
       let size = 0;
@@ -108,10 +109,12 @@ export async function resolveIrrAsSet(requestInput: IrrResolveRequest, timeoutMs
         resolve(Buffer.concat(chunks).toString("utf8"));
       });
     });
+    signal?.throwIfAborted();
     const result = { ...parseBgpq4Json(output, request), command: ["bgpq4", ...args] };
     logger.info("IRR AS-SET 展开完成", { asSet: request.asSet, family: request.family, entries: result.entries.length, durationMs: Date.now() - startedAt });
     return result;
   } catch (error) {
+    signal?.throwIfAborted();
     logger.error("IRR AS-SET 展开失败", { asSet: request.asSet, family: request.family, durationMs: Date.now() - startedAt, ...errorContext(error) });
     throw error;
   }

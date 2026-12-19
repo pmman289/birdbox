@@ -96,9 +96,9 @@ func inspectIPRulesTask(ctx context.Context, params map[string]any, r result) re
 		results = append(results, entry)
 	}
 	persistence := map[string]any{"state": "ready", "rules": 0, "error": nil}
-	if _, err := os.Stat(m.path); errors.Is(err, os.ErrNotExist) {
+	if state, err := m.readSaved(); errors.Is(err, os.ErrNotExist) {
 		persistence["state"] = "missing"
-	} else if state, err := m.read(); err != nil {
+	} else if err != nil {
 		persistence["state"], persistence["error"] = "error", err.Error()
 	} else {
 		persistence["rules"] = len(state.Rules)

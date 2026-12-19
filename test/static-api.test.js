@@ -93,7 +93,7 @@ test('Static runtime distinguishes missing protocol and node errors; Import poli
  h.failures.set('one:bird.protocol', 'No protocols match'); assert.equal((await h.request('GET', `/api/statics/${id}/runtime`)).json().state, 'not_configured');
  h.failures.set('one:bird.protocol', 'offline'); assert.equal((await h.request('GET', `/api/statics/${id}/runtime`)).json().state, 'error');
  h.failures.clear(); await h.service.updateStatic(id, { enabled: false });
- await assert.rejects(() => h.service.deletePolicy('filters', filter.payload.resource.id), /Static/);
+ await assert.rejects(() => h.service.deletePolicy('filters', filter.payload.resource.id), /Static 资源/);
  await assert.rejects(() => h.service.updateStatic(id, { nodeId: 'two' }), /不可直接移动/);
 });
 test('Static Define batch routes coexist with direct routes and legacy Import updates remain effective', async t => {

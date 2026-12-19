@@ -912,24 +912,24 @@ dialog.ospf-path-dialog { width: min(980px, calc(100vw - 32px)); }
 .route-path-fields .field > input, .route-path-fields .field > select { width: 100%; height: 38px; min-height: 38px; box-sizing: border-box; }
 .route-path-fields .field-hint { min-height: 15px; }
 .ospf-path-dialog .route-path-form > .primary-button { align-self: end; }
-.ospf-path-topology { position: relative; min-height: 500px; margin-top: 14px; overflow: hidden; border: 1px solid var(--line-strong); border-radius: 7px; background: var(--surface-soft); }
-.ospf-path-viewport { position: absolute; inset: 0; overflow: hidden; cursor: grab; touch-action: none; }
-.ospf-path-viewport.dragging { cursor: grabbing; }
+.ospf-path-topology { display: flex; flex-direction: column; min-height: 500px; margin-top: 14px; overflow: hidden; border: 1px solid var(--line-strong); border-radius: 7px; background: var(--surface-soft); }
+.ospf-path-viewport { position: relative; flex: 1 1 auto; min-height: 400px; overflow: clip; contain: paint; cursor: grab; touch-action: none; user-select: none; }
+.ospf-path-viewport:active { cursor: grabbing; }
 .ospf-path-world { position: absolute; left: 50%; top: 50%; width: 2400px; height: 1600px; margin: -800px 0 0 -1200px; transform-origin: center; }
 .ospf-path-world svg { position: absolute; inset: 0; width: 100%; height: 100%; overflow: visible; }
-.ospf-path-viewport-tools { position: absolute; z-index: 3; top: 10px; right: 10px; display: flex; align-items: center; gap: 4px; padding: 4px; color: var(--muted); background: color-mix(in srgb, var(--surface) 92%, transparent); border: 1px solid var(--line); border-radius: 6px; box-shadow: 0 3px 12px var(--shadow-soft); font-size: 10px; }
+.ospf-path-viewport-tools { align-self: flex-end; margin: 8px 8px 0; display: flex; align-items: center; gap: 4px; padding: 4px; color: var(--muted); background: color-mix(in srgb, var(--surface) 92%, transparent); border: 1px solid var(--line); border-radius: 6px; box-shadow: 0 3px 12px var(--shadow-soft); font-size: 10px; }
 .ospf-path-viewport-tools .icon-button { width: 27px; height: 27px; min-height: 27px; padding: 0; }
 .ospf-path-viewport-tools span { min-width: 35px; text-align: center; font: 10px ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; }
 .ospf-path-link { fill: none; stroke: var(--line-strong); stroke-width: 2.5; vector-effect: non-scaling-stroke; }
 .ospf-path-link.active { stroke: var(--green); stroke-width: 3.5; }
 .ospf-path-link.dim { opacity: .28; }
 .ospf-path-arrow { fill: var(--green); stroke: var(--surface); stroke-width: 1; vector-effect: non-scaling-stroke; }
-.ospf-path-node { position: absolute; width: 178px; transform: translate(-50%, -50%); display: grid; gap: 3px; padding: 10px 12px; border: 1px solid var(--line); border-left: 4px solid var(--line-strong); border-radius: 8px; background: var(--surface-elevated, var(--surface)); box-shadow: 0 8px 18px var(--shadow-soft); color: var(--ink); cursor: default; user-select: none; }
+.ospf-path-node { position: absolute; width: 190px; transform: translate(-50%, -50%); display: grid; gap: 3px; padding: 10px 12px; border: 1px solid var(--line); border-left: 4px solid var(--line-strong); border-radius: 8px; background: var(--surface-elevated, var(--surface)); box-shadow: 0 8px 18px var(--shadow-soft); color: var(--ink); cursor: default; user-select: none; }
 .ospf-path-node strong, .ospf-path-node small { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .ospf-path-node small { color: var(--muted); font-size: 10px; }
 .ospf-path-node.active { border-left-color: var(--green); box-shadow: 0 0 0 2px rgba(25,113,73,.16), 0 8px 18px var(--shadow-soft); }
 .ospf-path-node.dim { opacity: .38; filter: grayscale(.75); }
-.ospf-path-legend { position: absolute; right: 10px; bottom: 10px; display: flex; gap: 10px; padding: 6px 8px; color: var(--muted); background: color-mix(in srgb, var(--surface) 90%, transparent); border: 1px solid var(--line); border-radius: 5px; font-size: 10px; pointer-events: none; }
+.ospf-path-legend { align-self: flex-end; margin: 0 8px 8px; display: flex; flex-wrap: wrap; gap: 10px; padding: 6px 8px; color: var(--muted); background: color-mix(in srgb, var(--surface) 90%, transparent); border: 1px solid var(--line); border-radius: 5px; font-size: 10px; pointer-events: none; }
 .ospf-path-legend span { display: inline-flex; align-items: center; gap: 5px; }
 .ospf-path-legend i { width: 8px; height: 8px; display: inline-block; border-radius: 50%; background: var(--line-strong); }
 .ospf-path-legend i.active { background: var(--green); }
@@ -1232,10 +1232,10 @@ dialog.ospf-path-dialog { width: min(980px, calc(100vw - 32px)); }
   .route-path-form { grid-template-columns: 1fr; }
   .ospf-path-dialog .route-path-form { grid-template-columns: 1fr; }
   .route-path-fields { grid-template-columns: 1fr; gap: 8px; }
-  .ospf-path-topology { min-height: 430px; }
-  .ospf-path-node { width: 132px; padding: 7px 8px; font-size: 10px; }
+  .ospf-path-viewport { min-height: 430px; }
+  .ospf-path-node { width: 160px; padding: 7px 8px; font-size: 12px; }
   .ospf-path-step-list li { grid-template-columns: 1fr; gap: 3px; }
-  .ospf-path-legend { left: 8px; right: auto; }
+  .ospf-path-legend { align-self: center; justify-content: center; }
   .route-segmented { width: 100%; }
   .route-entry details > summary { grid-template-columns: minmax(0, 1fr) 18px; gap: 5px 10px; }
   .route-entry-summary { grid-column: 1; }
@@ -1266,7 +1266,7 @@ dialog.ospf-path-dialog { width: min(980px, calc(100vw - 32px)); }
 .panel-head small, .subsection-head span { color: var(--muted); font-size: 11px; }
 .compact-button { min-height: 30px; padding: 0 10px; }
 .ibgp-canvas { position: relative; min-height: 430px; margin-top: 14px; overflow: auto; border: 1px solid var(--line); border-radius: 8px; background-color: var(--surface-soft); background-image: radial-gradient(var(--line) 1px, transparent 1px); background-size: 22px 22px; }
-.ibgp-edges { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; }
+.ibgp-edges { position: absolute; inset: 0; width: 100%; height: 100%; overflow: visible; pointer-events: none; }
 .ibgp-edges line { stroke: var(--green); stroke-width: 2; stroke-opacity: .45; }
 .ibgp-edges line.selected { stroke-width: 3; stroke-opacity: .9; }
 .ibgp-node { position: absolute; z-index: 1; width: 144px; min-height: 68px; display: grid; gap: 3px; align-content: center; padding: 10px 12px; text-align: left; color: var(--ink); background: var(--surface); border: 1px solid var(--line-strong); border-radius: 7px; box-shadow: 0 3px 12px rgb(0 0 0 / 10%); cursor: grab; touch-action: none; }
@@ -1367,7 +1367,7 @@ dialog.ospf-path-dialog { width: min(980px, calc(100vw - 32px)); }
 .ospf-endpoint-mode .compact-button { min-height: 30px; }
 .ospf-endpoint-mode .compact-button.active { border-color: var(--green); background: var(--surface-soft); color: var(--green); }
 .ospf-node-membership-actions { display: flex; align-items: center; justify-content: flex-end; flex-wrap: wrap; gap: 8px; }
-.ospf-topology-canvas { position: relative; width: 100%; height: min(78vh, 900px); min-height: 520px; overflow: hidden; contain: paint; border: 1px solid var(--line); border-radius: 8px; background: linear-gradient(180deg, rgba(247,251,252,.92), rgba(238,245,247,.92)), var(--surface-soft); touch-action: none; cursor: grab; }
+.ospf-topology-canvas { position: relative; width: 100%; height: min(78vh, 900px); min-height: 520px; overflow: clip; contain: paint; border: 1px solid var(--line); border-radius: 8px; background: linear-gradient(180deg, rgba(247,251,252,.92), rgba(238,245,247,.92)), var(--surface-soft); touch-action: none; cursor: grab; }
 .ospf-topology-canvas:active { cursor: grabbing; }
 .ospf-topology-world { position: absolute; left: 50%; top: 50%; width: 2400px; height: 1600px; margin: -800px 0 0 -1200px; transform-origin: center center; }
 .ospf-topology-zoom { position: absolute; z-index: 4; right: 10px; bottom: 10px; display: inline-flex; align-items: center; gap: 5px; padding: 4px; border: 1px solid var(--line); border-radius: 7px; background: var(--surface); box-shadow: 0 4px 12px var(--shadow-soft); }
@@ -1543,7 +1543,7 @@ dialog.ospf-path-dialog { width: min(980px, calc(100vw - 32px)); }
   .ospf-topology-actions > button { width: 100%; min-width: 0; }
   .ospf-topology-canvas { height: min(72svh, 620px); min-height: 460px; }
   .ospf-topology-zoom { right: 7px; bottom: 7px; }
-  .ospf-topology-zoom .compact-button { display: none; }
+  .ospf-topology-zoom .compact-button, .ospf-topology-zoom .icon-button { min-width: 36px; min-height: 36px; }
   .ospf-link-editor { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); align-items: end; }
   .ospf-link-endpoints { grid-column: 1 / -1; min-width: 0; }
   .ospf-link-editor .field { min-width: 0; }

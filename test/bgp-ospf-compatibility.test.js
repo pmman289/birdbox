@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { normalizeIbgpDomain, expandIbgpDomain } from '../src/bird.js';
+import { normalizeIbgpDomain, expandIbgpDomain, renderBirdConfigBundle } from '../src/bird.js';
 import { InventoryStore } from '../src/store.js';
 import { configBundleForNode } from '../src/inventory-domain.js';
 import { setupResourceApi } from './helpers/resource-api.js';
@@ -64,6 +64,15 @@ for (const version of [22, 23, 28, 30]) for (const enabled of [true, false]) {
  test(`v${version} ${enabled ? 'active' : 'disabled'} eBGP/iBGP/OSPF survives upgrade, restart, readonly review and reviewed API roundtrip`, async t => {
   const h = await setupResourceApi(t, { inventory: legacyInventory(version, enabled) });
   const baseline = await h.store.read(), originalConfigs = configs(baseline);
+  const unchanged = structuredClone(baseline);
+  for (const node of baseline.nodes) {
+    const expected = renderBirdConfigBundle(
+      node, baseline.peers.filter(row => row.nodeId === node.id), baseline.sessions.filter(row => row.nodeId === node.id),
+      [], [], [], [], [], [], baseline.ospfDomains,
+    );
+    assert.deepEqual(configBundleForNode(baseline, node), expected);
+  }
+  assert.deepEqual(baseline, unchanged, 'rendering must not mutate the validated inventory');
   assert.equal(h.calls.length, 0, 'upgrade must not contact or deploy nodes');
   assert.deepEqual(baseline.sessions.map(s => s.id), ['old_left', 'old_right', 'old_ebgp']);
   assert.deepEqual(baseline.ibgpDomains[0].adjacencies.map(a => a.id), ['old_pair']);

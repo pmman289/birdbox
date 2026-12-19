@@ -85,6 +85,11 @@ export function normalizeAbsolutePath(value: unknown, label: string, fallback: s
   return normalized;
 }
 
+/** The local and legacy SSH transports always use the controller's runtime path. */
+export function activeConfigPath(node: ManagedNode): string {
+  return node.deploymentMode === "include" ? node.generatedConfigPath : normalizeAbsolutePath(RUNTIME.configPath, "BIRD 配置路径", "");
+}
+
 export function normalizeEnum<Value extends string>(
   value: unknown,
   allowed: ReadonlySet<Value>,

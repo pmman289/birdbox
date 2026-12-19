@@ -8,6 +8,7 @@ import type {
   ChannelLimit,
   ChannelPolicy,
   CidrDefine,
+  Inventory,
   ManagedNode,
   Peer,
   PolicyFilter,
@@ -30,7 +31,6 @@ import {
   isLinkLocalIPv6,
   normalizeNode,
   normalizePeer,
-  RUNTIME,
   splitScopedIPAddress,
 } from "./bird-normalize-common.js";
 import { normalizeDefine, normalizePolicyFilter, normalizePolicyFunction } from "./bird-policy-resources.js";
@@ -40,9 +40,8 @@ import { normalizeSession } from "./bird-session.js";
 import { normalizeStaticProtocol, staticRouteAction } from "./bird-static.js";
 import { normalizeSourcePolicyEgress, renderSourcePolicyEgress, sourcePolicyForNode } from "./bird-source-policy.js";
 import { normalizeDirectProtocol, normalizeKernelProtocol } from "./bird-system-protocols.js";
-import { normalizeOspfDomain, ospfDomainNodeIds, ospfLinkOptions, ospfNodeHasAreas, ospfProtocolName } from "./ospf.js";
-import type { NodeConfigBundle } from "./config-bundle.js";
-import path from "node:path";
+import { normalizeOspfDomain, ospfLinkOptions, ospfProtocolName } from "./ospf.js";
+import { configResourcePath, irrFileName, usesIrrFile, type NodeConfigBundle } from "./config-bundle.js";
 
 const FAMILIES = ["ipv4", "ipv6"] as const satisfies readonly AddressFamily[];
 
@@ -426,34 +425,28 @@ function renderOspfForNode(
   for (const domain of domains) {
     const config = domain.nodeConfigs.find((item) => item.nodeId === node.id);
     if (!config || !config.enabled) continue;
-    if (!ospfNodeHasAreas(domain, node.id)) continue;
+    const areas = new Map<string, OspfDomain["links"]>();
+    const nodeLinks = domain.links.filter(link => link.fromNodeId === node.id || link.toNodeId === node.id);
+    for (const link of nodeLinks) {
+      assertValidation(link.authentication !== "ipsec", `OSPF 链路 ${link.id} 的 IPsec 认证不受 BIRD 配置支持，请改用 Simple 或 Cryptographic`);
+      const iface = link.fromNodeId === node.id ? link.localInterface : link.remoteInterface;
+      const existing = areas.get(link.area) ?? [];
+      existing.push({ ...link, localInterface: iface, options: ospfLinkOptions(link, node.id) });
+      areas.set(link.area, existing);
+    }
+    for (const area of Object.keys(config.areaOptions ?? {})) if (!areas.has(area)) areas.set(area, []);
+    for (const virtualLink of config.virtualLinks ?? []) if (!areas.has(virtualLink.area)) areas.set(virtualLink.area, []);
+    // BIRD refuses a protocol block without any configured areas.
+    if (areas.size === 0) continue;
     for (const version of config.versions) {
       const family = version === "ospfv2" ? "ipv4" : "ipv6";
-      const areas = new Map<string, OspfDomain["links"]>();
-      for (const link of domain.links) {
-        if (link.fromNodeId !== node.id && link.toNodeId !== node.id) continue;
-        const iface = link.fromNodeId === node.id ? link.localInterface : link.remoteInterface;
-        const existing = areas.get(link.area) ?? [];
-        areas.set(link.area, [...existing, { ...link, localInterface: iface, options: ospfLinkOptions(link, node.id) }]);
-      }
-      for (const area of Object.keys(config.areaOptions ?? {})) if (!areas.has(area)) areas.set(area, []);
-      for (const virtualLink of config.virtualLinks ?? []) if (!areas.has(virtualLink.area)) areas.set(virtualLink.area, []);
-      // BIRD refuses a protocol block without any configured areas. An
-      // enabled node may intentionally have no links or area options while a
-      // topology is being assembled; omit that version until an area exists.
-      if (areas.size === 0) continue;
       output += `\nprotocol ospf ${version === "ospfv3" ? "v3" : "v2"} ${ospfProtocolName(domain, version)} {\n`;
-      for (const link of domain.links) {
-        if (link.authentication === "ipsec" && (link.fromNodeId === node.id || link.toNodeId === node.id)) {
-          assertValidation(false, `OSPF 链路 ${link.id} 的 IPsec 认证不受 BIRD 配置支持，请改用 Simple 或 Cryptographic`);
-        }
-      }
       // Authentication is scoped to the endpoint rendered for this node. A
       // domain may legitimately contain a v2-only Simple-authenticated link
       // alongside an unrelated v3 node/link; do not reject that unrelated
       // link while rendering the v3 node.
-      for (const link of domain.links) {
-        if (version === "ospfv3" && link.authentication === "simple" && (link.fromNodeId === node.id || link.toNodeId === node.id)) {
+      for (const link of nodeLinks) {
+        if (version === "ospfv3" && link.authentication === "simple") {
           assertValidation(false, `OSPFv3 链路 ${link.id} 不支持 Simple 认证，请使用 Cryptographic`);
         }
       }
@@ -676,7 +669,14 @@ function normalizeActiveSessions(
   });
 }
 
-export function renderBirdConfig(
+export type NodeRenderInputs = Pick<Inventory,
+  "peers" | "sessions" | "functions" | "filters" | "defines" | "rpki" | "staticProtocols" |
+  "sourcePolicies" | "ospfDomains" | "directProtocols" | "kernelProtocols" | "pipeProtocols"
+> & { node: ManagedNode };
+
+// The public positional API also accepts raw fixtures and historical data.
+// Normalize these once before entering the validated inventory render path.
+function normalizeRenderInputs(
   nodeInput: unknown,
   peerInputs: readonly unknown[],
   sessionInputs: readonly unknown[],
@@ -690,28 +690,48 @@ export function renderBirdConfig(
   directInputs?: readonly unknown[],
   kernelInputs?: readonly unknown[],
   pipeInputs: readonly unknown[] = [],
-): string {
-  const node = normalizeNode(nodeInput);
-  const pipes = pipeInputs.map(normalizePipeProtocol).filter((item) => resourceAppliesToNode(item, node.id));
-  const peers = peerInputs.map(normalizePeer);
-  const defines = defineInputs.map(normalizeDefine).filter((item) => item.enabled);
-  const functions = functionInputs.map(normalizePolicyFunction).filter((item) => item.enabled);
-  const filters = filterInputs.map(normalizePolicyFilter).filter((item) => item.enabled);
-  // Direct and Kernel protocols are managed as explicit resources. An omitted
-  // resource list means no generated protocol, preserving legacy inventories.
-  const directResources = (directInputs ?? []).map(normalizeDirectProtocol).filter((item) => item.enabled);
-  const kernelResources = (kernelInputs ?? []).map(normalizeKernelProtocol);
-  const rpki = rpkiInputs.map(normalizeRPKISource).filter((item) => item.enabled && resourceAppliesToNode(item, node.id));
-  const staticProtocols = staticInputs.map(normalizeStaticProtocol).filter((item) => item.enabled && item.nodeId === node.id);
-  const sourcePolicies = sourcePolicyInputs.map(normalizeSourcePolicyEgress)
-    .filter((item) => item.enabled && resourceAppliesToNode(item, node.id));
-  const sessions = sessionInputs.map(normalizeSession).filter((item) => item.enabled);
-  const ospfDomains = ospfInputs.map(normalizeOspfDomain);
+): NodeRenderInputs {
+  return {
+    node: normalizeNode(nodeInput),
+    peers: peerInputs.map(normalizePeer),
+    sessions: sessionInputs.map(normalizeSession),
+    functions: functionInputs.map(normalizePolicyFunction),
+    filters: filterInputs.map(normalizePolicyFilter),
+    defines: defineInputs.map(normalizeDefine),
+    rpki: rpkiInputs.map(normalizeRPKISource),
+    staticProtocols: staticInputs.map(normalizeStaticProtocol),
+    sourcePolicies: sourcePolicyInputs.map(normalizeSourcePolicyEgress),
+    ospfDomains: ospfInputs.map(normalizeOspfDomain),
+    // Only explicit Direct/Kernel resources participate, including on legacy nodes.
+    directProtocols: (directInputs ?? []).map(normalizeDirectProtocol),
+    kernelProtocols: (kernelInputs ?? []).map(normalizeKernelProtocol),
+    pipeProtocols: pipeInputs.map(normalizePipeProtocol),
+  };
+}
+
+export function renderBirdConfig(...inputs: Parameters<typeof normalizeRenderInputs>): string {
+  return renderNodeConfig(normalizeRenderInputs(...inputs));
+}
+
+/** Accept only domain records from a validated inventory or normalizeRenderInputs.
+ * Revalidating a whole topology for each individual node multiplies preview work. */
+export function renderNodeConfig(input: NodeRenderInputs): string {
+  const { node, peers, ospfDomains } = input;
+  const pipes = input.pipeProtocols.filter(item => resourceAppliesToNode(item, node.id));
+  const defines = input.defines.filter(item => item.enabled);
+  const functions = input.functions.filter(item => item.enabled);
+  const filters = input.filters.filter(item => item.enabled);
+  const directResources = input.directProtocols.filter(item => item.enabled);
+  const kernelResources = input.kernelProtocols.filter(item => resourceAppliesToNode(item, node.id));
+  const rpki = input.rpki.filter(item => item.enabled && resourceAppliesToNode(item, node.id));
+  const nodeStatics = input.staticProtocols.filter(item => item.nodeId === node.id);
+  const staticProtocols = nodeStatics.filter(item => item.enabled);
+  const sourcePolicies = input.sourcePolicies.filter(item => item.enabled && resourceAppliesToNode(item, node.id));
+  const sessions = input.sessions.filter(item => item.enabled);
   const defineMap = new Map(defines.map((item) => [item.id, item]));
   const cidrDefineMap = new Map(defines.filter((item): item is CidrDefine => item.type !== "expression").map((item) => [item.id, item]));
   const functionMap = new Map(functions.map((item) => [item.id, item]));
   const filterMap = new Map(filters.map((item) => [item.id, item]));
-  const ospfDomainSet = ospfDomains.filter((domain) => ospfDomainNodeIds(domain).includes(node.id));
   for (const resource of [...defines, ...functions, ...filters]) {
     assertValidation(resourceAppliesToNode(resource, node.id), `策略 ${resource.name} 对节点 ${node.name} 不可用`);
   }
@@ -761,13 +781,10 @@ export function renderBirdConfig(
   } else {
     config += "# This file is included by the system BIRD configuration.\n";
   }
-  for (const table of pipeManagedTables(pipes, staticInputs.map(normalizeStaticProtocol).filter(item => item.nodeId === node.id), kernelResources.filter(item => resourceAppliesToNode(item, node.id)))) config += `\n${table.family} table ${table.name};\n`;
+  for (const table of pipeManagedTables(pipes, nodeStatics, kernelResources)) config += `\n${table.family} table ${table.name};\n`;
   for (const resource of defines) {
-    if (resource.type !== "expression" && resource.entrySource.kind === "irr-as-set") {
-      const resourceDirectory = node.deploymentMode === "include"
-        ? path.posix.join(path.posix.dirname(node.generatedConfigPath), "resources")
-        : path.posix.join(RUNTIME.baseDir, "resources");
-      const resourcePath = path.posix.join(resourceDirectory, `define_${resource.id}.conf`);
+    if (usesIrrFile(resource)) {
+      const resourcePath = configResourcePath(node, irrFileName(resource));
       config += `\ninclude ${birdString(resourcePath)};\n`;
       continue;
     }
@@ -793,7 +810,7 @@ export function renderBirdConfig(
     config += renderPolicy(pipe.exportPolicy, "export", null, functionMap, filterMap);
     config += "}\n";
   }
-  const ospfConfig = renderOspfForNode(node, ospfDomainSet, functionMap, filterMap, cidrDefineMap);
+  const ospfConfig = renderOspfForNode(node, ospfDomains, functionMap, filterMap, cidrDefineMap);
   config += ospfConfig;
   // OSPF requests BFD sessions from the global BFD protocol. BIRD accepts an
   // interface-level `bfd yes` without that protocol during syntax checking,
@@ -839,27 +856,15 @@ export function renderBirdConfig(
   return config;
 }
 
-export function renderBirdConfigBundle(
-  nodeInput: unknown,
-  peerInputs: readonly unknown[],
-  sessionInputs: readonly unknown[],
-  functionInputs: readonly unknown[] = [],
-  filterInputs: readonly unknown[] = [],
-  defineInputs: readonly unknown[] = [],
-  rpkiInputs: readonly unknown[] = [],
-  staticInputs: readonly unknown[] = [],
-  sourcePolicyInputs: readonly unknown[] = [],
-  ospfInputs: readonly unknown[] = [],
-  directInputs?: readonly unknown[],
-  kernelInputs?: readonly unknown[],
-  pipeInputs: readonly unknown[] = [],
-): NodeConfigBundle {
-  const node = normalizeNode(nodeInput);
-  const defines = defineInputs.map(normalizeDefine).filter((item) => item.enabled);
-  const main = renderBirdConfig(node, peerInputs, sessionInputs, functionInputs, filterInputs, defines, rpkiInputs, staticInputs, sourcePolicyInputs, ospfInputs, directInputs, kernelInputs, pipeInputs);
-  const resources = defines.flatMap((resource) => resource.type !== "expression" && resource.entrySource.kind === "irr-as-set"
+export function renderBirdConfigBundle(...inputs: Parameters<typeof normalizeRenderInputs>): NodeConfigBundle {
+  return renderNodeBundle(normalizeRenderInputs(...inputs));
+}
+
+export function renderNodeBundle(input: NodeRenderInputs): NodeConfigBundle {
+  const main = renderNodeConfig(input);
+  const resources = input.defines.flatMap((resource) => usesIrrFile(resource)
     ? [{
-        relativePath: `define_${resource.id}.conf`,
+        relativePath: irrFileName(resource),
         content: `# Generated by Birdbox from ${resource.entrySource.asSet}. Manual changes will be replaced.\ndefine ${resource.name} = [\n${resource.entries.map((entry, index) => `  ${entry}${index < resource.entries.length - 1 ? "," : ""}`).join("\n")}\n];\n`,
       }]
     : []);

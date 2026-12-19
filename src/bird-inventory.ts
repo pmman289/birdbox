@@ -1,10 +1,10 @@
+import { inventoryLayout } from "./topology-layout.js";
 import { normalizePipeProtocol, pipeManagedTables } from "./bird-pipe.js";
 import { assertExplicitProtocolResources } from "./inventory-safety.js";
 import net from "node:net";
 import type {
   AddressFamily,
   Inventory,
-  TopologyPosition,
   PolicyDefine,
   DirectProtocol,
   KernelProtocol,
@@ -63,31 +63,6 @@ function enabledCidrEntries(define: PolicyDefine | undefined): string[] {
   return define && define.type !== "expression" ? define.entries.filter(isExactPrefix) : [];
 }
 
-function normalizeOspfLayout(
-  value: unknown,
-  nodeIds: Set<string>,
-  domains: ReturnType<typeof normalizeOspfDomain>[],
-): Record<string, TopologyPosition> {
-  const layout: Record<string, TopologyPosition> = {};
-  const input = value && typeof value === "object" && !Array.isArray(value) ? value as UnknownRecord : {};
-  for (const [nodeId, raw] of Object.entries(input)) {
-    if (!nodeIds.has(nodeId) || !raw || typeof raw !== "object" || Array.isArray(raw)) continue;
-    const position = raw as UnknownRecord;
-    const x = Number(position.x);
-    const y = Number(position.y);
-    if (!Number.isFinite(x) || !Number.isFinite(y)) continue;
-    layout[nodeId] = { x: Math.round(x), y: Math.round(y), locked: position.locked === true };
-  }
-  // Preserve coordinates from pre-global-layout inventories. Explicit global
-  // coordinates win when both forms are present.
-  for (const domain of domains) {
-    for (const [nodeId, position] of Object.entries(domain.layout)) {
-      if (nodeIds.has(nodeId) && !layout[nodeId]) layout[nodeId] = position;
-    }
-  }
-  return layout;
-}
-
 export function validateInventory(inputValue: unknown, options: InventoryValidationOptions = {}): Inventory {
   const input = record(inputValue, "资产数据不能为空");
   const nodes = list(input, "nodes").map(normalizeNode);
@@ -118,12 +93,18 @@ export function validateInventory(inputValue: unknown, options: InventoryValidat
   assertValidation(new Set(rpki.map((item) => item.id)).size === rpki.length, "RPKI 资源 ID 重复");
   assertValidation(new Set(staticProtocols.map((item) => item.id)).size === staticProtocols.length, "Static 资源 ID 重复");
   assertValidation(new Set(sourcePolicies.map((item) => item.id)).size === sourcePolicies.length, "源地址出口映射 ID 重复");
-  assertValidation(new Set(sessions.map((item) => item.id)).size === sessions.length, "会话 ID 重复");
+  const sessionById = new Map(sessions.map((item) => [item.id, item]));
+  assertValidation(sessionById.size === sessions.length, "会话 ID 重复");
   assertValidation(new Set(ibgpDomains.map((item) => item.id)).size === ibgpDomains.length, "iBGP 域 ID 重复");
   assertValidation(new Set(ospfDomains.map((item) => item.id)).size === ospfDomains.length, "OSPF 域 ID 重复");
   assertValidation(new Set(ospfDomains.map((item) => item.name)).size === ospfDomains.length, "OSPF 域名称重复");
-  const allIbgpAdjacencies = ibgpDomains.flatMap((domain) => domain.adjacencies);
-  assertValidation(new Set(allIbgpAdjacencies.map((item) => item.id)).size === allIbgpAdjacencies.length, "跨 iBGP 域的邻接 ID 重复");
+  const adjacencyOwner = new Map<string, string>();
+  for (const domain of ibgpDomains) {
+    for (const adjacency of domain.adjacencies) {
+      assertValidation(!adjacencyOwner.has(adjacency.id), "跨 iBGP 域的邻接 ID 重复");
+      adjacencyOwner.set(adjacency.id, domain.id);
+    }
+  }
 
   const nodeMap = new Map(nodes.map((item) => [item.id, item]));
   // Direct/Kernel are explicit resources. Legacy node-level protocol options
@@ -166,7 +147,7 @@ export function validateInventory(inputValue: unknown, options: InventoryValidat
       }
     }
   }
-  const ospfLayout = normalizeOspfLayout(input.ospfLayout, new Set(nodes.map((node) => node.id)), ospfDomains);
+  const ospfLayout = inventoryLayout(input.ospfLayout, new Set(nodes.map((node) => node.id)), ospfDomains);
   for (const domain of ospfDomains) {
     const nodeConfigIds = new Set(domain.nodeConfigs.map((item) => item.nodeId));
     const routerIdsByVersion = new Map<"ospfv2" | "ospfv3", Map<string, string>>([
@@ -223,19 +204,17 @@ export function validateInventory(inputValue: unknown, options: InventoryValidat
     const memberIds = new Set(domain.members.map((member) => member.nodeId));
     for (const adjacency of domain.adjacencies) {
       assertValidation(memberIds.has(adjacency.leftNodeId) && memberIds.has(adjacency.rightNodeId), `iBGP 域 ${domain.name} 的邻接节点不属于域成员`);
-      const left = sessions.find((session) => session.id === adjacency.leftSessionId);
-      const right = sessions.find((session) => session.id === adjacency.rightSessionId);
+      const left = sessionById.get(adjacency.leftSessionId);
+      const right = sessionById.get(adjacency.rightSessionId);
       assertValidation(left?.sessionType === "ibgp" && right?.sessionType === "ibgp", `iBGP 域 ${domain.name} 的邻接必须引用 iBGP 会话`);
       assertValidation(left?.managedBy?.domainId === domain.id && right?.managedBy?.domainId === domain.id, `iBGP 域 ${domain.name} 的会话托管关系不一致`);
       assertValidation(left?.managedBy?.adjacencyId === adjacency.id && right?.managedBy?.adjacencyId === adjacency.id, `iBGP 域 ${domain.name} 的邻接托管关系不一致`);
       assertValidation(left?.nodeId === adjacency.leftNodeId && right?.nodeId === adjacency.rightNodeId, `iBGP 域 ${domain.name} 的双向会话节点不一致`);
     }
   }
-  const domainMap = new Map(ibgpDomains.map((domain) => [domain.id, domain]));
   for (const resource of [...peers, ...sessions]) {
     if (!resource.managedBy) continue;
-    const domain = domainMap.get(resource.managedBy.domainId);
-    assertValidation(domain?.adjacencies.some((adjacency) => adjacency.id === resource.managedBy?.adjacencyId), "存在失去 iBGP 域归属的托管会话资源");
+    assertValidation(adjacencyOwner.get(resource.managedBy.adjacencyId) === resource.managedBy.domainId, "存在失去 iBGP 域归属的托管会话资源");
   }
   staticProtocols = staticProtocols.map((resource) => {
     const exactPrefixes = enabledCidrEntries(resource.defineId === null ? undefined : defineMap.get(resource.defineId));
@@ -454,7 +433,10 @@ export function validateInventory(inputValue: unknown, options: InventoryValidat
   }
 
   if (!options.allowInvalidResourceDependencies) {
-    validateResourceDependencyGraph({ defines, functions, filters, rpki, staticProtocols, sourcePolicies, ospfDomains, pipeProtocols });
+    validateResourceDependencyGraph({
+      defines, functions, filters, rpki, staticProtocols, sourcePolicies, ospfDomains, pipeProtocols,
+      sessions, kernelProtocols: normalizedKernelProtocols,
+    });
   }
 
   const inventory: Inventory = {

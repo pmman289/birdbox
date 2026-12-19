@@ -17,7 +17,7 @@ async function authenticate(
   await expect(page.locator("#appMain")).toBeVisible();
 }
 
-test("iBGP 工作区提供拓扑连接、双端配置和实时预览", async ({ page }, testInfo) => {
+test("iBGP 工作区提供拓扑连接、双端配置和保存前预检", async ({ page }, testInfo) => {
   const pageErrors: string[] = [];
   page.on("pageerror", (error) => pageErrors.push(error.message));
   const existingDomain = {
@@ -62,6 +62,7 @@ test("iBGP 工作区提供拓扑连接、双端配置和实时预览", async ({ 
       status: 200,
       contentType: "application/json",
       body: JSON.stringify({
+        inventoryRevision: 1,
         domains: [existingDomain],
         inventory: {
           version: 25,
@@ -76,7 +77,9 @@ test("iBGP 工作区提供拓扑连接、双端配置和实时预览", async ({ 
       }),
     });
   });
+  let previewCount = 0;
   await page.route("**/api/ibgp-domains/preview", async (route) => {
+    previewCount++;
     const body = route.request().postDataJSON() as Record<string, any>;
     const domain = { ...body, id: body.id || "ibgp_preview" };
     delete domain.sessionUpdates;
@@ -91,6 +94,14 @@ test("iBGP 工作区提供拓扑连接、双端配置和实时预览", async ({ 
       contentType: "application/json",
       body: JSON.stringify({
         valid: true,
+        inventoryRevision: 1,
+        previewId: "review",
+        candidateHash: "hash",
+        affectedNodeIds: ["local", "edge"],
+        configs: sessions.map((session: { nodeId: string }) => ({
+          nodeId: session.nodeId, nodeName: session.nodeId, diff: "+ protocol bgp",
+          validation: { ok: true, stdout: "", stderr: "" },
+        })),
         domain,
         sessions,
         sides: sessions.map((session: Record<string, any>, index: number) => ({
@@ -174,11 +185,26 @@ test("iBGP 工作区提供拓扑连接、双端配置和实时预览", async ({ 
     "Graceful Restart",
   );
   await expect(page.locator(".ibgp-channel-editors").first()).toContainText("导入策略");
+  const panel = page.locator(".ibgp-preview-section").first();
+  await panel.locator("summary").click();
+  await expect(panel).toContainText("点击“保存域”预检当前草稿");
+  expect(previewCount).toBe(0);
+  async function inspectDraft() {
+    await page.getByRole("button", { name: /^保存域/ }).last().click();
+    const review = page.getByRole("dialog", { name: "保存前预检" });
+    await expect(review).toContainText("受影响节点 2");
+    await review.getByRole("button", { name: "取消", exact: true }).click();
+  }
+  await inspectDraft();
   await expect(page.locator(".ibgp-preview-panels")).toHaveCount(2);
   await expect(page.locator(".ibgp-preview-panels pre").first()).toContainText(
     "protocol bgp",
   );
   await protocolInputs.fill("ibgp_left_custom");
+  await expect(panel.locator("pre")).toHaveCount(0);
+  expect(previewCount).toBe(1);
+  await inspectDraft();
+  expect(previewCount).toBe(2);
   await expect(page.getByRole("button", { name: /保存域 · 有未保存修改/ })).toBeVisible();
   await expect(page.locator(".ibgp-preview-panels pre").first()).toContainText(
     "protocol bgp ibgp_left_custom",

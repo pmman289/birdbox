@@ -2,14 +2,13 @@ import type {
   ChangeEvent,
   DashboardResponse,
   InventoryHealth,
-  NodeHealthSummary,
   NodeRuntime,
-  ProtocolRuntime,
 } from "../packages/contracts/src/api.js";
-import type { Inventory, ManagedNode, Peer } from "../packages/contracts/src/inventory.js";
+import { aggregateHealth, dashboardPeers, summarizeNodeHealth } from "../packages/contracts/src/dashboard-health.js";
+import type { BgpSession, Inventory, ManagedNode, Peer } from "../packages/contracts/src/inventory.js";
 import { resourceAppliesToNode } from "../packages/contracts/src/resource-scope.js";
+import { timedRead } from "./runtime-query.js";
 import { inspectNode } from "./bird.js";
-import { redactDashboardResponse } from "./inventory-redaction.js";
 import {
   configForNode,
   nodePeers,
@@ -22,6 +21,7 @@ import {
 
 interface DashboardServiceOptions {
   getEvents(): ChangeEvent[];
+  revisionOf(state: Inventory): number | null;
 }
 
 // Dashboard health is best-effort. A single offline/black-holed node must not
@@ -32,7 +32,7 @@ const DASHBOARD_NODE_INSPECT_TIMEOUT_MS = 5_000;
 
 export async function inspectNodeForDashboard(node: ManagedNode): Promise<NodeRuntime> {
   try {
-    return await inspectNode(node, DASHBOARD_NODE_INSPECT_TIMEOUT_MS);
+    return await timedRead(DASHBOARD_NODE_INSPECT_TIMEOUT_MS, signal => inspectNode(node, DASHBOARD_NODE_INSPECT_TIMEOUT_MS, signal));
   } catch (error) {
     return {
       nodeId: node.id,
@@ -46,69 +46,16 @@ export async function inspectNodeForDashboard(node: ManagedNode): Promise<NodeRu
   }
 }
 
-export function protocolFor(
-  runtime: Pick<NodeRuntime, "protocols">,
-  protocolName: string,
-): ProtocolRuntime {
-  return runtime.protocols.find((item) => item.name === protocolName) ?? {
-    name: protocolName,
-    configured: false,
-    disabled: false,
-    state: null,
-    established: false,
-    neighbor: null,
-    neighborAs: null,
-    imported: null,
-    exported: null,
-  };
-}
-
 export function summarizeInventoryHealth(state: Inventory, runtimes: NodeRuntime[]): InventoryHealth {
-  const runtimeByNodeId = new Map(runtimes.map((runtime) => [runtime.nodeId, runtime]));
-  const nodeStatuses: NodeHealthSummary[] = [];
-  let onlineNodes = 0;
-  let activeSessions = 0;
-  let normalSessions = 0;
-
-  for (const node of state.nodes) {
-    const runtime = runtimeByNodeId.get(node.id);
-    const online = runtime?.reachable === true && runtime.bird2 === true;
-    if (online) onlineNodes += 1;
-    const activeNodeSessions = nodeSessions(state, node.id).filter((session) => session.enabled !== false);
-    const normalNodeSessions = activeNodeSessions.filter((session) => {
-      const protocol = protocolFor(runtime ?? { protocols: [] }, session.protocolName);
-      return online && protocol.established && protocol.disabled !== true;
-    });
-    nodeStatuses.push({
-      nodeId: node.id,
-      name: node.name,
-      status: !online ? "error" : normalNodeSessions.length < activeNodeSessions.length ? "warning" : "ready",
-      reachable: runtime?.reachable === true,
-      bird2: runtime?.bird2 === true,
-      version: runtime?.version ?? null,
-      error: runtime?.error ?? (!online ? "节点不可达或 BIRD 未运行" : null),
-      activeSessions: activeNodeSessions.length,
-      normalSessions: normalNodeSessions.length,
-    });
-    for (const session of nodeSessions(state, node.id)) {
-      if (session.enabled === false) continue;
-      activeSessions += 1;
-      const protocol = protocolFor(runtime ?? { protocols: [] }, session.protocolName);
-      if (online && protocol.established && protocol.disabled !== true) normalSessions += 1;
-    }
+  const byNode = new Map<string, BgpSession[]>();
+  for (const session of state.sessions) {
+    const sessions = byNode.get(session.nodeId);
+    if (sessions) sessions.push(session);
+    else byNode.set(session.nodeId, [session]);
   }
-
-  const offlineNodes = state.nodes.length - onlineNodes;
-  const abnormalSessions = activeSessions - normalSessions;
-  return {
-    status: offlineNodes > 0 ? "error" : abnormalSessions > 0 ? "warning" : "ready",
-    totalNodes: state.nodes.length,
-    onlineNodes,
-    activeSessions,
-    normalSessions,
-    abnormalSessions,
-    nodeStatuses,
-  };
+  const runtimeByNode = new Map(runtimes.map(runtime => [runtime.nodeId, runtime]));
+  return aggregateHealth(state.nodes.map(node =>
+    summarizeNodeHealth(node, byNode.get(node.id) ?? [], runtimeByNode.get(node.id))));
 }
 
 export function chooseEbgpSelection(
@@ -118,19 +65,31 @@ export function chooseEbgpSelection(
 ): { node: ManagedNode | null; peer: Peer | null; peers: Peer[] } {
   const node = state.nodes.find((item) => item.id === requestedNodeId) ?? state.nodes[0];
   if (!node) return { node: null, peer: null, peers: [] };
-  const peers = nodePeers(state, node.id).filter((peer) => {
-    const session = state.sessions.find((item) => item.nodeId === node.id && item.peerId === peer.id);
-    return peer.managedBy?.kind !== "ibgp-domain" && session?.sessionType !== "ibgp";
-  });
+  const internalPeers = new Set(nodeSessions(state, node.id)
+    .filter(session => session.sessionType === "ibgp").map(session => session.peerId));
+  const peers = nodePeers(state, node.id).filter(peer =>
+    peer.managedBy?.kind !== "ibgp-domain" && !internalPeers.has(peer.id));
   const peer = peers.find((item) => item.id === requestedPeerId) ?? peers[0] ?? null;
   return { node, peer, peers };
 }
 
 export class DashboardService {
   readonly #options: DashboardServiceOptions;
+  readonly #inspections = new Map<string, Promise<NodeRuntime>>();
 
   constructor(options: DashboardServiceOptions) {
     this.#options = options;
+  }
+
+  // Share concurrent reads of a single revision, never a completed or pre-commit result.
+  #inspect(node: ManagedNode, revision: number | null): Promise<NodeRuntime> {
+    if (revision === null) return inspectNodeForDashboard(node);
+    const key = `${revision}:${node.id}`;
+    const pending = this.#inspections.get(key);
+    if (pending) return pending;
+    const result = inspectNodeForDashboard(node).finally(() => this.#inspections.delete(key));
+    this.#inspections.set(key, result);
+    return result;
   }
 
   async load(
@@ -138,10 +97,12 @@ export class DashboardService {
     requestedNodeId: string | null,
     requestedPeerId: string | null,
   ): Promise<DashboardResponse> {
+    const revision = this.#options.revisionOf(state);
     const selection = chooseEbgpSelection(state, requestedNodeId, requestedPeerId);
     if (!selection.node) {
-      return redactDashboardResponse({
+      return {
         inventory: state,
+        inventoryRevision: revision,
         selection: { nodeId: null, peerId: null },
         node: null,
         peers: [],
@@ -168,37 +129,24 @@ export class DashboardService {
         established: false,
         config: "",
         events: this.#options.getEvents(),
-      });
+      };
     }
     const selectedNode = selection.node;
-    const runtimes = await Promise.all(state.nodes.map((node) => inspectNodeForDashboard(node)));
-    const runtime = runtimes.find((item) => item.nodeId === selectedNode.id) ?? {
-      nodeId: selectedNode.id,
-      reachable: false,
-      bird2: false,
-      version: null,
-      protocols: [],
-      error: "节点状态不可用",
-    };
-    const peers = selection.peers.map((peer) => {
-      const session = state.sessions.find((item) =>
-        item.nodeId === selectedNode.id && item.peerId === peer.id,
-      ) ?? null;
-      return { ...peer, session, protocol: session ? protocolFor(runtime, session.protocolName) : null };
-    });
-    const selected = peers.find((item) => item.id === selection.peer?.id) ?? null;
-    return redactDashboardResponse({
+    const runtimes = await Promise.all(state.nodes.map(node => this.#inspect(node, revision)));
+    const runtime = runtimes[state.nodes.indexOf(selectedNode)]!;
+    const peerState = dashboardPeers(selection.peers, nodeSessions(state, selectedNode.id), runtime, selection.peer?.id ?? null);
+    const defines = nodePolicyResources(state, "defines", selectedNode.id, true);
+    return {
       inventory: state,
-      selection: { nodeId: selectedNode.id, peerId: selected?.id ?? null },
+      inventoryRevision: revision,
+      selection: { nodeId: selectedNode.id, peerId: peerState.selectedPeer?.id ?? null },
       node: selectedNode,
-      peers,
+      ...peerState,
       cidrDefines: {
-        ipv4: nodePolicyResources(state, "defines", selectedNode.id, true)
-          .filter((item) => item.type === "cidr4"),
-        ipv6: nodePolicyResources(state, "defines", selectedNode.id, true)
-          .filter((item) => item.type === "cidr6"),
+        ipv4: defines.filter((item) => item.type === "cidr4"),
+        ipv6: defines.filter((item) => item.type === "cidr6"),
       },
-      defines: nodePolicyResources(state, "defines", selectedNode.id, true),
+      defines,
       functions: nodePolicyResources(state, "functions", selectedNode.id, true),
       filters: nodePolicyResources(state, "filters", selectedNode.id, true),
       rpki: nodeRPKIResources(state, selectedNode.id, true),
@@ -207,12 +155,10 @@ export class DashboardService {
       kernelProtocols: state.kernelProtocols.filter((item) => resourceAppliesToNode(item, selectedNode.id) && item.enabled),
       pipeProtocols: state.pipeProtocols.filter((item) => resourceAppliesToNode(item, selectedNode.id)),
       sourcePolicies: nodeSourcePolicies(state, selectedNode.id, true),
-      selectedPeer: selected,
       runtime,
       health: summarizeInventoryHealth(state, runtimes),
-      established: selected?.protocol?.established ?? false,
       config: configForNode(state, selectedNode),
       events: this.#options.getEvents(),
-    });
+    };
   }
 }

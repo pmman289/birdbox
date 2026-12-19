@@ -1,0 +1,77 @@
+import type { OspfDomainListResponse } from "@birdbox/contracts/api";
+import type { OspfDomain, OspfLink, OspfAuthentication } from "@birdbox/contracts/inventory";
+
+export interface EditorLink extends Omit<OspfLink, "fromNodeId" | "toNodeId" | "authentication" | "passive" | "endpoints" | "areaId"> {
+  from: string;
+  to: string;
+  auth: OspfAuthentication["method"];
+  mode: "active" | "passive";
+}
+
+export function editorLink(link: OspfLink & Partial<EditorLink>): EditorLink {
+  const auth = typeof link.authentication === "string" ? link.authentication : link.authentication?.method;
+  return {
+    id: link.id, from: link.fromNodeId ?? link.from!, to: link.toNodeId ?? link.to!, area: link.area,
+    localInterface: link.localInterface, remoteInterface: link.remoteInterface,
+    cost: link.cost, hello: link.hello, dead: link.dead,
+    mode: link.passive || link.mode === "passive" ? "passive" : "active",
+    auth: auth ?? link.auth ?? "none",
+    options: link.options, localOptions: link.localOptions, remoteOptions: link.remoteOptions,
+    localInterfaceSource: link.localInterfaceSource, remoteInterfaceSource: link.remoteInterfaceSource,
+  };
+}
+
+export function domainLink({ from, to, auth, mode, ...link }: EditorLink): OspfLink {
+  return { ...link, fromNodeId: from, toNodeId: to, authentication: auth, passive: mode === "passive" };
+}
+
+export interface DomainSnapshot {
+  inventoryRevision: number | null;
+  domains: OspfDomain[];
+  activeIds: Set<string>;
+  drafts: OspfDomainListResponse["drafts"];
+  layout: OspfDomainListResponse["layout"];
+}
+
+export function readDomains(response: OspfDomainListResponse): DomainSnapshot {
+  // Older controllers only returned applied domains. A saved-only draft
+  // appears in the selector but does not yet have a PUT target.
+  const active = response.drafts
+    ? response.inventory?.ospfDomains ?? response.domains.filter(item => !Object.hasOwn(response.drafts, item.id))
+    : response.domains;
+  return {
+    inventoryRevision: response.inventoryRevision ?? null,
+    domains: response.domains,
+    activeIds: new Set(active.map(item => item.id)),
+    drafts: response.drafts ?? {},
+    layout: response.layout ?? {},
+  };
+}
+
+/** Load the revision that belongs to this draft. Switching to another domain
+ * must never adopt a stale draft's inventory version or its credentials. */
+export function domainSelection(snapshot: DomainSnapshot, id: string, latest = false) {
+  const draft = Object.hasOwn(snapshot.drafts, id) ? snapshot.drafts[id] : undefined;
+  const applied = snapshot.activeIds.has(id);
+  const useActive = latest && applied;
+  const stored = !useActive && draft !== undefined;
+  const domain = stored ? draft.domain : snapshot.domains.find(item => item.id === id);
+  const revision = stored && !latest ? draft.inventoryRevision : snapshot.inventoryRevision;
+  return {
+    domain, draft, stored, revision, applied,
+    conflict: revision !== snapshot.inventoryRevision,
+    draftSavedAt: draft?.savedAt ?? null,
+    useActiveCredentials: useActive && !!draft,
+  };
+}
+
+/** When retaining local edits, keep the source of masked passwords if it
+ * still exists. A draft saved elsewhere must not take over active credentials. */
+export function rebaseDomain(selection: ReturnType<typeof domainSelection>, editingSavedDraft: boolean) {
+  const stored = !!selection.draft && (editingSavedDraft || !selection.applied);
+  return {
+    stored,
+    baseline: stored ? selection.draft?.domain : selection.domain,
+    useActiveCredentials: !!selection.draft && selection.applied && !stored,
+  };
+}

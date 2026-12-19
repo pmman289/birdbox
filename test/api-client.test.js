@@ -1,7 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 
-import { ApiError, api } from "../apps/web/src/shared/api-client.ts";
+import { ApiError, api, invalidateApiSession } from "../apps/web/src/shared/api-client.ts";
+import { readCommittedState, reconcileDomain } from "../apps/web/src/shared/reconcile-write.ts";
 
 class TestCustomEvent extends Event {
   constructor(type, options = {}) {
@@ -117,7 +118,7 @@ test("gives Direct and Kernel deployments the deployment deadline and reconciles
   assert.equal(browser.events.filter((event) => event.type === "birdbox:unknown-mutation-outcome").length, 2);
 });
 
-test("preserves Headers overrides and handles a JSON null error without reporting a network failure", async (context) => {
+test("preserves Headers and the gateway status when a JSON null error leaves a deployment unconfirmed", async (context) => {
   let receivedHeaders;
   const browser = installBrowserFakes(async (_path, options) => {
     receivedHeaders = options.headers;
@@ -126,7 +127,7 @@ test("preserves Headers overrides and handles a JSON null error without reportin
   context.after(() => browser.restore());
   await assert.rejects(api("/api/kernels", {
     method: "POST", headers: new Headers({ "content-type": "application/custom+json", "x-test": "value" }), body: "{}",
-  }), (error) => error instanceof ApiError && error.status === 502 && !error.unknownOutcome && error.code === null);
+  }), (error) => error instanceof ApiError && error.status === 502 && error.unknownOutcome && error.code === null);
   assert.equal(receivedHeaders.get("content-type"), "application/custom+json");
   assert.equal(receivedHeaders.get("x-test"), "value");
 });
@@ -172,4 +173,146 @@ test("Pipe mutations refresh unknown outcomes but read-only previews do not", as
   browser.events.length = 0;
   await assert.rejects(() => api("/api/pipes/preview", { method: "POST", body: "{}", mutationWait: false }), e => e.unknownOutcome === false);
   assert.equal(browser.events.filter(e => e.type === "birdbox:unknown-mutation-outcome").length, 0);
+});
+
+test("validation requests never reconcile lost responses as deployed changes", async (t) => {
+  const browser = installBrowserFakes(async () => { throw new TypeError("network disconnected"); });
+  t.after(() => browser.restore());
+  const deadlines = [];
+  globalThis.window.setTimeout = (callback, delay) => {
+    deadlines.push(delay);
+    return setTimeout(callback, delay);
+  };
+  for (const path of [
+    "ibgp-domains/preview", "ospf/preview", "ospf/render", "sessions/preview?check=true", "nodes/test",
+    "defines/irr/resolve", "defines/preview", "filters/preview", "functions/preview", "source-policies/preview",
+    "rpki/preview", "directs/preview", "kernels/preview", "pipes/preview", "statics/preview",
+  ]) {
+    await assert.rejects(api(`/api/${path}`, { method: "POST", body: "{}" }),
+      e => e.code === "NETWORK_ERROR" && !e.unknownOutcome);
+  }
+  assert.ok(deadlines.every(delay => delay === 120_000));
+  assert.ok(!browser.events.some(event => event.type === "birdbox:unknown-mutation-outcome"));
+  // A resource named "preview" can still be edited.
+  await assert.rejects(api("/api/filters/preview", { method: "PUT", body: "{}" }), e => e.unknownOutcome);
+});
+
+test("a validation timeout preserves the draft and makes no claim about applied changes", async (t) => {
+  const browser = installBrowserFakes((_path, { signal }) => new Promise((_, reject) => {
+    signal.addEventListener("abort", () => reject(signal.reason));
+  }));
+  t.after(() => browser.restore());
+  await assert.rejects(api("/api/ospf/preview", { method: "POST", timeoutMs: 2, mutationWait: false }),
+    e => e.code === "REQUEST_TIMEOUT" && !e.unknownOutcome && !e.message.includes("变更"));
+  assert.deepEqual(browser.events, []);
+});
+
+test("empty deployment replies and ambiguous controller commits both require reconciliation", async (t) => {
+  const replies = [
+    new Response("", { status: 200 }), new Response(null, { status: 502 }),
+    Response.json(null), Response.json({ code: "COMMIT_OUTCOME_UNKNOWN", error: "待恢复" }, { status: 503 }),
+  ];
+  const browser = installBrowserFakes(async () => replies.shift());
+  t.after(() => browser.restore());
+  for (const code of ["INVALID_RESPONSE", "INVALID_RESPONSE", "INVALID_RESPONSE", "COMMIT_OUTCOME_UNKNOWN"]) {
+    await assert.rejects(api("/api/sessions/apply?check=true", { method: "POST" }),
+      e => e.code === code && e.unknownOutcome);
+  }
+  assert.deepEqual(browser.events.filter(e => e.type === "birdbox:unknown-mutation-outcome").map(e => e.detail.path),
+    Array(4).fill("/api/sessions/apply"));
+});
+
+test("late authentication errors after cancellation cannot sign out a newer session", async (t) => {
+  const late = Promise.withResolvers();
+  const browser = installBrowserFakes(() => late.promise);
+  t.after(() => browser.restore());
+  const caller = new AbortController();
+  const canceled = api("/api/dashboard", { signal: caller.signal });
+  const fromPreviousLogin = api("/api/auth/status");
+  caller.abort();
+  invalidateApiSession();
+  late.resolve(Response.json({ code: "AUTH_REQUIRED" }, { status: 401 }));
+  await assert.rejects(canceled, { name: "AbortError" });
+  await assert.rejects(fromPreviousLogin, { name: "AbortError" });
+  assert.deepEqual(browser.events, []);
+  globalThis.fetch = async () => Response.json({ authenticated: true });
+  assert.deepEqual(await api("/api/auth/status"), { authenticated: true });
+});
+
+test("committed inventory with cleanup pending refreshes as a known outcome", async t => {
+  const browser = installBrowserFakes(async () => Response.json({
+    error: "已提交", code: "DEPLOYMENT_CLEANUP_PENDING", deployment: { applied: true },
+  }, { status: 503 }));
+  t.after(browser.restore);
+  await assert.rejects(api("/api/nodes/one", { method: "DELETE" }), e =>
+    e instanceof ApiError && e.committed && !e.unknownOutcome && e.message === "已提交");
+  assert.deepEqual(browser.events.map(event => event.type), [
+    "birdbox:mutation-start", "birdbox:deployment-committed", "birdbox:mutation-end",
+  ]);
+});
+
+test("gateway JSON without a controller result cannot confirm a failed write", async t => {
+  const messages = [
+    Response.json({ error: "upstream timeout" }, { status: 504 }),
+    Response.json({ error: "connection reset" }, { status: 520 }),
+    Response.json({ error: "failed", deployment: { applied: false } }, { status: 502 }),
+    Response.json({ error: "recovering", events: [] }, { status: 503 }),
+    Response.json({ error: "busy", code: "TASK_BUSY" }, { status: 503 }),
+  ];
+  const browser = installBrowserFakes(async () => messages.shift());
+  t.after(() => browser.restore());
+  for (const unknown of [true, true, false, false, false]) {
+    await assert.rejects(api("/api/ospf", { method: "POST", body: "{}" }),
+      e => e instanceof ApiError && e.unknownOutcome === unknown);
+  }
+  assert.equal(browser.events.filter(e => e.type === "birdbox:unknown-mutation-outcome").length, 2);
+});
+
+test("domain reconciliation only reads, retries an unchanged revision, and stops on expiry or other writes", async t => {
+  const calls = [];
+  const responses = [
+    { inventoryRevision: 1, matchesPreview: false, domains: [] },
+    { inventoryRevision: 2, matchesPreview: true, domains: [{ id: "core" }] },
+    { inventoryRevision: 2, matchesPreview: false, domains: [] },
+    { inventoryRevision: 1, matchesPreview: null, domains: [] },
+    { inventoryRevision: 2, domains: [], drafts: { core: {} } },
+    { inventoryRevision: 2, domains: [], drafts: {} },
+  ];
+  const browser = installBrowserFakes(async (path, options) => {
+    calls.push([path, options.method ?? "GET"]);
+    return Response.json(responses.shift());
+  });
+  t.after(() => browser.restore());
+  window.setTimeout = (fn, delay) => setTimeout(fn, delay === 1500 ? 1 : delay);
+  const check = (action = { kind: "apply", previewId: "ticket" }) =>
+    reconcileDomain("/api/ospf", "core", 1, action, new AbortController().signal);
+  assert.equal((await check()).inventoryRevision, 2);
+  assert.equal(calls.length, 2);
+  assert.equal(await check(), null);
+  assert.equal(await check(), null);
+  assert.equal(await check({ kind: "apply" }), null);
+  assert.equal(calls.length, 4);
+  assert.equal(await check({ kind: "delete" }), null);
+  assert.equal((await check({ kind: "delete" })).domains.length, 0);
+  assert.deepEqual(calls, [
+    ...Array(4).fill(["/api/ospf?previewId=ticket", "GET"]),
+    ...Array(2).fill(["/api/ospf", "GET"]),
+  ]);
+  assert.deepEqual(browser.events, []);
+});
+
+test("a stale editor cannot accept a late match or continue retrying after it closes", async t => {
+  const browser = installBrowserFakes();
+  t.after(() => browser.restore());
+  const editor = new AbortController();
+  const read = Promise.withResolvers();
+  let count = 0;
+  const result = readCommittedState(1, editor.signal, () => {
+    count++;
+    return read.promise;
+  });
+  editor.abort();
+  read.resolve({ matchesPreview: true, inventoryRevision: 2 });
+  assert.equal(await result, null);
+  assert.equal(count, 1);
 });

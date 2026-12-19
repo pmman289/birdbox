@@ -12,7 +12,8 @@ async function fixture(page: Page, disconnectedMember = false) {
     const method = r.request().method(), url = r.request().url();
     if (method === 'GET') {
       if (!inventory) { const response = await r.fetch(); inventory = (await response.json()).inventory; if (disconnectedMember) inventory.nodes.push({ ...inventory.nodes[0], id: 'spare', name: 'Spare Router', routerId: '192.0.2.33' }); }
-      return r.fulfill({ json: { domains: saved ? [saved] : [], inventoryRevision: revision, inventory: { ...inventory, sessions, ibgpDomains: saved ? [saved] : [] } } });
+      const previewId = new URL(url).searchParams.get('previewId');
+      return r.fulfill({ json: { ...(previewId ? { matchesPreview: previewId === 'reviewed' && revision > 1 } : {}), domains: saved ? [saved] : [], inventoryRevision: revision, inventory: { ...inventory, sessions, ibgpDomains: saved ? [saved] : [] } } });
     }
     const b = r.request().postDataJSON() ?? {};
     if (url.endsWith('/preview')) {
@@ -25,19 +26,29 @@ async function fixture(page: Page, disconnectedMember = false) {
       const affectedNodeIds = [...new Set(normalized.map((s: any) => s.nodeId))];
       return r.fulfill({ json: { valid: true, domain, sessions: normalized, affectedNodeIds, inventoryRevision: revision, previewId: 'reviewed', candidateHash: 'hash', configs: affectedNodeIds.map((nodeId: string) => ({ nodeId, nodeName: nodeId, config: '', previousConfig: '', diff: '+ REVIEWED_DIFF', validation: { ok: true } })), sides: normalized.map((s: any, i: number) => ({ side: i ? 'right' : 'left', nodeId: s.nodeId, nodeName: s.nodeId, session: s, config: `protocol bgp ${s.protocolName} {}`, validation: { ok: true } })) } });
     }
-    if (url.endsWith('/layout')) return r.fulfill({ json: { inventoryRevision: ++revision } });
+    if (url.endsWith('/layout')) {
+      saved.layout = { ...saved.layout, ...b.layout };
+      return r.fulfill({ json: { domain: saved, inventoryRevision: revision } });
+    }
     writes.push({ method, ...b });
     if (failure === 'DEPLOYMENT_FAILED') { failure = ''; return r.fulfill({ status: 500, json: { error: '部署失败，已回滚' } }); }
     if (b.inventoryRevision !== revision) return r.fulfill({ status: 409, json: { error: '库存已变化', code: 'STATE_CONFLICT' } });
     if (method === 'DELETE') { saved = null; sessions = []; }
     else { saved = { ...b }; sessions = b.sessionUpdates; for (const key of ['sessionUpdates', 'mode', 'inventoryRevision', 'previewId', 'candidateHash']) delete saved[key]; }
     revision++;
+    if (failure === 'LOST_RESPONSE') { failure = ''; return r.abort('connectionreset'); }
     return r.fulfill({ json: { domain: saved, inventoryRevision: revision, inventory: { ...inventory, sessions, ibgpDomains: saved ? [saved] : [] }, deployment: { applied: true, nodeResults: [{ nodeId: 'local', status: 'success' }] } } });
   });
   await page.goto('/'); await expect(page.locator('#authTitle')).toHaveText(/^(设置管理密码|登录 Birdbox)$/);
   await page.locator('#authPassword').fill('playwright-admin-password'); if (await page.locator('#authTitle').textContent() === '设置管理密码') await page.locator('#authConfirmation').fill('playwright-admin-password');
   await page.locator('#authSubmitButton').click(); await expect(page.locator('#appMain')).toBeVisible(); await page.locator('#ibgpWorkspaceTab').click(); await expect(page.locator('#ibgpName')).toHaveValue('Core');
-  return { writes, previews, errors, remoteChange() { revision++; saved.name = 'Remote Core'; }, fail() { failure = 'DEPLOYMENT_FAILED'; }, holdError() { held = true; failure = 'OLD_PREVIEW'; barrier = new Promise(r => { release = r; }); }, release() { held = false; failure = ''; release(); } };
+  return { writes, previews, errors,
+    onboardNode() {
+      revision++;
+      inventory.nodes.push({ ...inventory.nodes[0], id: 'spare', name: 'New Router', routerId: '192.0.2.33', igpAddress: '10.0.0.33' });
+      saved.members.push({ nodeId: 'spare', address: '10.0.0.33' });
+    },
+    loseResponse() { failure = 'LOST_RESPONSE'; }, remoteChange() { revision++; saved.name = 'Remote Core'; }, fail() { failure = 'DEPLOYMENT_FAILED'; }, holdError() { held = true; failure = 'OLD_PREVIEW'; barrier = new Promise(r => { release = r; }); }, release() { held = false; failure = ''; release(); } };
 }
 const protocol = (page: Page, side = 0) => page.locator('.ibgp-side-editor').nth(side).locator('input[pattern]').first();
 async function review(page: Page) {
@@ -114,4 +125,161 @@ test('iBGP selecting a disconnected member clears the previous pair without chan
  await expect(protocol(page)).toHaveValue('keep_existing_pair');
  await review(page); expect(h.previews.at(-1).adjacencies).toHaveLength(1);
  expect(h.writes).toHaveLength(0); expect(h.errors).toEqual([]);
+});
+
+test('iBGP drag follows the pointer, cancels cleanly and only patches the moved node', async ({ page }) => {
+  const h = await fixture(page);
+  const patches: Record<string, unknown>[] = [];
+  page.on('request', request => {
+    if (request.method() === 'PATCH' && request.url().endsWith('/layout')) patches.push(request.postDataJSON().layout);
+  });
+  const card = page.locator('.ibgp-node').filter({ hasText: 'E2E Router' });
+  const line = page.locator('.ibgp-edges line').first();
+  await expect(card).toBeVisible();
+  await card.scrollIntoViewIfNeeded();
+  const box = await card.boundingBox();
+  if (!box) throw new Error('missing iBGP node');
+  const startX = box.x + box.width / 2;
+  const startY = box.y + box.height / 2;
+  const edgeBefore = await line.evaluate(el => [Number(el.getAttribute('x1')), Number(el.getAttribute('y1'))]);
+  await page.mouse.move(startX, startY);
+  await page.mouse.down();
+  await page.mouse.move(startX + 24, startY + 23, { steps: 4 });
+  await card.dispatchEvent('pointercancel', { pointerId: 1, bubbles: true });
+  await page.mouse.up();
+  await expect.poll(async () => (await card.boundingBox())?.x).toBe(box.x);
+  expect(patches).toHaveLength(0);
+
+  await page.mouse.move(startX, startY);
+  await page.mouse.down();
+  await page.mouse.move(startX + 35, startY + 25, { steps: 5 });
+  const patch = page.waitForResponse(r => r.request().method() === 'PATCH' && r.url().endsWith('/layout'));
+  await page.mouse.up();
+  expect((await patch).ok()).toBe(true);
+  await expect(page.getByRole('button', { name: '保存位置' })).toBeEnabled();
+  expect(patches).toHaveLength(1);
+  expect(Object.keys(patches[0]!)).toEqual(['local']);
+  const after = await card.boundingBox();
+  expect(Math.abs(after!.x - box.x - 35)).toBeLessThan(1);
+  expect(Math.abs(after!.y - box.y - 25)).toBeLessThan(1);
+  const edgeAfter = await line.evaluate(el => [Number(el.getAttribute('x1')), Number(el.getAttribute('y1'))]);
+  expect(Math.abs(edgeAfter[0]! - edgeBefore[0]! - 35)).toBeLessThan(1);
+  expect(Math.abs(edgeAfter[1]! - edgeBefore[1]! - 25)).toBeLessThan(1);
+  const storedPosition = await card.evaluate(el => [el.style.left, el.style.top]);
+  expect(h.writes).toHaveLength(0);
+  expect(h.previews).toHaveLength(0);
+  await page.reload();
+  await page.locator('#ibgpWorkspaceTab').click();
+  await expect(card).toBeVisible();
+  await expect.poll(() => card.evaluate(el => [el.style.left, el.style.top])).toEqual(storedPosition);
+  expect(h.errors).toEqual([]);
+});
+
+test("iBGP reconciles a new domain and deletion after lost acknowledgements without repeating either write", async ({ page }) => {
+  const h = await fixture(page);
+  await page.getByRole("button", { name: "新建域", exact: true }).click();
+  await page.locator("#ibgpName").fill("Recovered Core");
+  await review(page);
+  h.loseResponse();
+  await apply(page);
+  await expect(page.locator("#toastRegion")).toContainText("已确认服务端 iBGP 配置与预检一致");
+  await expect(page.getByRole("combobox", { name: "选择 iBGP 域", exact: true })).toHaveValue("new_core");
+  await expect(page.locator("#ibgpName")).toHaveValue("Recovered Core");
+  await expect(page.locator(".ibgp-workspace .form-error")).toHaveCount(0);
+  h.loseResponse();
+  page.once("dialog", dialog => dialog.accept());
+  await page.locator(".ibgp-toolbar").getByRole("button", { name: "删除", exact: true }).click();
+  await expect(page.locator("#toastRegion")).toContainText("已确认服务端不再包含该 iBGP 域");
+  await expect(page.locator("#ibgpName")).not.toHaveValue("Recovered Core");
+  expect(h.writes.map(write => write.method)).toEqual(["POST", "DELETE"]);
+  expect(h.errors).toEqual([]);
+});
+
+test('iBGP refreshes an existing domain on return and never polls disconnected cards', async ({ page }) => {
+  const reads: string[] = [];
+  page.on('request', request => {
+    const match = new URL(request.url()).pathname.match(/^\/api\/nodes\/([^/]+)\/runtime$/);
+    if (match) reads.push(match[1]!);
+  });
+  const h = await fixture(page);
+  await expect(page.locator('.ibgp-node')).toHaveCount(2);
+  await page.locator('#resourceWorkspaceTab').click();
+  h.onboardNode();
+  reads.length = 0;
+  await page.locator('#ibgpWorkspaceTab').click();
+  const spare = page.locator('.ibgp-node').filter({ hasText: 'New Router' });
+  await expect(spare).toContainText('10.0.0.33');
+  await expect.poll(() => reads.includes('edge')).toBe(true);
+  expect(reads).not.toContain('spare');
+  await page.getByRole('button', { name: '添加连接', exact: true }).click();
+  await page.locator('.ibgp-node').filter({ hasText: 'E2E Router' }).click();
+  await spare.click();
+  await expect.poll(() => reads.includes('spare')).toBe(true);
+  await review(page);
+  expect(h.previews.at(-1)).toMatchObject({ inventoryRevision: 2, adjacencies: [
+    { id: 'pair' }, { leftNodeId: 'local', rightNodeId: 'spare' },
+  ] });
+  expect(h.writes).toHaveLength(0);
+  expect(h.errors).toEqual([]);
+});
+
+test('iBGP keeps edits and the original revision on return after another inventory change', async ({ page }) => {
+  const h = await fixture(page);
+  await protocol(page).fill('keep_draft');
+  page.once('dialog', dialog => dialog.accept());
+  await page.locator('#resourceWorkspaceTab').click();
+  h.onboardNode();
+  await page.locator('#ibgpWorkspaceTab').click();
+  await expect(protocol(page)).toHaveValue('keep_draft');
+  await page.getByRole('button', { name: /^保存域/ }).last().click();
+  await expect(page.getByRole('button', { name: '加载最新版本并对比' })).toBeVisible();
+  await page.getByRole('button', { name: '加载最新版本并对比' }).click();
+  await page.getByRole('button', { name: '保留本地草稿并重新预检' }).click();
+  await expect(page.getByRole('button', { name: /^确认应用/ })).toBeEnabled();
+  await page.getByRole('dialog', { name: '保存前预检' }).getByRole('button', { name: '取消', exact: true }).click();
+  await expect(page.locator('.ibgp-node')).toHaveCount(3);
+  await expect(protocol(page)).toHaveValue('keep_draft');
+  expect(h.previews.at(-1).inventoryRevision).toBe(2);
+  expect(h.writes).toHaveLength(0);
+  expect(h.errors).toEqual([]);
+});
+
+test("iBGP 真实预检允许空域，只使用两个端点明确填写的 IGP 地址", async ({ page }) => {
+  await page.goto("/");
+  await expect(page.locator("#authTitle")).toHaveText(/^(设置管理密码|登录 Birdbox)$/);
+  await page.locator("#authPassword").fill("playwright-admin-password");
+  if (await page.locator("#authTitle").textContent() === "设置管理密码") {
+    await page.locator("#authConfirmation").fill("playwright-admin-password");
+  }
+  await page.locator("#authSubmitButton").click();
+  await page.locator("#ibgpWorkspaceTab").click();
+  await page.getByRole("button", { name: "新建域", exact: true }).click();
+  await expect(page.locator(".ibgp-node")).toHaveCount(2);
+  async function preflight() {
+    const result = page.waitForResponse(r => r.url().endsWith("/api/ibgp-domains/preview"));
+    await page.getByRole("button", { name: /^保存域/ }).last().click();
+    const response = await result;
+    const data = await response.json();
+    expect(response.status(), data.error).toBe(200);
+    expect(data.valid).toBe(true);
+    await page.getByRole("dialog", { name: "保存前预检" }).getByRole("button", { name: "取消", exact: true }).click();
+    return data;
+  }
+  await expect(page.locator(".ibgp-workspace .protocol-context-strip")).toContainText("0 个域成员");
+  const empty = await preflight();
+  expect(empty.domain.members).toEqual([]);
+  expect(empty.affectedNodeIds).toEqual([]);
+  await page.getByRole("button", { name: "添加连接", exact: true }).click();
+  await page.locator(".ibgp-node").filter({ hasText: "E2E Router" }).click();
+  await page.locator(".ibgp-node").filter({ hasText: "E2E Edge" }).click();
+  await page.getByRole("button", { name: "同时查看双端", exact: true }).click();
+  const addresses = page.locator(".ibgp-side-editor .ibgp-transport-field input");
+  await expect(addresses).toHaveCount(2);
+  await addresses.nth(0).fill("10.10.0.1");
+  await addresses.nth(1).fill("10.10.0.2");
+  await expect(page.locator(".ibgp-workspace .protocol-context-strip")).toContainText("2 个域成员");
+  const pair = await preflight();
+  expect(pair.domain.members).toEqual([{ nodeId: "local", address: "10.10.0.1" }, { nodeId: "edge", address: "10.10.0.2" }]);
+  expect(pair.sides.find((item: { nodeId: string }) => item.nodeId === "local").config).toContain("10.10.0.2");
+  expect(pair.sides.find((item: { nodeId: string }) => item.nodeId === "edge").config).toContain("10.10.0.1");
 });

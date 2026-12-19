@@ -92,3 +92,66 @@ test('RPKI parser separates RTR state from channel counts; ROA parser handles re
  const many=Array.from({length:201},(_,i)=>`198.18.${i}.0/24-28 AS64512 [cache 00:00] * (100)`).join('\n');
  assert.equal(parseRoaEntries(many,'ipv4').entries.length,200); assert.equal(parseRoaEntries(many,'ipv4').truncated,true);
 });
+
+test("disabling a resource validates both the actual removal and the re-enabled draft", async t => {
+  const h = await setupResourceApi(t);
+  const created = (await h.request("POST", "/api/rpki", apply(await requestPreview(h, server())))).json();
+  const { id } = created.resource;
+  h.calls.length = 0;
+  h.failures.set("one:bird.stage", params => !params.config.includes("protocol rpki") && "removed protocol is still referenced");
+  const invalid = await requestPreview(h, { id, enabled: false });
+  assert.equal(invalid.valid, false);
+  assert.equal(invalid.configs[0].checked, true);
+  assert.match(invalid.configs[0].validation.stderr, /removed protocol/);
+  assert.equal(h.calls.length, 1);
+  h.calls.length = 0;
+  h.failures.clear();
+  const valid = await requestPreview(h, { id, enabled: false });
+  assert.equal(valid.valid, true);
+  assert.equal(h.calls.length, 2);
+  assert.equal(h.calls[0].params.config, valid.configs[0].config);
+  assert.match(h.calls[1].params.config, /protocol rpki/);
+  assert.equal((await h.store.read()).rpki[0].enabled, true);
+});
+
+test('editing an earlier RPKI source preserves declaration order in previews and writes', async t => {
+  const h = await setupResourceApi(t);
+  const original = (await h.service.createRpki(server())).payload.resource;
+  const other = (await h.service.createRpki(server({ name: 'api_rtr_two', remote: '192.0.2.101', roa4Table: 'OTHER_ROA4', roa6Table: 'OTHER_ROA6' }))).payload.resource;
+  h.calls.length = 0;
+  const id = original.id;
+  const label = await requestPreview(h, { id, label: '修改缓存备注' });
+  assert.equal(label.valid, true);
+  assert.equal(h.calls.length, 0);
+  const change = await requestPreview(h, { id, remote: '192.0.2.102' });
+  const response = await h.request('PUT', '/api/rpki/' + id, apply(change));
+  assert.equal(response.statusCode, 200, response.body);
+  assert.deepEqual((await h.store.read()).rpki.map(item => item.id), [id, other.id]);
+  assert.equal(h.calls.filter(call => call.method === 'bird.stage').at(-1).params.config, change.configs[0].config);
+});
+
+test("RPKI edits and deletion honor the same per-node references as the editor", async t => {
+  const h = await setupResourceApi(t);
+  const first = (await h.service.createRpki(server({ nodeIds: ["one"] }))).payload.resource;
+  const other = (await h.service.createRpki(server({ nodeIds: ["two"] }))).payload.resource;
+  await h.service.createPolicy("functions", {
+    name: "second_cache", nodeIds: ["two"],
+    source: "function second_cache() { return roa_check(API_ROA4, net, bgp_path.last) = ROA_VALID; }",
+  });
+  assert.equal((await h.service.getRpkiContext(first.id)).payload.references.length, 0);
+  assert.equal((await h.service.getRpkiContext(other.id)).payload.references.length, 1);
+  h.calls.length = 0;
+  const edit = await requestPreview(h, { id: first.id, roa4Table: "NODE_ONE_ROA4" });
+  const updated = await h.request("PUT", "/api/rpki/" + first.id, apply(edit));
+  assert.equal(updated.statusCode, 200, updated.body);
+  const restore = await requestPreview(h, { id: first.id, roa4Table: "API_ROA4" });
+  assert.equal((await h.service.updateRpki(first.id, apply(restore))).status, 200);
+  const removed = await h.request("DELETE", "/api/rpki/" + first.id);
+  assert.equal(removed.statusCode, 200, removed.body);
+  assert.deepEqual((await h.store.read()).rpki, [other]);
+  assert.ok(h.calls.every(call => call.nodeId === "one"));
+  h.calls.length = 0;
+  await assert.rejects(h.service.deleteRpki(other.id), /引用/);
+  await assert.rejects(h.service.previewRpki({ id: other.id, roa4Table: "RENAMED" }), /引用/);
+  assert.equal(h.calls.length, 0);
+});

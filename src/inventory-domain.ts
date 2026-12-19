@@ -27,11 +27,20 @@ import {
   normalizePolicyFilter,
   normalizePolicyFunction,
   renderBirdConfig,
-  renderBirdConfigBundle,
 } from "./bird.js";
+import { policySource, protocolPolicyUses } from "../packages/contracts/src/policy-uses.js";
+import { renderNodeConfig, renderNodeBundle, type NodeRenderInputs } from "./bird-render.js";
 import { fail } from "./errors.js";
 
 export type PolicyResource = PolicyDefine | PolicyFunction | PolicyFilter;
+
+/** Replace an existing declaration in place. Rendering and previews both
+ * depend on list order, even when the only edit is to a display label. */
+export function putResource<T extends { id: string }>(items: T[], resource: T): void {
+  const index = items.findIndex(item => item.id === resource.id);
+  if (index < 0) items.push(resource);
+  else items[index] = resource;
+}
 
 export function findNode(state: Inventory, nodeId: string): ManagedNode {
   const node = state.nodes.find((item) => item.id === nodeId);
@@ -136,49 +145,44 @@ export function resourceReferencesSymbol(
     const providerIds = scopedNodeIds(provider), consumerIds = scopedNodeIds(consumer);
     return providerIds === null || consumerIds === null || providerIds.some(id => consumerIds.includes(id));
   };
-  return [...state.defines, ...state.functions, ...state.filters].some((resource) => {
-    const source = "source" in resource ? resource.source : resource.type === "expression" ? resource.value : "";
-    return resource.id !== excludedId && overlaps(resource) && birdSourceReferencesSymbol(source, symbol);
-  }) || state.staticProtocols.some((resource) => {
-    const sources = [resource.raw, ...Object.values(resource.routeFilters).map((filter) => filter.custom), ...(resource.routes ?? []).map(route => route.filter.custom)];
-    return resource.id !== excludedId && overlaps(resource) && sources.some((source) => birdSourceReferencesSymbol(source, symbol));
-  });
+  for (const resource of [...state.defines, ...state.functions, ...state.filters]) {
+    if (resource.id !== excludedId && overlaps(resource) && birdSourceReferencesSymbol(policySource(resource), symbol)) return true;
+  }
+  for (const use of protocolPolicyUses(state)) {
+    if (use.symbols.has(symbol) && overlaps(use.scope)) return true;
+  }
+  return false;
+}
+
+function nodeRenderInputs(state: Inventory, node: ManagedNode): NodeRenderInputs {
+  return {
+    node,
+    peers: nodePeers(state, node.id),
+    sessions: nodeSessions(state, node.id),
+    functions: nodePolicyResources(state, "functions", node.id),
+    filters: nodePolicyResources(state, "filters", node.id),
+    defines: nodePolicyResources(state, "defines", node.id),
+    rpki: nodeRPKIResources(state, node.id),
+    staticProtocols: nodeStaticProtocols(state, node.id),
+    sourcePolicies: nodeSourcePolicies(state, node.id),
+    ospfDomains: state.ospfDomains,
+    directProtocols: state.directProtocols.filter(item => item.nodeId === node.id),
+    kernelProtocols: state.kernelProtocols.filter(item => resourceAppliesToNode(item, node.id)),
+    pipeProtocols: state.pipeProtocols.filter(item => resourceAppliesToNode(item, node.id)),
+  };
 }
 
 export function configForNode(state: Inventory, node: ManagedNode): string {
-  return renderBirdConfig(
-    node,
-    nodePeers(state, node.id),
-    nodeSessions(state, node.id),
-    nodePolicyResources(state, "functions", node.id),
-    nodePolicyResources(state, "filters", node.id),
-  nodePolicyResources(state, "defines", node.id),
-  nodeRPKIResources(state, node.id),
-  nodeStaticProtocols(state, node.id),
-  nodeSourcePolicies(state, node.id),
-  state.ospfDomains,
-    state.directProtocols.filter((item) => item.nodeId === node.id),
-    state.kernelProtocols.filter((item) => resourceAppliesToNode(item, node.id)),
-    state.pipeProtocols.filter((item) => resourceAppliesToNode(item, node.id)),
-  );
+  return renderNodeConfig(nodeRenderInputs(state, node));
 }
 
 export function configBundleForNode(state: Inventory, node: ManagedNode) {
-  return renderBirdConfigBundle(
-    node,
-    nodePeers(state, node.id),
-    nodeSessions(state, node.id),
-    nodePolicyResources(state, "functions", node.id),
-    nodePolicyResources(state, "filters", node.id),
-  nodePolicyResources(state, "defines", node.id),
-  nodeRPKIResources(state, node.id),
-  nodeStaticProtocols(state, node.id),
-  nodeSourcePolicies(state, node.id),
-  state.ospfDomains,
-    state.directProtocols.filter((item) => item.nodeId === node.id),
-    state.kernelProtocols.filter((item) => resourceAppliesToNode(item, node.id)),
-    state.pipeProtocols.filter((item) => resourceAppliesToNode(item, node.id)),
-  );
+  return renderNodeBundle(nodeRenderInputs(state, node));
+}
+
+/** A clean include uses the same header as a node without assigned resources. */
+export function emptyConfigForNode(node: ManagedNode) {
+  return { main: renderBirdConfig(node, [], [], [], [], [], [], []), resources: [], removedResources: [] };
 }
 
 export function staticValidationError(config: string, diagnostic: unknown, fallback: string): string {

@@ -32,6 +32,11 @@ const emit = defineEmits<{
 }>();
 
 const model = defineModel<BgpSession>({ required: true });
+// Replacing the model notifies the parent to update the opposite peer too.
+const localAddress = computed({
+  get: () => model.value.localAddress ?? "",
+  set: (value: string) => { model.value = { ...model.value, localAddress: value }; },
+});
 const activeFamily = ref<AddressFamily>("ipv4");
 const formId = useId();
 const families = ["ipv4", "ipv6"] as const satisfies readonly AddressFamily[];
@@ -91,11 +96,11 @@ const visibleFilters = computed(() =>
         <label :for="`${formId}-local-address`">本端 BGP 地址（IGP / Loopback）</label>
         <input
           :id="`${formId}-local-address`"
-          v-model.trim="model.localAddress"
+          v-model.trim="localAddress"
           placeholder="IPv4 或 IPv6 地址"
           autocomplete="off"
         />
-        <small class="field-hint">此地址属于节点，会影响该节点的其他 iBGP 会话。</small>
+        <small class="field-hint">同域内使用该节点原地址的会话会同步更新。</small>
       </div>
       <div class="field">
         <label :for="`${formId}-port`">本地端口</label

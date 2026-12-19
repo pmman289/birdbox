@@ -1,8 +1,8 @@
 # Birdbox 用户 Wiki
 
-Birdbox 是一个面向 BIRD 2 的 Web 控制台。它通过 SSH 管理路由节点，在浏览器中完成 eBGP Peer、BGP 会话、CIDR Define、Static Protocol、Function、Filter、RPKI 和源地址出口映射的配置、预检与部署。
+Birdbox 是一个面向 BIRD 2 的 Web 控制台。新节点通过 Agent 主动连接控制器，已有 SSH 节点可继续使用。管理员可以在浏览器中配置、预检和部署 eBGP、iBGP、OSPF、静态路由、路由策略、RPKI 和源地址出口映射。
 
-Birdbox 只维护目标节点上的独立 Include 文件，不会用自己的配置替换系统 BIRD 主配置。每次变更都会先在目标节点上检查完整配置，通过后才切换生成文件并执行 `configure`。
+Birdbox 只维护目标节点上的独立 Include 文件，不会用自己的配置替换系统 BIRD 主配置。下发 BIRD 配置前，控制器会先在目标节点检查完整候选配置，通过后才切换生成文件并执行 `configure`。
 
 ## 适用场景
 
@@ -18,7 +18,8 @@ Birdbox 只维护目标节点上的独立 Include 文件，不会用自己的配
 
 ```mermaid
 flowchart LR
-  C[Birdbox 控制器] -->|SSH| N[受管节点]
+  N[受管节点] -->|Agent 长轮询| C[Birdbox 控制器]
+  C -->|已有 SSH 连接| N
   N --> P[eBGP Peer]
   P --> S[BGP 会话]
   D[Define] --> S
@@ -38,18 +39,18 @@ flowchart LR
 
 1. [[快速开始]]：从空环境建立第一条会话。
 2. [[部署与初始化]]：完成 Docker Compose 部署和首次登录。
-3. [[节点接入与退役]]：理解 Include、SSH 密钥和节点生命周期。
+3. [[节点接入与退役]]：了解 Agent、SSH、Include 和节点生命周期。
 4. [[Peer 与 BGP 会话]]：配置会话和导入导出策略。
 5. [[路由策略与资源]]、[[Static 路由]]、[[RPKI]]、[[源地址出口映射]]：管理可复用资源。
 6. [[生产最佳实践]]、[[备份、升级与恢复]]、[[故障排查]]：投入生产前完成运维准备。
 
 ## 关键边界
 
-- 当前界面只支持 SSH Include 节点；不应把容器本身当作 BIRD 节点。
+- 新增节点需要能访问 `BIRDBOX_PUBLIC_URL`。BIRD 在受管节点上运行。
 - 目标节点应运行与当前版本兼容的 BIRD 2，界面高级参数按 BIRD 2.19.1 设计。
 - Birdbox 生成的文件会被后续部署替换，不要直接编辑。
 - Birdbox 不自动删除主配置中的 Include 行，也不自动删除目标用户的控制器公钥。
-- “预检配置”不会提交库存；资源页面中的“预检、保存并应用”会直接部署到所有受影响节点。
+- 预检不会提交库存。保存路由配置时只下发实际变化的节点。节点重装后可通过“测试连接”再“保存节点”重新同步。
 - 生产数据可能包含 Peer 地址、ASN、TCP 认证密钥和私有策略。公开截图或提交 Issue 前必须脱敏。
 
 ## Wiki 页面

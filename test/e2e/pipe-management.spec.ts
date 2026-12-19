@@ -8,21 +8,26 @@ async function authenticate(page: Page) {
   await page.locator("#authSubmitButton").click(); await expect(page.locator("#appMain")).toBeVisible();
 }
 async function fixture(page: Page) {
-  let pipes: PipeProtocol[] = [], fail = false; const writes: Array<{ method: string; body: any }> = [];
-  await page.route("**/api/dashboard**", async route => { const response = await route.fetch(); const data = await response.json(); data.inventory.pipeProtocols = pipes; data.pipeProtocols = pipes; await route.fulfill({ response, json: data }); });
+  let pipes: PipeProtocol[] = [], fail = false, lost = false, revision = 7; const writes: Array<{ method: string; body: any }> = [];
+  await page.route("**/api/dashboard**", async route => { const response = await route.fetch(); const data = await response.json(); data.inventoryRevision = revision; data.inventory.pipeProtocols = pipes; data.pipeProtocols = pipes; await route.fulfill({ response, json: data }); });
   await page.route(/\/api\/pipes(?:[/?].*)?$/, async route => {
     const url = new URL(route.request().url()), method = route.request().method();
     if (url.pathname.endsWith("/tables")) return route.fulfill({ json: { tables: ["local", "edge"].flatMap(nodeId => [{ nodeId, name: "master4", family: "ipv4" }, { nodeId, name: "master6", family: "ipv6" }]) } });
-    if (url.pathname.endsWith("/preview")) { const body = route.request().postDataJSON(); return route.fulfill({ json: { valid: true, resource: body, configs: [{ nodeId: "local", config: `protocol pipe ${body.name} { table ${body.table.name}; peer table ${body.peerTable.name}; }`, validation: { ok: true, stdout: "Syntax OK", stderr: "" } }] } }); }
+    if (url.pathname.endsWith("/preview")) { const body = route.request().postDataJSON(); return route.fulfill({ json: { valid: true, previewId: "reviewed-pipe", candidateHash: "reviewed-hash", inventoryRevision: revision, resource: { ...body, id: body.id ?? "saved_pipe" }, configs: [{ nodeId: "local", config: `protocol pipe ${body.name} { table ${body.table.name}; peer table ${body.peerTable.name}; }`, validation: { ok: true, stdout: "Syntax OK", stderr: "" } }] } }); }
     if (url.pathname.endsWith("/runtime")) return route.fulfill({ json: { resourceId: "saved_pipe", lastCheckedAt: new Date().toISOString(), nodes: [{ nodeId: "local", ok: true, state: "up", primary: { table: "master4", imported: 0, exported: 1 }, peer: { table: "peer4", imported: null, exported: null }, raw: "Pipe up" }, { nodeId: "edge", ok: false, state: "error", error: "Agent offline", primary: { imported: null, exported: null }, peer: {} }] } });
     if (url.pathname.endsWith("/routes")) return route.fulfill({ json: { resourceId: "saved_pipe", nodeId: url.searchParams.get("nodeId"), side: url.searchParams.get("side"), family: "ipv4", table: url.searchParams.get("side") === "peer" ? "peer4" : "master4", routes: [{ prefix: "198.51.100.0/24", summary: "blackhole [original_static 00:00] * (200)", details: "Type: static univ\nBGP.local_pref: 177" }], truncated: true, limit: 200 } });
-    if (method === "DELETE") { pipes = []; writes.push({ method, body: null }); return route.fulfill({ json: { inventory: { pipeProtocols: [] } } }); }
+    if (method === "DELETE") { pipes = []; writes.push({ method, body: route.request().postDataJSON() }); revision++; return route.fulfill({ json: { inventory: { pipeProtocols: [] } } }); }
     const body = route.request().postDataJSON(); writes.push({ method, body });
     if (fail) return route.fulfill({ status: 422, json: { error: "节点预检失败，未应用" } });
-    pipes = [{ ...body, id: "saved_pipe" }]; return route.fulfill({ json: { resource: pipes[0] } });
+    revision++;
+    const saved = { ...body, id: "saved_pipe" };
+    for (const key of ["previewId", "candidateHash", "inventoryRevision", "mode"]) delete saved[key];
+    pipes = [saved];
+    if (lost) { lost = false; return route.abort("connectionreset"); }
+    return route.fulfill({ json: { resource: pipes[0] } });
   });
   await authenticate(page); await page.locator("#resourceWorkspaceTab").click(); await page.locator("#resourcePipesTab").click();
-  return { writes, setFail(value: boolean) { fail = value; } };
+  return { writes, setFail(value: boolean) { fail = value; }, loseNext() { lost = true; } };
 }
 test("Pipe CRUD, independent direction policies, preflight failure retains draft, runtime routes", async ({ page }) => {
   const h = await fixture(page);
@@ -37,6 +42,7 @@ test("Pipe CRUD, independent direction policies, preflight failure retains draft
   await page.locator("#pipeName").fill("test_pipe"); await expect(page.locator("#pipePreview")).toHaveCount(0);
   h.setFail(true); await dialog.getByRole("button", { name: "保存并应用", exact: true }).click(); await expect(dialog.getByRole("alert")).toContainText("节点预检失败"); await expect(page.locator("#pipeLabel")).toHaveValue("测试传递");
   h.setFail(false); await dialog.getByRole("button", { name: "保存并应用", exact: true }).click(); await expect(dialog).not.toBeVisible();
+  expect(h.writes.at(-1)?.body).toMatchObject({ mode: "apply", previewId: "reviewed-pipe", candidateHash: "reviewed-hash", inventoryRevision: 7 });
   expect(h.writes.at(-1)?.body.exportPolicy.formAction).toBe("none"); expect(h.writes.at(-1)?.body.importPolicy.formAction).toBe("all");
   await page.getByRole("button", { name: "查看 Pipe test_pipe 运行态" }).click();
   const runtime = page.locator("#pipeRuntimeDialog"); await expect(runtime).toContainText("运行中"); await expect(runtime).toContainText("Agent offline");
@@ -46,6 +52,7 @@ test("Pipe CRUD, independent direction policies, preflight failure retains draft
   await page.getByRole("button", { name: "编辑 Pipe test_pipe", exact: true }).click(); await expect(page.locator("#pipeLabel")).toHaveValue("测试传递");
   await page.locator("#pipeFamily").selectOption("ipv6"); await expect(page.locator("#pipeTable")).toHaveValue("master6");
   page.once("dialog", d => d.accept()); await dialog.getByRole("button", { name: "删除 Pipe", exact: true }).click(); await expect(dialog).not.toBeVisible(); await expect(page.locator("#managementPipeRows")).toContainText("尚无 Pipe");
+  expect(h.writes.at(-1)).toEqual({ method: "DELETE", body: { inventoryRevision: 8 } });
   // New after edit must not retain the old editing ID in preview payload.
   await page.getByRole("button", { name: "+ 添加 Pipe", exact: true }).click(); await page.locator("#pipeLabel").fill("新资源"); await page.locator("#pipePeerTable").fill("new_peer");
   const request = page.waitForRequest(r => r.url().endsWith("/api/pipes/preview")); await dialog.getByRole("button", { name: "预检配置", exact: true }).click(); expect((await request).postDataJSON().id).toBeUndefined();
@@ -91,4 +98,28 @@ test("Pipe route errors and stale data stay isolated when switching nodes and ta
     await runtime.getByLabel("路由节点").selectOption("edge"); await expect(runtime).toContainText("该节点暂时离线"); await expect(runtime).not.toContainText("CURRENT_ROUTE");
     await runtime.getByLabel("路由节点").selectOption("local"); await expect(runtime).toContainText("CURRENT_ROUTE"); await expect(runtime).not.toContainText("该节点暂时离线");
   } finally { release(); await page.unrouteAll({ behavior: "ignoreErrors" }); }
+});
+
+test("Pipe reconciles a lost create acknowledgement by ID before the next edit", async ({ page }) => {
+  const h = await fixture(page);
+  const dialog = page.locator("#pipeDialog");
+  await page.getByRole("button", { name: "+ 添加 Pipe", exact: true }).click();
+  await page.locator("#pipeLabel").fill("已保存的草稿");
+  await page.locator("#pipePeerTable").fill("peer4");
+  h.loseNext();
+  const save = dialog.getByRole("button", { name: "保存并应用", exact: true });
+  await save.click();
+  const compare = dialog.getByRole("region", { name: "库存冲突对比" });
+  await expect(compare).toBeVisible();
+  await expect(save).toBeDisabled();
+  await compare.getByRole("button", { name: "加载最新版本并对比" }).click();
+  await expect(compare).toContainText("已保存的草稿");
+  await compare.getByRole("button", { name: "保留草稿，重新预检" }).click();
+  await expect(dialog.locator("#pipePreview")).toContainText("预检通过");
+  await expect(page.locator("#pipeLabel")).toHaveValue("已保存的草稿");
+  await page.locator("#pipeLabel").fill("新修改");
+  await save.click();
+  await expect(dialog).not.toBeVisible();
+  expect(h.writes.map(item => item.method)).toEqual(["POST", "PUT"]);
+  expect(h.writes.at(-1)?.body).toMatchObject({ inventoryRevision: 8, id: "saved_pipe", label: "新修改" });
 });

@@ -1,0 +1,132 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+
+import { summarizeInventoryHealth } from "../src/dashboard-service.js";
+import { setupResourceApi } from "./helpers/resource-api.js";
+import {
+  editorSessionSnapshot, runtimeDashboardSnapshot, sessionProtocolEnabledSnapshot,
+} from "../apps/web/src/dashboard/session-control-state.ts";
+import {
+  clearDashboard, loadDashboard, refreshDashboardRuntime, setDashboardSnapshot, useDashboardStore,
+} from "../apps/web/src/dashboard/dashboard-store.ts";
+
+function initial() {
+  const nodes = [{ id: "one", name: "One" }, { id: "two", name: "Two" }];
+  const session = { id: "x", nodeId: "one", peerId: "p", enabled: true, protocolName: "ext" };
+  const sessions = [session,
+    { ...session, id: "y", peerId: "i", protocolName: "internal", sessionType: "ibgp" },
+    { ...session, id: "z", peerId: "q", nodeId: "two" },
+    { ...session, id: "off", peerId: "o", protocolName: "off", enabled: false },
+  ];
+  const protocol = { name: "ext", configured: true, established: true, disabled: false, imported: 14, state: "Established" };
+  const peer = { id: "p", nodeId: "one", session, protocol };
+  const inventory = { nodes, sessions };
+  const runtime = { nodeId: "one", reachable: true, bird2: true, protocols: [protocol, { ...protocol, name: "internal" }] };
+  const other = { ...runtime, nodeId: "two", protocols: [protocol] };
+  const dashboard = {
+    node: nodes[0], inventory, selectedPeer: peer, peers: [peer], runtime, established: true,
+    health: summarizeInventoryHealth(inventory, [runtime, other]),
+  };
+  const response = { nodeId: "one", runtime, sessions: sessions.filter(item => item.nodeId === "one"), config: "live", events: [] };
+  return { dashboard, response, other };
+}
+
+test("node refresh and initial dashboard agree on missing, disabled, offline and restored protocols", () => {
+  const { dashboard, response, other } = initial();
+  const { runtime } = response;
+  assert.equal(dashboard.health.normalSessions, 3);
+  const missing = runtimeDashboardSnapshot(dashboard, { ...response, runtime: { ...runtime, protocols: [] } });
+  assert.equal(missing.selectedPeer.protocol.state, null);
+  assert.equal(missing.selectedPeer.protocol.imported, null);
+  assert.equal(missing.selectedPeer.protocol.configured, false);
+  assert.equal(missing.established, false);
+  assert.equal(missing.health.normalSessions, 1);
+  assert.equal(missing.health.nodeStatuses[0].status, "warning");
+  let snapshot = missing;
+  for (const next of [
+    { ...runtime, protocols: runtime.protocols.map(item => ({ ...item, disabled: true })) },
+    { ...runtime, reachable: false }, { ...runtime, bird2: false }, runtime,
+  ]) {
+    snapshot = runtimeDashboardSnapshot(snapshot, { ...response, runtime: next });
+    assert.deepEqual(snapshot.health, summarizeInventoryHealth(dashboard.inventory, [next, other]));
+    assert.equal(snapshot.established, next === runtime);
+    assert.equal(snapshot.health.activeSessions, 3);
+  }
+  assert.equal(dashboard.selectedPeer.protocol.imported, 14);
+  assert.equal(runtimeDashboardSnapshot(snapshot, { ...response, runtime: other }), snapshot);
+});
+
+test("session control and editor changes update node and global counts together without touching a namesake on another node", () => {
+  const { dashboard, response } = initial();
+  assert.equal(sessionProtocolEnabledSnapshot(dashboard, "z", false), dashboard);
+  const stopped = sessionProtocolEnabledSnapshot(dashboard, "x", false);
+  assert.equal(stopped.health.normalSessions, 2);
+  assert.equal(stopped.health.nodeStatuses[0].normalSessions, 1);
+  assert.equal(stopped.health.nodeStatuses[1].normalSessions, 1);
+  assert.equal(stopped.health.nodeStatuses[0].status, "warning");
+  const renamed = { ...response.sessions[0], protocolName: "new" };
+  const applied = editorSessionSnapshot(dashboard, "p", renamed, { session: renamed, config: "edited", established: false });
+  assert.equal(applied.selectedPeer.protocol.state, "Starting");
+  assert.equal(applied.established, false);
+  assert.equal(applied.health.normalSessions, 2);
+  assert.equal(applied.config, "edited");
+  assert.deepEqual(applied.runtime.protocols.map(item => item.name), ["internal", "new"]);
+  assert.equal(editorSessionSnapshot(applied, "other", null), applied);
+  const deleted = editorSessionSnapshot(applied, "p", null);
+  assert.equal(deleted.selectedPeer.protocol, null);
+  assert.equal(deleted.health.activeSessions, 2);
+  assert.equal(deleted.health.status, "ready");
+});
+
+test("an old refresh cannot block or overwrite a new selection or a later login", async (t) => {
+  const { dashboard, response } = initial();
+  const pending = [];
+  const oldWindow = globalThis.window;
+  globalThis.window = Object.assign(new EventTarget(), { setTimeout, clearTimeout });
+  t.after(() => { clearDashboard(); globalThis.window = oldWindow; });
+  t.mock.method(globalThis, "fetch", (_url, { signal }) => new Promise(resolve => pending.push({ signal, resolve })));
+  setDashboardSnapshot(dashboard);
+  const old = refreshDashboardRuntime();
+  const load = loadDashboard("one", "p");
+  assert.equal(pending[0].signal.aborted, true);
+  pending[1].resolve(Response.json(dashboard));
+  await load;
+  const beforeLogout = refreshDashboardRuntime();
+  clearDashboard();
+  assert.equal(pending[2].signal.aborted, true);
+  setDashboardSnapshot(dashboard);
+  const live = refreshDashboardRuntime();
+  pending[0].resolve(Response.json({ ...response, config: "stale" }));
+  pending[2].resolve(Response.json({ ...response, config: "logged out" }));
+  assert.equal(await old, null);
+  assert.equal(await beforeLogout, null);
+  assert.equal(await refreshDashboardRuntime(), null);
+  assert.equal(pending.length, 4);
+  pending[3].resolve(Response.json(response));
+  await live;
+  assert.equal(useDashboardStore().dashboard.value.config, "live");
+});
+
+test("concurrent dashboards only share unfinished inspections from the same revision", async (t) => {
+  const h = await setupResourceApi(t);
+  const gate = Promise.withResolvers();
+  const started = Promise.withResolvers();
+  h.failures.set("one:bird.inspect", async () => { started.resolve(); await gate.promise; });
+  const reads = () => h.calls.filter(call => call.nodeId === "one" && call.method === "bird.inspect").length;
+  const first = h.request("GET", "/api/dashboard?nodeId=one").then(r => r.statusCode);
+  await started.promise;
+  const second = h.request("GET", "/api/dashboard?nodeId=two").then(r => r.statusCode);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(reads(), 1);
+  const state = await h.store.read();
+  const draft = structuredClone(state);
+  draft.nodes[0].name = "renamed";
+  await h.store.replace(state, draft);
+  const third = h.request("GET", "/api/dashboard").then(r => r.statusCode);
+  await new Promise(resolve => setImmediate(resolve));
+  gate.resolve();
+  assert.deepEqual(await Promise.all([first, second, third]), [200, 200, 200]);
+  assert.equal(reads(), 2);
+  assert.equal((await h.request("GET", "/api/dashboard")).statusCode, 200);
+  assert.equal(reads(), 3);
+});

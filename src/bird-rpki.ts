@@ -2,7 +2,8 @@ import net from "node:net";
 
 import type { Inventory, RpkiFileSource, RpkiServerSource, RpkiSource } from "../packages/contracts/src/inventory.js";
 import type { RpkiEditorContext } from "../packages/contracts/src/api.js";
-import { birdSourceReferencesSymbol } from "../packages/contracts/src/bird-source-identifiers.js";
+import { policySource, protocolPolicyUses } from "../packages/contracts/src/policy-uses.js";
+import { birdIdentifiers } from "../packages/contracts/src/bird-source-identifiers.js";
 import { resourceScopeContains } from "../packages/contracts/src/resource-scope.js";
 import {
   assertValidation,
@@ -21,18 +22,28 @@ type UnknownRecord = Record<string, unknown>;
 
 export function rpkiReferences(inventory: Inventory, resource: RpkiSource): RpkiEditorContext["references"] {
   const symbols = [resource.name, resource.roa4Table, resource.roa6Table].filter((name): name is string => name !== null);
-  const references: RpkiEditorContext["references"] = [];
-  for (const kind of ["defines", "functions", "filters", "statics"] as const) {
-    const resources = kind === "statics" ? inventory.staticProtocols : inventory[kind];
-    for (const consumer of resources) {
-      if (!resourceScopeContains(resource, consumer)) continue;
-      const source = "source" in consumer ? consumer.source : "type" in consumer ? consumer.type === "expression" ? consumer.value : ""
-        : [consumer.raw, ...Object.values(consumer.routeFilters).map(item => item.custom), ...(consumer.routes ?? []).map(item => item.filter.custom)].join("\n");
-      const used = symbols.filter(symbol => birdSourceReferencesSymbol(source, symbol));
-      if (used.length) references.push({ kind, id: consumer.id, label: consumer.label, symbols: used });
+  type Reference = RpkiEditorContext["references"][number];
+  const references = new Map<string, Reference>();
+  function add(kind: Reference["kind"], id: string, label: string, identifiers: Set<string>) {
+    const used = symbols.filter(symbol => identifiers.has(symbol));
+    if (!used.length) return;
+    const key = `${kind}:${id}`;
+    const previous = references.get(key);
+    references.set(key, { kind, id, label, symbols: [...new Set([...(previous?.symbols ?? []), ...used])] });
+  }
+  for (const kind of ["defines", "functions", "filters"] as const) {
+    for (const consumer of inventory[kind]) {
+      if (resourceScopeContains(resource, consumer)) {
+        add(kind, consumer.id, consumer.label, birdIdentifiers(policySource(consumer)));
+      }
     }
   }
-  return references;
+  for (const use of protocolPolicyUses(inventory)) {
+    if (use.kind !== "sourcePolicies" && resourceScopeContains(resource, use.scope)) {
+      add(use.kind, use.id, use.label, use.symbols);
+    }
+  }
+  return [...references.values()];
 }
 
 const RPKI_SOURCE_TYPES = new Set(["file", "server"] as const);

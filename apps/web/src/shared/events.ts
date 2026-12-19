@@ -1,5 +1,4 @@
 import type { DashboardResponse } from "@birdbox/contracts/api";
-import type { PolicyCollection } from "@birdbox/contracts/inventory";
 
 export type ToastType = "" | "success" | "error";
 
@@ -52,16 +51,11 @@ declare global {
     "birdbox:pipe-runtime-open": CustomEvent<{ id: string }>;
     "birdbox:resource-edit": CustomEvent<{ kind: ResourceEditKind; id: string }>;
     "birdbox:resource-create": CustomEvent<{ kind: ResourceEditKind }>;
-    "birdbox:resource-move": CustomEvent<{
-      collection: PolicyCollection;
-      id: string;
-      direction: "up" | "down";
-      button: HTMLButtonElement;
-    }>;
     "birdbox:resource-tab-select": CustomEvent<{ target: ResourceWorkspaceTarget }>;
     "birdbox:agent-batch-upgrade": CustomEvent<{ nodeIds: string[] }>;
     "birdbox:mutation-start": CustomEvent<MutationStartEventDetail>;
     "birdbox:mutation-end": CustomEvent<{ requestId: number }>;
+    "birdbox:deployment-committed": CustomEvent<{ path: string; method: string }>;
     "birdbox:unknown-mutation-outcome": CustomEvent<{ path: string; method: string }>;
     "birdbox:toast": CustomEvent<ToastEventDetail>;
     "birdbox:workspace-resource-open": CustomEvent<{ target: ResourceWorkspaceTarget }>;

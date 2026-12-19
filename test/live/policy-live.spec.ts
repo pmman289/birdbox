@@ -1,4 +1,4 @@
-import { expect, test } from '@playwright/test';
+import { expect, test } from '../helpers/demo-browser.js';
 
 test.afterEach(async ({ page }) => { await page.request.post('/api/auth/logout'); });
 

@@ -1,8 +1,10 @@
-import { promises as fs } from "node:fs";
+import { promises as fs, rmSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { isolatedNodeProcess } from "./node-process.js";
 
 const root = await fs.mkdtemp(path.join(os.tmpdir(), "birdbox-e2e-"));
+process.once("exit", () => rmSync(root, { recursive: true, force: true }));
 const dataDir = path.join(root, "data");
 const nodesFile = path.join(root, "nodes.json");
 
@@ -54,7 +56,32 @@ process.env.BIRDBOX_DATABASE_URL = "memory:";
 process.env.BIRDBOX_DATA_DIR = dataDir;
 process.env.BIRDBOX_NODES_FILE = nodesFile;
 process.env.BIRDBOX_PORT ??= "31000";
-process.env.BIRDBOX_HOST = "0.0.0.0";
+process.env.BIRDBOX_HOST = "127.0.0.1";
+process.env.BIRDBOX_PUBLIC_URL = `http://127.0.0.1:${process.env.BIRDBOX_PORT}`;
+process.env.BIRDBOX_RUNTIME_DIR = path.join(root, "runtime");
+process.env.BIRDBOX_SOCKET_PATH = path.join(root, "bird.ctl");
+process.env.BIRDBOX_PID_PATH = path.join(root, "bird.pid");
+process.env.BIRDBOX_SSH_KEY_PATH = path.join(dataDir, "ssh/id_ed25519");
+process.env.BIRDBOX_KNOWN_HOSTS_PATH = path.join(dataDir, "ssh/known_hosts");
 process.env.BIRDBOX_SECURE_COOKIE = "false";
+process.env.BIRDBOX_SETUP_TOKEN = "";
+process.env.BIRDBOX_TRUST_PROXY = "false";
 
-await import("../../src/server.js");
+// Load runtime settings after pinning all fixture paths. A long browser run
+// may own the normal bundle while another run verifies a separate build.
+const { startController } = await import("../../src/controller.js");
+const { controllerSettings } = await import("../../src/controller-settings.js");
+const { MemoryDatabase } = await import("../../src/database.js");
+const project = path.resolve(import.meta.dirname, "../..");
+const settings = controllerSettings(project, process.env);
+if (process.env.BIRDBOX_E2E_PUBLIC_DIR) settings.publicDirectory = path.resolve(process.env.BIRDBOX_E2E_PUBLIC_DIR);
+const { version } = JSON.parse(await fs.readFile(path.join(project, "package.json"), "utf8"));
+const server = await startController({
+  settings, database: new MemoryDatabase(), appVersion: version,
+  adapters: {
+    runNodeProcess: isolatedNodeProcess(root),
+    resolveIrr: async () => { throw new Error("测试节点不执行外部 IRR 查询"); },
+  },
+});
+process.once("SIGTERM", () => void server.close());
+process.once("SIGINT", () => void server.close());
