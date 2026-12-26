@@ -44,6 +44,30 @@ test("the v1 delivery handshake authorizes exactly the offered task and retries 
   assert.equal(broker.stats().pending, 0);
 });
 
+test("v1 handover keeps compatibility heartbeats but isolates registration, task delivery and receipts", async t => {
+  const { broker, post, nodeId } = await setup(t);
+  const body = { protocolVersion: 1, capabilities: ["bird.apply", "task.delivery_ack"] };
+  assert.equal((await post("register", body)).statusCode, 200);
+  const next = "Bearer " + await broker.issueToken(nodeId, { preserveExisting: true });
+  assert.equal((await post("register", body, next)).statusCode, 200);
+  assert.deepEqual((await post("heartbeat")).json(), { ok: true });
+  const pending = broker.dispatch(nodeId, "bird.apply");
+  for (const [endpoint, payload] of [["register", body], ["tasks/poll", { deliveryAck: true }]]) {
+    const rejected = await post(endpoint, payload);
+    assert.equal(rejected.statusCode, 409);
+    assert.equal(rejected.json().code, "AGENT_REGISTRATION_REPLACED");
+  }
+  const { taskId, deliveryId } = (await post("tasks/poll", { deliveryAck: true }, next)).json().task;
+  const endpoint = "tasks/" + taskId + "/result";
+  const result = { taskId, deliveryId, ok: true };
+  assert.equal((await post("heartbeat", { taskId, deliveryId })).json().accepted, false);
+  assert.equal((await post("heartbeat", { taskId, deliveryId }, next)).json().accepted, true);
+  assert.equal((await post(endpoint, result)).json().accepted, false);
+  assert.equal((await post(endpoint, result, next)).json().accepted, true);
+  assert.equal((await pending).ok, true);
+  assert.equal((await post(endpoint, result)).json().accepted, false);
+});
+
 test("v1 rejects malformed envelopes, mixed credentials and malformed results without consuming work", async t => {
   const { broker, post, nodeId, token } = await setup(t);
   for (const [endpoint, input] of [

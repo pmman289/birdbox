@@ -15,6 +15,7 @@ import { fail } from "./errors.js";
 export interface AgentBrokerOptions {
   database: StateDatabase;
   withUpgradeLock?: WithNodeLock;
+  withHandoverLock?: WithNodeLock;
   makeId?: (prefix: string) => string;
   onEvent?: (level: string, message: string, nodeId?: string | null) => void;
 }
@@ -61,6 +62,9 @@ function upgradeResult(result: AgentTaskResult) {
 export class AgentBroker {
   readonly #credentials: AgentCredentials;
   readonly #withUpgradeLock?: WithNodeLock;
+  readonly #withHandoverLock?: WithNodeLock;
+  // Keep the credential key separate from the status exposed to operators.
+  readonly #owners = new Map<string, string>();
   readonly #makeId: (prefix: string) => string;
   readonly #onEvent: (level: string, message: string, nodeId?: string | null) => void;
   readonly #agents = new Map<string, AgentState>();
@@ -74,6 +78,7 @@ export class AgentBroker {
   constructor(options: AgentBrokerOptions) {
     this.#credentials = new AgentCredentials(options.database, id => this.#disconnect(id));
     this.#withUpgradeLock = options.withUpgradeLock;
+    this.#withHandoverLock = options.withHandoverLock;
     this.#makeId = options.makeId ?? ((prefix) => `${prefix}_${randomUUID().replaceAll("-", "").slice(0, 16)}`);
     this.#onEvent = options.onEvent ?? (() => undefined);
   }
@@ -94,12 +99,16 @@ export class AgentBroker {
   rotateToken(nodeId: string) { return this.issueToken(nodeId); }
   revoke(nodeId: string) { return this.#credentials.revoke(nodeId); }
   authenticate(nodeId: string, token: string) { return this.#credentials.authenticate(nodeId, token); }
+  canRegister(nodeId: string, token: string) { return this.#credentials.canRegister(nodeId, token); }
 
-  #requireCredential(nodeId: string, token: string): void {
-    if (!this.authenticate(nodeId, token)) fail(401, "Agent 凭据无效或已撤销", "AGENT_AUTH_REQUIRED");
+  #requireCredential(nodeId: string, token: string): string {
+    const identity = this.#credentials.identity(nodeId, token);
+    if (!identity) fail(401, "Agent 凭据无效或已撤销", "AGENT_AUTH_REQUIRED");
+    return identity;
   }
 
   #disconnect(nodeId: string): void {
+    this.#owners.delete(nodeId);
     this.#agents.delete(nodeId);
     this.#restarting.delete(nodeId);
     this.#tasks.disconnect(nodeId, "AGENT_CREDENTIAL_CHANGED", "Agent 凭据已变更，请重新注册");
@@ -110,13 +119,23 @@ export class AgentBroker {
     this.#requireCredential(input.nodeId, input.token);
     if (this.#closed) fail(503, "主控正在关闭", "CONTROLLER_STOPPING");
     if (input.protocolVersion !== AGENT_PROTOCOL_VERSION) fail(409, "Agent 协议版本不兼容", "AGENT_PROTOCOL_MISMATCH");
+    const lock = this.#withHandoverLock;
+    await this.#credentials.activate(input.nodeId, input.token,
+      (identity, changed) => this.#register(input, identity, changed),
+      lock ? operation => lock(input.nodeId, operation) : undefined,
+    );
+    return { heartbeatIntervalSeconds: 15, protocolVersion: AGENT_PROTOCOL_VERSION };
+  }
+
+  #register(input: AgentRegistration, identity: string, changed: boolean): void {
+    if (this.#closed) fail(503, "主控正在关闭", "CONTROLLER_STOPPING");
     const now = new Date().toISOString();
     this.#restarting.delete(input.nodeId);
     const previous = this.#agents.get(input.nodeId);
     const agent: AgentState = {
       nodeId: input.nodeId,
       connected: true,
-      registeredAt: previous?.registeredAt ?? now,
+      registeredAt: changed ? now : previous?.registeredAt ?? now,
       lastSeenAt: now,
       agentVersion: String(input.agentVersion || "unknown").slice(0, 80),
       protocolVersion: input.protocolVersion,
@@ -125,21 +144,28 @@ export class AgentBroker {
       architecture: input.architecture ? String(input.architecture).slice(0, 80) : null,
       hostname: input.hostname ? String(input.hostname).slice(0, 255) : null,
     };
+    this.#owners.set(input.nodeId, identity);
     this.#agents.set(input.nodeId, agent);
-    this.#tasks.registrationChanged(input.nodeId, agent);
-    if (!previous || previous.agentVersion !== agent.agentVersion) {
+    this.#tasks.registrationChanged(input.nodeId, agent, changed);
+    if (changed || !previous || previous.agentVersion !== agent.agentVersion) {
       logger.info("Agent 已注册", { nodeId: input.nodeId, version: agent.agentVersion });
       this.#onEvent("success", `Agent ${input.nodeId} 已注册`, input.nodeId);
     }
-    return { heartbeatIntervalSeconds: 15, protocolVersion: AGENT_PROTOCOL_VERSION };
   }
 
   heartbeat(nodeId: string, token: string, taskId?: string, deliveryId?: string): { cancelled?: boolean; accepted?: boolean } {
-    this.#requireCredential(nodeId, token);
+    const owner = this.#requireCredential(nodeId, token);
+    this.#touch(nodeId, owner);
+    if (taskId && deliveryId) return { accepted: this.#tasks.confirm(nodeId, owner, taskId, deliveryId) };
+    return taskId ? { cancelled: !this.#tasks.delivered(nodeId, owner, taskId) } : {};
+  }
+
+  #touch(nodeId: string, owner: string): void {
     const state = this.#agents.get(nodeId);
-    if (state) { state.connected = true; state.lastSeenAt = new Date().toISOString(); }
-    if (taskId && deliveryId) return { accepted: this.#tasks.confirm(nodeId, taskId, deliveryId) };
-    return taskId ? { cancelled: !this.#tasks.delivered(nodeId, taskId) } : {};
+    if (state && this.#owners.get(nodeId) === owner) {
+      state.connected = true;
+      state.lastSeenAt = new Date().toISOString();
+    }
   }
 
   status(nodeId: string): AgentState | null {
@@ -291,9 +317,16 @@ export class AgentBroker {
   }
 
   async poll(nodeId: string, token: string, waitMs = 25_000, signal?: AbortSignal, deliveryAck = false): Promise<AgentTask | null> {
-    this.heartbeat(nodeId, token);
-    const supportsAck = deliveryAck && !!this.#agents.get(nodeId)?.capabilities.includes(DELIVERY_ACK_CAPABILITY);
-    return this.#tasks.poll(nodeId, waitMs, signal, supportsAck);
+    const owner = this.#requireCredential(nodeId, token);
+    const current = this.#agents.get(nodeId);
+    // The public protocol requires registration. Embedded legacy callers
+    // can poll directly, but only with the durably selected credential.
+    if (current ? this.#owners.get(nodeId) !== owner : !this.#credentials.isActive(nodeId, owner)) {
+      fail(409, "该节点由其他安装实例管理", "AGENT_REGISTRATION_REPLACED");
+    }
+    this.#touch(nodeId, owner);
+    const supportsAck = deliveryAck && !!current?.capabilities.includes(DELIVERY_ACK_CAPABILITY);
+    return this.#tasks.poll(nodeId, owner, waitMs, signal, supportsAck);
   }
 
   requeue(task: AgentTask): void { this.#tasks.requeue(task); }
@@ -346,7 +379,7 @@ export class AgentBroker {
       if (method === "agent.self_upgrade" && this.#agents.get(nodeId) !== agent) {
         return reject("AGENT_REGISTRATION_CHANGED", "Agent 已重新注册，请核对版本和架构后重新升级");
       }
-      return this.#tasks.enqueue(task, parameterBytes, options.signal, options.exclusive);
+      return this.#tasks.enqueue(task, parameterBytes, options.signal, options.exclusive, this.#owners.get(nodeId));
     };
     return method === "agent.self_upgrade" && this.#withUpgradeLock
       ? this.#withUpgradeLock(nodeId, enqueue)
@@ -354,8 +387,8 @@ export class AgentBroker {
   }
 
   result(input: AgentTaskResult, token: string, deliveryId?: string): boolean {
-    this.#requireCredential(input.nodeId, token);
-    const { accepted, task } = this.#tasks.complete(input, deliveryId);
+    const owner = this.#requireCredential(input.nodeId, token);
+    const { accepted, task } = this.#tasks.complete(input, owner, deliveryId);
     if (!task) return accepted;
     if (input.ok && task.method === "agent.self_upgrade") this.#restarting.set(input.nodeId, Date.now());
     logger.info("收到 Agent 任务结果", { nodeId: input.nodeId, taskId: input.taskId, ok: input.ok, code: input.code === undefined ? null : String(input.code) });

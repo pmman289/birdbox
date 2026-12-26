@@ -9,6 +9,8 @@ interface CredentialRecord {
   nodeId: string;
   tokenHash: string;
   additionalTokenHashes?: string[];
+  /** Position in [original, ...additional] of the last activated installer. */
+  activeTokenIndex?: number;
   createdAt: string;
   revokedAt: string | null;
 }
@@ -22,6 +24,8 @@ function assertCredentials(records: CredentialRecord[]): void {
     if (!item || typeof item.nodeId !== "string" || !item.nodeId || ids.has(item.nodeId)
       || !validHash(item.tokenHash) || typeof item.createdAt !== "string"
       || (item.revokedAt !== null && typeof item.revokedAt !== "string")
+      || (item.activeTokenIndex !== undefined && (!Number.isSafeInteger(item.activeTokenIndex)
+        || item.activeTokenIndex < 0 || item.activeTokenIndex > (item.additionalTokenHashes?.length ?? 0)))
       || (item.additionalTokenHashes !== undefined
         && (!Array.isArray(item.additionalTokenHashes) || !item.additionalTokenHashes.every(validHash)))) {
       fail(503, "Agent 凭据记录损坏或重复，请核对持久化数据", "INVALID_AGENT_CREDENTIALS");
@@ -196,10 +200,54 @@ export class AgentCredentials {
   }
 
   authenticate(nodeId: string, token: string): boolean {
-    if (!nodeId || this.#removed.has(nodeId) || typeof token !== "string" || token.length < 20 || token.length > 512) return false;
-    const record = this.#credentials.get(nodeId);
-    const hash = hashToken(token);
-    return Boolean(record && record.revokedAt === null && [record.tokenHash, ...(record.additionalTokenHashes ?? [])].some((item) => sameHash(item, hash)));
+    return this.identity(nodeId, token) !== null;
   }
 
+  /** Old tokens may finish a delivery, but can no longer start an installer. */
+  canRegister(nodeId: string, token: string): boolean {
+    const identity = this.identity(nodeId, token);
+    const record = this.#credentials.get(nodeId);
+    return !!record && !!identity
+      && [record.tokenHash, ...(record.additionalTokenHashes ?? [])].indexOf(identity) >= (record.activeTokenIndex ?? 0);
+  }
+
+  isActive(nodeId: string, identity: string): boolean {
+    const record = this.#credentials.get(nodeId);
+    const index = record?.activeTokenIndex ?? 0;
+    return (index ? record?.additionalTokenHashes?.[index - 1] : record?.tokenHash) === identity;
+  }
+
+  /** Private queue identity. Never include this in public Agent status or logs. */
+  identity(nodeId: string, token: string): string | null {
+    if (!nodeId || this.#removed.has(nodeId) || typeof token !== "string" || token.length < 20 || token.length > 512) return null;
+    const record = this.#credentials.get(nodeId);
+    if (!record || record.revokedAt !== null) return null;
+    const hash = hashToken(token);
+    return [record.tokenHash, ...(record.additionalTokenHashes ?? [])].find(item => sameHash(item, hash)) ?? null;
+  }
+
+  /** Issuing a reinstall never displaces the running Agent. Activation is
+   * serialized with rotation/removal and made durable before work changes hands. */
+  async activate(
+    nodeId: string, token: string, register: (identity: string, changed: boolean) => void,
+    withHandover?: (operation: () => Promise<void>) => Promise<void>,
+  ): Promise<void> {
+    await this.ensureKnown(nodeId);
+    await this.#writeCredential(nodeId, async () => {
+      const record = this.#credentials.get(nodeId);
+      const identity = this.identity(nodeId, token);
+      if (!record || !identity) fail(401, "Agent 凭据无效或已撤销", "AGENT_AUTH_REQUIRED");
+      const index = [record.tokenHash, ...(record.additionalTokenHashes ?? [])].indexOf(identity);
+      const selected = record.activeTokenIndex ?? 0;
+      if (index < selected) fail(409, "该节点已有更新的安装实例", "AGENT_REGISTRATION_REPLACED");
+      if (index === selected) return register(identity, false);
+      const transfer = async () => {
+        await this.#persistCredential({ ...record, activeTokenIndex: index });
+        if (this.#removed.has(nodeId)) fail(401, "Agent 凭据已撤销", "AGENT_AUTH_REQUIRED");
+        register(identity, true);
+      };
+      if (withHandover) await withHandover(transfer);
+      else await transfer();
+    });
+  }
 }

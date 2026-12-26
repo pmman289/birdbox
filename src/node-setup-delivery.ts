@@ -44,7 +44,7 @@ export class NodeSetupDelivery {
   take(id: string): string {
     // No await between looking up the ticket and consuming a download.
     const ticket = this.#cache.get(id);
-    if (!ticket || (ticket.agentToken && !this.options.agentBroker?.authenticate(ticket.nodeId, ticket.agentToken))) {
+    if (!ticket || (ticket.agentToken && !this.options.agentBroker?.canRegister(ticket.nodeId, ticket.agentToken))) {
       this.#cache.delete(id);
       fail(404, "准备脚本不存在或已过期");
     }
