@@ -74,7 +74,7 @@ const reviewStatus = ref("");
 const unconfirmedRemoval = ref(false);
 const removalWarning = ref<HTMLElement>();
 const {
-  agentStatus, agentUpgradeStatus, reading, upgrading, waiting, resetAgentView, loadAgentStatus, upgradeAgent,
+  agentStatus, agentUpgradeStatus, alreadyCurrent, reading, upgrading, waiting, resetAgentView, loadAgentStatus, upgradeAgent,
 } = useAgentUpgrade(pending);
 const cleanupNode = ref<ManagedNode | null>(null);
 const cleanupRules = ref("");
@@ -820,7 +820,7 @@ onBeforeUnmount(() => {
               :disabled="pending || !!conflict || review.revision.value == null" @reset="generateScript('rotate')" />
           </section>
           <section v-if="!agentReview && editing && isSsh" id="nodeAgentUpgradePanel" class="node-onboarding full-width">
-            <div class="node-onboarding-head"><strong>升级为 Agent 管理</strong><span :class="onboardingState">{{ onboardingStatus }}</span></div>
+            <div class="node-onboarding-head"><strong>升级为 Agent 管理</strong><span>当前由 SSH 管理</span></div>
             <p v-if="legacy" class="dialog-note">升级前先按节点运维指南备份并拆分运行中的主配置。将受管协议放入同路径的 .agent.conf 片段，核对主配置中的 Include、device 协议和控制套接字。迁移期间请暂停 SSH 下发。</p>
             <p class="dialog-note">在目标节点执行升级脚本，确认 Agent 已连接后再切换。控制器会检查 BIRD 2 实例并重新下发配置。</p>
             <div class="node-onboarding-actions"><button class="secondary-button" type="button" :disabled="pending || !!conflict || review.revision.value == null" @click="generateScript('upgrade')">生成升级脚本</button><button class="primary-button" type="button" :disabled="pending || readingTasks || !!conflict || review.revision.value == null" @click="promoteToAgent">切换为 Agent</button></div>
@@ -829,7 +829,12 @@ onBeforeUnmount(() => {
             <div class="node-onboarding-head"><strong>Agent 版本</strong><span :class="agentStatus?.connected ? 'ready' : 'error'">{{ agentStatus?.connected ? `在线 · ${agentStatus.agentVersion}` : "未连接" }}</span></div>
             <p class="dialog-note">控制器会按节点架构下载当前发布版本，校验 SHA-256 后原子替换 Agent 并重启服务。节点现有 BIRD 配置不会改变。</p>
             <p v-if="agentStatus" class="node-agent-meta">{{ agentStatus.platform ?? "未知系统" }} · {{ agentStatus.architecture ?? "未知架构" }}<span v-if="agentStatus.hostname"> · {{ agentStatus.hostname }}</span></p>
-            <div class="node-onboarding-actions"><button class="secondary-button" type="button" :disabled="pending || reading || waiting || !agentStatus?.connected" @click="upgradeAgent">{{ upgrading ? "正在升级 Agent" : "升级到当前版本" }}</button><button class="secondary-button compact-command" type="button" :disabled="pending || reading" @click="loadAgentStatus">刷新状态</button></div>
+            <div class="node-onboarding-actions">
+              <button class="secondary-button" type="button" :disabled="pending || reading || waiting || alreadyCurrent || !agentStatus?.connected" @click="upgradeAgent">
+                {{ upgrading ? "正在升级 Agent" : alreadyCurrent ? "已是当前版本" : "升级到当前版本" }}
+              </button>
+              <button class="secondary-button compact-command" type="button" :disabled="pending || reading" @click="loadAgentStatus">刷新状态</button>
+            </div>
             <p v-if="agentUpgradeStatus" class="dialog-note" role="status" aria-live="polite">{{ agentUpgradeStatus }}</p>
           </section>
         </div>

@@ -82,6 +82,7 @@ async function openSsh(page: Page, legacy = false, rules: RuleFixture = {}) {
   await page.locator("#resourceWorkspaceTab").click();
   await page.getByRole("button", { name: "编辑节点 E2E Edge" }).click();
   await expect(page.locator("#nodeAgentUpgradePanel")).toBeVisible();
+  await expect(page.locator("#nodeAgentUpgradePanel")).toContainText("当前由 SSH 管理");
   state.reads = 0;
   return state;
 }

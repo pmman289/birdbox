@@ -16,6 +16,7 @@ interface AgentView {
 // keeps running across a close, logout or component replacement.
 export function useAgentUpgrade(pending: Ref<boolean>) {
   const agentStatus = ref<AgentStatus | null>(null);
+  const alreadyCurrent = ref(false);
   const agentUpgradeStatus = ref("");
   const upgrading = ref(false);
   const reading = ref(false);
@@ -28,6 +29,7 @@ export function useAgentUpgrade(pending: Ref<boolean>) {
     view = undefined;
     window.clearTimeout(timer);
     agentStatus.value = null;
+    alreadyCurrent.value = false;
     agentUpgradeStatus.value = "";
     reading.value = false;
     waiting.value = false;
@@ -42,6 +44,7 @@ export function useAgentUpgrade(pending: Ref<boolean>) {
     if (!current || reading.value) return;
     window.clearTimeout(timer);
     reading.value = true;
+    alreadyCurrent.value = false;
     try {
       const response = await api<AgentStatusResponse>("/api/agent/status", {
         signal: current.reads.signal, mutationWait: false,
@@ -52,6 +55,7 @@ export function useAgentUpgrade(pending: Ref<boolean>) {
         throw new Error("无法验证节点状态");
       }
       agentStatus.value = matches[0] ?? null;
+      alreadyCurrent.value = !!agentStatus.value?.connected && agentStatus.value.agentVersion === response.targetVersion;
       waiting.value = false;
       const item = response.upgrade;
       const expected = current.receipt;
@@ -101,7 +105,7 @@ export function useAgentUpgrade(pending: Ref<boolean>) {
 
   async function upgradeAgent(): Promise<void> {
     const current = view;
-    if (!current || pending.value || reading.value || waiting.value || !agentStatus.value?.connected) return;
+    if (!current || pending.value || reading.value || waiting.value || alreadyCurrent.value || !agentStatus.value?.connected) return;
     pending.value = true;
     upgrading.value = true;
     current.receipt = undefined;
@@ -134,5 +138,5 @@ export function useAgentUpgrade(pending: Ref<boolean>) {
   }
 
   onBeforeUnmount(() => resetAgentView());
-  return { agentStatus, agentUpgradeStatus, reading, upgrading, waiting, resetAgentView, loadAgentStatus, upgradeAgent };
+  return { agentStatus, agentUpgradeStatus, alreadyCurrent, reading, upgrading, waiting, resetAgentView, loadAgentStatus, upgradeAgent };
 }

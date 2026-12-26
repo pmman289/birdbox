@@ -482,7 +482,7 @@ test("a closed node editor cannot restart a single Agent upgrade poll from an ol
   await page.route("**/api/agent/status", async route => {
     statusRequests++;
     if (statusRequests === 2) await held;
-    await route.fulfill({ json: { agents: [{
+    await route.fulfill({ json: { targetVersion: "current", agents: [{
       nodeId: "edge", connected: true, architecture: "mips64el", platform: "linux", agentVersion: statusRequests > 2 ? "current" : "old",
     }] } });
   });
@@ -508,6 +508,7 @@ test("a closed node editor cannot restart a single Agent upgrade poll from an ol
   expect(statusRequests).toBe(2);
   await page.getByRole("button", { name: "编辑节点 E2E Edge" }).click();
   await expect(upgradePanel).toContainText("在线 · current");
+  await expect(upgradePanel.getByRole("button", { name: "已是当前版本" })).toBeDisabled();
   await expect(upgradePanel).not.toContainText("正在等待");
   expect(upgrades).toBe(1);
   expect(errors).toEqual([]);

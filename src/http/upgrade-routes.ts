@@ -28,6 +28,7 @@ export const upgradeRoutes: FastifyPluginAsync<UpgradeRouteOptions> = async (app
   app.get("/api/agent/status", async (_request, reply) =>
     jsonReply(reply, 200, {
       agents: options.agentBroker.statuses(),
+      targetVersion: options.appVersion,
       versions: options.agentBroker.versions(),
       tasks: options.agentBroker.stats(),
       upgrade: options.agentBroker.singleUpgradeStatus?.(),

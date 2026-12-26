@@ -50,6 +50,7 @@ test("a single 202 acknowledges replacement only, then shows the actual re-regis
   assert.equal(response.statusCode, 202, response.body);
   assert.equal(response.json().stage, "replaced");
   assert.equal(response.json().targetVersion, "new");
+  assert.equal((await app.inject({ method: "GET", url: "/api/agent/status" })).json().targetVersion, "new");
   const status = async () => (await app.inject({ method: "GET", url: "/api/agent/status" })).json().upgrade;
   const verifying = await status();
   assert.equal(verifying.status, "verifying");

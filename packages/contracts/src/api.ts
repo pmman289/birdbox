@@ -528,6 +528,8 @@ export interface AgentStatus {
 
 export interface AgentStatusResponse {
   agents: AgentStatus[];
+  /** Release served by this controller, independent of the last upgrade. */
+  targetVersion?: string;
   /** Last single-node attempt. Absence of a record is not proof of success. */
   upgrade?: AgentBatchUpgradeItem | null;
   upgradeWarning?: string;
