@@ -13,6 +13,7 @@ Birdbox 的一个环境使用一个控制器和一个 MySQL 8.4 库。InnoDB 负
 | `inventory` | v31 生效库存。读取、普通预览及拖动坐标不会修改库存版本 |
 | `inventory_before_v31_rN` | 升级或规范化实际改写数据库库存时，保留第 N 版原始 JSON。只允许插入，与库存更新同一事务提交。完整文档可能含敏感配置 |
 | `inventory_ospf_drafts` | 待应用域、保存时的库存版本和保存时间，按域检查并发编辑。部署时已有草稿与生效库存、恢复方向一并提交 |
+| `inventory_source_policy_tasks` | v1 手工规则任务，首次产生时创建。按节点、目标和映射保留历史规则，最多 2,048 项或 4 MiB。与库存同事务保存，数据库不存生成的命令和安装脚本 |
 | `inventory_ibgp_layouts`、`inventory_ospf_layouts` | UI 坐标，按域和节点合并，与库存版本独立 |
 | `auth`、`agent_credentials` | 管理员认证和节点凭据摘要。登录会话及旧文件导入规则见[兼容说明](data-compatibility.md) |
 | `deployment_journal` | v1 恢复记录，保留事务 ID、方向、双向快照、节点目标、备份标记和未恢复节点 |
@@ -47,7 +48,14 @@ SELECT revision,
        JSON_EXTRACT(document, '$.active.beforeRevision') AS before_revision,
        JSON_LENGTH(document, '$.active.pendingRollbackNodeIds') AS pending_nodes
 FROM birdbox_state WHERE state_key = 'deployment_journal';
+
+SELECT revision,
+       JSON_EXTRACT(document, '$.version') AS format_version,
+       JSON_LENGTH(document, '$.tasks') AS pending_tasks
+FROM birdbox_state WHERE state_key = 'inventory_source_policy_tasks';
 ```
+
+未创建过手工规则任务时，最后一个查询不返回记录。任务记录的 `revision`、任务自己的 `taskRevision` 和库存版本分别推进。确认时事务只更新任务记录，同时检查库存版本。恢复时比较备份记录和[手工任务列表](source-policy-routing.md#处理手工规则任务)，并在原设备上核实规则及启动服务。仅恢复库存 JSON 会丢失待办和旧目标的清理依据。
 
 **回退**时停止新版本并保留故障现场。先在另一套隔离环境将升级前同一时点的 MySQL 和数据卷恢复给匹配的旧镜像，核对 SSH 身份、恢复日志、库存 revision 和路由差异后再切换。单行归档只用于比对或提取旧库存，无法独立恢复凭据、节点文件、审计和日志。不要直接覆盖生效行、重置 revision、删除恢复记录或执行 `docker compose down -v`。若升级后已下发路由，应先核对节点当前运行配置与备份差异，避免把旧状态当作已生效配置。
 
