@@ -147,7 +147,7 @@ export class MySqlDatabase implements StateDatabase {
   async mutateState<Value, Result>(
     key: string,
     initialValue: Value,
-    mutator: (value: Value) => Promise<StateMutationOutcome<Value, Result>> | StateMutationOutcome<Value, Result>,
+    mutator: (value: Value, revision: number) => Promise<StateMutationOutcome<Value, Result>> | StateMutationOutcome<Value, Result>,
   ): Promise<StateMutationResult<Value, Result>> {
     const id = stateKey(key);
     const initial = encode(initialValue);
@@ -158,7 +158,7 @@ export class MySqlDatabase implements StateDatabase {
       const [rows] = await connection.execute<StateRow[]>(SELECT_STATE + " FOR UPDATE", [id]);
       if (!rows[0]) throw new Error("数据库状态初始化失败");
       const current = decode<Value>(rows[0]);
-      const outcome = await mutator(structuredClone(current.value));
+      const outcome = await mutator(structuredClone(current.value), current.revision);
       if (!outcome || !Object.hasOwn(outcome, "value")) return { ...current, result: outcome?.result };
       const revision = revisionNumber(current.revision, true) + 1;
       const value = outcome.value as Value;

@@ -2,10 +2,26 @@ import { createHash } from "node:crypto";
 import { constants, promises as fs } from "node:fs";
 import path from "node:path";
 import { isDeepStrictEqual } from "node:util";
-import { activeSessions, emptyAuthState, validateStoredState, type AuthState } from "./auth-state.js";
+import { activeSessions, emptyAuthState, sessionForToken, validateStoredState, type AuthState } from "./auth-state.js";
+import { codedError } from "./errors.js";
+import { logger } from "./logger.js";
 import type { StateDatabase, StateMutationOutcome } from "./state-contract.js";
 import { stateConflict, stateKey } from "./state-contract.js";
-import { replaceAndConfirm } from "./state-confirmation.js";
+import { replaceAndConfirm, sameStoredValue } from "./state-confirmation.js";
+
+interface PendingAuthWrite<Result> {
+  revision: number;
+  next: AuthState;
+  result: Result | undefined;
+}
+
+function confirmsNewSession<Result>(pending: PendingAuthWrite<Result>, state: AuthState): boolean {
+  // A concurrent sign-in can advance the row before our locking read. Only
+  // the fresh token from this write can prove ownership of its own session.
+  const issued = sessionForToken(pending.next, pending.result);
+  return !!issued && isDeepStrictEqual(state.password, pending.next.password)
+    && isDeepStrictEqual(sessionForToken(state, pending.result), issued);
+}
 
 interface ImportStatus {
   version: 1;
@@ -126,12 +142,45 @@ export class AuthRepository {
 
   async update<Result>(operation: (state: AuthState) => StateMutationOutcome<AuthState, Result>): Promise<Result | undefined> {
     await this.initialize();
-    const result = await this.#database.mutateState<AuthState, Result>(this.#key, emptyAuthState(), value => {
-      const current = compact(validateStoredState(value));
-      const outcome = operation(current);
-      if (!Object.hasOwn(outcome, "value") && !isDeepStrictEqual(current, value)) return { ...outcome, value: current };
-      return outcome;
-    });
-    return result.result;
+    let pending: PendingAuthWrite<Result> | undefined;
+    try {
+      const result = await this.#database.mutateState<AuthState, Result>(this.#key, emptyAuthState(), (value, revision) => {
+        // The adapter can invoke the callback again after a complete rollback.
+        pending = undefined;
+        const current = compact(validateStoredState(value));
+        const outcome = operation(current);
+        const next = outcome.value ?? (isDeepStrictEqual(current, value) ? undefined : current);
+        if (!next) return outcome;
+        pending = { revision, next, result: outcome.result };
+        return { value: next, result: outcome.result };
+      });
+      return result.result;
+    } catch (error) {
+      if (!pending) throw error;
+      return this.#confirmWrite(pending, error);
+    }
+  }
+
+  async #confirmWrite<Result>(pending: PendingAuthWrite<Result>, original: unknown): Promise<Result | undefined> {
+    // Never replay a password change or a revocation after losing the ACK.
+    let unchanged = false;
+    try {
+      const row = await this.#database.readState<AuthState>(this.#key, { waitForWriter: true });
+      unchanged = row?.revision === pending.revision;
+      if (row && row.revision > pending.revision) {
+        const confirmed = typeof pending.result === "string"
+          ? confirmsNewSession(pending, validateStoredState(row.value))
+          : row.revision === pending.revision + 1 && sameStoredValue(row.value, pending.next);
+        if (confirmed) {
+          logger.warn("认证写入响应丢失，已核对账号和会话", { revision: row.revision });
+          return pending.result;
+        }
+      }
+    } catch {
+      // The database error or a corrupted row may itself contain credentials.
+      logger.warn("认证写入结果核对失败", { revision: pending.revision });
+    }
+    if (unchanged) throw original;
+    throw codedError(503, "AUTH_COMMIT_OUTCOME_UNKNOWN", "暂时无法确认账号变更结果。请刷新并核对登录状态，若已设置或更改密码，请尝试使用新密码登录。");
   }
 }

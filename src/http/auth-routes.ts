@@ -1,6 +1,7 @@
+import { authStatus } from "../auth-state.js";
 import { fail } from "../errors.js";
 import { jsonBody, jsonReply } from "./admin-json.js";
-import type { FastifyPluginAsync, FastifyRequest } from "fastify";
+import type { FastifyPluginAsync, FastifyReply, FastifyRequest } from "fastify";
 import { createHash, timingSafeEqual } from "node:crypto";
 
 import { markAuthenticated, requireAuthentication, requestSessionToken, sessionCookie, type SessionOptions } from "./request-session.js";
@@ -27,6 +28,16 @@ function authSessionContext(request: FastifyRequest): { address: string; userAge
 export const authRoutes: FastifyPluginAsync<AuthRouteOptions> = async (app, options) => {
   const { setupToken } = options;
   installAuthAttempts(app);
+
+  // The committed session is the receipt. An extra status read can fail
+  // after password rotation has already invalidated the previous cookie.
+  function signedIn(request: FastifyRequest, reply: FastifyReply, token: string, status: 200 | 201) {
+    markAuthenticated(request);
+    return jsonReply(reply, status, { ok: true, ...authStatus(true, true) }, {
+      "set-cookie": sessionCookie(request, token, options.secureCookieSetting),
+    });
+  }
+
   // Keep the actor for failed administrative attempts, including a valid
   // session with an incorrect current password. Writes re-check inside CAS.
   app.addHook("onRequest", async (request, reply) => {
@@ -45,19 +56,13 @@ export const authRoutes: FastifyPluginAsync<AuthRouteOptions> = async (app, opti
     const body = jsonBody(request);
     if (!setupTokenMatches(body.setupToken, setupToken)) fail(403, "初始化令牌不正确", "SETUP_TOKEN_INVALID");
     const token = await options.authStore.setup(body.password, body.confirmation, authSessionContext(request));
-    markAuthenticated(request);
-    return jsonReply(reply, 201, { ok: true, ...await options.authStore.status(token) }, {
-      "set-cookie": sessionCookie(request, token, options.secureCookieSetting),
-    });
+    return signedIn(request, reply, token, 201);
   });
 
   app.post("/api/auth/login", async (request, reply) => {
     const token = await options.authStore.login(jsonBody(request).password, authSessionContext(request));
     if (!token) fail(401, "密码不正确", "AUTH_INVALID");
-    markAuthenticated(request);
-    return jsonReply(reply, 200, { ok: true, ...await options.authStore.status(token) }, {
-      "set-cookie": sessionCookie(request, token, options.secureCookieSetting),
-    });
+    return signedIn(request, reply, token, 200);
   });
 
   app.post("/api/auth/password", async (request, reply) => {
@@ -70,10 +75,7 @@ export const authRoutes: FastifyPluginAsync<AuthRouteOptions> = async (app, opti
       body.confirmation,
       authSessionContext(request),
     );
-    markAuthenticated(request);
-    return jsonReply(reply, 200, { ok: true, ...await options.authStore.status(nextToken) }, {
-      "set-cookie": sessionCookie(request, nextToken, options.secureCookieSetting),
-    });
+    return signedIn(request, reply, nextToken, 200);
   });
 
   app.get("/api/auth/sessions", async (request, reply) => {

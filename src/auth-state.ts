@@ -1,4 +1,5 @@
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
+import type { AuthStatusResponse } from "../packages/contracts/src/auth.js";
 import { isPasswordRecord, type PasswordRecord } from "./auth-password.js";
 
 export interface SessionContext {
@@ -33,12 +34,10 @@ export interface ConfiguredAuthState extends AuthStateBase {
 
 export type AuthState = UnconfiguredAuthState | ConfiguredAuthState;
 
-export interface AuthStatus {
-  configured: boolean;
-  authenticated: boolean;
-  username: "admin";
-  singleSession: false;
-  setupTokenRequired?: boolean;
+export type AuthStatus = AuthStatusResponse;
+
+export function authStatus(configured: boolean, authenticated: boolean): AuthStatus {
+  return { configured, authenticated, username: "admin", singleSession: false };
 }
 
 export interface ListedAuthSession {

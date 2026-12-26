@@ -361,3 +361,31 @@ test("MySQL concurrent initializers archive the original revision atomically and
     await database.pool.execute("DELETE FROM birdbox_state WHERE state_key IN (?, ?, ?, ?, ?)", keys);
   }
 });
+
+test("MySQL confirms authentication writes under a row lock after missing COMMIT replies", {
+  skip: !mysqlUrl,
+}, async t => {
+  const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), "birdbox-mysql-auth-"));
+  t.after(() => fs.rm(dataDir, { recursive: true, force: true }));
+  const database = await openDatabase(t);
+  const stateKey = "auth_ack_" + process.pid + "_" + Date.now();
+  const auth = new AuthStore({ database, dataDir, stateKey });
+  await auth.initialize();
+  const mutate = database.mutateState.bind(database);
+  const intercept = t.mock.method(database, "mutateState", async (...args) => {
+    const receipt = await mutate(...args);
+    if (args[0] === stateKey) throw new Error("test lost ack");
+    return receipt;
+  });
+  const first = "mysql-setup-example", second = "mysql-password-change";
+  const token = await auth.setup(first, first);
+  const other = await auth.login(first);
+  assert.notEqual(token, other);
+  assert.equal(await auth.isAuthenticated(other), true);
+  const rotated = await auth.changePassword(token, first, second, second);
+  assert.equal(await auth.isAuthenticated(other), false);
+  assert.equal(await auth.isAuthenticated(rotated), true);
+  assert.equal(await auth.logout(rotated), true);
+  assert.equal(await auth.isAuthenticated(rotated), false);
+  assert.equal(intercept.mock.callCount(), 4);
+});

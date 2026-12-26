@@ -49,13 +49,13 @@ export class MemoryDatabase implements StateDatabase {
   async mutateState<Value, Result>(
     key: string,
     initialValue: Value,
-    mutator: (value: Value) => Promise<StateMutationOutcome<Value, Result>> | StateMutationOutcome<Value, Result>,
+    mutator: (value: Value, revision: number) => Promise<StateMutationOutcome<Value, Result>> | StateMutationOutcome<Value, Result>,
   ): Promise<StateMutationResult<Value, Result>> {
     const id = stateKey(key);
     const initial = structuredClone(initialValue);
     return this.#queue([id], async () => {
       const current = this.states.get(id) ?? { revision: 1, value: initial };
-      const outcome = await mutator(structuredClone(current.value) as Value);
+      const outcome = await mutator(structuredClone(current.value) as Value, current.revision);
       const record = outcome && Object.hasOwn(outcome, "value")
         ? { revision: revisionNumber(current.revision, true) + 1, value: structuredClone(outcome.value) }
         : current;

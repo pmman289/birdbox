@@ -2,7 +2,7 @@ import { isDeepStrictEqual } from "node:util";
 import { normalizePassword, needsPasswordUpgrade, PasswordService } from "./auth-password.js";
 import { AuthRepository, type AuthOptions } from "./auth-repository.js";
 import {
-  AUTH_SESSION_TTL_MS, AUTH_STATE_VERSION, MAX_ACTIVE_SESSIONS, activeSessions, createSession, sessionForToken,
+  AUTH_SESSION_TTL_MS, AUTH_STATE_VERSION, MAX_ACTIVE_SESSIONS, activeSessions, authStatus, createSession, sessionForToken,
   type AuthStatus, type ConfiguredAuthState, type ListedAuthSession, type SessionContext,
 } from "./auth-state.js";
 import { codedError as authError } from "./errors.js";
@@ -37,12 +37,7 @@ export class AuthStore {
 
   async status(token: string): Promise<AuthStatus> {
     const state = await this.#repository.read();
-    return {
-      configured: state.configured,
-      authenticated: Boolean(sessionForToken(state, token)),
-      username: "admin",
-      singleSession: false,
-    };
+    return authStatus(state.configured, Boolean(sessionForToken(state, token)));
   }
 
   async setup(passwordInput: unknown, confirmation: unknown, context: SessionContext = {}): Promise<string> {
