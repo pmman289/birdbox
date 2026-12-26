@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"strings"
@@ -109,6 +110,9 @@ func TestUpgradeInstallsOnlyVerifiedCandidate(t *testing.T) {
 			}
 			current, prev := "current", "older"
 			if got.OK {
+				if receipt, ok := got.Result.(map[string]any); !ok || receipt["stage"] != "replaced" {
+					t.Fatalf("expected a file replacement receipt, got %#v", got.Result)
+				}
 				current, prev = payload, current
 			}
 			for path, want := range map[string]string{target: current, previous: prev} {
@@ -120,6 +124,26 @@ func TestUpgradeInstallsOnlyVerifiedCandidate(t *testing.T) {
 				t.Fatalf("staging files leaked: %v (%v)", files, err)
 			}
 		})
+	}
+}
+
+func TestRestartOpenWrtOnlyWithMissingWrapperAndKnownService(t *testing.T) {
+	for _, name := range []string{"birdbox-agent", "custom-service"} {
+		var calls []string
+		err := restartAgentService(context.Background(), name, func(ctx context.Context, command string, args ...string) error {
+			calls = append(calls, command+" "+strings.Join(args, " "))
+			if command == "/etc/init.d/birdbox-agent" {
+				return nil
+			}
+			return &exec.Error{Name: command, Err: exec.ErrNotFound}
+		})
+		want := []string{"systemctl restart " + name, "service " + name + " restart"}
+		if name == "birdbox-agent" {
+			want = append(want, "/etc/init.d/birdbox-agent restart")
+		}
+		if !reflect.DeepEqual(calls, want) || (err == nil) != (name == "birdbox-agent") {
+			t.Errorf("calls=%v err=%v", calls, err)
+		}
 	}
 }
 

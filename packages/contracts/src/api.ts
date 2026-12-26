@@ -528,9 +528,17 @@ export interface AgentStatus {
 
 export interface AgentStatusResponse {
   agents: AgentStatus[];
+  /** Last single-node attempt. Absence of a record is not proof of success. */
+  upgrade?: AgentBatchUpgradeItem | null;
+  upgradeWarning?: string;
 }
 
 export interface AgentUpgradeResponse {
+  nodeId: string;
+  taskId: string;
+  targetVersion: string;
+  /** A replacement acknowledgement precedes the service restart. */
+  stage: "replaced" | "failed";
   ok: boolean;
   stdout: string;
   stderr: string;
@@ -540,7 +548,11 @@ export interface AgentUpgradeResponse {
 
 export interface AgentBatchUpgradeItem {
   nodeId: string;
-  status: "pending" | "running" | "success" | "failed" | "skipped";
+  targetVersion: string;
+  status: "pending" | "running" | "verifying" | "success" | "failed" | "skipped" | "unconfirmed";
+  /** Only a fresh registration after the replacement can set this field. */
+  runningVersion: string | null;
+  verifyUntil: string | null;
   startedAt: string | null;
   finishedAt: string | null;
   error: string | null;
@@ -549,6 +561,7 @@ export interface AgentBatchUpgradeItem {
 
 export interface AgentBatchUpgradeJob {
   id: string;
+  targetVersion: string;
   status: "running" | "completed";
   createdAt: string;
   startedAt: string | null;
@@ -559,6 +572,7 @@ export interface AgentBatchUpgradeJob {
 
 export interface AgentBatchUpgradeResponse {
   job: AgentBatchUpgradeJob | null;
+  upgradeWarning?: string;
 }
 
 export interface NodeTestResponse {

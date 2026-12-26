@@ -489,7 +489,8 @@ test("a closed node editor cannot restart a single Agent upgrade poll from an ol
   await page.route("**/api/agent/nodes/edge/upgrade", route => {
     upgrades++;
     expect(route.request().postDataJSON()).toEqual({});
-    return route.fulfill({ json: { ok: true, stdout: "", stderr: "", result: { version: "current" } } });
+    return route.fulfill({ status: 202, json: { nodeId: "edge", taskId: "upgrade_1", stage: "replaced",
+      targetVersion: "current", ok: true, stdout: "", stderr: "", result: { version: "current" } } });
   });
   await openAgentEditor(page);
   const upgradePanel = page.locator("#nodeAgentSelfUpgradePanel");

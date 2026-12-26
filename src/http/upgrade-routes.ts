@@ -1,4 +1,5 @@
 import type { FastifyPluginAsync } from "fastify";
+import { MAX_BATCH_AGENTS } from "../../packages/contracts/src/agent-upgrades.js";
 import type { AgentBatchUpgradeInput, AgentBroker } from "../agent-broker.js";
 import { buildAgentUpgradeParams } from "../agent-release.js";
 import { fail } from "../errors.js";
@@ -29,15 +30,17 @@ export const upgradeRoutes: FastifyPluginAsync<UpgradeRouteOptions> = async (app
       agents: options.agentBroker.statuses(),
       versions: options.agentBroker.versions(),
       tasks: options.agentBroker.stats(),
+      upgrade: options.agentBroker.singleUpgradeStatus?.(),
+      upgradeWarning: options.agentBroker.upgradeWarning?.(),
     }),
   );
   app.get("/api/agent/upgrades/batch", async (_request, reply) =>
-    jsonReply(reply, 200, { job: options.agentBroker.batchUpgradeStatus() }),
+    jsonReply(reply, 200, { job: options.agentBroker.batchUpgradeStatus(), upgradeWarning: options.agentBroker.upgradeWarning?.() }),
   );
   app.post("/api/agent/upgrades/batch", async (request, reply) => {
     const body = jsonBody(request);
     const raw = body.nodes;
-    if (!Array.isArray(raw) || raw.length === 0 || raw.length > 100) {
+    if (!Array.isArray(raw) || raw.length === 0 || raw.length > MAX_BATCH_AGENTS) {
       fail(400, "请选择 1 至 100 个 Agent 节点", "INVALID_BATCH_UPGRADE_NODES");
     }
     const seen = new Set<string>();
@@ -66,7 +69,9 @@ export const upgradeRoutes: FastifyPluginAsync<UpgradeRouteOptions> = async (app
     }
     if (!inputs.length) fail(400, "请选择至少一个不同的 Agent 节点", "INVALID_BATCH_UPGRADE_NODES");
     try {
-      return jsonReply(reply, 202, { job: options.agentBroker.startBatchUpgrade(inputs) });
+      const job = options.agentBroker.startBatchUpgrade(inputs, options.appVersion);
+      await options.agentBroker.upgradeCheckpoint?.();
+      return jsonReply(reply, 202, { job });
     } catch (error) {
       const code = (error as { code?: string }).code;
       if (code === "BATCH_UPGRADE_RUNNING") fail(409, "已有 Agent 批量升级任务正在执行，请等待完成", code);
@@ -86,8 +91,8 @@ export const upgradeRoutes: FastifyPluginAsync<UpgradeRouteOptions> = async (app
     try {
       const params = await upgradeParams(target.status.architecture);
       if (!target.isCurrent()) fail(409, "Agent 已重新注册，请核对版本和架构后重新升级", "AGENT_REGISTRATION_CHANGED");
-      const result = await options.agentBroker.dispatch(nodeId, "agent.self_upgrade", params, 10 * 60 * 1000);
-      return jsonReply(reply, result.ok ? 200 : 502, result);
+      const result = await options.agentBroker.singleUpgrade({ nodeId, params, isCurrent: target.isCurrent });
+      return jsonReply(reply, result.ok ? 202 : 502, result);
     } finally {
       options.agentBroker.endSingleUpgrade();
     }

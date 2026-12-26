@@ -55,7 +55,7 @@ function auditAction(request: FastifyRequest): AuditAction | undefined {
 /** Inspect only the controller's typed envelope. Agent results can contain
  * their own code fields and must not impersonate a controller commit. */
 function auditResult(route: string | undefined, status: number, payload: unknown): AuditResult | undefined {
-  if (route === "/api/agent/upgrades/batch" && status === 202) return "accepted";
+  if (status === 202 && (route === "/api/agent/upgrades/batch" || route === "/api/agent/nodes/:nodeId/upgrade")) return "accepted";
   if (!route || route.startsWith("/api/agent/")) return;
   const response = optionalRecord(payload);
   if (response.valid === false && (route.endsWith("/preview") || route === "/api/sessions/apply")) return "preflight_failed";

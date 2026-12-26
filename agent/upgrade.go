@@ -84,7 +84,9 @@ func (c *Client) upgradeTask(parent context.Context, t task, r result, probe fun
 	}
 	r.OK = true
 	r.restartService = service
-	r.Result = map[string]any{"version": t.Params["version"]}
+	// The new process, not the installer, attests its running version when it
+	// registers. This acknowledgement only describes the file on disk.
+	r.Result = map[string]any{"version": t.Params["version"], "stage": "replaced"}
 	return r
 }
 
@@ -179,8 +181,22 @@ func restartAgentService(parent context.Context, service string, run func(contex
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if err := run(ctx, "service", service, "restart"); err != nil {
-		return fmt.Errorf("cannot restart service %s: %w", service, errors.Join(systemdErr, err))
+	serviceErr := run(ctx, "service", service, "restart")
+	if serviceErr == nil {
+		return nil
 	}
-	return nil
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	// Minimal OpenWrt has procd init scripts without the service wrapper.
+	// Never construct an init-script path from a controller-supplied name or
+	// retry a restart that the wrapper might already have started.
+	if service == "birdbox-agent" && (errors.Is(serviceErr, exec.ErrNotFound) || errors.Is(serviceErr, os.ErrNotExist)) {
+		if err := run(ctx, "/etc/init.d/birdbox-agent", "restart"); err == nil {
+			return nil
+		} else {
+			serviceErr = errors.Join(serviceErr, err)
+		}
+	}
+	return fmt.Errorf("cannot restart service %s: %w", service, errors.Join(systemdErr, serviceErr))
 }

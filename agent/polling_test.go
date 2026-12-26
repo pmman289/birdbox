@@ -163,6 +163,8 @@ func TestServeRetriesPollWithoutRegisteringOnTransientFailure(t *testing.T) {
 		{register, 200, "{}"},
 		{poll, 409, `{"code":"AGENT_REGISTRATION_REQUIRED"}`},
 		{register, 200, "{}"},
+		{poll, 409, `{"code":"AGENT_REGISTRATION_REPLACED"}`},
+		{register, 200, "{}"},
 		{poll, 200, `{"task":null}`},
 	}
 	client := NewClient(Config{NodeID: "node", ControllerURL: "http://controller.test"})
@@ -180,7 +182,7 @@ func TestServeRetriesPollWithoutRegisteringOnTransientFailure(t *testing.T) {
 		}
 		return &http.Response{StatusCode: step.status, Body: io.NopCloser(strings.NewReader(step.body))}, nil
 	})
-	delays := []int{1, 2, 4, 8, 16, 30, 30, 1, 2, 4}
+	delays := []int{1, 2, 4, 8, 16, 30, 30, 1, 2, 4, 8}
 	client.serve(ctx, "test", func(_ context.Context, d time.Duration) bool {
 		if len(delays) == 0 || d != time.Duration(delays[0])*time.Second {
 			t.Fatalf("retry delay %s, expected delays %v", d, delays)

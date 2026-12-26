@@ -1,5 +1,6 @@
 import { deploymentReport, matchesId, object, sessionReceipt, text, validDomain, validLayout, type Fields } from "./receipt-shapes";
 import { matchesResourceScope } from "./review-scope";
+import { replacementReceipt, upgradeJob } from "../../../../packages/contracts/src/agent-upgrades.js";
 
 /** Only credential replacement changes the current Agent's access.
  * Generating an ordinary setup script remains a short request. */
@@ -30,15 +31,12 @@ const collections = new Map([
 
 function upgradeReceipt(path: string, data: Fields, request: Fields): boolean {
   if (path !== "/api/agent/upgrades/batch") {
-    return data.ok === true && typeof data.stdout === "string" && typeof data.stderr === "string";
+    const match = /^\/api\/agent\/nodes\/([^/]+)\/upgrade$/.exec(path);
+    return !!match && replacementReceipt(data, decodeURIComponent(match[1]!));
   }
-  const { job } = data;
   const { nodes } = request;
-  if (!object(job) || !text(job.id) || (job.status !== "running" && job.status !== "completed")
-      || !Array.isArray(nodes) || !Array.isArray(job.items) || !nodes.length || nodes.length !== job.items.length) return false;
-  const requested = new Set(nodes.map(node => object(node) && node.nodeId));
-  return job.items.every(item => object(item) && text(item.nodeId) && requested.delete(item.nodeId)
-    && ["pending", "running", "success", "failed", "skipped"].includes(String(item.status)));
+  return !data.upgradeWarning && Array.isArray(nodes) && nodes.every(item => object(item) && text(item.nodeId))
+    && upgradeJob(data.job, nodes.map(item => item.nodeId));
 }
 
 function deletionReceipt(kind: string, id: string, items: unknown, data: Fields, force: boolean): boolean {
@@ -127,7 +125,10 @@ export function hasWriteReceipt(
   } else if (deployment.applied !== !forced) return false;
   if (!matchingRevision(request, revision, draft || unchanged ? 0 : 1)) return false;
   if (draft !== (data.draft === true)) return false;
-  if (draft && method !== "DELETE") return validDomain(kind, data.domain, id || request.id);
+  if (draft && method !== "DELETE") {
+    return validDomain(kind, data.domain, id || request.id) && text(data.savedAt) && Number.isFinite(Date.parse(data.savedAt))
+      && (!text(request.draftSavedAt) || Date.parse(data.savedAt) > Date.parse(request.draftSavedAt));
+  }
   if (draft && data.deletedDraftId !== id) return false;
   if (kind === "sessions" && method === "POST") return sessionReceipt(data, request, deployment);
 

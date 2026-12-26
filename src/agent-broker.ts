@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 
-import type { AgentBatchUpgradeItem, AgentBatchUpgradeJob } from "../packages/contracts/src/api.js";
+import { DOWNLOAD_WAIT_MS } from "../packages/contracts/src/agent-upgrades.js";
+import { AgentUpgrades, type AgentBatchUpgradeInput } from "./agent-upgrades.js";
 import type { WithNodeLock } from "./deployment-coordinator.js";
 import type { StateDatabase, StateReplacement } from "./database.js";
 import {
@@ -34,30 +35,12 @@ interface AgentState {
 }
 interface DispatchOptions {
   signal?: AbortSignal;
+  upgradeQueued?: (taskId: string) => void;
   /** State-changing tasks are never delivered concurrently for the same node. */
   exclusive?: boolean;
 }
 
-export interface AgentBatchUpgradeInput {
-  nodeId: string;
-  params: Record<string, unknown>;
-  /** Precomputed reason to skip without dispatching an upgrade task. */
-  skipReason?: string;
-  isCurrent?: () => boolean;
-}
-
-// A task result may be up to 20 MiB. Batch history only exposes the version
-// returned by self_upgrade and bounded diagnostics, even for a legacy Agent.
-function upgradeResult(result: AgentTaskResult) {
-  const payload = result.result as { version?: unknown } | null;
-  const version = typeof payload?.version === "string" ? payload.version.slice(0, 80) : undefined;
-  return {
-    taskId: result.taskId, nodeId: result.nodeId, ok: result.ok,
-    stdout: result.stdout.slice(0, 4096), stderr: result.stderr.slice(0, 4096),
-    code: typeof result.code === "string" ? result.code.slice(0, 128) : result.code,
-    ...(version === undefined ? {} : { result: { version } }),
-  };
-}
+export type { AgentBatchUpgradeInput };
 
 export class AgentBroker {
   readonly #credentials: AgentCredentials;
@@ -71,8 +54,7 @@ export class AgentBroker {
   readonly #tasks = new AgentTaskQueue();
   /** Nodes whose binary was replaced and are expected to re-register shortly. */
   readonly #restarting = new Map<string, number>();
-  #batchUpgradeJob: AgentBatchUpgradeJob | null = null;
-  #singleUpgradeRunning = false;
+  readonly #upgrades: AgentUpgrades;
   #closed = false;
 
   constructor(options: AgentBrokerOptions) {
@@ -81,9 +63,18 @@ export class AgentBroker {
     this.#withHandoverLock = options.withHandoverLock;
     this.#makeId = options.makeId ?? ((prefix) => `${prefix}_${randomUUID().replaceAll("-", "").slice(0, 16)}`);
     this.#onEvent = options.onEvent ?? (() => undefined);
+    this.#upgrades = new AgentUpgrades({
+      database: options.database, makeId: this.#makeId, onEvent: this.#onEvent,
+      connected: id => !!this.status(id)?.connected,
+      dispatch: ({ nodeId, params }, upgradeQueued) =>
+        this.dispatch(nodeId, "agent.self_upgrade", params, DOWNLOAD_WAIT_MS, { upgradeQueued }),
+    });
   }
 
-  initialize(): Promise<void> { return this.#credentials.initialize(); }
+  async initialize(): Promise<void> {
+    await this.#credentials.initialize();
+    await this.#upgrades.initialize();
+  }
 
   provisionNode<T>(nodeId: string, commit: (...changes: StateReplacement[]) => Promise<T>) {
     return this.#credentials.provisionNode(nodeId, commit);
@@ -111,6 +102,7 @@ export class AgentBroker {
     this.#owners.delete(nodeId);
     this.#agents.delete(nodeId);
     this.#restarting.delete(nodeId);
+    this.#upgrades.registered(nodeId, null);
     this.#tasks.disconnect(nodeId, "AGENT_CREDENTIAL_CHANGED", "Agent 凭据已变更，请重新注册");
   }
 
@@ -147,6 +139,7 @@ export class AgentBroker {
     this.#owners.set(input.nodeId, identity);
     this.#agents.set(input.nodeId, agent);
     this.#tasks.registrationChanged(input.nodeId, agent, changed);
+    this.#upgrades.registered(input.nodeId, changed ? null : agent.agentVersion);
     if (changed || !previous || previous.agentVersion !== agent.agentVersion) {
       logger.info("Agent 已注册", { nodeId: input.nodeId, version: agent.agentVersion });
       this.#onEvent("success", `Agent ${input.nodeId} 已注册`, input.nodeId);
@@ -210,106 +203,21 @@ export class AgentBroker {
 
   close(): void {
     this.#closed = true;
+    this.#upgrades.close();
     this.#tasks.close();
   }
 
   pendingTasks(nodeId?: string) { return this.#tasks.pendingTasks(nodeId); }
 
-  batchUpgradeStatus(): AgentBatchUpgradeJob | null {
-    const job = this.#batchUpgradeJob;
-    if (!job) return null;
-    return {
-      ...job,
-      items: structuredClone(job.items),
-    };
-  }
-
-  beginSingleUpgrade(): boolean {
-    if (this.#closed || this.#singleUpgradeRunning || this.#batchUpgradeJob?.status === "running") return false;
-    this.#singleUpgradeRunning = true;
-    return true;
-  }
-
-  endSingleUpgrade(): void {
-    this.#singleUpgradeRunning = false;
-  }
-
-  startBatchUpgrade(inputs: AgentBatchUpgradeInput[]): AgentBatchUpgradeJob {
-    if (this.#closed) fail(503, "主控正在关闭", "CONTROLLER_STOPPING");
-    if (this.#batchUpgradeJob?.status === "running" || this.#singleUpgradeRunning) {
-      const error = new Error("已有 Agent 批量升级任务正在执行") as Error & { code?: string };
-      error.code = "BATCH_UPGRADE_RUNNING";
-      throw error;
-    }
-    const now = new Date().toISOString();
-    const items: AgentBatchUpgradeItem[] = inputs.map(({ nodeId }) => ({
-      nodeId,
-      status: "pending",
-      startedAt: null,
-      finishedAt: null,
-      error: null,
-    }));
-    this.#batchUpgradeJob = {
-      id: this.#makeId("agent_batch_upgrade"),
-      status: "running",
-      createdAt: now,
-      startedAt: null,
-      finishedAt: null,
-      currentNodeId: null,
-      items,
-    };
-    void this.#runBatchUpgrade(inputs, this.#batchUpgradeJob);
-    return this.batchUpgradeStatus()!;
-  }
-
-  async #runBatchUpgrade(inputs: AgentBatchUpgradeInput[], job: AgentBatchUpgradeJob): Promise<void> {
-    job.startedAt = new Date().toISOString();
-    for (let index = 0; index < inputs.length; index += 1) {
-      const input = inputs[index]!;
-      const item = job.items[index]!;
-      job.currentNodeId = input.nodeId;
-      const skipReason = input.skipReason
-        ?? (!this.status(input.nodeId)?.connected ? "Agent 当前未连接" : undefined)
-        ?? (input.isCurrent && !input.isCurrent() ? "排队期间 Agent 已重新注册，请核对版本和架构后重新升级" : undefined);
-      if (skipReason) {
-        item.status = "skipped";
-        item.error = skipReason;
-        item.finishedAt = new Date().toISOString();
-        continue;
-      }
-      item.status = "running";
-      item.startedAt = new Date().toISOString();
-      try {
-        const result = await this.dispatch(input.nodeId, "agent.self_upgrade", input.params, 10 * 60 * 1000);
-        item.result = upgradeResult(result);
-        if (result.ok) item.status = "success";
-        else {
-          item.status = "failed";
-          const detail = item.result.stderr || item.result.stdout || item.result.code;
-          item.error = detail ? String(detail) : "Agent 升级失败";
-          if (result.code === "AGENT_TIMEOUT") {
-            for (let remaining = index + 1; remaining < job.items.length; remaining += 1) {
-              const pending = job.items[remaining]!;
-              pending.status = "skipped";
-              pending.error = "前一节点升级超时，已暂停后续任务以避免并发下载";
-              pending.finishedAt = new Date().toISOString();
-            }
-            break;
-          }
-        }
-      } catch (error) {
-        item.status = "failed";
-        item.error = error instanceof Error ? error.message : "Agent 升级失败";
-      } finally {
-        item.finishedAt = new Date().toISOString();
-      }
-    }
-    job.currentNodeId = null;
-    job.status = "completed";
-    job.finishedAt = new Date().toISOString();
-    const failed = job.items.filter((item) => item.status === "failed").length;
-    const skipped = job.items.filter((item) => item.status === "skipped").length;
-    this.#onEvent(failed ? "error" : skipped ? "warning" : "success", `Agent 批量升级任务 ${job.id} 已完成：成功 ${job.items.length - failed - skipped}，失败 ${failed}，跳过 ${skipped}`);
+  batchUpgradeStatus() { return this.#upgrades.batch; }
+  singleUpgradeStatus() { return this.#upgrades.single; }
+  upgradeWarning() { return this.#upgrades.history.warning; }
+  upgradeCheckpoint() { return this.#upgrades.history.checkpoint(); }
+  beginSingleUpgrade() { return this.#upgrades.beginSingle(); }
+  endSingleUpgrade() { this.#upgrades.endSingle(); }
+  singleUpgrade(input: AgentBatchUpgradeInput) { return this.#upgrades.singleUpgrade(input); }
+  startBatchUpgrade(inputs: AgentBatchUpgradeInput[], targetVersion?: string) {
+    return this.#upgrades.startBatch(inputs, targetVersion);
   }
 
   cancel(taskId: string, code?: string, message?: string): boolean {
@@ -379,6 +287,7 @@ export class AgentBroker {
       if (method === "agent.self_upgrade" && this.#agents.get(nodeId) !== agent) {
         return reject("AGENT_REGISTRATION_CHANGED", "Agent 已重新注册，请核对版本和架构后重新升级");
       }
+      if (method === "agent.self_upgrade") options.upgradeQueued?.(task.taskId);
       return this.#tasks.enqueue(task, parameterBytes, options.signal, options.exclusive, this.#owners.get(nodeId));
     };
     return method === "agent.self_upgrade" && this.#withUpgradeLock
@@ -390,7 +299,10 @@ export class AgentBroker {
     const owner = this.#requireCredential(input.nodeId, token);
     const { accepted, task } = this.#tasks.complete(input, owner, deliveryId);
     if (!task) return accepted;
-    if (input.ok && task.method === "agent.self_upgrade") this.#restarting.set(input.nodeId, Date.now());
+    if (input.ok && task.method === "agent.self_upgrade") {
+      this.#restarting.set(input.nodeId, Date.now());
+      this.#upgrades.replaced(input.nodeId, task.taskId);
+    }
     logger.info("收到 Agent 任务结果", { nodeId: input.nodeId, taskId: input.taskId, ok: input.ok, code: input.code === undefined ? null : String(input.code) });
     return accepted;
   }

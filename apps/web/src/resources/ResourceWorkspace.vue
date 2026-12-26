@@ -3,6 +3,7 @@ import { scrollBehavior } from "../shared/motion";
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
 
 import type { ResourceEditKind, ResourceWorkspaceTarget } from "../shared/events";
+import { MAX_BATCH_AGENTS } from "@birdbox/contracts/agent-upgrades";
 import { loadDashboard, useDashboardStore } from "../dashboard/dashboard-store";
 import { api, ApiError } from "../shared/api-client";
 import { dispatchToast } from "../shared/events";
@@ -95,7 +96,9 @@ async function refresh(): Promise<void> {
 
 function openBatchUpgrade(): void {
   const nodeIds = selectedNodeIds.value.filter(id => agents.value.has(id));
-  if (nodeIds.length) window.dispatchEvent(new CustomEvent("birdbox:agent-batch-upgrade", { detail: { nodeIds } }));
+  if (nodeIds.length && nodeIds.length <= MAX_BATCH_AGENTS) {
+    window.dispatchEvent(new CustomEvent("birdbox:agent-batch-upgrade", { detail: { nodeIds } }));
+  }
 }
 
 function selectTab(target: ResourceWorkspaceTarget, focus = false): void {
@@ -278,7 +281,8 @@ onBeforeUnmount(() => {
         <button v-if="selectedNodeIds.length" class="secondary-button compact-command" type="button" :aria-pressed="selectedOnly"
           @click="selectedOnly = !selectedOnly">仅看已选</button>
         <button v-if="selectedNodeIds.length" class="secondary-button compact-command" type="button" @click="clearSelectedNodes">清除选择</button>
-        <button class="secondary-button compact-command" type="button" :disabled="!selectedNodeIds.length" @click="openBatchUpgrade">批量升级 Agent</button>
+        <span v-if="selectedNodeIds.length > MAX_BATCH_AGENTS" class="field-error" role="alert">每批最多 {{ MAX_BATCH_AGENTS }} 个 Agent，请减少选择或分批升级。</span>
+        <button class="secondary-button compact-command" type="button" :disabled="!selectedNodeIds.length || selectedNodeIds.length > MAX_BATCH_AGENTS" @click="openBatchUpgrade">批量升级 Agent</button>
       </div>
       <div ref="tableWrap" class="resource-table-wrap" :class="{ 'is-empty': !page.total }"
         :aria-busy="loading || movePending" tabindex="0" aria-label="可滚动的资源列表">

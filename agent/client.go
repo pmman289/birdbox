@@ -144,15 +144,18 @@ func (c *Client) send(ctx context.Context, client *http.Client, method, path str
 		return ErrUnauthorized
 	}
 	if resp.StatusCode == http.StatusConflict && path == "/api/agent/tasks/poll" {
-		data, err := io.ReadAll(io.LimitReader(resp.Body, maxReceiptResponse))
+		data, err := io.ReadAll(io.LimitReader(resp.Body, maxReceiptResponse+1))
 		if err != nil {
 			return err
 		}
 		var problem struct {
 			Code string `json:"code"`
 		}
-		if json.Unmarshal(data, &problem) == nil && problem.Code == "AGENT_REGISTRATION_REQUIRED" {
-			return errRegistrationRequired
+		if len(data) <= maxReceiptResponse && json.Unmarshal(data, &problem) == nil {
+			switch problem.Code {
+			case "AGENT_REGISTRATION_REQUIRED", "AGENT_REGISTRATION_REPLACED":
+				return errRegistrationRequired
+			}
 		}
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
@@ -313,7 +316,7 @@ func (c *Client) runTask(ctx context.Context, t *task) error {
 		return err
 	}
 	if r.OK && r.restartService != "" {
-		log.Printf("agent upgrade result delivered; restarting service node_id=%s service=%s", c.cfg.NodeID, r.restartService)
+		log.Printf("agent file replacement acknowledged; requesting service restart node_id=%s service=%s", c.cfg.NodeID, r.restartService)
 		if err := restartAgentService(ctx, r.restartService, runServiceCommand); err != nil {
 			log.Printf("agent service restart failed node_id=%s service=%s error=%v", c.cfg.NodeID, r.restartService, err)
 			// Let the controller know the old binary is still in service.
