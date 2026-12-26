@@ -1,0 +1,86 @@
+import type { AuditEntry, AuditPage } from "@birdbox/contracts/audit";
+import { parseAuditPageQuery } from "../../../../packages/contracts/src/audit.js";
+
+export type AuditFilters = {
+  search: string;
+  actor: AuditEntry["actor"] | "";
+  outcome: AuditEntry["outcome"] | "";
+};
+export const actorNames = { admin: "管理员", anonymous: "未认证", system: "系统" } as const;
+
+const operations = new Map([
+  ["/api/auth/setup", "初始化管理账户"], ["/api/auth/login", "登录"], ["/api/auth/logout", "退出登录"],
+  ["/api/auth/password", "更新管理密码"], ["/api/auth/sessions", "注销其他会话"],
+  ["/api/agent/upgrades/batch", "批量升级 Agent"], ["/api/sessions/apply", "应用 eBGP 会话"],
+  ["/api/nodes/test", "检测节点"], ["/api/nodes/setup-script", "生成节点准备脚本"],
+  ["/api/defines/irr/resolve", "展开 IRR AS-SET"],
+]);
+const resources = new Map([
+  ["nodes", "节点"], ["peers", "Peer"], ["sessions", "eBGP 会话"], ["ibgp-domains", "iBGP 域"],
+  ["ospf", "OSPF 域"], ["defines", "Define"], ["functions", "Function"], ["filters", "Filter"],
+  ["statics", "Static"], ["directs", "Direct"], ["kernels", "Kernel"], ["pipes", "Pipe"],
+  ["source-policies", "源地址策略"], ["rpki", "RPKI"],
+]);
+
+export function operationLabel({ method, path }: Pick<AuditEntry, "method" | "path">): string {
+  const action = operations.get(path);
+  if (action) return action;
+  if (path.startsWith("/api/auth/sessions/")) return "注销登录会话";
+  if (/^\/api\/agent\/nodes\/[^/]+\/upgrade$/.test(path)) return "升级 Agent";
+  if (/^\/api\/nodes\/[^/]+\/peers$/.test(path)) return "添加 Peer";
+  const [, , kind, , suffix] = path.split("/");
+  const label = resources.get(kind ?? "");
+  if (!label) return "接口请求";
+  if (method === "DELETE") return "删除 " + label;
+  if (method === "PUT") return "更新 " + label;
+  if (method === "PATCH" && path.endsWith("/layout")) return "调整 " + label + " 布局";
+  if (method === "POST") {
+    if (path.endsWith("/preview")) return "预检 " + label;
+    if (suffix === "move") return "调整 " + label + " 顺序";
+    if (suffix === "sync") return "同步 IRR";
+    if (suffix === "control") return "启停会话";
+    if (suffix === "reinstall-script") return "生成重装脚本";
+    if (suffix === "agent-upgrade-script") return "生成升级脚本";
+    if (suffix === "promote-agent") return "切换到 Agent";
+    if (path === "/api/" + kind) return "创建 " + label;
+  }
+  return label + " 操作";
+}
+
+export function auditPath(filters: AuditFilters, before?: string): string {
+  const query = parseAuditPageQuery({
+    before, actor: filters.actor || undefined, outcome: filters.outcome || undefined,
+    search: filters.search, limit: 25,
+  });
+  if (!query) throw new Error("筛选条件无效，请检查输入");
+  const params = new URLSearchParams();
+  for (const [key, value] of Object.entries(query)) params.set(key, String(value));
+  return "/api/audit/page?" + params;
+}
+
+function validEntry(value: unknown): value is AuditEntry {
+  if (!value || typeof value !== "object") return false;
+  const row = value as Partial<AuditEntry>;
+  return typeof row.id === "string" && Boolean(parseAuditPageQuery({ before: row.id }))
+    && typeof row.actor === "string" && Object.hasOwn(actorNames, row.actor)
+    && typeof row.occurredAt === "string" && Number.isFinite(Date.parse(row.occurredAt))
+    && typeof row.requestId === "string" && typeof row.path === "string" && typeof row.method === "string"
+    && typeof row.status === "number" && Number.isSafeInteger(row.status)
+    && (row.outcome === "error" || row.outcome === "success")
+    && [row.detail, row.remoteAddress, row.userAgent].every(item => item === null || typeof item === "string");
+}
+
+export function readPage(value: unknown, before?: string): AuditPage {
+  const page = value as Partial<AuditPage> | null;
+  if (page && Array.isArray(page.events) && page.events.length <= 25 && page.events.every(validEntry)) {
+    let last = before;
+    for (const event of page.events) {
+      if (last && BigInt(event.id) >= BigInt(last)) throw new Error("记录顺序不正确，请刷新审计记录");
+      last = event.id;
+    }
+    if (page.nextBefore === null || (page.events.length > 0 && typeof page.nextBefore === "string" && page.nextBefore === last)) {
+      return { events: page.events, nextBefore: page.nextBefore };
+    }
+  }
+  throw new Error("控制器返回的审计记录不完整，请重试");
+}

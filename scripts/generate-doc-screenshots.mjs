@@ -161,10 +161,10 @@ try {
   const recordError = message => { errors.push(message); console.error(message); };
   page.on("pageerror", error => recordError(error.message));
   if (!process.env.BIRDBOX_SCREENSHOT_URL) {
-    const files = new Set(["index.html", "vendor/pinyin-pro.mjs", "styles.css", "birdbox.svg", "migrated/birdbox-demo.css", "migrated/app-root.js", "migrated/theme-init.js"]);
+    const files = new Set(["index.html", "styles.css", "birdbox.svg", "migrated/console.css", "migrated/app-root.js", "migrated/theme-init.js"]);
     await page.route("**/*", route => {
       const path = new URL(route.request().url()).pathname.slice(1) || "index.html";
-      if (!files.has(path)) {
+      if (!files.has(path) && !/^migrated\/chunks\/[\w-]+-[\w-]{8,}\.js$/.test(path)) {
         recordError("缺少静态资源 " + path);
         return route.abort();
       }

@@ -24,13 +24,15 @@ export class ApiError extends Error {
   readonly status: number;
   readonly code: string | null;
   readonly data: unknown;
+  readonly requestId: string | null;
   readonly unknownOutcome: boolean;
 
   get committed(): boolean { return this.code === "DEPLOYMENT_CLEANUP_PENDING"; }
 
   constructor(
     message: string,
-    { status = 0, code = null, data = null, unknownOutcome = false }: {
+    { status = 0, code = null, data = null, requestId = null, unknownOutcome = false }: {
+      requestId?: string | null;
       status?: number;
       code?: string | null;
       data?: unknown;
@@ -42,6 +44,7 @@ export class ApiError extends Error {
     this.status = status;
     this.code = code;
     this.data = data;
+    this.requestId = requestId;
     this.unknownOutcome = unknownOutcome;
   }
 }
@@ -156,6 +159,11 @@ export async function api<Response>(path: string, options: ApiRequestOptions = {
     signal.throwIfAborted();
     const responseText = await response.text();
     signal.throwIfAborted();
+    const id = response.headers?.get("x-request-id");
+    const correlation = id && /^[0-9a-f-]{36}$/i.test(id) ? id : null;
+    if (correlation && !response.ok && kind !== "read" && pathname !== "/api/ospf/render") {
+      window.dispatchEvent(new CustomEvent("birdbox:operation-failed", { detail: { id: correlation } }));
+    }
     let data: unknown;
     try {
       data = (responseText || deployment) ? JSON.parse(responseText) : {};
@@ -169,7 +177,7 @@ export async function api<Response>(path: string, options: ApiRequestOptions = {
       throw new ApiError(unknownOutcome
         ? "服务器返回了无效响应，变更可能已经生效，正在自动刷新状态确认结果"
         : `服务器返回了无效响应 (${response.status})`, {
-        status: response.status, code: "INVALID_RESPONSE", unknownOutcome,
+        status: response.status, requestId: correlation, code: "INVALID_RESPONSE", unknownOutcome,
       });
     }
     if (!response.ok) {
@@ -188,7 +196,7 @@ export async function api<Response>(path: string, options: ApiRequestOptions = {
       if (code === "DEPLOYMENT_CLEANUP_PENDING") {
         window.dispatchEvent(new CustomEvent("birdbox:deployment-committed", { detail: { path: pathname, method } }));
       }
-      throw new ApiError(message, { status: response.status, code, data, unknownOutcome });
+      throw new ApiError(message, { status: response.status, code, data, unknownOutcome, requestId: correlation });
     }
     return data as Response;
   } catch (error) {

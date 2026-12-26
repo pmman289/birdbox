@@ -3,7 +3,7 @@ import { nextTick, onBeforeUnmount, onMounted, ref } from "vue";
 
 import type { AuthMutationResponse, AuthStatusResponse } from "@birdbox/contracts/auth";
 
-import { api } from "../shared/api-client";
+import { api, ApiError } from "../shared/api-client";
 import ThemeToggle from "../shared/ThemeToggle.vue";
 import UiIcon from "../shared/UiIcon.vue";
 import FlightMap from "./FlightMap.vue";
@@ -12,6 +12,9 @@ defineProps<{ theme: "light" | "dark" }>();
 const emit = defineEmits<{ toggleTheme: [] }>();
 const visible = ref(false);
 const checking = ref(true);
+const connectionError = ref("");
+const retryConnection = ref<HTMLButtonElement>();
+let version = 0;
 const reveal = ref(false);
 const capsLock = ref(false);
 const confirmationInput = ref<HTMLInputElement | null>(null);
@@ -46,6 +49,9 @@ function readCapsLock(event: KeyboardEvent): void {
 }
 
 function showAuthentication(status: Pick<AuthStatusResponse, "configured" | "setupTokenRequired">): void {
+  ++version;
+  pending.value = false;
+  connectionError.value = "";
   setupMode.value = status.configured === false;
   checking.value = false;
   visible.value = true;
@@ -58,24 +64,37 @@ function showAuthentication(status: Pick<AuthStatusResponse, "configured" | "set
 function dispatchAuthenticated(): void {
   resetFields();
   visible.value = false;
+  errorMessage.value = "";
   window.dispatchEvent(new CustomEvent("birdbox:authenticated"));
 }
 
 async function initialize(): Promise<void> {
+  const current = ++version;
+  connectionError.value = "";
+  errorMessage.value = "";
+  checking.value = true;
+  resetFields();
   try {
     const status = await api<AuthStatusResponse>("/api/auth/status");
+    if (current !== version) return;
+    if (typeof status?.configured !== "boolean" || typeof status.authenticated !== "boolean") {
+      throw new Error("登录状态响应不完整，请检查服务和反向代理。");
+    }
     if (status.authenticated) dispatchAuthenticated();
     else showAuthentication(status);
   } catch (error) {
-    showAuthentication({ configured: true, setupTokenRequired: false });
-    errorMessage.value = errorText(error);
+    if (current !== version) return;
+    visible.value = true;
+    connectionError.value = errorText(error);
+    void nextTick(() => retryConnection.value?.focus());
   } finally {
-    checking.value = false;
+    if (current === version) checking.value = false;
   }
 }
 
 async function submit(): Promise<void> {
-  if (pending.value) return;
+  if (pending.value || checking.value || connectionError.value) return;
+  const current = version;
   if (password.value.length < 10 || password.value.length > 128) {
     errorMessage.value = "密码长度应为 10 到 128 个字符";
     focusPassword();
@@ -90,7 +109,7 @@ async function submit(): Promise<void> {
   pending.value = true;
   errorMessage.value = "";
   try {
-    await api<AuthMutationResponse>(setupMode.value ? "/api/auth/setup" : "/api/auth/login", {
+    const result = await api<AuthMutationResponse>(setupMode.value ? "/api/auth/setup" : "/api/auth/login", {
       method: "POST",
       body: JSON.stringify({
         password: password.value,
@@ -98,8 +117,19 @@ async function submit(): Promise<void> {
         setupToken: setupMode.value ? setupToken.value : undefined,
       }),
     });
+    if (current !== version) return;
+    if (!result?.authenticated || !result.configured) {
+      // Network appliances can return HTML or an unrelated 2xx response.
+      await initialize();
+      return;
+    }
     dispatchAuthenticated();
   } catch (error) {
+    if (current !== version) return;
+    if (setupMode.value && error instanceof ApiError && error.status === 409) {
+      await initialize();
+      return;
+    }
     errorMessage.value = errorText(error);
     focusPassword();
   } finally {
@@ -122,6 +152,8 @@ onMounted(() => {
 });
 
 onBeforeUnmount(() => {
+  ++version;
+  resetFields();
   window.removeEventListener("birdbox:auth-show", handleAuthShow);
   window.removeEventListener("birdbox:app-ready", handleAppReady);
 });
@@ -141,16 +173,27 @@ onBeforeUnmount(() => {
       </div>
       <ThemeToggle :theme="theme" @toggle="emit('toggleTheme')" />
     </header>
-    <div class="auth-content">
+    <div class="auth-artwork" aria-hidden="true">
       <FlightMap />
-      <div class="auth-panel">
+    </div>
+    <div class="auth-content">
+      <div v-if="connectionError" class="auth-panel">
+        <div class="auth-heading">
+          <h1 id="authTitle">无法获取登录状态</h1>
+          <p role="alert">{{ connectionError }}</p>
+        </div>
+        <button ref="retryConnection" type="button" class="secondary-button" @click="initialize">
+          <UiIcon name="refresh" :size="16" />重新连接
+        </button>
+      </div>
+      <div v-else class="auth-panel">
         <div class="auth-heading">
           <h1 id="authTitle">{{ setupMode ? "设置管理密码" : "登录 Birdbox" }}</h1>
-          <p id="authHint">{{ setupMode ? "首次使用，请为管理员设置 10 到 128 位密码。" : "使用管理员密码进入 BIRD 2 控制台。" }}</p>
+          <p id="authHint">{{ setupMode ? "首次使用，请设置 10 到 128 个字符的管理密码。" : "输入管理密码，进入路由控制台。" }}</p>
         </div>
         <form id="authForm" :aria-busy="pending" @submit.prevent="submit">
           <div class="field">
-            <label for="authUsername">账户</label>
+            <label for="authUsername">管理账户</label>
             <div class="auth-control">
               <UiIcon name="user" />
               <input id="authUsername" value="admin" name="username" autocomplete="username" readonly>
@@ -186,7 +229,9 @@ onBeforeUnmount(() => {
             <label for="authSetupToken">初始化令牌</label>
             <div class="auth-control">
               <UiIcon name="shield" />
-              <input id="authSetupToken" v-model="setupToken" type="password" autocomplete="off" required>
+              <input id="authSetupToken" v-model="setupToken" type="password" autocomplete="off" required aria-describedby="setupTokenHint" placeholder="部署时设置的令牌">
+            </div>
+            <div id="setupTokenHint" class="token-hint">请使用部署配置中的 BIRDBOX_SETUP_TOKEN。
             </div>
           </div>
           <p id="authError" class="auth-error" role="alert" :hidden="!errorMessage">{{ errorMessage }}</p>

@@ -316,3 +316,16 @@ test("a stale editor cannot accept a late match or continue retrying after it cl
   assert.equal(await result, null);
   assert.equal(count, 1);
 });
+
+test("links failed changes to an audited request without copying form values or URLs to events", async t => {
+  const id = "300fb726-cacc-4484-a0d4-d02aa77c6776";
+  const browser = installBrowserFakes(async () => Response.json({ code: "INVALID", error: "验证失败" }, {
+    status: 400, headers: { "x-request-id": id },
+  }));
+  t.after(browser.restore);
+  await assert.rejects(api("/api/functions/preview?origin=peer", {
+    method: "POST", body: JSON.stringify({ password: "do not copy" }), mutationWait: false,
+  }), error => error instanceof ApiError && error.requestId === id && error.message === "验证失败");
+  await assert.rejects(api("/api/dashboard"), error => error.requestId === id);
+  assert.deepEqual(browser.events.map(event => [event.type, event.detail]), [["birdbox:operation-failed", { id }]]);
+});

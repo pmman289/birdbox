@@ -8,6 +8,7 @@ export const workspaces = [
   { id: "ibgpWorkspace", label: "iBGP 管理", icon: "network" },
   { id: "ospfWorkspace", label: "OSPF 管理", icon: "topology" },
   { id: "resourceWorkspace", label: "资源管理", icon: "inventory" },
+  { id: "auditWorkspace", label: "操作审计", icon: "shield" },
 ] as const;
 
 export type Workspace = typeof workspaces[number]["id"];
@@ -27,7 +28,7 @@ export interface JumpItem {
 
 const shortcuts: JumpItem[] = [
   ...workspaces.map(({ id, label, icon }) => ({
-    icon, title: label, hint: "工作区", search: id === "sessionWorkspace" ? "会话 peer" : "",
+    icon, title: label, hint: "工作区", search: id === "sessionWorkspace" ? "会话 peer" : id === "auditWorkspace" ? "日志 记录 audit" : "",
     target: { kind: "workspace" as const, id },
   })),
   ...resourceTabs.map(({ id, label, title, icon }) => ({

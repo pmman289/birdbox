@@ -1,10 +1,10 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, onMounted, ref } from "vue";
+import { nextTick, onBeforeUnmount, onMounted, ref } from "vue";
 import ThemeToggle from "../shared/ThemeToggle.vue";
 import UiIcon from "../shared/UiIcon.vue";
 import { workspaces, type Workspace } from "./navigation";
 
-const props = defineProps<{
+defineProps<{
   theme: "light" | "dark";
   active: Workspace;
   loading: boolean;
@@ -22,7 +22,10 @@ const emit = defineEmits<{
 const tabs = ref<HTMLElement>();
 const state = ref<HTMLElement>();
 const expanded = ref(false);
-const selectedIndex = computed(() => workspaces.findIndex(tab => tab.id === props.active));
+const version = __BIRDBOX_VERSION__;
+const desktop = window.matchMedia("(min-width: 1200px)");
+const vertical = ref(desktop.matches);
+function orientation(): void { vertical.value = desktop.matches; }
 const shortcut = /Mac|iPhone|iPad/.test(navigator.platform) ? "⌘ K" : "Ctrl K";
 
 function moveTab(event: KeyboardEvent, current: number) {
@@ -46,10 +49,12 @@ function dismiss(event: Event) {
 }
 
 onMounted(() => {
+  desktop.addEventListener("change", orientation);
   document.addEventListener("pointerdown", dismiss);
   document.addEventListener("focusin", dismiss);
 });
 onBeforeUnmount(() => {
+  desktop.removeEventListener("change", orientation);
   document.removeEventListener("pointerdown", dismiss);
   document.removeEventListener("focusin", dismiss);
 });
@@ -57,23 +62,37 @@ onBeforeUnmount(() => {
 
 <template>
   <header id="appHeader" class="app-header">
-    <div class="header-inner">
+    <div class="console-rail">
       <div class="brand-block">
         <img :src="'/birdbox.svg'" alt="" width="36" height="36">
         <h1>Birdbox</h1>
       </div>
-      <nav ref="tabs" class="workspace-tabs" role="tablist" aria-label="Birdbox 工作区" :data-active="selectedIndex">
+      <div class="rail-caption" aria-hidden="true">工作区</div>
+      <nav ref="tabs" class="workspace-tabs" role="tablist" aria-label="Birdbox 工作区" :aria-orientation="vertical ? 'vertical' : 'horizontal'">
         <button v-for="(item, index) in workspaces" :id="item.id + 'Tab'" :key="item.id" type="button"
           class="workspace-tab" :class="{ active: active === item.id }" role="tab"
           :aria-selected="active === item.id" :aria-controls="item.id" :data-workspace="item.id"
           :tabindex="active === item.id ? 0 : -1" @click="emit('select', item.id)" @keydown="moveTab($event, index)">
-          <UiIcon :name="item.icon" :size="17" />{{ item.label }}
+          <UiIcon :name="item.icon" :size="18" /><span>{{ item.label }}</span>
         </button>
       </nav>
-      <div class="header-actions">
+      <div class="rail-footer">
+        <div class="rail-version">BIRD 2 控制台<span>v{{ version }}</span></div>
+        <div class="operator">
+          <button id="accountButton" class="icon-button" type="button" title="账户设置" aria-label="账户设置"
+            aria-haspopup="dialog" @click="emit('settings')">
+            <UiIcon name="user" :size="18" /><span>admin</span><UiIcon name="settings" :size="16" />
+          </button>
+          <button id="logoutButton" class="icon-button" type="button" title="退出登录" aria-label="退出登录"
+            @click="emit('logout')"><UiIcon name="logout" /></button>
+        </div>
+      </div>
+    </div>
+    <div class="top-tools">
+      <div class="header-inner header-actions">
         <button type="button" class="quick-trigger icon-button" title="快速跳转" aria-label="快速跳转"
           aria-keyshortcuts="Control+k Meta+k" aria-haspopup="dialog" @click="emit('jump')">
-          <UiIcon name="search" /><span>快速跳转</span><kbd>{{ shortcut }}</kbd>
+          <UiIcon name="search" :size="17" /><span>搜索节点、Peer 或资源</span><kbd>{{ shortcut }}</kbd>
         </button>
         <div ref="state" class="global-state-wrap" @keydown.esc="expanded = false">
           <button id="globalState" type="button" class="global-state" :class="health.status"
@@ -93,11 +112,6 @@ onBeforeUnmount(() => {
           <UiIcon name="refresh" />
         </button>
         <ThemeToggle id="themeToggle" :theme="theme" @toggle="emit('toggleTheme')" />
-        <span class="header-divider" aria-hidden="true"></span>
-        <button id="accountButton" class="icon-button" type="button" title="账户设置" aria-label="账户设置"
-          aria-haspopup="dialog" @click="emit('settings')"><UiIcon name="settings" :size="20" /></button>
-        <button id="logoutButton" class="icon-button" type="button" title="退出登录" aria-label="退出登录"
-          @click="emit('logout')"><UiIcon name="logout" /></button>
       </div>
     </div>
   </header>

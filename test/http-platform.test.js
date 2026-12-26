@@ -131,6 +131,7 @@ test("setup, login and password checks reserve separate quotas and report retry 
   const { app, headers } = await fixture(t, {
     setupToken: "fixture",
     authStore: {
+      isAuthenticated: async token => token === "authorized",
       login: async () => null,
       changePassword: async () => { throw Object.assign(new Error("invalid"), { code: "CURRENT_PASSWORD_INVALID", status: 403 }); },
     },

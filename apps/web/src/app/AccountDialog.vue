@@ -1,0 +1,89 @@
+<script setup lang="ts">
+import { nextTick, ref } from "vue";
+import AccountSessions from "../account-sessions/AccountSessions.vue";
+import FormHeader from "../shared/FormHeader.vue";
+import { api } from "../shared/api-client";
+import { dispatchToast } from "../shared/events";
+
+const accountDialog = ref<HTMLDialogElement | null>(null);
+const passwordForm = ref<HTMLFormElement | null>(null);
+const currentPassword = ref("");
+const newPassword = ref("");
+const newPasswordConfirmation = ref("");
+const passwordError = ref("");
+const passwordPending = ref(false);
+
+function clearPasswordForm(): void {
+  currentPassword.value = "";
+  newPassword.value = "";
+  newPasswordConfirmation.value = "";
+  passwordError.value = "";
+}
+
+function openAccountSettings(): void {
+  clearPasswordForm();
+  accountDialog.value?.showModal();
+  window.dispatchEvent(new CustomEvent("birdbox:account-sessions-open"));
+  void nextTick(() => document.querySelector<HTMLInputElement>("#currentPassword")?.focus());
+}
+
+function closeAccountSettings(): void {
+  if (passwordPending.value) return;
+  accountDialog.value?.close();
+  clearPasswordForm();
+}
+
+async function changePassword(): Promise<void> {
+  const form = passwordForm.value;
+  if (passwordPending.value || !form || !form.reportValidity()) return;
+  if (newPassword.value !== newPasswordConfirmation.value) {
+    passwordError.value = "两次输入的新密码不一致";
+    document.querySelector<HTMLInputElement>("#newPasswordConfirmation")?.focus();
+    return;
+  }
+  passwordPending.value = true;
+  passwordError.value = "";
+  try {
+    await api("/api/auth/password", {
+      method: "POST",
+      body: JSON.stringify({
+        currentPassword: currentPassword.value,
+        password: newPassword.value,
+        confirmation: newPasswordConfirmation.value,
+      }),
+    });
+    accountDialog.value?.close();
+    clearPasswordForm();
+    dispatchToast("管理密码已更新，其他登录会话已注销", "success");
+  } catch (error) {
+    passwordError.value = error instanceof Error ? error.message : "管理密码更新失败";
+  } finally {
+    passwordPending.value = false;
+  }
+}
+
+defineExpose({ open: openAccountSettings });
+</script>
+
+<template>
+  <dialog id="passwordDialog" ref="accountDialog" class="editor-dialog form-dialog account-settings-dialog" aria-labelledby="passwordDialogTitle" @cancel.prevent="closeAccountSettings">
+    <form id="passwordForm" ref="passwordForm" :aria-busy="passwordPending" @submit.prevent="changePassword">
+      <FormHeader title-id="passwordDialogTitle" title="账户设置" icon="user" :busy="passwordPending" close-label="返回控制台" @close="closeAccountSettings">
+        管理登录会话与访问密码
+      </FormHeader>
+      <div class="form-body">
+        <div id="accountSessionsApp"><AccountSessions /></div>
+        <section class="password-settings-section" aria-labelledby="changePasswordTitle">
+          <h3 id="changePasswordTitle">修改管理密码</h3>
+          <div class="dialog-grid account-password-fields">
+            <div class="field full-width"><label for="currentPassword">当前密码</label><input id="currentPassword" v-model="currentPassword" type="password" maxlength="128" autocomplete="current-password" required></div>
+            <div class="field"><label for="newPassword">新密码</label><input id="newPassword" placeholder="至少 10 个字符" v-model="newPassword" type="password" minlength="10" maxlength="128" autocomplete="new-password" required></div>
+            <div class="field"><label for="newPasswordConfirmation">确认新密码</label><input id="newPasswordConfirmation" v-model="newPasswordConfirmation" type="password" minlength="10" maxlength="128" autocomplete="new-password" required></div>
+            <p v-if="passwordError" id="passwordError" class="auth-error full-width" role="alert">{{ passwordError }}</p>
+          </div>
+        </section>
+      </div>
+      <div class="dialog-actions form-footer"><button class="secondary-button" type="button" data-close="passwordDialog" :disabled="passwordPending" @click="closeAccountSettings">关闭</button><button id="savePasswordButton" class="primary-button" type="submit" :disabled="passwordPending">{{ passwordPending ? "正在更新密码" : "更新密码" }}</button></div>
+    </form>
+  </dialog>
+</template>

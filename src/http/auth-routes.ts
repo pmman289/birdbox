@@ -3,7 +3,7 @@ import { jsonBody, jsonReply } from "./admin-json.js";
 import type { FastifyPluginAsync, FastifyRequest } from "fastify";
 import { createHash, timingSafeEqual } from "node:crypto";
 
-import { markAuthenticated, requestSessionToken, sessionCookie, type SessionOptions } from "./request-session.js";
+import { markAuthenticated, requireAuthentication, requestSessionToken, sessionCookie, type SessionOptions } from "./request-session.js";
 import { installAuthAttempts } from "./auth-attempts.js";
 
 interface AuthRouteOptions extends SessionOptions {
@@ -27,6 +27,14 @@ function authSessionContext(request: FastifyRequest): { address: string; userAge
 export const authRoutes: FastifyPluginAsync<AuthRouteOptions> = async (app, options) => {
   const { setupToken } = options;
   installAuthAttempts(app);
+  // Keep the actor for failed administrative attempts, including a valid
+  // session with an incorrect current password. Writes re-check inside CAS.
+  app.addHook("onRequest", async (request, reply) => {
+    const route = request.routeOptions.url;
+    if (route === "/api/auth/password" || route === "/api/auth/sessions" || route === "/api/auth/sessions/:sessionId") {
+      if (!await requireAuthentication(request, reply, options)) return reply;
+    }
+  });
 
   app.get("/api/auth/status", async (request, reply) => {
     const status = await options.authStore.status(requestSessionToken(request));

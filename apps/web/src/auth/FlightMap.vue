@@ -18,7 +18,7 @@
       </radialGradient>
       <g id="waypoint">
         <circle r="15" fill="currentColor" opacity=".1"/>
-        <circle r="6" fill="var(--surface)" stroke="currentColor" stroke-width="2.5"/>
+        <circle r="6" fill="#132240" stroke="currentColor" stroke-width="2.5"/>
       </g>
     </defs>
     <g class="orbit" stroke="currentColor">
@@ -60,12 +60,12 @@
 </template>
 
 <style scoped>
-.flight-map { display: block; width: 100%; color: var(--accent); overflow: visible; }
-.orbit { opacity: .23; }
-.swift { transform-origin: center; animation: take-flight 900ms var(--ease) both; }
+.flight-map { display: block; width: 100%; color: #8bc3ff; overflow: visible; }
+.orbit { opacity: .32; }
+.swift { transform-origin: center; animation: take-flight .65s var(--ease) both; }
 .flight-arc { stroke-dasharray: 8 92; animation: flight-route 5s ease-in-out 2 both; }
 @keyframes take-flight {
-  from { opacity: 0; transform: translate(-18px, 12px) scale(.97); }
+  from { transform: translate(-12px, 8px) scale(.98); }
   to { opacity: 1; transform: none; }
 }
 @keyframes flight-route {

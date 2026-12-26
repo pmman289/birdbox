@@ -8,7 +8,7 @@
 | A2 | 主题跟随和记忆、键盘跳转、焦点恢复、草稿保护、慢请求和未知结果、明暗色及移动布局 | app、shared、dashboard-store | api-client、interaction-state、frontend-navigation、e2e |
 | N1 | Agent 准备/重装/连接测试、一次性凭据交付、SSH 到 Agent、原 SSH 身份保护、普通退役和强制遗忘 | node-onboarding、node-removal、controller-ssh | node-onboarding、node-peer-edits、auth、resource-editors |
 | N2 | HTTP v1 注册、心跳、轮询、结果归属、架构和校验、单个和串行批量升级、超时取消和退避 | agent、agent-broker、agent-release、node-executor | Go tests、agent-*、controller-lifecycle |
-| B1 | 节点和 Peer 选择、筛选、健康、状态标识、会话启停/重启、路由/协议/路径明细、分页、事件和配置复制 | dashboard、session-runtime-routes | dashboard-*、session-control-state、ebgp-* |
+| B1 | 节点和 Peer 选择、筛选、健康、状态标识、会话运行时启停、路由/协议/路径明细、分页、事件和配置复制 | dashboard、session-runtime-routes | dashboard-*、session-control-state、ebgp-* |
 | B2 | eBGP 双栈、链路本地地址、ENH、Channel、策略和高级选项，差异核对及回执丢失恢复 | sessions、bird-session、session-application-service | bird、session-*、ebgp-api、ebgp-management |
 | B3 | iBGP 域、成员、双端邻接、反射器和策略、拓扑与布局 | ibgp、ibgp-domain、ibgp-application-service | ibgp*、bgp-ospf-compatibility |
 | O1 | OSPF v2/v3 与双栈、区域、接口、口令、虚链路、草稿、只读渲染、应用和布局 | ospf、ospf-model、ospf-application-service | ospf*、topology-*、bgp-ospf-compatibility |

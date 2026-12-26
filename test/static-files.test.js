@@ -124,3 +124,15 @@ test("static file links can point to another public asset but never outside the 
   assert.equal((await app.inject("/alias.js")).body, "first");
   assert.equal((await app.inject("/outside/private.js")).statusCode, 404);
 });
+
+test("only fingerprinted build chunks bypass revalidation when imported without a version query", async t => {
+  const { app, file } = await staticSite(t);
+  const chunks = path.join(path.dirname(file), "chunks");
+  await mkdir(chunks);
+  for (const name of ["audit-DWqQ2h2_x-zX.js", "audit.js", "audit-testing.js"]) {
+    await writeFile(path.join(chunks, name), "export {};");
+    const result = await app.inject("/migrated/chunks/" + name);
+    assert.equal(result.statusCode, 200);
+    assert.equal(result.headers["cache-control"], name.endsWith("zX.js") ? "public, max-age=31536000, immutable" : "no-cache");
+  }
+});

@@ -1,0 +1,66 @@
+.audit-title, .audit-pagination, .audit-dialog header { display: flex; justify-content: space-between; align-items: center; gap: 12px; }
+.audit-title { margin: 2px 0 20px; }
+.audit-title h2, .audit-dialog h2 { font-size: 21px; margin: 0; }
+.audit-title p { margin: 5px 0 0; font-size: 13px; color: var(--muted); }
+.audit-title button { flex-shrink: 0; }
+.audit-surface { background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius); overflow: clip; }
+.audit-filters { display: grid; grid-template-columns: minmax(180px, 1fr) minmax(120px, .36fr) minmax(110px, .34fr) auto auto; gap: 10px; padding: 16px 20px; }
+.audit-query { position: relative; }
+.audit-query svg { position: absolute; top: 11px; left: 12px; color: var(--muted); }
+.audit-query input { padding-left: 36px; }
+.audit-lookup { display: inline-flex; max-width: 100%; gap: 8px; padding: 2px 20px 14px; align-items: center; background: none; border: none; color: var(--accent); font-size: 13px; text-align: left; flex-wrap: wrap; }
+.audit-lookup code { overflow-wrap: anywhere; }
+.audit-lookup:hover { text-decoration: underline; }
+.audit-log .dashboard-alert { margin: 0 16px 16px; }
+.audit-results ul { margin: 0; padding: 0; list-style: none; }
+.audit-columns, .audit-row {
+  display: grid; grid-template-columns: 150px minmax(0, 1fr) minmax(142px, 24%) 90px 16px; gap: 20px;
+  padding: 12px 20px; width: 100%; align-items: center; text-align: left; color: var(--muted);
+  border: 0; border-top: 1px solid var(--line); font-size: 13px; background: var(--surface);
+}
+.audit-columns { background: var(--surface-soft); padding-block: 10px; font-size: 12px; }
+.audit-row:hover, .audit-row:focus-visible { background: var(--surface-hover); outline-offset: -3px; }
+.audit-row:hover .ui-icon { color: var(--accent); }
+.audit-action, .audit-actor { display: grid; gap: 3px; min-width: 0; color: var(--ink); overflow-wrap: anywhere; }
+.audit-action strong { font-size: 14px; font-weight: 600; }
+.audit-log code { font-family: var(--font-mono); }
+.audit-row code { color: var(--muted); font-size: 12px; }
+.audit-result { display: inline-flex; align-items: center; gap: 6px; font-weight: 550; font-size: 13px; }
+.audit-result.success { color: var(--positive); }
+.audit-result.error { color: var(--red); }
+.audit-result i { width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
+.audit-pagination { padding: 14px 20px; border-top: 1px solid var(--line); font-size: 13px; gap: 8px; }
+.audit-pagination span { margin-right: auto; color: var(--muted); }
+.audit-pagination button { flex: none; }
+.audit-empty { display: grid; text-align: center; place-content: center; justify-items: center; padding: 54px 12px; gap: 8px; color: var(--muted); }
+.audit-empty strong { color: var(--ink); font-size: 16px; }
+dialog.audit-dialog { width: min(570px, calc(100vw - 32px)); padding: clamp(16px, 3vw, 24px); }
+.audit-dialog header { padding-bottom: 14px; border-bottom: 1px solid var(--line); }
+.audit-dialog h2 { font-size: 18px; }
+.audit-dialog .form-notice-slot:empty { display: none; }
+.audit-dialog dl { margin: 20px 0 0; display: grid; grid-template-columns: 5em 1fr; gap: 16px; }
+.audit-dialog dt { color: var(--muted); }
+.audit-dialog dd { margin: 0; overflow-wrap: anywhere; }
+.audit-dialog .compact-icon { width: 28px; height: 28px; margin-left: 8px; vertical-align: middle; }
+@media (max-width: 840px) {
+  .audit-filters { grid-template-columns: 1fr 1fr auto auto; gap: 8px; padding: 12px; }
+  .audit-query { grid-column: 1 / -1; }
+  .audit-columns { display: none; }
+  .audit-row { grid-template-columns: 1fr auto; gap: 6px; padding: 14px; }
+  .audit-row > .ui-icon { display: none; }
+  .audit-row time { font-size: 12px; }
+  .audit-action { grid-row: 2; grid-column: 1 / -1; }
+  .audit-actor { grid-row: 3; grid-column: 1 / -1; display: flex; flex-wrap: wrap; gap: 8px; color: var(--muted); font-size: 12px; }
+  .audit-result { justify-self: end; }
+  .audit-dialog .audit-result { justify-self: start; }
+  .audit-dialog dl { grid-template-columns: 4.5em minmax(0, 1fr); gap: 14px 10px; font-size: 13px; }
+  .audit-title p { font-size: 12px; }
+  .audit-pagination { padding: 12px; }
+}
+@media (max-width: 500px) {
+  .audit-filters { grid-template-columns: 1fr 1fr; }
+  .audit-title { align-items: start; }
+  .audit-title h2 { font-size: 19px; }
+  .audit-pagination { font-size: 12px; }
+  .audit-pagination button { padding-inline: 10px; }
+}

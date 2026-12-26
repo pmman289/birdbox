@@ -37,6 +37,7 @@ declare global {
     "birdbox:account-sessions-open": CustomEvent<void>;
     "birdbox:app-ready": CustomEvent<void>;
     "birdbox:authenticated": CustomEvent<void>;
+    "birdbox:operation-failed": CustomEvent<{ id: string }>;
     "birdbox:auth-required": CustomEvent<void>;
     "birdbox:auth-show": CustomEvent<AuthShowEventDetail>;
     "birdbox:dashboard-loading": CustomEvent<{ loading: boolean }>;
