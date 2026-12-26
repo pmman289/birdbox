@@ -1,13 +1,14 @@
 <script setup lang="ts">
 import NullableNumberInput from "../shared/NullableNumberInput.vue";
 import FormHeader from "../shared/FormHeader.vue";
-import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref } from "vue";
+import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, shallowRef } from "vue";
 
 import type { PeerMutationRequest, PeerMutationResponse } from "@birdbox/contracts/api";
 import type { Peer } from "@birdbox/contracts/inventory";
 
 import { loadDashboard, useDashboardStore } from "../dashboard/dashboard-store";
 import InventoryConflict from "./InventoryConflict.vue";
+import { peerDeploymentImpact } from "./node-editor-review";
 import { useInventoryReview } from "./use-inventory-review";
 import { api, ApiError } from "../shared/api-client";
 import { deploymentSummary } from "../shared/deployment";
@@ -15,6 +16,11 @@ import { dispatchToast } from "../shared/events";
 import { clearFormValidation, presentFormError, validateForm } from "../shared/form-validation";
 
 const dialog = ref<HTMLDialogElement | null>(null);
+const applyDialog = ref<HTMLDialogElement | null>(null);
+const approval = shallowRef<{
+  impact: NonNullable<ReturnType<typeof peerDeploymentImpact>>;
+  body: string;
+} | null>(null);
 const form = ref<HTMLFormElement | null>(null);
 const editingId = ref<string | null>(null);
 let candidateId: string | undefined;
@@ -36,6 +42,7 @@ const fieldMappings = [
 ] as const;
 
 function open(peer: Peer | null): void {
+  if (pending.value || approval.value) return;
   const selectedNodeId = peer?.nodeId ?? dashboard.value?.node?.id ?? nodes.value[0]?.id ?? "";
   if (!selectedNodeId) {
     dispatchToast("请先添加受管节点", "error");
@@ -53,7 +60,7 @@ function open(peer: Peer | null): void {
 }
 
 function close(): void {
-  if (pending.value) return;
+  if (pending.value || approval.value) return;
   conflict.value = null;
   dialog.value?.close();
 }
@@ -78,14 +85,45 @@ async function refreshAfterWrite(message: string, peerId?: string): Promise<void
   }
 }
 
-async function save(): Promise<void> {
-  if (pending.value || conflict.value || !form.value || !validateForm(form.value)) return;
+function cancelApply(): void {
+  applyDialog.value?.close();
+  approval.value = null;
+}
+
+async function save(confirmed: boolean): Promise<void> {
+  if (pending.value || conflict.value || confirmed !== !!approval.value || !form.value
+    || !validateForm(form.value) || draft.asn === null) return;
+  const id = editingId.value;
+  const snapshot = dashboard.value;
+  const revision = review.revision.value;
+  const peer = snapshot?.inventory.peers.find(item => item.id === id && item.nodeId === nodeId.value);
+  if (id && (!peer || revision === null || snapshot?.inventoryRevision !== revision)) {
+    cancelApply();
+    review.recordConflict(new ApiError("Peer 库存已变化", { code: "STATE_CONFLICT" }));
+    return;
+  }
+  const payload = { ...draft, asn: draft.asn, candidateId: id ? undefined : candidateId, inventoryRevision: revision ?? undefined };
+  const body = JSON.stringify(payload);
+  const impact = snapshot && peer ? peerDeploymentImpact(snapshot.inventory, peer, payload) : null;
+  if (approval.value) {
+    // Send only the values reviewed for this Peer and inventory revision.
+    const matches = approval.value.body === body && approval.value.impact.peerId === impact?.peerId;
+    cancelApply();
+    if (!matches) {
+      dispatchToast("Peer 参数已变化，请重新核对后保存", "error");
+      return;
+    }
+  } else if (impact) {
+    approval.value = { impact, body };
+    await nextTick();
+    if (approval.value) applyDialog.value?.showModal();
+    return;
+  }
   pending.value = true;
   try {
-    const id = editingId.value;
     const result = await api<PeerMutationResponse>(id ? `/api/peers/${encodeURIComponent(id)}` : `/api/nodes/${encodeURIComponent(nodeId.value)}/peers`, {
       method: id ? "PUT" : "POST",
-      body: JSON.stringify({ ...draft, candidateId: id ? undefined : candidateId, inventoryRevision: review.revision.value ?? undefined }),
+      body,
     });
     await refreshAfterWrite(id ? `Peer 已更新，${result.deployment ? deploymentSummary(result.deployment) : "配置已同步"}` : "Peer 已添加", result.peer.id);
   } catch (error) {
@@ -101,7 +139,7 @@ async function save(): Promise<void> {
 }
 
 async function remove(): Promise<void> {
-  if (pending.value || conflict.value) return;
+  if (pending.value || conflict.value || approval.value) return;
   const peer = dashboard.value?.inventory.peers.find((item) => item.id === editingId.value);
   if (!peer || !window.confirm(`删除 Peer ${peer.name}？`)) return;
   pending.value = true;
@@ -134,6 +172,7 @@ onMounted(() => {
   window.addEventListener("birdbox:resource-edit", handleEdit);
 });
 onBeforeUnmount(() => {
+  cancelApply();
   window.removeEventListener("birdbox:resource-create", handleCreate);
   window.removeEventListener("birdbox:resource-edit", handleEdit);
 });
@@ -141,7 +180,7 @@ onBeforeUnmount(() => {
 
 <template>
   <dialog id="peerDialog" ref="dialog" class="editor-dialog form-dialog peer-form-dialog" aria-labelledby="peerDialogTitle" @cancel.prevent="close">
-    <form id="peerForm" ref="form" novalidate :aria-busy="pending" @submit.prevent="save">
+    <form id="peerForm" ref="form" novalidate :aria-busy="pending" @submit.prevent="save(false)">
       <FormHeader title-id="peerDialogTitle" icon="globe" :title="editing ? '编辑外部 Peer' : '添加外部 Peer'" :busy="pending" @close="close">
         指定本地节点和远端 BGP 邻居
       </FormHeader>
@@ -164,4 +203,44 @@ onBeforeUnmount(() => {
       </div>
     </form>
   </dialog>
+  <dialog id="peerApplyDialog" ref="applyDialog" class="editor-dialog form-dialog peer-form-dialog"
+    aria-labelledby="peerApplyTitle" @cancel.prevent="cancelApply">
+    <template v-if="approval">
+      <FormHeader title-id="peerApplyTitle" icon="globe" title="确认下发 Peer 变更" @close="cancelApply">
+        {{ approval.impact.peerName }} · {{ approval.impact.protocolName }}
+      </FormHeader>
+      <div class="form-body peer-impact">
+        <strong>节点 {{ approval.impact.nodeName }}（{{ approval.impact.nodeId }}）</strong>
+        <p>保存后将预检并向该节点下发 BGP 配置。{{ approval.impact.enabled ? "变更邻居参数可能中断当前会话。" : "该会话当前已停用，启用后将使用新参数。" }}</p>
+        <dl>
+          <template v-for="(endpoint, index) in [approval.impact.before, approval.impact.after]" :key="index">
+            <dt>{{ index === 0 ? "当前" : "变更后" }}</dt>
+            <dd><strong>{{ endpoint.address }}</strong><br>AS{{ endpoint.asn }} · 端口 {{ endpoint.port }}</dd>
+          </template>
+        </dl>
+      </div>
+      <div class="dialog-actions form-footer">
+        <button class="secondary-button" type="button" autofocus @click="cancelApply">取消</button>
+        <button class="primary-button" type="button" @click="save(true)">保存并应用</button>
+      </div>
+    </template>
+  </dialog>
 </template>
+
+<style scoped>
+.peer-impact { overflow-wrap: anywhere; line-height: 1.6; }
+.peer-impact p { margin: 6px 0 16px; color: var(--muted); }
+.peer-impact dl {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  gap: 12px 16px;
+  margin: 0;
+  padding: 14px;
+  background: var(--surface-soft);
+  border: 1px solid var(--line);
+  border-radius: 10px;
+}
+.peer-impact dt { color: var(--muted); }
+.peer-impact dd { margin: 0; font-variant-numeric: tabular-nums; }
+.peer-impact dd:last-child strong { color: var(--accent); }
+</style>

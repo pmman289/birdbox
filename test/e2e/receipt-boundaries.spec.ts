@@ -121,3 +121,39 @@ test("Peer 被创建后网关丢失回执，核对同一 ID 并转入编辑，�
     if (candidateId && !deletes) await page.request.delete("/api/peers/" + candidateId);
   }
 });
+
+for (const force of [false, true]) {
+  test(`节点${force ? "强制" : ""}删除收到无目标的 200 回执，禁止拆除并要求核对`, async ({ page }) => {
+    let writes = 0;
+    await page.route("**/api/dashboard**", async route => {
+      const response = await route.fetch();
+      const snapshot = await response.json();
+      const edge = snapshot.inventory.nodes.find((item: { id: string }) => item.id === "edge");
+      Object.assign(edge, { transport: "agent", sshHost: null, sshPort: null, sshUser: null, deploymentMode: "include" });
+      await route.fulfill({ response, json: snapshot });
+    });
+    await page.route("**/api/agent/status", route => route.fulfill({ json: { agents: [] } }));
+    await page.route("**/api/nodes/edge*", route => {
+      writes++;
+      expect(route.request().method()).toBe("DELETE");
+      expect(new URL(route.request().url()).search).toBe(force ? "?force=true" : "");
+      return route.fulfill({ status: 200, json: { ok: true } });
+    });
+    page.on("dialog", dialog => dialog.accept(dialog.type() === "prompt" ? "强制删除 edge" : undefined));
+    await signIn(page);
+    await page.locator("#resourceWorkspaceTab").click();
+    await page.getByRole("button", { name: "编辑节点 E2E Edge" }).click();
+    const dialog = page.locator("#nodeDialog");
+    if (force) await dialog.getByText("节点无法连接时删除", { exact: true }).click();
+    await dialog.locator(force ? "#forceDeleteNodeButton" : "#deleteNodeButton").click();
+    await expect(dialog.getByRole("alert")).toContainText("节点删除结果未确认");
+    await expect(page.locator("#nodeCleanupDialog")).toBeHidden();
+    await expect(dialog.locator("#deleteNodeButton")).toBeDisabled();
+    await expect(dialog.locator("#forceDeleteNodeButton")).toBeDisabled();
+    await expect(dialog.locator("#saveNodeButton")).toBeDisabled();
+    await dialog.getByRole("button", { name: "加载最新版本并对比" }).click();
+    await expect(dialog.getByLabel("库存冲突对比")).toContainText("E2E Edge");
+    await expect(page.locator("#nodeCleanupDialog")).toBeHidden();
+    expect(writes).toBe(1);
+  });
+}

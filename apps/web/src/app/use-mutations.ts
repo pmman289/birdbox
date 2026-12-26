@@ -18,9 +18,13 @@ export function useMutations(reconcile: (committed: boolean) => Promise<void>) {
     if (!pending.size) dialog.value?.close();
   }
 
-  function schedule(event: CustomEvent<{ path: string }>): void {
+  function schedule(event: CustomEvent<{ path: string; method: string }>): void {
     // SessionEditor reconciles an apply against its exact draft and revision.
     if (event.detail.path === "/api/sessions/apply") return;
+    // NodeEditor owns the read-back for a lost first Agent save. A concurrent
+    // dashboard reload would invalidate the snapshot it is checking.
+    if (event.type === "birdbox:unknown-mutation-outcome"
+      && event.detail.path === "/api/nodes" && event.detail.method === "POST") return;
     window.clearTimeout(timer);
     timer = window.setTimeout(() => void reconcile(event.type === "birdbox:deployment-committed"), 0);
   }

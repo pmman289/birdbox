@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import UiIcon from "../shared/UiIcon.vue";
 import FormHeader from "../shared/FormHeader.vue";
-import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, toRaw } from "vue";
+import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, shallowRef, toRaw } from "vue";
 
 import type {
   NodeMutationRequest,
@@ -13,7 +13,7 @@ import type { ManagedNode, RpkiSource } from "@birdbox/contracts/inventory";
 import { resourceExplicitlyScopesNode } from "@birdbox/contracts/resource-scope";
 import { setupCommand } from "@birdbox/contracts/setup-command";
 
-import { loadDashboard, useDashboardStore } from "../dashboard/dashboard-store";
+import { adoptDashboardSnapshot, loadDashboard, readDashboardSnapshot, useDashboardStore } from "../dashboard/dashboard-store";
 import { api, ApiError } from "../shared/api-client";
 import { copyText } from "../shared/copy-text";
 import { deploymentSummary } from "../shared/deployment";
@@ -23,6 +23,7 @@ import InventoryConflict from "./InventoryConflict.vue";
 import AgentCredentialReset from "./AgentCredentialReset.vue";
 import { useInventoryReview } from "./use-inventory-review";
 import { useAgentUpgrade } from "./use-agent-upgrade";
+import { checkAgentCreation, type AgentCreation } from "./node-editor-review";
 
 interface NodeDraft extends NodeMutationRequest {}
 type NodeSystemPreset = "linux" | "openwrt";
@@ -61,13 +62,16 @@ const directSetupCommand = computed(() => {
   return setup.value.setupScriptUrl ? setupCommand(setup.value.setupScriptUrl) : setup.value.script;
 });
 const onboardingAgentId = ref<string | null>(null);
+const unconfirmedCreation = shallowRef<AgentCreation | null>(null);
+const creationStatus = ref("");
+const unconfirmedRemoval = ref(false);
 const {
   agentStatus, agentUpgradeStatus, reading, upgrading, waiting, resetAgentView, loadAgentStatus, upgradeAgent,
 } = useAgentUpgrade(pending);
 const cleanupNode = ref<ManagedNode | null>(null);
 const cleanupForced = ref(false);
 const systemPreset = ref<NodeSystemPreset>("linux");
-const { dashboard } = useDashboardStore();
+const { dashboard, loadGeneration } = useDashboardStore();
 const review = useInventoryReview(inventory => inventory.nodes);
 const { conflict } = review;
 
@@ -95,7 +99,7 @@ const isAgent = computed(() => draft.transport === "agent");
 const legacy = computed(() => draft.deploymentMode === "legacy");
 const canReinstall = computed(() => !legacy.value && (isAgent.value || (isSsh.value && draft.sshIdentity === "managed")));
 const opened = ref(false);
-const saveDisabled = computed(() => pending.value || !!conflict.value || (!editing.value && !verified.value));
+const saveDisabled = computed(() => pending.value || !!conflict.value || !!unconfirmedCreation.value || (!editing.value && !verified.value));
 const globalRpkiResources = computed(() => (
   dashboard.value?.inventory.rpki.filter((resource) => resource.enabled && resource.nodeIds === null) ?? []
 ));
@@ -118,6 +122,8 @@ const fieldMappings = [
 
 function resetDraft(node: ManagedNode | null): void {
   review.begin(node);
+  unconfirmedCreation.value = null;
+  unconfirmedRemoval.value = false;
   editingId.value = node?.id ?? null;
   systemPreset.value = node?.mainConfigPath === "/etc/bird.conf" ? "openwrt" : "linux";
   Object.assign(draft, {
@@ -196,6 +202,8 @@ function open(node: ManagedNode | null): void {
 
 function closeEditor(): void {
   opened.value = false;
+  unconfirmedCreation.value = null;
+  unconfirmedRemoval.value = false;
   conflict.value = null;
   resetAgentView();
   setup.value = null;
@@ -249,6 +257,7 @@ function changed(): void {
 
 function resolveConflict(useSaved: boolean): void {
   review.accept(useSaved, resetDraft, () => {
+    unconfirmedRemoval.value = false;
     changed();
     if (form.value) clearFormValidation(form.value);
   });
@@ -256,7 +265,8 @@ function resolveConflict(useSaved: boolean): void {
 
 async function generateScript(kind: "setup" | "upgrade" | "reinstall" | "rotate"): Promise<void> {
   const nodeId = editingId.value;
-  if (!form.value || pending.value || (kind === "setup" ? !validateForm(form.value) : !nodeId)) return;
+  if (!form.value || pending.value || unconfirmedCreation.value || unconfirmedRemoval.value
+    || (kind === "setup" ? !validateForm(form.value) : !nodeId)) return;
   let body: string | undefined;
   if (kind === "setup") body = JSON.stringify(onboardingPayload());
   if (kind === "rotate") {
@@ -281,7 +291,7 @@ async function generateScript(kind: "setup" | "upgrade" | "reinstall" | "rotate"
   try {
     const result = await api<NodeSetupScriptResponse>(url, { method: "POST", body });
     if (typeof result?.script !== "string" || !result.script.trim()
-      || (isAgent.value && kind === "setup" && !result.nodeId)) {
+      || (isAgent.value && kind === "setup" && (typeof result.nodeId !== "string" || !result.nodeId.trim()))) {
       throw new ApiError("未收到完整的节点脚本，请检查控制器响应", { code: "INVALID_RESPONSE" });
     }
     setup.value = {
@@ -330,7 +340,7 @@ async function promoteToAgent(): Promise<void> {
 }
 
 async function testConnection(): Promise<void> {
-  if (pending.value || !form.value || !validateForm(form.value)) return;
+  if (pending.value || unconfirmedCreation.value || unconfirmedRemoval.value || !form.value || !validateForm(form.value)) return;
   pending.value = true;
   clearVerification();
   onboardingStatus.value = isAgent.value ? "正在检查 Agent 注册与 BIRD" : "正在检查 SSH、Include 与 BIRD";
@@ -342,7 +352,7 @@ async function testConnection(): Promise<void> {
     });
     if (!result.ok || !result.runtime?.bird2) throw new Error("节点未确认正在运行 BIRD 2，请重新测试连接");
     if (isAgent.value && !editing.value) {
-      if (!result.onboardingPreviewId) throw new Error("缺少 Agent 接入检查凭据，请重新测试连接");
+      if (typeof result.onboardingPreviewId !== "string" || !result.onboardingPreviewId.trim()) throw new Error("缺少 Agent 接入检查凭据，请重新测试连接");
       onboardingPreviewId.value = result.onboardingPreviewId;
       expiresAt = Date.now() + verificationLifetimeMs;
       expiryTimer = window.setTimeout(expireVerification, verificationLifetimeMs);
@@ -380,20 +390,48 @@ async function copyDirectSetupCommand(): Promise<void> {
   }
 }
 
+async function checkCreation(): Promise<void> {
+  const attempt = unconfirmedCreation.value;
+  if (!attempt || !opened.value) return;
+  const generation = loadGeneration.value;
+  const current = dashboard.value;
+  pending.value = true;
+  creationStatus.value = "正在读取最新库存…";
+  try {
+    const snapshot = await readDashboardSnapshot(current?.node?.id ?? null, current?.selectedPeer?.id ?? null);
+    if (unconfirmedCreation.value !== attempt || !opened.value) return;
+    const state = checkAgentCreation(attempt, snapshot);
+    if (state === "confirmed" && adoptDashboardSnapshot(snapshot, generation)) {
+      closeEditor();
+      dispatchToast(`节点已添加，已在库存中核对 Agent ${attempt.id}。请检查在线状态和下发结果。`, "success");
+      return;
+    }
+    creationStatus.value = state === "different" ? "库存中相同 ID 的节点类型或配置与提交内容不一致。"
+      : state === "missing" ? "最新库存中尚未找到这个节点。"
+      : "暂时无法确认库存版本，请稍后核对。";
+  } catch {
+    if (unconfirmedCreation.value === attempt) creationStatus.value = "无法读取最新库存，请检查连接后重新核对。";
+  } finally {
+    pending.value = false;
+  }
+}
+
 async function save(): Promise<void> {
-  if (conflict.value || pending.value || !form.value || !validateForm(form.value)) return;
+  if (conflict.value || pending.value || unconfirmedCreation.value || !form.value || !validateForm(form.value)) return;
   expireVerification();
-  if (!editing.value && !verified.value) {
+  if (!editing.value && (!verified.value || !onboardingAgentId.value || !onboardingPreviewId.value)) {
     dispatchToast("请先完成节点连接测试", "error");
     return;
   }
   pending.value = true;
+  const id = editingId.value;
+  const submitted = onboardingPayload();
+  const agentId = onboardingAgentId.value;
   try {
-    const id = editingId.value;
     const result = await api<NodeMutationResponse>(id ? `/api/nodes/${encodeURIComponent(id)}` : "/api/nodes", {
       method: id ? "PUT" : "POST",
       body: JSON.stringify({
-        ...onboardingPayload(),
+        ...submitted,
         ...(id ? { inventoryRevision: review.revision.value ?? undefined, resync: verified.value }
           : { onboardingPreviewId: onboardingPreviewId.value }),
       }),
@@ -402,6 +440,16 @@ async function save(): Promise<void> {
       : result.deployment?.nodeIds?.length ? "节点已添加并下发全局配置" : "节点已添加";
     await refreshAfterWrite(message, result.node.id);
   } catch (error) {
+    if (!id && agentId && error instanceof ApiError && error.unknownOutcome) {
+      // Saving consumes the connection test on commit. Never offer that
+      // ticket, the old script or another create while its result is unclear.
+      clearVerification();
+      setup.value = null;
+      unconfirmedCreation.value = { id: agentId, submitted, revision: review.revision.value };
+      void nextTick(() => dialog.value?.querySelector(".form-body")?.scrollTo({ top: 0 }));
+      await checkCreation();
+      return;
+    }
     if (error instanceof ApiError && error.committed) {
       closeEditor();
       dispatchToast(error.message, "error");
@@ -470,7 +518,16 @@ async function retire(force: boolean): Promise<void> {
     if (error instanceof ApiError && error.committed) {
       closeEditor();
       showCleanup(node, force);
-    } else review.recordConflict(error);
+    } else {
+      review.recordConflict(error);
+      if (error instanceof ApiError && error.unknownOutcome) {
+        unconfirmedRemoval.value = true;
+        setup.value = null;
+        clearVerification();
+        dispatchToast("节点删除结果未确认，请先核对最新库存和操作审计。", "error");
+        return;
+      }
+    }
     dispatchToast(error instanceof Error ? error.message : "节点删除失败", "error");
   } finally {
     pending.value = false;
@@ -492,6 +549,8 @@ onMounted(() => {
   window.addEventListener("birdbox:resource-edit", handleEdit);
 });
 onBeforeUnmount(() => {
+  opened.value = false;
+  unconfirmedCreation.value = null;
   clearVerification();
   window.removeEventListener("birdbox:resource-create", handleCreate);
   window.removeEventListener("birdbox:resource-edit", handleEdit);
@@ -507,7 +566,14 @@ onBeforeUnmount(() => {
         <template v-else>管理本机的 BIRD 配置</template>
       </FormHeader>
       <div class="form-body">
-        <div class="dialog-grid" :inert="pending">
+        <section v-if="unconfirmedCreation" class="node-onboarding" aria-label="节点添加结果待核对" aria-live="polite">
+          <div class="node-onboarding-head"><strong>节点添加结果待核对</strong></div>
+          <p>Agent {{ unconfirmedCreation.id }} · {{ unconfirmedCreation.submitted.name }}</p>
+          <p role="status">{{ creationStatus }}</p>
+          <p>请先核对节点列表和操作审计。保留当前 Agent，避免重复添加或重装。</p>
+          <button class="secondary-button" type="button" :disabled="pending" @click="checkCreation">重新核对添加结果</button>
+        </section>
+        <div class="dialog-grid" :inert="pending || !!unconfirmedCreation || unconfirmedRemoval">
           <div class="field"><label for="nodeEditorName">节点名称</label><input id="nodeEditorName" v-model.trim="draft.name" maxlength="80" required></div>
           <div class="field"><label for="nodeEditorRouterId">Router ID</label><input id="nodeEditorRouterId" v-model.trim="draft.routerId" placeholder="例如 10.0.0.1" required></div>
           <div class="field"><label for="nodeEditorIgpAddress">IGP 地址（BGP 建邻）</label><input id="nodeEditorIgpAddress" v-model.trim="draft.igpAddress" aria-describedby="nodeIgpHint" placeholder="IPv4 或 IPv6，可选"><small id="nodeIgpHint">新建 iBGP / eBGP 时自动填入，留空可手动选择。</small></div>
@@ -545,7 +611,7 @@ onBeforeUnmount(() => {
             <p>新节点接入时会自动下发这些 BIRD 映射和系统 ip rule。若映射仍包含旧 SSH 节点，请先升级该节点为 Agent，旧节点不会被自动执行规则。</p>
             <ul><li v-for="resource in globalSourcePolicies" :key="resource.id"><strong>{{ resource.label }}</strong><div><span>规模</span><code>{{ resource.groups.length }} 个出口组 · {{ resource.groups.reduce((count, group) => count + group.sources.length, 0) }} 条源 CIDR</code></div><p class="node-rpki-action"><span>处理</span>不适用于该节点时，请先把映射集作用域改为指定节点。</p></li></ul>
           </section>
-          <section v-if="!editing || isAgent || isSsh" id="nodeOnboardingPanel" class="node-onboarding full-width">
+          <section v-if="!unconfirmedCreation && (!editing || isAgent || isSsh)" id="nodeOnboardingPanel" class="node-onboarding full-width">
             <div class="node-onboarding-head"><strong>{{ editing && canReinstall ? "重新安装" : "节点接入" }}</strong><span :class="onboardingState" role="status">{{ onboardingStatus }}</span></div>
             <p v-if="!editing" class="dialog-note">在目标节点以 root 执行接入脚本，等待 Agent 注册后测试连接。BIRD 和候选配置检查通过后，请在 5 分钟内保存节点，届时将下发适用的全局配置和系统规则。</p>
             <template v-else-if="canReinstall">
@@ -584,6 +650,7 @@ onBeforeUnmount(() => {
             <p v-if="agentUpgradeStatus" class="dialog-note" role="status" aria-live="polite">{{ agentUpgradeStatus }}</p>
           </section>
         </div>
+        <p v-if="unconfirmedRemoval" role="alert" class="protocol-notice">节点删除结果未确认。请先核对最新库存和操作审计，保留节点上的服务、授权和配置。</p>
         <InventoryConflict v-if="conflict" direct-edit :conflict="conflict" @compare="review.compare" @accept="resolveConflict" />
       </div>
       <div class="dialog-actions form-footer">
@@ -591,6 +658,7 @@ onBeforeUnmount(() => {
           <button id="deleteNodeButton" class="text-danger-button" type="button" :disabled="pending || !!conflict" @click="retire(false)">删除节点</button>
           <details><summary>节点无法连接时删除</summary><button id="forceDeleteNodeButton" class="text-danger-button" type="button" :disabled="pending || !!conflict" @click="retire(true)">强制删除</button></details>
         </div>
+        <span v-else-if="unconfirmedCreation" class="protocol-save-hint">添加结果待核对</span>
         <span v-else class="protocol-save-hint">{{ verified ? (onboardingPreviewId ? '连接测试已通过，请在 5 分钟内保存' : '连接测试已通过') : '通过连接测试后即可保存' }}</span>
         <button class="secondary-button" type="button" data-close="nodeDialog" :disabled="pending" @click="close">取消</button>
         <button id="saveNodeButton" class="primary-button" type="submit" :disabled="saveDisabled">{{ pending ? (editing ? "正在更新节点" : "正在添加节点") : "保存节点" }}</button>
