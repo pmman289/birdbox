@@ -21,7 +21,10 @@
     "typecheck:e2e": "tsc -p test/tsconfig.json",
     "typecheck": "npm run typecheck:server && npm run typecheck:web && npm run typecheck:demos && npm run typecheck:e2e",
     "test:isolated": "node --import tsx --import ./test/helpers/isolated.js --test --test-concurrency=1 --test-reporter=tap --test-skip-pattern=\"^(rejects an invalid listen port before startup|serializes remote validation and deploys global resources through node lifecycle|resource PUT applies to existing sessions|real BIRD ipv[46]:|Actual BIRD loads dual-stack|streams node command input|filters informational OpenSSH warnings|reuses a persistent OpenSSH master|requires an active BIRD include)\" test/*.test.js",
-    "test:soak": "BIRDBOX_RUN_LONG_E2E=1 playwright test --workers=1 test/e2e/ospf-topology-pressure.spec.ts --grep 一小时"
+    "test:soak": "BIRDBOX_RUN_LONG_E2E=1 playwright test --workers=1 test/e2e/ospf-topology-pressure.spec.ts --grep 一小时",
+    "test:visual": "playwright test --config playwright.visual.config.ts",
+    "bench:browser": "playwright test --config playwright.bench.config.ts",
+    "docs:screenshots": "BIRDBOX_WRITE_DOC_IMAGES=1 playwright test --config playwright.visual.config.ts --project=manual"
   },
   "engines": {
     "node": ">=24"

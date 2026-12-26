@@ -1,34 +1,22 @@
-import { testIdentity } from "./test-identity.js";
-import { readFile } from "node:fs/promises";
 import { test as base } from "@playwright/test";
-import { prepareDemo } from "../../scripts/demo-controller.js";
-import { demoInventory } from "../../scripts/demo-inventory.js";
-import { startController } from "../../src/controller.js";
+import { guardTestProcesses } from "./process-guard.js";
 
 export { expect } from "@playwright/test";
 
 export const test = base.extend({
-  baseURL: async ({}, use, info) => {
+  baseURL: async ({ browser }, use, info) => {
     if (!info.config.metadata.isolatedDemo) {
       const target = info.project.use.baseURL;
       if (!target) throw new Error("请设置 BIRDBOX_STATIC_URL 或使用 npm run test:demo 在隔离环境验收");
       return use(target);
     }
-    const fixture: unknown = JSON.parse(await readFile(new URL("../../scripts/fixtures/ospf-demo.json", import.meta.url), "utf8"));
-    const { options, clean } = await prepareDemo(demoInventory(fixture), {});
+    if (!browser.isConnected()) throw new Error("隔离测试浏览器未就绪");
+    const finish = guardTestProcesses();
     try {
-      const controller = await startController({
-        ...options,
-        settings: { ...options.settings, port: 0 },
-        adapters: { ...options.adapters, runSshKeygen: testIdentity(options.settings.controllerSshDirectory) },
-      });
-      try {
-        await use(controller.address);
-      } finally {
-        await controller.close();
-      }
-    } finally {
-      await clean();
-    }
+      const { startBrowserDemo } = await import("./demo-fixture.js");
+      const controller = await startBrowserDemo(0, process.env.BIRDBOX_E2E_PUBLIC_DIR);
+      try { await use(controller.address); }
+      finally { await controller.close(); }
+    } finally { finish(); }
   },
 });

@@ -18,6 +18,7 @@ export function permittedCheck(method: string, program: unknown, args: unknown, 
 
 export function guardTestProcesses() {
   let blocked = 0;
+  const originals = new Map<string, Function>();
   function checked(method: string, fn: Function) {
     return function (this: unknown, ...args: unknown[]) {
       if (!permittedCheck(method, args[0], args[1], args[2])) {
@@ -29,6 +30,7 @@ export function guardTestProcesses() {
   }
   for (const method of ["exec", "execSync", "fork", "spawn", "spawnSync", "execFile", "execFileSync"] as const) {
     const original = childProcess[method];
+    originals.set(method, original);
     const guarded = checked(method, original);
     const promised = Reflect.get(original, promisify.custom);
     if (typeof promised === "function") {
@@ -37,10 +39,19 @@ export function guardTestProcesses() {
     Reflect.set(childProcess, method, guarded);
   }
   syncBuiltinESMExports();
-  process.once("exit", () => {
+  const verify = () => {
     if (blocked > 0) {
       process.stderr.write("Unexpected child process attempts in isolated fixture: " + blocked + "\n");
       process.exitCode = 1;
     }
-  });
+  };
+  process.once("exit", verify);
+  // A browser worker may own multiple short-lived controllers. Release
+  // only after that fixture is closed and fail even on swallowed attempts.
+  return function finishProcessGuard() {
+    for (const [method, original] of originals) Reflect.set(childProcess, method, original);
+    syncBuiltinESMExports();
+    process.off("exit", verify);
+    if (blocked) throw new Error("Unexpected child process attempts in isolated fixture: " + blocked);
+  };
 }

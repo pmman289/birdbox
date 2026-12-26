@@ -1,0 +1,99 @@
+import { expect, test, type Locator } from "@playwright/test";
+import { mkdir, writeFile } from "node:fs/promises";
+import { resolve } from "node:path";
+
+test("登录、五个工作区和运行详情在当前屏宽内可访问", async ({ page }, info) => {
+  const errors: string[] = [];
+  page.on("pageerror", error => errors.push(error.message));
+  page.on("response", response => {
+    if (response.status() >= 400) errors.push(response.status() + " " + new URL(response.url()).pathname);
+  });
+  const captures = new Map<string, Buffer>();
+  async function capture(name: string, target?: Locator) {
+    await page.evaluate(async () => {
+      await document.fonts.ready;
+      await new Promise<void>(done => requestAnimationFrame(() => requestAnimationFrame(() => done())));
+    });
+    const size = await page.evaluate(() => ({
+      width: document.documentElement.clientWidth, content: document.documentElement.scrollWidth,
+    }));
+    expect.soft(size.content, name + " viewport width").toBeLessThanOrEqual(size.width + 1);
+    if (target) {
+      const box = await target.boundingBox();
+      expect.soft(box, name + " visible dialog").not.toBeNull();
+      if (box) {
+        expect.soft(box.x).toBeGreaterThanOrEqual(-1);
+        expect.soft(box.x + box.width).toBeLessThanOrEqual(size.width + 1);
+      }
+    } else {
+      await page.evaluate(() => window.scrollTo({ top: 0, behavior: "instant" }));
+    }
+    const options = { path: info.outputPath(name + ".png"), animations: "disabled" as const, caret: "hide" as const };
+    captures.set(name, await (target ?? page).screenshot(options));
+  }
+  await page.goto("/");
+  await expect(page.locator("#authTitle")).toHaveText("登录 Birdbox");
+  await capture("sign-in");
+  await page.locator("#authPassword").fill("demo-admin-password");
+  await page.locator("#authSubmitButton").click();
+  await expect(page.locator("#appMain")).toBeVisible();
+  await expect(page.locator(".protocol-row").first()).toBeVisible();
+  await expect(page.getByTestId("session-draft-state")).toHaveText("已保存配置");
+  // A broad :first-child rule once hid the path inside the settings SVG
+  // while leaving its clickable button and even the SVG itself in place.
+  for (const selector of ["#accountButton svg:last-child path", "#logoutButton svg path", "#refreshButton svg path"]) {
+    await expect(page.locator(selector)).toBeVisible();
+  }
+  await capture("ebgp-overview");
+
+  await page.locator("#resourceWorkspaceTab").click();
+  await expect(page.locator("#resource-nodes tbody tr")).toHaveCount(3);
+  await capture("resource-management");
+  await page.locator("#resourceDirectsTab").click();
+  await expect(page.locator("#resource-directs tbody tr").first()).toBeVisible();
+  await capture("resource-direct-kernel");
+  await page.locator("#ibgpWorkspaceTab").click();
+  await expect(page.locator(".ibgp-canvas .ibgp-node").first()).toBeVisible();
+  await expect(page.locator("#ibgpName")).not.toHaveValue("");
+  await capture("ibgp-domain");
+
+  await page.locator("#ospfWorkspaceTab").click();
+  if (await page.locator("#ospfWarningDialog").isVisible()) {
+    await page.getByRole("button", { name: "我已了解风险，继续" }).click();
+  }
+  const router = page.locator(".ospf-topology-node").filter({ hasText: "Core Router A" });
+  await router.click();
+  const neighbors = page.locator(".ospf-inspector-runtime-summary .runtime-summary-card").first();
+  await expect(neighbors.locator("strong")).toHaveText(/^\d+$/);
+  await capture("ospf-domain");
+  const collisions = await page.locator(".ospf-link-label rect").evaluateAll(items => {
+    const rects = items.map(item => item.getBoundingClientRect());
+    return rects.flatMap((left, i) => rects.slice(i + 1).filter(right =>
+      Math.min(left.right, right.right) - Math.max(left.left, right.left) > 1
+      && Math.min(left.bottom, right.bottom) - Math.max(left.top, right.top) > 1));
+  });
+  expect.soft(collisions, "平行链路的 Cost 标签应可辨认").toHaveLength(0);
+  await expect(page.locator(".ospf-link-label").filter({ hasText: /×2/ }).first()).toBeVisible();
+  await neighbors.click();
+  await expect(page.locator("#ospfRuntimeDialogTitle")).toBeVisible();
+  await capture("ospf-runtime-details", page.locator(".ospf-runtime-dialog"));
+  const cells = page.locator(".ospf-runtime-table tbody td");
+  await expect(cells.first()).toBeVisible();
+  const clipped = await cells.evaluateAll(items => items.filter(item => item.scrollWidth > item.clientWidth + 1)
+    .map(item => item.textContent));
+  expect.soft(clipped, "OSPF 邻居表应完整显示 IPv6 地址和状态").toEqual([]);
+  await page.getByRole("button", { name: "关闭 OSPF 运行详情" }).click();
+  await page.locator("#auditWorkspaceTab").click();
+  await expect(page.locator(".audit-row").first()).toBeVisible();
+  await capture("audit-log");
+  await page.locator("#logoutButton").click();
+  await expect(page.locator("#authTitle")).toBeVisible();
+  expect(errors).toEqual([]);
+
+  // Never update the manual from a partially checked run or a live URL.
+  if (process.env.BIRDBOX_WRITE_DOC_IMAGES === "1" && info.project.name === "manual" && !info.errors.length) {
+    const directory = resolve("docs/images");
+    await mkdir(directory, { recursive: true });
+    for (const [name, png] of captures) await writeFile(resolve(directory, name + ".png"), png);
+  }
+});

@@ -5,5 +5,5 @@
     "types": ["node"],
     "noEmit": true
   },
-  "include": ["e2e/**/*.ts", "demo/**/*.ts", "../playwright*.config.ts"]
+  "include": ["e2e/**/*.ts", "live/**/*.ts", "visual/**/*.ts", "../playwright*.config.ts"]
 }
