@@ -1,4 +1,5 @@
 import { expect, test, type Page } from '@playwright/test';
+import type { BgpSession } from '../../packages/contracts/src/inventory';
 import { defaultBgpOptions, defaultChannel } from '../../apps/web/src/sessions/session-draft';
 test.afterEach(async ({ page }) => { await page.unrouteAll({ behavior: 'ignoreErrors' }); await page.request.post('/api/auth/logout'); });
 async function fixture(page: Page, disconnectedMember = false) {
@@ -22,8 +23,11 @@ async function fixture(page: Page, disconnectedMember = false) {
       if (fail) return r.fulfill({ status: 502, json: { error: '旧域检查失败' } });
       if (b.inventoryRevision !== revision) return r.fulfill({ status: 409, json: { error: '库存已变化', code: 'STATE_CONFLICT' } });
       const domain = { ...b, id: b.id || 'new_core' }; for (const key of ['inventoryRevision', 'sessionUpdates']) delete domain[key];
-      const normalized = (b.sessionUpdates ?? []).map((s: any) => ({ ...s, managedBy: { ...s.managedBy, domainId: domain.id } }));
-      const affectedNodeIds = [...new Set(normalized.map((s: any) => s.nodeId))];
+      const updates: BgpSession[] = b.sessionUpdates ?? [];
+      const normalized = updates.map(session => ({
+        ...session, managedBy: { ...session.managedBy, domainId: domain.id },
+      }));
+      const affectedNodeIds = [...new Set(normalized.map(session => session.nodeId))];
       return r.fulfill({ json: { valid: true, domain, sessions: normalized, affectedNodeIds, inventoryRevision: revision, previewId: 'reviewed', candidateHash: 'hash', configs: affectedNodeIds.map((nodeId: string) => ({ nodeId, nodeName: nodeId, config: '', previousConfig: '', diff: '+ REVIEWED_DIFF', validation: { ok: true } })), sides: normalized.map((s: any, i: number) => ({ side: i ? 'right' : 'left', nodeId: s.nodeId, nodeName: s.nodeId, session: s, config: `protocol bgp ${s.protocolName} {}`, validation: { ok: true } })) } });
     }
     if (url.endsWith('/layout')) {

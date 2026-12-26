@@ -1,5 +1,6 @@
 <script setup lang="ts">
-import FormHeader from "../shared/FormHeader.vue";
+import OspfCreateLinkDialog from "./OspfCreateLinkDialog.vue";
+import { appendOspfLink, defaultExportPolicy, defaultImportPolicy, enableEndpoint, type LinkDraft } from "./link-draft";
 import { scrollBehavior } from "../shared/motion";
 import UiIcon from "../shared/UiIcon.vue";
 import { credentialSafeSummary } from "@birdbox/contracts/credential-fields";
@@ -9,13 +10,13 @@ import { useLinkInterfaces } from "./use-link-interfaces";
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, useTemplateRef, watch } from "vue";
 import PolicyEditor from "../sessions/PolicyEditor.vue";
 import {
-  defaultTopologyPosition, groupParallelLinks, nodePairKey, topologyLines, projectPosition, unprojectPosition,
-  TOPOLOGY_HEIGHT, TOPOLOGY_WIDTH, type OspfNodePosition,
+  groupParallelLinks, nodePairKey, topologyLines,
+  TOPOLOGY_HEIGHT, TOPOLOGY_WIDTH,
 } from "./topology-geometry";
 import { domainLink, domainSelection, editorLink, readDomains, rebaseDomain, type DomainSnapshot, type EditorLink as OspfLink } from "./domain-draft";
 import { defaultProtocolOptions, domainSignature, emptyInterfaceOptions } from "./domain-signature";
 import { useOspfPreview } from "./use-ospf-preview";
-import { useTopologyViewport } from "../topology/use-topology-viewport";
+import { useOspfCanvas } from "./use-ospf-canvas";
 import { useConnectionSelection } from "../topology/use-connection-selection";
 import ConnectionBar from "../topology/ConnectionBar.vue";
 import TopologyConnector from "../topology/TopologyConnector.vue";
@@ -26,7 +27,8 @@ import OspfOverview from "./OspfOverview.vue";
 import OspfPreviewDialog from "./OspfPreviewDialog.vue";
 import { policySummary } from "../sessions/channel-policy";
 import OspfApplyDialog from "./OspfApplyDialog.vue";
-import { deploymentResults, type OspfApplyNode } from "./deployment-results";
+import { useOspfChanges } from "./use-ospf-changes";
+import { useOspfDomainList } from "./use-ospf-domain-list";
 import OspfRuntimeDrawer from "./OspfRuntimeDrawer.vue";
 import OspfInterfaceField from "./OspfInterfaceField.vue";
 import OspfAreaEntries from "./OspfAreaEntries.vue";
@@ -48,9 +50,8 @@ import type {
 import { resourceAppliesToNode, type NodeScopedResource } from "@birdbox/contracts/resource-scope";
 import { loadDashboard, useDashboardStore } from "../dashboard/dashboard-store";
 import { api, ApiError } from "../shared/api-client";
-import { needsReconciliation, reconcileDomain } from "../shared/reconcile-write";
 import { dispatchToast } from "../shared/events";
-import type { DeploymentReport, OspfDomainListResponse } from "@birdbox/contracts/api";
+import type { OspfDomainListResponse } from "@birdbox/contracts/api";
 
 interface OspfNode extends PathNode {
   v2: string;
@@ -60,11 +61,20 @@ interface OspfNode extends PathNode {
 }
 
 const { dashboard } = useDashboardStore();
-const lifetime = new AbortController();
 const props = defineProps<{ active: boolean }>();
 const selectedNodeId = ref("");
 const ospfDomainId = ref<string | null>(null);
-const domainSnapshot = shallowRef<DomainSnapshot | null>(null);
+const {
+  snapshot: domainSnapshot, status: ospfDomainsState, error: ospfLoadError, load: loadOspfDomains,
+} = useOspfDomainList({
+  flushLayout: () => flushLayout(),
+  select(snapshot, preferActive) {
+    hydrateLayout(snapshot);
+    const selected = snapshot.domains.find(item => item.id === ospfDomainId.value) ?? snapshot.domains[0];
+    if (!selected) clearOspfDraft();
+    else selectOspfDomain(selected.id, preferActive && selected.id === ospfDomainId.value);
+  },
+});
 const {
   runtimeByNode, runtimeLoadError, selectedRuntime, runtimeAreaCount, neighborDetailsUnavailable,
   routeDetailsUnavailable, resetRuntime, refreshRuntime,
@@ -81,10 +91,6 @@ function makeDraftDomainId(): string {
 }
 const draftDomainId = ref(makeDraftDomainId());
 const ospfActionPending = ref<"preview" | "draft" | "save" | null>(null);
-const applyDialogOpen = ref(false);
-const applyDialogError = ref("");
-const applyCompleted = ref(false);
-const applyNodes = ref<OspfApplyNode[]>([]);
 const nodes = computed<OspfNode[]>(
   () =>
     dashboard.value?.inventory.nodes.map((node) => ({
@@ -212,38 +218,13 @@ function setNeighborText(link: OspfLink, value: string): void {
 const search = ref("");
 const links = ref<OspfLink[]>([]);
 const selectedLinkId = ref<string | null>(null);
-const addLinkPanel = useTemplateRef<HTMLDialogElement>("addLinkPanel");
-const linkDraftLocalInterface = ref("");
-const linkDraftRemoteInterface = ref("");
-const linkDraftArea = ref("0.0.0.0");
-const linkDraftError = ref("");
+const addLinkPanel = useTemplateRef<InstanceType<typeof OspfCreateLinkDialog>>("addLinkPanel");
 const connection = useConnectionSelection(() => nodes.value, revealAddLinkConfig);
 const {
   step: linkSelectionStep, first: linkSelectionFromId, second: linkSelectionToId,
   from: linkSelectionFromNode, to: linkSelectionToNode, choosing: linkConnectMode,
 } = connection;
 const showAddLink = computed(() => linkSelectionStep.value !== "idle");
-watch(linkSelectionFromId, () => { linkDraftLocalInterface.value = ""; }, { flush: "sync" });
-watch(linkSelectionToId, () => { linkDraftRemoteInterface.value = ""; }, { flush: "sync" });
-watch(linkSelectionStep, step => {
-  if (step !== "config") addLinkPanel.value?.close();
-  if (step === "idle") linkDraftArea.value = "0.0.0.0";
-  linkDraftError.value = "";
-});
-const defaultImportPolicy = (): ChannelPolicy => ({
-  mode: "combined",
-  formAction: "all",
-  filterId: null,
-  inlineFilterSource: null,
-  steps: [{ type: "form" }],
-});
-const defaultExportPolicy = (): ChannelPolicy => ({
-  mode: "combined",
-  formAction: "none",
-  filterId: null,
-  inlineFilterSource: null,
-  steps: [{ type: "form" }],
-});
 const ospfImportPolicies = ref<Record<OspfVersion, ChannelPolicy>>({
   ospfv2: defaultImportPolicy(),
   ospfv3: defaultImportPolicy(),
@@ -307,6 +288,7 @@ async function keepOspfConflictDraft(): Promise<void> {
   const base = conflictBase.value;
   if (!comparison || !base) return;
   domainSnapshot.value = comparison.snapshot;
+  hydrateLayout(comparison.snapshot);
   inventoryRevision.value = comparison.revision;
   draftSavedAt.value = comparison.draftSavedAt;
   savedDomainSignature.value = base.baseline ? domainSignature(base.baseline) : "";
@@ -321,13 +303,11 @@ function adoptOspfRemote(source: "active" | "draft"): void {
   const comparison = conflictComparison.value;
   if (!comparison || !window.confirm("采用服务端最新配置？当前本地修改将被替换。")) return;
   domainSnapshot.value = comparison.snapshot;
-  globalNodePosition.value = cloneDraft(comparison.snapshot.layout);
+  hydrateLayout(comparison.snapshot);
   if (comparison.domain) selectOspfDomain(comparison.domain.id, source === "active");
   else clearOspfDraft();
 }
 const savedDomainSignature = ref("");
-const ospfDomainsState = ref<"loading" | "ready" | "error">("loading");
-const ospfLoadError = ref("");
 const ospfDomainsReady = computed(() => ospfDomainsState.value === "ready" && !!dashboard.value);
 const domainMemberCount = computed(() => Object.keys(nodeConfigs.value).length);
 
@@ -361,36 +341,24 @@ const selectedLinkOptions = computed<OspfInterfaceOptions>(() => {
   ensureLinkEndpointOptions(link);
   return selectedLinkEndpoint.value === "from" ? link.localOptions! : link.remoteOptions!;
 });
-const nodePosition = ref<Record<string, OspfNodePosition>>({});
-const globalNodePosition = ref<Record<string, OspfNodePosition>>({});
-
-const dragging = ref<{ id: string; dx: number; dy: number; start: OspfNodePosition; moved: boolean; pointerId: number; target: HTMLElement } | null>(null);
-const suppressNodeClickId = ref<string | null>(null);
 const topologyCanvas = useTemplateRef<HTMLElement>("topologyCanvas");
 const {
-  scale: topologyScale, position: topologyPosition, center: centerTopologyView,
-  compact: compactMap, zoom: zoomTopology, pointAt, viewportEvents, minimum: minimumScale, worldStyle, focusPoint,
-} = useTopologyViewport(topologyCanvas, compact => new Map(Object.entries(nodePosition.value)
-  .map(([id, point]) => [id, projectPosition(point, compact)])));
-function topologyCanvasPoint(x: number, y: number) {
-  const point = pointAt(x, y);
-  return point && unprojectPosition(point, compactMap.value);
-}
+  topologyScale, topologyPosition, centerTopologyView, zoomTopology, viewportEvents, minimumScale, worldStyle, focusPoint,
+  dragging, startNodeDrag, dragNode, stopNodeDrag, shouldSelect, ensureNodePositions, resetTopologyLayout, nodePosition,
+  hydrateLayout, restoreLayout, layoutSaving, layoutSaveError, retryLayoutSave, flushLayout,
+} = useOspfCanvas(topologyCanvas, nodes,
+  () => !props.active || !ospfDomainsReady.value || linkConnectMode.value || !!ospfActionPending.value,
+  () => ospfDomainId.value,
+);
 function locateNode(id: string): void {
   if (linkConnectMode.value) connection.choose(id);
   else focusPoint(topologyPosition(id));
 }
-const layoutSaving = ref(false);
-const layoutSaveError = ref("");
-let layoutSaveQueue: Promise<void> = Promise.resolve();
 watch(() => props.active, active => {
   if (active) return;
   pathStart.value = null;
   connection.clear();
-  cancelNodeDrag();
 });
-let domainRequestGeneration = 0;
-let domainAbortController: AbortController | null = null;
 const selectedNode = computed(
   () =>
     nodes.value.find((node) => node.id === selectedNodeId.value) ??
@@ -492,32 +460,6 @@ function startNextOspfStep(): void {
   } else if (setup.value.step === 1) openAddLink();
   else if (setup.value.step === 2) void previewOspf();
   else openOspfPreview();
-}
-function ensureNodePositions(nextNodes: OspfNode[] = nodes.value): void {
-  const validIds = new Set(nextNodes.map((node) => node.id));
-  const next = Object.fromEntries(
-    Object.entries(nodePosition.value).filter(([id]) => validIds.has(id)),
-  ) as Record<string, OspfNodePosition>;
-  // During bootstrap the inventory and OSPF domain load independently. Keep
-  // the server layout until node IDs are available, then prune stale entries.
-  if (!nextNodes.length) return;
-  nextNodes.forEach((node, index) => {
-    if (next[node.id]) return;
-    next[node.id] = defaultTopologyPosition(index, nextNodes.length);
-  });
-  nodePosition.value = next;
-  centerTopologyView();
-}
-function resetTopologyLayout(): void {
-  if (ospfActionPending.value) return;
-  if (!window.confirm("重新排列并保存所有节点的位置？这将覆盖原有布局。若只想看全节点，请使用画布上的适应视图按钮。")) return;
-  const next: Record<string, OspfNodePosition> = {};
-  nodes.value.forEach((node, index) => {
-    next[node.id] = defaultTopologyPosition(index, nodes.value.length);
-  });
-  nodePosition.value = next;
-  centerTopologyView();
-  layoutSaveQueue = layoutSaveQueue.then(() => saveLayout(next));
 }
 watch(() => nodes.value.map((node) => node.id).join(","), () => {
   const nextNodes = nodes.value;
@@ -664,7 +606,7 @@ function clearOspfDraft(): void {
   selectedAreaId.value = null;
   selectedLinkEndpoint.value = "from";
   nodeConfigs.value = {};
-  nodePosition.value = cloneDraft(globalNodePosition.value);
+  nodePosition.value = cloneDraft(restoreLayout());
   ensureNodePositions();
   if (nodes.value[0]) {
     selectedNodeId.value = nodes.value[0].id;
@@ -695,7 +637,7 @@ function selectOspfDomain(domainId: string, latest = false): void {
   selectedLinkEndpoint.value = "from";
   links.value = cloneDraft(domain.links).map(editorLink);
   nodeConfigs.value = Object.fromEntries(cloneDraft(domain.nodeConfigs).map(config => [config.nodeId, config]));
-  nodePosition.value = cloneDraft({ ...(domain.layout ?? {}), ...globalNodePosition.value });
+  nodePosition.value = cloneDraft(restoreLayout(domain.layout));
   resetRuntime();
   ensureNodePositions();
   if (!preserveNode) selectedNodeId.value = nodes.value.find(node => nodeConfigs.value[node.id])?.id ?? nodes.value[0]?.id ?? "";
@@ -707,35 +649,6 @@ function newOspfDomain(): void {
   if (!confirmDiscardDomainDraft()) return;
   clearOspfDraft();
 }
-async function deleteOspfDomain(): Promise<void> {
-  if (!ospfDomainsReady.value || !ospfDomainId.value || !window.confirm(`确认删除 OSPF 域“${ospfDomainName.value}”？两端邻接将被撤销。`)) return;
-  const domainId = ospfDomainId.value;
-  ospfActionPending.value = "save";
-  try {
-    await api(`/api/ospf/${encodeURIComponent(domainId)}`, {
-      method: "DELETE",
-      body: JSON.stringify({ inventoryRevision: inventoryRevision.value ?? undefined, draftSavedAt: draftSavedAt.value }),
-    });
-    await loadOspfDomains();
-    await loadDashboard(selectedNodeId.value || null, dashboard.value?.selectedPeer?.id ?? null).catch(() => dispatchToast("操作已成功，请刷新节点摘要", "error"));
-    dispatchToast("OSPF 域已删除", "success");
-  } catch (error) {
-    if (needsReconciliation(error)) {
-      const saved = await reconcileDomain<OspfDomainListResponse>(
-        "/api/ospf", domainId, inventoryRevision.value, { kind: "delete" }, lifetime.signal,
-      );
-      if (lifetime.signal.aborted) return;
-      if (saved) {
-        await loadOspfDomains(saved);
-        dispatchToast(error.committed ? error.message : "已确认服务端不再包含该 OSPF 域");
-        return;
-      }
-    }
-    dispatchToast(handleOspfError(error), "error");
-  } finally {
-    ospfActionPending.value = null;
-  }
-}
 function removeSelectedLink(): void {
   if (ospfActionPending.value) return;
   if (!selectedLinkId.value) return;
@@ -745,118 +658,16 @@ function removeSelectedLink(): void {
   selectedLinkId.value = null;
   selectDomainInspector();
 }
-function prepareApplyDialog(): void {
+function prepareApplyDialog() {
   closeOspfPreview();
-  const names = new Map(nodes.value.map(node => [node.id, node.name]));
-  applyNodes.value = Object.entries(previewDiffByNode.value)
-    .filter(([, result]) => result.checked)
-    .map(([nodeId, result]) => ({
-      nodeId, name: names.get(nodeId) ?? nodeId, status: "ready",
-      diff: result.unified, added: result.added, removed: result.removed,
-    }));
-  applyDialogError.value = "";
-  applyCompleted.value = false;
-  applyDialogOpen.value = true;
-}
-function closeApplyDialog(): void {
-  if (ospfActionPending.value) return;
-  applyDialogOpen.value = false;
+  preparePlan(previewDiffByNode.value, new Map(nodes.value.map(node => [node.id, node.name])));
 }
 function focusRuntime(): void {
   openRuntimeDetails("neighbors");
 }
-async function saveDraftOspf(): Promise<void> {
-  if (ospfActionPending.value || !ospfDomainsReady.value || conflictError.value) return;
-  ospfActionPending.value = "draft";
-  try {
-    const payload = { ...domainPayload(true), mode: "draft" as const };
-    const response = await api<{ domain?: { id: string; name?: string }; inventoryRevision?: number | null }>(
-      ospfDomainId.value ? `/api/ospf/${encodeURIComponent(ospfDomainId.value)}` : "/api/ospf",
-      {
-        method: ospfDomainId.value ? "PUT" : "POST",
-        body: JSON.stringify(payload),
-        headers: { "content-type": "application/json" },
-      },
-    );
-    if (response.domain?.id) ospfDomainId.value = response.domain.id;
-    if (response.domain?.name) ospfDomainName.value = response.domain.name;
-    if (response.inventoryRevision !== undefined) inventoryRevision.value = response.inventoryRevision;
-    savedDomainSignature.value = currentDomainSignature();
-    await loadOspfDomains();
-    dispatchToast("OSPF 草稿已保存，尚未下发节点", "success");
-  } catch (error) {
-    dispatchToast(handleOspfError(error), "error");
-  } finally {
-    ospfActionPending.value = null;
-  }
-}
 async function saveOspf(): Promise<void> {
   if (!previewValidated.value) await previewOspf();
   if (previewValidated.value) prepareApplyDialog();
-}
-async function applyOspf(): Promise<void> {
-  if (ospfActionPending.value || !ospfDomainsReady.value || conflictError.value) return;
-  const ticket = reviewed.value;
-  if (!ticket) {
-    closeApplyDialog();
-    dispatchToast("配置已变化，请重新预检", "error");
-    return;
-  }
-  const domainId = ospfDomainId.value ?? draftDomainId.value;
-  ospfActionPending.value = "save";
-  applyDialogError.value = "";
-  applyNodes.value = applyNodes.value.map((node) => ({ ...node, status: "applying", detail: undefined }));
-  try {
-    const payload = {
-      ...domainPayload(true),
-      mode: "apply" as const,
-      ...ticket,
-    };
-    const existing = ospfDomainId.value !== null && domainSnapshot.value?.activeIds.has(ospfDomainId.value);
-    const response = await api<{ domain: { id: string; name?: string }; inventoryRevision?: number | null; deployment?: DeploymentReport }>(
-      existing ? `/api/ospf/${encodeURIComponent(domainId)}` : "/api/ospf",
-      {
-        method: existing ? "PUT" : "POST",
-        body: JSON.stringify(payload),
-        headers: { "content-type": "application/json" },
-      },
-    );
-    ospfDomainId.value = response.domain.id;
-    ospfDomainName.value = response.domain.name ?? ospfDomainName.value;
-    await loadOspfDomains(undefined, true);
-    await loadDashboard(selectedNodeId.value || null, dashboard.value?.selectedPeer?.id ?? null).catch(() => dispatchToast("操作已成功，请刷新节点摘要", "error"));
-    applyNodes.value = deploymentResults(applyNodes.value, response.deployment, "applied");
-    applyCompleted.value = true;
-    if (applyNodes.value.some(node => node.status !== "success")) {
-      applyDialogError.value = "配置已保存，部分节点尚未确认成功。请核对节点运行态与部署记录。";
-      dispatchToast(applyDialogError.value);
-    } else {
-      dispatchToast("OSPF 配置已保存并应用", "success");
-    }
-  } catch (error) {
-    if (needsReconciliation(error)) {
-      const saved = await reconcileDomain<OspfDomainListResponse>(
-        "/api/ospf", domainId, inventoryRevision.value, { kind: "apply", previewId: ticket.previewId }, lifetime.signal,
-      );
-      if (lifetime.signal.aborted) return;
-      if (saved) {
-        ospfDomainId.value = domainId;
-        await loadOspfDomains(saved, true);
-        applyDialogOpen.value = false;
-        dispatchToast(error.committed ? error.message : "已确认服务端 OSPF 配置与预检一致，请查看节点运行态");
-        return;
-      }
-    }
-    const message = handleOspfError(error);
-    applyDialogError.value = message;
-    const outcomeUnknown = error instanceof ApiError && error.unknownOutcome;
-    applyCompleted.value = error instanceof ApiError && error.committed;
-    const report = error instanceof ApiError ? (error.data as { deployment?: DeploymentReport } | null)?.deployment : undefined;
-    applyNodes.value = deploymentResults(applyNodes.value, report, outcomeUnknown || applyCompleted.value ? "unknown" : "failed", message);
-    dispatchToast(message, "error");
-  } finally {
-    ospfActionPending.value = null;
-  }
 }
 async function previewOspf(): Promise<void> {
   if (ospfActionPending.value || !ospfDomainsReady.value || conflictError.value) return;
@@ -945,6 +756,26 @@ const {
   pending: () => !!ospfActionPending.value,
   revision: () => inventoryRevision.value,
   serialize: () => JSON.stringify(domainPayload()),
+});
+const {
+  open: applyDialogOpen, error: applyDialogError, completed: applyCompleted, nodes: applyNodes,
+  prepare: preparePlan, close: closeApplyDialog, saveDraft: saveDraftOspf, apply: applyOspf, remove: deleteOspfDomain,
+} = useOspfChanges({
+  pending: ospfActionPending,
+  ready: () => ospfDomainsReady.value && !conflictError.value,
+  draft: () => domainPayload(true),
+  selectedId: () => ospfDomainId.value,
+  active: id => !!domainSnapshot.value?.activeIds.has(id),
+  reviewed: () => reviewed.value,
+  accept(id, result) {
+    ospfDomainId.value = result.domain?.id ?? id;
+    if (result.domain?.name) ospfDomainName.value = result.domain.name;
+    if (result.inventoryRevision !== undefined) inventoryRevision.value = result.inventoryRevision;
+    savedDomainSignature.value = currentDomainSignature();
+  },
+  reload: loadOspfDomains,
+  refreshDashboard: () => loadDashboard(selectedNodeId.value || null, dashboard.value?.selectedPeer?.id ?? null),
+  onError: handleOspfError,
 });
 const displayedConfigPreview = computed(() => serverPreviewByNode.value[selectedNodeId.value] ?? "");
 
@@ -1039,111 +870,24 @@ function openAddLink(): void {
 }
 async function revealAddLinkConfig(): Promise<void> {
   await nextTick();
-  if (linkSelectionStep.value === "config" && !addLinkPanel.value?.open) addLinkPanel.value?.showModal();
+  addLinkPanel.value?.open();
 }
 function closeAddLink(): void {
   connection.clear();
 }
-function addLink(): void {
+function addLink(draft: LinkDraft): void {
   if (ospfActionPending.value) return;
-  const from = linkSelectionFromId.value;
-  const to = linkSelectionToId.value;
-  if (!from || !to || !linkSelectionFromNode.value || !linkSelectionToNode.value) return;
-  const localInterface = linkDraftLocalInterface.value.trim();
-  const remoteInterface = linkDraftRemoteInterface.value.trim();
-  if (from === to) {
-    linkDraftError.value = "本端和对端必须是不同节点";
-    return;
-  }
-  if (!localInterface || !remoteInterface) {
-    linkDraftError.value = "请选择两端接口";
-    return;
-  }
-  // Preserve endpoint edits only after the user has confirmed a valid pair.
-  if (selectedNodeId.value) saveSelectedNodeConfig();
-  const endpointUsesInterface = (link: OspfLink, nodeId: string, interfaceName: string): boolean =>
-    (link.from === nodeId && link.localInterface === interfaceName)
-    || (link.to === nodeId && link.remoteInterface === interfaceName);
-  const localShared = links.value.some((link) => endpointUsesInterface(link, from, localInterface));
-  const remoteShared = links.value.some((link) => endpointUsesInterface(link, to, remoteInterface));
-  const siblings = links.value.filter(
-    (link) => nodePairKey(link.from, link.to) === nodePairKey(from, to),
-  );
-  const inheritedCost = siblings[0]?.cost ?? 10;
+  const { from, to } = draft;
+  if (from !== linkSelectionFromNode.value?.id || to !== linkSelectionToNode.value?.id) return;
   const id = `ospf_link_${Date.now()}_${links.value.length + 1}`;
-  links.value.push({
-    id,
-    from,
-    to,
-    area: linkDraftArea.value.trim() || "0.0.0.0",
-    localInterface,
-    remoteInterface,
-    localInterfaceSource: interfaceSource(from, localInterface),
-    remoteInterfaceSource: interfaceSource(to, remoteInterface),
-    cost: inheritedCost,
-    hello: 10,
-    dead: 40,
-    mode: "active",
-    auth: "none",
-    // Reusing an interface needs a multi-access OSPF type, but a newly added
-    // link has no peer address yet. PtMP discovers peers without requiring a
-    // manually entered neighbors block; NBMA remains an explicit advanced
-    // choice for networks that require static neighbor addresses.
-    options: { type: localShared ? "ptmp" : "ptp", deadMode: "count", checkLink: true, ttlSecurity: "off", neighbors: [], passwordOptions: {} },
-    localOptions: { type: localShared ? "ptmp" : "ptp", deadMode: "count", checkLink: true, ttlSecurity: "off", neighbors: [], passwordOptions: {} },
-    remoteOptions: { type: remoteShared ? "ptmp" : "ptp", deadMode: "count", checkLink: true, ttlSecurity: "off", neighbors: [], passwordOptions: {} },
-  });
-  // A link is an explicit request to run OSPF on both endpoints. Persist an
-  // enabled config for each side immediately, while retaining all existing
-  // per-node policies and protocol settings.
+  const next = appendOspfLink(links.value, id, draft, interfaceSource);
+  if (selectedNodeId.value) saveSelectedNodeConfig();
+  links.value = next;
   for (const nodeId of [from, to]) {
-    const existing = nodeConfigs.value[nodeId];
-    if (existing) {
-      nodeConfigs.value[nodeId] = { ...existing, enabled: true };
-      continue;
-    }
-    const node = nodes.value.find((item) => item.id === nodeId);
-    nodeConfigs.value[nodeId] = {
-      nodeId,
-      enabled: true,
-      versions: ["ospfv2"],
-      routerId: node?.routerId || null,
-      importPolicies: { ospfv2: defaultImportPolicy(), ospfv3: defaultImportPolicy() },
-      exportPolicies: { ospfv2: defaultExportPolicy(), ospfv3: defaultExportPolicy() },
-      exportDefineIds: { ospfv2: null, ospfv3: null },
-      bfd: false,
-      gracefulRestart: false,
-      redistributeStatic: false,
-      protocolOptions: {},
-      areaOptions: {},
-      virtualLinks: [],
-    };
+    const node = nodes.value.find(item => item.id === nodeId);
+    nodeConfigs.value[nodeId] = enableEndpoint(nodeId, node?.routerId ?? null, nodeConfigs.value[nodeId]);
   }
-  if (selectedNodeId.value === from || selectedNodeId.value === to) {
-    loadNodeConfig(selectedNodeId.value);
-  }
-  for (const existing of links.value) {
-    if (existing.id === id) continue;
-    const localMatches = endpointUsesInterface(existing, from, localInterface);
-    const remoteMatches = endpointUsesInterface(existing, to, remoteInterface);
-    if (!localMatches && !remoteMatches) continue;
-    if (localMatches) {
-      if (existing.from === from && existing.localInterface === localInterface) {
-        existing.localOptions = { ...(existing.localOptions ?? existing.options ?? emptyInterfaceOptions()), type: "ptmp" };
-        existing.options = { ...(existing.options ?? existing.localOptions), type: "ptmp" };
-      } else if (existing.to === from && existing.remoteInterface === localInterface) {
-        existing.remoteOptions = { ...(existing.remoteOptions ?? existing.options ?? emptyInterfaceOptions()), type: "ptmp" };
-      }
-    }
-    if (remoteMatches) {
-      if (existing.from === to && existing.localInterface === remoteInterface) {
-        existing.localOptions = { ...(existing.localOptions ?? existing.options ?? emptyInterfaceOptions()), type: "ptmp" };
-        existing.options = { ...(existing.options ?? existing.localOptions), type: "ptmp" };
-      } else if (existing.to === to && existing.remoteInterface === remoteInterface) {
-        existing.remoteOptions = { ...(existing.remoteOptions ?? existing.options ?? emptyInterfaceOptions()), type: "ptmp" };
-      }
-    }
-  }
+  if (selectedNodeId.value === from || selectedNodeId.value === to) loadNodeConfig(selectedNodeId.value);
   selectedLinkId.value = id;
   selectedLinkEndpoint.value = "from";
   inspectorTarget.value = { kind: "link", linkId: id };
@@ -1151,135 +895,10 @@ function addLink(): void {
   closeAddLink();
   void revealInspector();
 }
-function startNodeDrag(event: PointerEvent, node: OspfNode): void {
-  suppressNodeClickId.value = null;
-  if (linkConnectMode.value || ospfActionPending.value || event.button !== 0 || !event.isPrimary || dragging.value) return;
-  const target = event.currentTarget as HTMLElement;
-  event.preventDefault();
-  const pointAtPointer = topologyCanvasPoint(event.clientX, event.clientY);
-  if (!pointAtPointer) return;
-  const point = nodePosition.value[node.id];
-  if (!point || point.locked) return;
-  dragging.value = {
-    id: node.id,
-    start: point,
-    dx: pointAtPointer.x - point.x,
-    dy: pointAtPointer.y - point.y,
-    moved: false,
-    pointerId: event.pointerId,
-    target,
-  };
-  target.setPointerCapture(event.pointerId);
-}
-function dragNode(event: PointerEvent): void {
-  const drag = dragging.value;
-  if (!drag || event.pointerId !== drag.pointerId) return;
-  const point = topologyCanvasPoint(event.clientX, event.clientY);
-  if (!point) return;
-  const x = Math.max(70, Math.min(TOPOLOGY_WIDTH - 70, point.x - drag.dx));
-  const y = Math.max(45, Math.min(TOPOLOGY_HEIGHT - 45, point.y - drag.dy));
-  if (!drag.moved && Math.hypot(x - drag.start.x, y - drag.start.y) < 3) return;
-  drag.moved = true;
-  nodePosition.value = { ...nodePosition.value, [drag.id]: { ...drag.start, x, y } };
-}
 function handleNodeClick(event: MouseEvent, node: OspfNode): void {
-  if (event.detail > 0 && suppressNodeClickId.value === node.id) {
-    suppressNodeClickId.value = null;
-    return;
-  }
+  if (!shouldSelect(event, node.id)) return;
   if (linkConnectMode.value) connection.choose(node.id);
   else selectNode(node);
-}
-function cancelDragOnEscape(event: KeyboardEvent): void {
-  if (event.key === "Escape") cancelNodeDrag();
-}
-function cancelNodeDrag(): void {
-  const drag = dragging.value;
-  dragging.value = null;
-  if (!drag) return;
-  if (drag.moved) {
-    suppressNodeClickId.value = drag.id;
-    nodePosition.value = { ...nodePosition.value, [drag.id]: drag.start };
-  }
-  if (drag.target.hasPointerCapture(drag.pointerId)) drag.target.releasePointerCapture(drag.pointerId);
-}
-function stopNodeDrag(event: PointerEvent): void {
-  const drag = dragging.value;
-  if (!drag || event.pointerId !== drag.pointerId) return;
-  if (event.type !== "pointerup") return cancelNodeDrag();
-  dragging.value = null;
-  if (!drag.moved) return;
-  suppressNodeClickId.value = drag.id;
-  // Save only the moved card. A click, cancelled drag or wire gesture never patches layout.
-  const snapshot = { [drag.id]: { ...nodePosition.value[drag.id]! } };
-  layoutSaveQueue = layoutSaveQueue.then(() => saveLayout(snapshot));
-}
-async function saveLayout(snapshot: Record<string, OspfNodePosition> = nodePosition.value): Promise<void> {
-  layoutSaving.value = true;
-  layoutSaveError.value = "";
-  try {
-    // Keep the snapshot independent from Vue's reactive proxies and use the
-    // current inventory as the client-side allow-list. The server performs a
-    // second allow-list check against the managed-node inventory.
-    const domainNodeIds = new Set(nodes.value.map((node) => node.id));
-    const layout = Object.fromEntries(
-      Object.entries(snapshot)
-        .filter(([id]) => domainNodeIds.has(id))
-        .map(([id, position]) => [
-          id,
-          {
-            x: Number.isFinite(position.x) ? Math.round(position.x) : 0,
-            y: Number.isFinite(position.y) ? Math.round(position.y) : 0,
-            ...(position.locked === undefined ? {} : { locked: position.locked }),
-          },
-        ]),
-    );
-    if (!Object.keys(layout).length) return;
-    await api("/api/ospf/layout", {
-      method: "PATCH",
-      // Layout persistence is a lightweight UI-state write. Do not open the
-      // global mutation modal or alter page focus while the user is dragging.
-      mutationWait: false,
-      body: JSON.stringify({ layout }),
-      headers: { "content-type": "application/json" },
-    });
-    globalNodePosition.value = { ...globalNodePosition.value, ...cloneDraft(layout) };
-  } catch (error) {
-    layoutSaveError.value = error instanceof Error ? error.message : "布局保存失败";
-    dispatchToast(`OSPF 拓扑位置保存失败：${layoutSaveError.value}`, "error");
-  } finally {
-    layoutSaving.value = false;
-  }
-}
-onMounted(() => {
-  window.addEventListener("blur", cancelNodeDrag);
-  window.addEventListener("keydown", cancelDragOnEscape);
-});
-async function loadOspfDomains(saved?: OspfDomainListResponse, preferActive = false): Promise<void> {
-  const requestGeneration = ++domainRequestGeneration;
-  domainAbortController?.abort();
-  const controller = new AbortController();
-  domainAbortController = controller;
-  ospfDomainsState.value = "loading";
-  ospfLoadError.value = "";
-  try {
-    await layoutSaveQueue;
-    const response = saved ?? await api<OspfDomainListResponse>("/api/ospf", { signal: controller.signal });
-    if (requestGeneration !== domainRequestGeneration || controller.signal.aborted) return;
-    const snapshot = readDomains(response);
-    domainSnapshot.value = snapshot;
-    globalNodePosition.value = cloneDraft(snapshot.layout);
-    ospfDomainsState.value = "ready";
-    const selected = snapshot.domains.find(item => item.id === ospfDomainId.value) ?? snapshot.domains[0];
-    if (!selected) clearOspfDraft();
-    else selectOspfDomain(selected.id, preferActive && selected.id === ospfDomainId.value);
-  } catch (error) {
-    if (requestGeneration !== domainRequestGeneration || controller.signal.aborted) return;
-    ospfDomainsState.value = "error";
-    ospfLoadError.value = error instanceof Error ? error.message : "OSPF 域加载失败";
-  } finally {
-    if (requestGeneration === domainRequestGeneration) domainAbortController = null;
-  }
 }
 function protectOspfDraft(event: BeforeUnloadEvent): void {
   if (hasUnsavedDomainChanges.value) { event.preventDefault(); event.returnValue = ""; }
@@ -1314,13 +933,8 @@ onMounted(() => {
   void loadOspfDomains();
 });
 onBeforeUnmount(() => {
-  lifetime.abort();
   window.removeEventListener("beforeunload", protectOspfDraft);
   resetConflict();
-  domainRequestGeneration += 1;
-  domainAbortController?.abort();
-  window.removeEventListener("blur", cancelNodeDrag);
-  window.removeEventListener("keydown", cancelDragOnEscape);
 });
 </script>
 
@@ -1369,7 +983,8 @@ onBeforeUnmount(() => {
           <h3><UiIcon name="topology" :size="19" />OSPF 拓扑</h3>
           <small>拖动卡片移位，从加号拖出连线</small>
           <span v-if="layoutSaving" class="ospf-layout-status" role="status">位置保存中…</span>
-          <span v-else-if="layoutSaveError" class="ospf-layout-status error" role="status" :title="layoutSaveError">布局保存失败</span>
+          <button v-else-if="layoutSaveError" type="button" class="secondary-button compact-button ospf-layout-status error"
+            :title="layoutSaveError" @click="retryLayoutSave">重试保存位置</button>
         </div>
         <div class="ospf-topology-actions">
           <button
@@ -1499,44 +1114,9 @@ onBeforeUnmount(() => {
         <TopologyControls :minimum="minimumScale" protocol="ospf" :scale="topologyScale" :nodes="nodes" :choosing="linkConnectMode" :first="linkSelectionFromId" :links="linkChoices"
           @zoom="zoomTopology" @center="centerTopologyView" @locate="locateNode" @edit="editLink" />
       </div>
-      <dialog ref="addLinkPanel" class="form-dialog ospf-add-link" aria-labelledby="ospfCreateLinkTitle" @cancel.prevent="closeAddLink">
-        <form v-if="linkSelectionFromNode && linkSelectionToNode" @submit.prevent="addLink">
-          <FormHeader title-id="ospfCreateLinkTitle" title="添加 OSPF 链路" icon="link" close-label="关闭添加链路" @close="closeAddLink">
-            确认两端接口。创建后会在当前草稿中启用两个端点。
-          </FormHeader>
-          <div class="form-body">
-            <div class="dialog-grid ospf-add-link-grid">
-              <div class="field">
-                <button class="link-endpoint" type="button" title="重新选择端点 A" @click="connection.change('a')">
-                  <b>A</b><span>{{ linkSelectionFromNode.name }}</span><UiIcon name="edit" :size="14" />
-                </button>
-                <label for="newLinkInterfaceA">本端接口</label>
-                <OspfInterfaceField id="newLinkInterfaceA" :key="linkSelectionFromNode.id" v-model="linkDraftLocalInterface"
-                  :node-name="linkSelectionFromNode.name" :choices="interfacesForNode(linkSelectionFromNode.id)" />
-                <small class="field-hint" role="status">{{ discoveryHint(linkSelectionFromNode.id) }}</small>
-              </div>
-              <div class="field">
-                <button class="link-endpoint" type="button" title="重新选择端点 B" @click="connection.change('b')">
-                  <b>B</b><span>{{ linkSelectionToNode.name }}</span><UiIcon name="edit" :size="14" />
-                </button>
-                <label for="newLinkInterfaceB">对端接口</label>
-                <OspfInterfaceField id="newLinkInterfaceB" :key="linkSelectionToNode.id" v-model="linkDraftRemoteInterface"
-                  :node-name="linkSelectionToNode.name" :choices="interfacesForNode(linkSelectionToNode.id)" />
-                <small class="field-hint" role="status">{{ discoveryHint(linkSelectionToNode.id) }}</small>
-              </div>
-              <div class="field full-width">
-                <label for="newLinkArea">Area</label>
-                <input id="newLinkArea" v-model="linkDraftArea" placeholder="0.0.0.0" />
-              </div>
-            </div>
-            <p v-if="linkDraftError" class="ospf-form-error" role="alert">{{ linkDraftError }}</p>
-          </div>
-          <div class="dialog-actions form-footer ospf-add-link-actions">
-            <button class="secondary-button" type="button" @click="closeAddLink">取消</button>
-            <button class="primary-button" type="submit">创建链路</button>
-          </div>
-        </form>
-      </dialog>
+      <OspfCreateLinkDialog ref="addLinkPanel" :step="linkSelectionStep" :from="linkSelectionFromNode"
+        :to="linkSelectionToNode" :interfaces-for-node="interfacesForNode" :discovery-hint="discoveryHint"
+        :busy="!!ospfActionPending" @cancel="closeAddLink" @change="connection.change" @create="addLink" />
     </section>
     <aside id="ospf-inspector" ref="inspectorElement" class="ospf-inspector" :inert="ospfActionPending !== null">
       <div class="ospf-inspector-head">

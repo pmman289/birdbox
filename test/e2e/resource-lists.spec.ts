@@ -51,7 +51,9 @@ async function fixture(page: Page, staticCount = 47, withReferences = false) {
  await page.goto('/'); const title = page.locator('#authTitle'); await expect(title).toHaveText(/^(设置管理密码|登录 Birdbox)$/);
  await page.locator('#authPassword').fill('playwright-admin-password'); if (await title.textContent() === '设置管理密码') await page.locator('#authConfirmation').fill('playwright-admin-password'); await page.locator('#authSubmitButton').click(); await expect(page.locator('#appMain')).toBeVisible(); await page.locator('#resourceWorkspaceTab').click();
  return { statics, defines, moves, writes, errors, moveElsewhere() {
-   [defines[10], defines[11]] = [defines[11], defines[10]];
+   const adjacent = defines.slice(10, 12);
+   expect(adjacent).toHaveLength(2);
+   defines.splice(10, 2, ...adjacent.reverse());
    revision++;
  } };
 }

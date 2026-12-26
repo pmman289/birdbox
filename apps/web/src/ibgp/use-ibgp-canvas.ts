@@ -1,5 +1,6 @@
 import { computed, ref, watch, type Ref } from "vue";
 
+import { useDragCancellation } from "../topology/use-drag-cancellation";
 import { useTopologyViewport } from "../topology/use-topology-viewport";
 import type { IbgpDomain, ManagedNode, TopologyPosition } from "@birdbox/contracts/inventory";
 
@@ -76,20 +77,8 @@ export function useIbgpCanvas(
     if (drag.position) ignoreClick = drag.nodeId;
     if (drag.target.hasPointerCapture(drag.pointerId)) drag.target.releasePointerCapture(drag.pointerId);
   }
-  function cancelOnEscape(event: KeyboardEvent) {
-    if (event.key === "Escape") cancelDrag();
-  }
-  watch([draft, compact, blocked], cancelDrag);
-  watch(canvas, (element, _, onCleanup) => {
-    if (!element) return;
-    window.addEventListener("blur", cancelDrag);
-    window.addEventListener("keydown", cancelOnEscape);
-    onCleanup(() => {
-      window.removeEventListener("blur", cancelDrag);
-      window.removeEventListener("keydown", cancelOnEscape);
-      cancelDrag();
-    });
-  });
+  useDragCancellation(() => !!dragging.value, cancelDrag);
+  watch([draft, compact, blocked], cancelDrag, { flush: "sync" });
   watch(draft, () => viewport.center(), { flush: "post" });
 
   function layoutForId(id: string): TopologyPosition {

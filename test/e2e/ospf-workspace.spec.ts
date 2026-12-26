@@ -265,7 +265,9 @@ test("OSPF 失败保存后恢复交互并可再次操作", async ({ page }) => {
 
 test("OSPF Area 与节点草稿独立，重复选择节点保留未保存参数", async ({ page }) => {
   const isolated = structuredClone(domain);
-  isolated.links[1].area = "0.0.0.2";
+  const secondLink = isolated.links[1];
+  if (!secondLink) throw new Error("OSPF Area 测试需要第二条链路");
+  secondLink.area = "0.0.0.2";
   let submitted: typeof domain | null = null;
   await page.route("**/api/dashboard*", (route) => route.fulfill({ json: dashboardPayload() }));
   await page.route("**/api/ospf", (route) => route.fulfill({ json: { domains: [isolated], layout: isolated.layout, inventory } }));
@@ -349,10 +351,13 @@ test("OSPF 20 节点 100 链路拓扑保持可交互", async ({ page }, testInfo
   const largeLinks = Array.from({ length: 100 }, (_, index) => {
     const from = index % largeNodes.length;
     const to = (from + 1 + Math.floor(index / largeNodes.length)) % largeNodes.length;
+    const origin = largeNodes[from];
+    const destination = largeNodes[to];
+    if (!origin || !destination) throw new Error("大型拓扑测试缺少链路端点");
     return {
       id: `large_link_${index + 1}`,
-      fromNodeId: largeNodes[from].id,
-      toNodeId: largeNodes[to].id,
+      fromNodeId: origin.id,
+      toNodeId: destination.id,
       area: "0.0.0.0",
       localInterface: `large${from}_${index}`,
       remoteInterface: `large${to}_${index}`,
@@ -789,4 +794,68 @@ test("OSPF 只查询编辑中的端点，慢速接口发现保留手动输入，
   } finally {
     local.resolve();
   }
+});
+
+test("OSPF 切域保留待确认和保存失败的位置，重试只发送拖动过的节点", async ({ page }) => {
+  const other = { ...structuredClone(domain), id: "second_domain", name: "Other OSPF" };
+  const patches: { layout: Record<string, { x: number; y: number }> }[] = [];
+  let release = () => {};
+  const held = new Promise<void>(resolve => { release = resolve; });
+  await page.route("**/api/dashboard*", route => route.fulfill({ json: dashboardPayload() }));
+  await page.route("**/api/ospf", route => route.fulfill({ json: { domains: [domain, other], layout: domain.layout, inventory } }));
+  await page.route("**/api/ospf/*/runtime", route => route.fulfill({ json: runtime }));
+  await page.route("**/api/ospf/layout", async route => {
+    const payload = route.request().postDataJSON();
+    patches.push(payload);
+    if (patches.length === 1) {
+      await held;
+      return route.fulfill({ status: 503, json: { error: "保存位置失败" } });
+    }
+    return route.fulfill({ json: payload });
+  });
+  await authenticate(page);
+  await openOspfWorkspace(page);
+  const picker = page.locator(".ospf-domain-picker select");
+  await expect(picker).toHaveValue(domain.id);
+  const canvas = page.locator(".ospf-topology-canvas");
+  await canvas.evaluate(element => element.scrollIntoView({ block: "center", behavior: "instant" }));
+  const node = canvas.locator('.ospf-topology-node[data-topology-node="local"]');
+  const position = () => node.evaluate(el => {
+    if (!(el instanceof HTMLButtonElement)) throw new Error("节点卡片不是可操作按钮");
+    return { x: el.offsetLeft, y: el.offsetTop };
+  });
+  const start = await position();
+  const card = await node.boundingBox();
+  if (!card) throw new Error("OSPF 卡片不可见");
+  const x = card.x + card.width / 2;
+  const y = card.y + card.height / 2;
+  await page.mouse.move(x, y);
+  await page.mouse.down();
+  await page.mouse.move(x + 32, y + 24, { steps: 4 });
+  await page.mouse.up();
+  await expect.poll(() => patches.length).toBe(1);
+  const moved = await position();
+  expect(Math.abs(moved.x - start.x)).toBeGreaterThan(5);
+  expect(Math.abs(moved.y - start.y)).toBeGreaterThan(5);
+  try {
+    await picker.selectOption(other.id);
+    await expect(picker).toHaveValue(other.id);
+    const waiting = await position();
+    expect(Math.abs(waiting.x - moved.x)).toBeLessThan(2);
+    expect(Math.abs(waiting.y - moved.y)).toBeLessThan(2);
+  } finally {
+    release();
+  }
+  const retry = page.getByRole("button", { name: "重试保存位置" });
+  await expect(retry).toBeVisible();
+  await picker.selectOption(domain.id);
+  await expect(picker).toHaveValue(domain.id);
+  const failed = await position();
+  expect(Math.abs(failed.x - moved.x)).toBeLessThan(2);
+  expect(Math.abs(failed.y - moved.y)).toBeLessThan(2);
+  await retry.click();
+  await expect(retry).toHaveCount(0);
+  await expect.poll(() => patches.length).toBe(2);
+  expect(patches[0]).toEqual({ layout: { local: expect.objectContaining({ x: expect.any(Number), y: expect.any(Number) }) } });
+  expect(patches[1]).toEqual(patches[0]);
 });

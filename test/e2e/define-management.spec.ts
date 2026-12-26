@@ -246,3 +246,75 @@ for (const width of [375, 390, 430]) test(`Define editor has no overflow and kee
  const size = await dialog.evaluate(el => { const box = el.getBoundingClientRect(), actions = el.querySelector('.dialog-actions')!.getBoundingClientRect(); return { width: document.documentElement.clientWidth, scroll: document.documentElement.scrollWidth, left: box.left, right: box.right, bottom: actions.bottom, top: actions.top, height: window.innerHeight, contentScroll: el.querySelector('.policy-editor-content')!.scrollWidth, contentWidth: el.querySelector('.policy-editor-content')!.clientWidth }; });
  expect(size.scroll).toBeLessThanOrEqual(size.width); expect(size.left).toBeGreaterThanOrEqual(0); expect(size.right).toBeLessThanOrEqual(width); expect(size.bottom).toBeLessThanOrEqual(size.height); expect(size.top).toBeGreaterThan(0); expect(size.contentScroll).toBeLessThanOrEqual(size.contentWidth + 1);
 });
+
+test("Define 删除回执丢失后先核对服务端再保留副本，不重发删除", async ({ page }) => {
+  const h = await fixture(page);
+  await edit(page);
+  await page.locator("#policyResourceLabel").fill("保留我的修改");
+  let deletes = 0;
+  await page.route("**/api/defines/define_demo", async route => {
+    if (route.request().method() !== "DELETE") return route.fallback();
+    deletes++;
+    h.removeElsewhere();
+    await route.fulfill({ status: 200, contentType: "text/plain", body: "interrupted" });
+  });
+  page.once("dialog", dialog => dialog.accept());
+  await page.locator("#deletePolicyResourceButton").click();
+  await expect(page.locator(".policy-review-panels > [role='alert']")).toContainText("资源可能已删除");
+  await expect(page.locator("#deletePolicyResourceButton")).toBeDisabled();
+  await expect(page.locator("#savePolicyResourceButton")).toBeDisabled();
+  await page.getByRole("button", { name: "加载最新版本并对比" }).click();
+  await expect(page.locator(".define-comparison")).toContainText("已在服务端删除");
+  await page.getByRole("button", { name: "保留草稿并作为新 Define 预检" }).click();
+  await expect(page.locator("#policyResourceLabel")).toHaveValue("保留我的修改");
+  await expect(page.locator("#deletePolicyResourceButton")).toHaveCount(0);
+  await expect(page.locator("#savePolicyResourceButton")).toBeEnabled();
+  expect(deletes).toBe(1);
+  expect(h.writes).toHaveLength(0);
+  expect(h.errors).toEqual([]);
+});
+
+test("AS-SET 测试展开独立显示，原始前缀快照与预检输入保持一致", async ({ page }) => {
+  const h = await fixture(page, true);
+  await edit(page);
+  await page.route("**/api/defines/irr/resolve", route => route.fulfill({
+    json: { entries: ["198.51.100.0/24"], count: 1 },
+  }));
+  await page.getByRole("button", { name: "测试展开", exact: true }).click();
+  const snapshot = page.locator(".define-snapshot");
+  await expect(snapshot).toContainText("测试展开结果");
+  await expect(snapshot).toContainText("198.51.100.0/24");
+  await expect(page.locator(".define-heading-status")).toContainText("已保存配置");
+  const request = page.waitForRequest("**/api/defines/preview");
+  await page.locator("#savePolicyResourceButton").click();
+  expect((await request).postDataJSON()).toMatchObject({ entries: "203.0.113.0/24" });
+  await expect(page.locator("#definePreview")).toContainText("预检通过");
+  await page.locator("#policyResourceAsSet").fill("AS-OTHER");
+  await expect(snapshot).toContainText("203.0.113.0/24");
+  await expect(snapshot).not.toContainText("198.51.100.0/24");
+  await expect(page.locator("#definePreview")).toHaveCount(0);
+  expect(h.writes).toHaveLength(0);
+  expect(h.errors).toEqual([]);
+});
+
+test("策略源码键盘编辑支持块缩进和反向离开，输入法确认不插入换行", async ({ page }) => {
+  const h = await fixture(page);
+  await edit(page);
+  const input = page.locator("#policyResourceSource");
+  const lines = "192.0.2.0/24\n198.51.100.0/24";
+  await input.fill(lines);
+  await input.selectText();
+  await input.press("Tab");
+  await expect(input).toHaveValue("  192.0.2.0/24\n  198.51.100.0/24");
+  await input.press("Shift+Tab");
+  await expect(input).toHaveValue(lines);
+  await input.press("End");
+  const accepted = await input.evaluate(el => el.dispatchEvent(new KeyboardEvent("keydown", {
+    key: "Enter", isComposing: true, bubbles: true, cancelable: true,
+  })));
+  expect(accepted).toBe(true);
+  await expect(input).toHaveValue(lines);
+  await input.press("Shift+Tab");
+  await expect(input).not.toBeFocused();
+  expect(h.errors).toEqual([]);
+});

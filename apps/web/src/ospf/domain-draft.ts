@@ -29,6 +29,7 @@ export interface DomainSnapshot {
   inventoryRevision: number | null;
   domains: OspfDomain[];
   activeIds: Set<string>;
+  managedIds?: Set<string>;
   drafts: OspfDomainListResponse["drafts"];
   layout: OspfDomainListResponse["layout"];
 }
@@ -43,6 +44,7 @@ export function readDomains(response: OspfDomainListResponse): DomainSnapshot {
     inventoryRevision: response.inventoryRevision ?? null,
     domains: response.domains,
     activeIds: new Set(active.map(item => item.id)),
+    managedIds: response.inventory?.nodes ? new Set(response.inventory.nodes.map(node => node.id)) : undefined,
     drafts: response.drafts ?? {},
     layout: response.layout ?? {},
   };

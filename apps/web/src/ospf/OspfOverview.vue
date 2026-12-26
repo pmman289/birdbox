@@ -44,6 +44,15 @@ const emit = defineEmits<{
   save: [];
 } >();
 
+function requestDomainChange(event: Event) {
+  const picker = event.currentTarget as HTMLSelectElement;
+  const requested = picker.value;
+  // A native select updates before change fires. Restore the controlled
+  // value first: declining a discard prompt produces no Vue state change.
+  picker.value = props.domainId ?? "";
+  if (requested && requested !== props.domainId) emit("select", requested);
+}
+
 const expanded = ref(false);
 const checkedNodes = computed(() => props.nodes.filter((node) =>
   !node.error && ![node.v2, node.v3].includes("未检查"),
@@ -104,7 +113,7 @@ const configLabel = computed(() => {
     <div class="ospf-domain-controls">
       <label v-if="domains.length" class="ospf-domain-picker">
         <span class="visually-hidden">选择已有 OSPF 域</span>
-        <select :value="domainId ?? ''" :disabled="actionPending !== null || !ready" @change="emit('select', ($event.currentTarget as HTMLSelectElement).value)">
+        <select :value="domainId ?? ''" :disabled="actionPending !== null || !ready" @change="requestDomainChange">
           <option value="" disabled>选择已有域</option>
           <option v-for="domain in domains" :key="domain.id" :value="domain.id">{{ domain.name }}</option>
         </select>
