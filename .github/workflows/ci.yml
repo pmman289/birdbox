@@ -42,7 +42,8 @@ jobs:
         with:
           go-version: "1.26.x"
           cache: false # The Agent uses only the standard library.
-      - name: Install BIRD parser 2.17.5
+      - &install-bird
+        name: Install BIRD parser 2.17.5
         run: |
           sudo apt-get update
           sudo apt-get install -y build-essential autoconf automake libtool flex bison libncurses-dev libreadline-dev shellcheck fonts-noto-cjk
@@ -90,10 +91,35 @@ jobs:
           test -z "$(gofmt -l .)"
           go vet ./...
           go test -race -count=1 -shuffle=on -cover ./...
+
+  browser:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { suite: e2e, shard: '1/4' }
+          - { suite: e2e, shard: '2/4' }
+          - { suite: e2e, shard: '3/4' }
+          - { suite: e2e, shard: '4/4' }
+          - { suite: demo, shard: '1/2' }
+          - { suite: demo, shard: '2/2' }
+          - { suite: visual, shard: '1/1' }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v6
+        with:
+          node-version: 24
+          cache: npm
+      - *install-bird
+      - run: npm ci
+      - run: npm run build
       - run: npx playwright install --with-deps chromium
-      - run: npm run test:e2e
-      - run: npm run test:demo
-      - run: npm run test:visual
+      # Send Playwright failures to check annotations as well as the runner log.
+      - run: npm run test:${{ matrix.suite }} -- --shard=${{ matrix.shard }} --reporter=line,github
 
   package:
     runs-on: ubuntu-24.04
