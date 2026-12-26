@@ -1,5 +1,5 @@
-import { randomBytes } from "node:crypto";
-import type { Inventory } from "../packages/contracts/src/inventory.js";
+import { createHash, randomBytes } from "node:crypto";
+import type { Inventory, ManagedNode } from "../packages/contracts/src/inventory.js";
 import type { AgentBroker } from "./agent-broker.js";
 import { ensureAgentControllerUrl, prepareAgentSetup } from "./agent-setup-script.js";
 import { fail } from "./errors.js";
@@ -8,6 +8,16 @@ import { logger } from "./logger.js";
 import { globalRpkiFileRequirements, type ManagedAgentNode, type ManagedSshNode } from "./node-onboarding-checks.js";
 import { sshSetupScript } from "./ssh-setup-script.js";
 import { SshTargets } from "./ssh-targets.js";
+
+/** Pin the saved endpoint and both sides of the file transition. A fresh
+ * inventory revision alone cannot prove which installer registered. */
+export function sshMigrationTarget(previous: ManagedNode, next: ManagedAgentNode): string {
+  return createHash("sha256").update(JSON.stringify([
+    previous.id, previous.sshHost, previous.sshPort, previous.sshUser, previous.sshIdentity,
+    previous.deploymentMode, previous.mainConfigPath, previous.generatedConfigPath, previous.socketPath,
+    next.mainConfigPath, next.generatedConfigPath, next.socketPath,
+  ])).digest("hex");
+}
 
 interface SetupOptions {
   controllerPublicKey(): string;
@@ -62,10 +72,13 @@ export class NodeSetupDelivery {
     ensureAgentControllerUrl(this.#base);
     const rpkiRequirements = globalRpkiFileRequirements(inventory);
     // Validate the installer and reserve its delivery ID before rotating a live credential.
-    const migration = inventory.nodes.some(item => item.id === node.id && item.transport === "ssh" && item.deploymentMode === "legacy");
+    const previous = inventory.nodes.find(item => item.id === node.id && item.transport === "ssh");
+    const migration = previous?.deploymentMode === "legacy";
     const render = prepareAgentSetup(node, this.#base, rpkiRequirements, migration);
     const id = newId();
-    const token = await agentBroker.issueToken(node.id, { preserveExisting });
+    const token = await agentBroker.issueToken(node.id, {
+      preserveExisting, ...(previous ? { sshMigrationTarget: sshMigrationTarget(previous, node) } : {}),
+    });
     const script = render(token);
     if (!preserveExisting) this.evict(node.id, "agent");
     const setupScriptUrl = this.#publish(id, node.id, script.script, token);

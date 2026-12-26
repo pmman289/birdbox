@@ -9,6 +9,8 @@ interface CredentialRecord {
   nodeId: string;
   tokenHash: string;
   additionalTokenHashes?: string[];
+  /** Only the original credential issued for this SSH target can promote it. */
+  sshMigrationTarget?: string;
   /** Position in [original, ...additional] of the last activated installer. */
   activeTokenIndex?: number;
   createdAt: string;
@@ -22,6 +24,7 @@ function assertCredentials(records: CredentialRecord[]): void {
   const ids = new Set<string>();
   for (const item of records) {
     if (!item || typeof item.nodeId !== "string" || !item.nodeId || ids.has(item.nodeId)
+      || (item.sshMigrationTarget !== undefined && !validHash(item.sshMigrationTarget))
       || !validHash(item.tokenHash) || typeof item.createdAt !== "string"
       || (item.revokedAt !== null && typeof item.revokedAt !== "string")
       || (item.activeTokenIndex !== undefined && (!Number.isSafeInteger(item.activeTokenIndex)
@@ -158,9 +161,15 @@ export class AgentCredentials {
     });
   }
 
-  async issueToken(nodeId: string, { preserveExisting = false }: { preserveExisting?: boolean } = {}): Promise<string> {
+  async issueToken(nodeId: string, { preserveExisting = false, sshMigrationTarget }: {
+    preserveExisting?: boolean; sshMigrationTarget?: string;
+  } = {}): Promise<string> {
     return this.#writeCredential(nodeId, async () => {
       const { token, record } = this.#newCredential(nodeId);
+      if (sshMigrationTarget !== undefined) {
+        if (preserveExisting || !validHash(sshMigrationTarget)) fail(400, "Agent 迁移目标无效");
+        record.sshMigrationTarget = sshMigrationTarget;
+      }
       const previous = this.#credentials.get(nodeId);
       const next = preserveExisting && previous?.revokedAt === null
         ? { ...previous, additionalTokenHashes: [...(previous.additionalTokenHashes ?? []), record.tokenHash] }
@@ -169,6 +178,12 @@ export class AgentCredentials {
       if (!preserveExisting) this.disconnect(nodeId);
       return token;
     });
+  }
+
+  matchesMigrationTarget(nodeId: string, identity: string | undefined, target: string): boolean {
+    const record = this.#credentials.get(nodeId);
+    return !!record && this.hasCredential(nodeId) && record.tokenHash === identity
+      && !record.activeTokenIndex && record.sshMigrationTarget === target;
   }
 
   hasCredential(nodeId: string): boolean {

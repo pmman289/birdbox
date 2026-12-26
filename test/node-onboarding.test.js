@@ -746,12 +746,12 @@ test("failed Agent creation publishes no new credential and keeps existing setup
 });
 
 test("an SSH promotion refuses a stale operator review before any remote action, even if only the SSH host changed", async t => {
-  const { broker, store, calls, outputs, request } = await agentOnboarding(t);
+  const { broker, service, store, calls, outputs, request } = await agentOnboarding(t);
   await store.mutate(draft => {
     Object.assign(draft.nodes[0], { transport: "ssh", sshHost: "before.example", sshPort: 22, sshUser: "birdbox", sshIdentity: "managed" });
   });
   const inventoryRevision = store.revisionOf(await store.read());
-  const token = await broker.issueToken("one");
+  const token = (await service.createAgentUpgradeScript("one")).payload.agentToken;
   await broker.register({ nodeId: "one", token, agentVersion: "test", protocolVersion: 1 });
   await store.mutate(draft => { draft.nodes[0].sshHost = "after.example"; });
   for (const value of [inventoryRevision, null, String(inventoryRevision + 1)]) {
@@ -764,6 +764,16 @@ test("an SSH promotion refuses a stale operator review before any remote action,
   assert.equal(current.nodes[0].transport, "ssh");
   assert.equal(current.nodes[0].sshHost, "after.example");
   outputs.set("one:bird.inspect", "BIRD version 2.17.5\n---BIRDBOX---\n");
+  const changed = await request("POST", "/api/nodes/one/promote-agent", { inventoryRevision: store.revisionOf(current) });
+  assert.equal(changed.statusCode, 409);
+  assert.equal(changed.json().code, "AGENT_MIGRATION_TARGET_CHANGED");
+  assert.deepEqual(calls, []);
+  const unbound = await broker.issueToken("one");
+  await broker.register({ nodeId: "one", token: unbound, agentVersion: "old", protocolVersion: 1 });
+  await assert.rejects(service.promoteToAgent("one"), { code: "AGENT_MIGRATION_TARGET_CHANGED" });
+  assert.deepEqual(calls, []);
+  const fresh = (await service.createAgentUpgradeScript("one")).payload.agentToken;
+  await broker.register({ nodeId: "one", token: fresh, agentVersion: "test", protocolVersion: 1 });
   const promoted = await request("POST", "/api/nodes/one/promote-agent", { inventoryRevision: store.revisionOf(current) });
   assert.equal(promoted.statusCode, 200);
   assert.equal(promoted.json().node.transport, "agent");
@@ -776,7 +786,7 @@ test("promotion is based on a single locked inventory snapshot and is idempotent
   await store.mutate(draft => {
     Object.assign(draft.nodes[0], { transport: "ssh", sshHost: "router.example", sshPort: 22, sshUser: "birdbox", sshIdentity: "managed" });
   });
-  const token = await broker.issueToken("one");
+  const token = (await service.createAgentUpgradeScript("one")).payload.agentToken;
   await broker.register({ nodeId: "one", token, agentVersion: "test", protocolVersion: 1 });
   const first = await service.promoteToAgent("one");
   assert.equal(first.payload.deployment.applied, true);

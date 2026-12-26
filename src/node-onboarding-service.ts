@@ -4,7 +4,7 @@ import { isDeepStrictEqual } from "node:util";
 import { assertInventoryRevision } from "./preview-cache.js";
 import { assertPreviewRevision } from "./config-preflight.js";
 import type { WithDeploymentLock } from "./deployment-coordinator.js";
-import { NodeSetupDelivery } from "./node-setup-delivery.js";
+import { NodeSetupDelivery, sshMigrationTarget } from "./node-setup-delivery.js";
 import {
   agentUpgradeTarget, globalRpkiFileRequirements, inspectOnboardingNode, normalizeOnboardingNode,
   onboardingValidationError, type ManagedAgentNode,
@@ -167,7 +167,7 @@ export class NodeOnboardingService {
       if (previous.transport !== "ssh") fail(409, "只有 SSH 节点可以切换到 Agent");
       const candidate = agentUpgradeTarget(previous);
       this.#checkUpgradePaths(current, previous, candidate);
-      const registration = agentBroker.currentRegistration(nodeId);
+      const registration = agentBroker.currentRegistration(nodeId, sshMigrationTarget(previous, candidate));
       if (!registration) fail(409, "Agent 尚未注册，不能切换管理方式");
       const inventory = validateInventory({ ...current, nodes: current.nodes.map(node => node.id === nodeId ? candidate : node) });
       const { state, deployment } = await onCommitted(

@@ -80,7 +80,7 @@ export class AgentBroker {
     return this.#credentials.provisionNode(nodeId, commit);
   }
 
-  issueToken(nodeId: string, options?: { preserveExisting?: boolean }) {
+  issueToken(nodeId: string, options?: { preserveExisting?: boolean; sshMigrationTarget?: string }) {
     return this.#credentials.issueToken(nodeId, options);
   }
 
@@ -170,10 +170,14 @@ export class AgentBroker {
 
   /** Bind an operation to this registration. Heartbeats update the same
    * record in place. Reinstall, reconnect or rotation replaces or removes it. */
-  currentRegistration(nodeId: string) {
+  currentRegistration(nodeId: string, sshMigrationTarget?: string) {
     const registration = this.#agents.get(nodeId);
     const status = this.status(nodeId);
     if (!registration || !status?.connected) return null;
+    if (sshMigrationTarget !== undefined
+        && !this.#credentials.matchesMigrationTarget(nodeId, this.#owners.get(nodeId), sshMigrationTarget)) {
+      fail(409, "当前 Agent 未绑定此 SSH 目标。请为最新节点重新生成升级脚本并在目标主机上安装。", "AGENT_MIGRATION_TARGET_CHANGED");
+    }
     return { status, isCurrent: () => this.#agents.get(nodeId) === registration };
   }
 
