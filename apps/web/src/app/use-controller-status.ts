@@ -16,7 +16,7 @@ const healthInterval = 15_000;
 export function useControllerStatus(
   active: Ref<Workspace>, busy: () => boolean, expire: (status: AuthStatusResponse) => void,
 ) {
-  const { dashboard, loading, healthLoading, healthError, inventoryChanged, loadGeneration } = useDashboardStore();
+  const { dashboard, loading, healthLoading, healthError, inventoryChanged, selectionLost, loadGeneration } = useDashboardStore();
   const recovery = ref<Recovery>("idle");
   const dashboardError = ref("");
   const runtimeError = ref("");
@@ -43,10 +43,11 @@ export function useControllerStatus(
 
   async function refresh(
     nodeId = dashboard.value?.node?.id ?? null, peerId = dashboard.value?.selectedPeer?.id ?? null,
+    approval?: symbol | null,
   ): Promise<boolean> {
     if (disposed) return false;
     try {
-      return Boolean(await loadDashboard(nodeId, peerId));
+      return Boolean(await loadDashboard(nodeId, peerId, approval));
     } catch (error) {
       if (disposed) return false;
       dashboardError.value = error instanceof Error ? error.message : "暂时无法连接控制器";
@@ -139,6 +140,7 @@ export function useControllerStatus(
       ? "上次部署恢复失败，控制器正在重试。恢复完成前暂时锁定变更。"
       : "控制器正在恢复上一次未完成的部署，变更暂时锁定。";
     if (dashboardError.value) return (dashboard.value ? "刷新失败，显示上一次的数据。" : "无法加载控制器数据。") + dashboardError.value;
+    if (selectionLost.value) return "当前 Peer 已移除或不再属于该节点。原草稿已保留，无法向其他 Peer 应用。";
     if (inventoryChanged.value) return "其他操作已更改库存。请刷新并核对变更，再继续编辑。";
     if (controllerError.value) return "无法确认控制器状态，正在重试。" + controllerError.value;
     if (runtimeError.value) return "节点状态可能已过期，正在自动重试。" + runtimeError.value;

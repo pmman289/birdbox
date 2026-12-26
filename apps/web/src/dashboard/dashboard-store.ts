@@ -5,6 +5,7 @@ import type { DashboardResponse, DashboardRuntimeResponse, NodeHealthResponse } 
 import { aggregateHealth } from "../../../../packages/contracts/src/dashboard-health.js";
 import { api } from "../shared/api-client";
 import { checkedDashboard, checkNodeHealth, checkRuntime } from "./dashboard-response";
+import { isEbgpDashboardPeer } from "./peer-kind";
 import { runtimeDashboardSnapshot, sessionProtocolEnabledSnapshot } from "./session-control-state";
 
 const dashboardState = shallowRef<DashboardResponse | null>(null);
@@ -12,6 +13,10 @@ const dashboardLoading = ref(false);
 const dashboardUpdatedAt = ref<number | null>(null);
 const dashboardLoadGeneration = ref(0);
 const inventoryChanged = ref(false);
+const selectionLost = ref(false);
+// A selection change may be authorized only for the exact edit which the
+// operator agreed to discard. A later edit invalidates an in-flight choice.
+const selectionLock = shallowRef<symbol | null>(null);
 const healthError = ref("");
 const healthLoading = ref(false);
 let healthController: AbortController | null = null;
@@ -63,6 +68,8 @@ export function clearDashboard(): void {
   dashboardLoadGeneration.value += 1;
   pauseBackgroundReads();
   inventoryChanged.value = false;
+  selectionLost.value = false;
+  selectionLock.value = null;
   healthError.value = "";
   dashboardAbortController?.abort();
   dashboardAbortController = null;
@@ -80,9 +87,23 @@ export async function readDashboardSnapshot(
 
 function publishSnapshot(snapshot: DashboardResponse): void {
   inventoryChanged.value = false;
+  selectionLost.value = false;
   healthError.value = "";
   setDashboardSnapshot(snapshot);
   dashboardLoadGeneration.value += 1;
+}
+
+function canSelect(snapshot: DashboardResponse, approval?: symbol | null): boolean {
+  const previous = dashboardState.value?.selectedPeer;
+  const next = snapshot.selectedPeer;
+  if (!selectionLock.value || selectionLock.value === approval || !previous) return true;
+  if (isEbgpDashboardPeer(next) && next.id === previous.id && next.nodeId === previous.nodeId) return true;
+  // A dashboard fetch may fall back to another Peer after concurrent removal.
+  // Preserve the old editor and block application until the operator decides.
+  inventoryChanged.value = true;
+  selectionLost.value = !snapshot.inventory.peers.some(peer => peer.id === previous.id
+    && peer.nodeId === previous.nodeId && !peer.managedBy);
+  return false;
 }
 
 export function adoptDashboardSnapshot(snapshot: DashboardResponse, expectedGeneration: number): boolean {
@@ -90,13 +111,16 @@ export function adoptDashboardSnapshot(snapshot: DashboardResponse, expectedGene
   if (!current || dashboardLoading.value || dashboardLoadGeneration.value !== expectedGeneration
     || snapshot.inventoryRevision == null || (current.inventoryRevision ?? 0) > snapshot.inventoryRevision) return false;
   checkedDashboard(snapshot);
+  if (!canSelect(snapshot)) return false;
   pauseBackgroundReads();
   publishSnapshot(snapshot);
   if (snapshot.healthScope === "selected") void refreshOtherNodeHealth();
   return true;
 }
 
-export async function loadDashboard(nodeId: string | null = null, peerId: string | null = null): Promise<DashboardResponse | null> {
+export async function loadDashboard(
+  nodeId: string | null = null, peerId: string | null = null, approval?: symbol | null,
+): Promise<DashboardResponse | null> {
   const requestId = ++dashboardRequestId;
   pauseBackgroundReads();
   dashboardAbortController?.abort();
@@ -105,7 +129,7 @@ export async function loadDashboard(nodeId: string | null = null, peerId: string
   setDashboardLoading(true);
   try {
     const dashboard = await readDashboardSnapshot(nodeId, peerId, controller.signal);
-    if (requestId !== dashboardRequestId) return null;
+    if (requestId !== dashboardRequestId || !canSelect(dashboard, approval)) return null;
     publishSnapshot(dashboard);
     return dashboard;
   } catch (error) {
@@ -201,7 +225,7 @@ export function setSessionProtocolEnabled(sessionId: string, enabled: boolean): 
 export function useDashboardStore() {
   return {
     dashboard: dashboardState,
-    inventoryChanged, healthLoading, healthError,
+    inventoryChanged, selectionLost, selectionLock, healthLoading, healthError,
     loading: dashboardLoading,
     updatedAt: dashboardUpdatedAt,
     loadGeneration: dashboardLoadGeneration,

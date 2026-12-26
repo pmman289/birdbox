@@ -99,7 +99,11 @@ function turnPage(target: number) {
   movePage(target);
   void nextTick(() => {
     const list = peerList.value;
-    if (list) list.scrollTop = 0;
+    if (!list) return;
+    list.scrollTop = 0;
+    const first = list.querySelector<HTMLButtonElement>(".peer-pick");
+    first?.focus({ preventScroll: true });
+    if (narrow()) first?.scrollIntoView({ behavior: scrollBehavior(), block: "center" });
   });
 }
 
@@ -119,7 +123,8 @@ function openDetails(peerId: string) {
   window.dispatchEvent(new CustomEvent("birdbox:protocol-details-open", { detail: { peerId } }));
 }
 
-defineExpose({ jumpTo });
+const targetHidden = computed(() => !!currentPeer.value && selectedPage.value !== page.value);
+defineExpose({ jumpTo, locatePeer, targetHidden });
 </script>
 
 <template>

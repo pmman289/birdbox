@@ -15,7 +15,7 @@ import DashboardRuntime from "../dashboard/DashboardRuntime.vue";
 import ProtocolDetailsDialog from "../dashboard/ProtocolDetailsDialog.vue";
 import RouteDetailsDialog from "../dashboard/RouteDetailsDialog.vue";
 import RoutePathDialog from "../dashboard/RoutePathDialog.vue";
-import { clearDashboard } from "../dashboard/dashboard-store";
+import { clearDashboard, useDashboardStore } from "../dashboard/dashboard-store";
 import { isEbgpDashboardPeer } from "../dashboard/peer-kind";
 import SessionEditor from "../sessions/SessionEditor.vue";
 import { confirmLeaveSession, useSessionStore } from "../sessions/session-store";
@@ -41,6 +41,7 @@ const opened = reactive(new Set<Workspace>());
 const resourceSelection = shallowRef<{ target: ResourceWorkspaceTarget } | null>(null);
 const mutation = useMutations(reconcile);
 const failedRequest = ref("");
+const { selectionLost, selectionLock } = useDashboardStore();
 const { dashboard, health, details, loading, warning, refresh, retry, dashboardError } =
   useControllerStatus(active, () => Boolean(mutation.value), status => emit("leave", status));
 const hasPeers = computed(() => dashboard.value?.peers.some(isEbgpDashboardPeer) ?? false);
@@ -72,7 +73,8 @@ function activate(workspace: Workspace, target?: ResourceWorkspaceTarget, acknow
   }
   if (workspace !== active.value) {
     if (active.value === "ibgpWorkspace" && ibgp.value?.confirmLeave() === false) return;
-    if (active.value === "sessionWorkspace") {
+    const fromSession = active.value === "sessionWorkspace" || active.value === "auditWorkspace";
+    if (fromSession && workspace !== "auditWorkspace" && workspace !== "sessionWorkspace") {
       if (!confirmLeaveSession()) return;
       useSessionStore().resetDraft();
     }
@@ -99,8 +101,14 @@ async function navigate(target: Destination): Promise<void> {
 
 async function selectDashboard(nodeId: string | null, peerId: string | null): Promise<boolean> {
   const current = dashboard.value?.selection;
-  if ((nodeId !== current?.nodeId || peerId !== current?.peerId) && !confirmLeaveSession()) return false;
-  return refresh(nodeId, peerId);
+  const changing = nodeId !== current?.nodeId || peerId !== current?.peerId;
+  if (changing && !confirmLeaveSession()) return false;
+  return refresh(nodeId, peerId, changing ? selectionLock.value : null);
+}
+
+function discardMissingPeer(): void {
+  if (!selectionLost.value || !confirmLeaveSession()) return;
+  void refresh(undefined, undefined, selectionLock.value);
 }
 
 function recordFailure(event: CustomEvent<{ id: string }>): void {
@@ -143,7 +151,10 @@ onBeforeUnmount(() => {
     <main id="appMain" tabindex="-1">
       <div v-if="warning" role="alert" class="dashboard-alert" :class="{ caution: !dashboardError }">
         <UiIcon name="warning" /><span>{{ warning }}</span>
-        <button class="secondary-button" type="button" :disabled="loading" @click="retry">{{ dashboardError ? '重试' : '刷新' }}</button>
+        <button v-if="selectionLost" class="secondary-button" type="button" :disabled="loading" @click="discardMissingPeer">
+          {{ selectionLock ? "放弃草稿并刷新" : "刷新" }}
+        </button>
+        <button v-else class="secondary-button" type="button" :disabled="loading" @click="retry">{{ dashboardError ? '重试' : '刷新' }}</button>
       </div>
       <section id="sessionWorkspace" class="workspace-panel" role="tabpanel"
         aria-labelledby="sessionWorkspaceTab" :hidden="active !== 'sessionWorkspace'">
@@ -152,7 +163,8 @@ onBeforeUnmount(() => {
         </div>
         <div v-show="dashboard?.node" class="session-workspace-grid" :class="{ 'single-column': !hasPeers }">
           <div v-show="hasPeers" id="sessionEditorApp">
-            <SessionEditor :active="active === 'sessionWorkspace'" />
+            <SessionEditor :active="active === 'sessionWorkspace'" :target-hidden="overview?.targetHidden"
+              @locate="overview?.locatePeer()" />
           </div>
           <section v-if="dashboard?.node" class="inspect-section" aria-labelledby="inspectTitle">
             <div id="dashboardRuntimeApp"><DashboardRuntime /></div>

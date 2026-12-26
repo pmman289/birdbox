@@ -281,3 +281,79 @@ test('eBGP Apply waits for a competing preflight and still requires reviewed con
  expect(h.writes[0]).toMatchObject({ localAddress: '192.0.2.85', previewId: 'preview', candidateHash: 'hash' });
  expect(h.errors).toEqual([]);
 });
+
+test('refresh after another operator deletes a new-session Peer preserves the draft and never retargets it', async ({ page }) => {
+  const h = await fixture(page, { empty: true });
+  const field = page.locator('#protocolName');
+  await field.fill('local_unpublished');
+  await expect(page.getByTestId('session-draft-state')).toHaveText('有未应用修改');
+  const replacement = { id: 'other_peer', nodeId: 'local', address: '192.0.2.240', name: '另一个远端', asn: 64529, port: 179 };
+  await page.route('**/api/dashboard**', async route => {
+    const response = await route.fetch();
+    const data = await response.json();
+    data.inventoryRevision = 2;
+    data.inventory.peers = [replacement];
+    data.inventory.sessions = [];
+    data.selection.peerId = replacement.id;
+    data.selectedPeer = { ...replacement, session: null, protocol: null };
+    data.peers = [data.selectedPeer];
+    await route.fulfill({ response, json: data });
+  });
+  await page.route('**/api/sessions/editor-context**', async route => {
+    await route.fulfill({ json: { peer: replacement, session: null, inventoryRevision: 2 } });
+  });
+  await page.locator('#refreshButton').click();
+  await expect(page.locator('.dashboard-alert')).toContainText('当前 Peer 已移除');
+  await expect(field).toHaveValue('local_unpublished');
+  await expect(page.locator('.session-section .session-target')).toContainText('Documentation Peer');
+  const applyButton = page.getByRole('button', { name: '应用会话变更', exact: true });
+  await expect(applyButton).toBeDisabled();
+  await page.locator('#auditWorkspaceTab').click();
+  await expect(page.locator('#auditWorkspace')).toBeVisible();
+  await page.locator('#sessionWorkspaceTab').click();
+  await expect(field).toHaveValue('local_unpublished');
+  await expect(applyButton).toBeDisabled();
+  const discard = page.getByRole('button', { name: '放弃草稿并刷新' });
+  page.once('dialog', dialog => dialog.dismiss());
+  await discard.click();
+  await expect(field).toHaveValue('local_unpublished');
+  page.once('dialog', dialog => dialog.accept());
+  await discard.click();
+  await expect(page.locator('.session-section .session-target')).toContainText('另一个远端');
+  await expect(field).not.toHaveValue('local_unpublished');
+  await expect(page.getByTestId('session-draft-state')).toHaveText('尚未配置');
+  expect(h.writes).toEqual([]);
+  expect(h.errors).toEqual([]);
+});
+
+test('a rejected eBGP preflight identifies the BIRD line and a read-only audit visit preserves the in-progress edit', async ({ page }) => {
+  const h = await fixture(page);
+  const diagnostic = 'line 42: syntax error near ipv6';
+  let rejectCheck = true;
+  await page.route('**/api/sessions/preview', route => !rejectCheck ? route.fallback() : route.fulfill({
+    status: 422, json: { valid: false, validation: { ok: false, stderr: diagnostic, stdout: '' } },
+  }));
+  await local(page).fill('192.0.2.65');
+  await ready(page);
+  await page.getByRole('button', { name: '预检配置', exact: true }).click();
+  await expect(page.locator('.session-form-error')).toContainText(diagnostic);
+  await page.locator('#auditWorkspaceTab').click();
+  await expect(page.locator('#auditWorkspace')).toBeVisible();
+  await page.locator('#sessionWorkspaceTab').click();
+  await expect(local(page)).toHaveValue('192.0.2.65');
+  await expect(page.getByTestId('session-draft-state')).toHaveText('有未应用修改');
+  rejectCheck = false;
+  await page.route('**/api/sessions/apply', route => route.fulfill({ status: 422, json: {
+    valid: false, error: '配置预检失败', validation: { ok: false, stderr: '', stdout: 'line 53: unknown community' },
+  } }));
+  await ready(page);
+  await page.getByRole('button', { name: '应用会话变更', exact: true }).click();
+  const dialog = page.getByRole('dialog', { name: '应用节点会话配置' });
+  await expect(dialog.locator('.session-target')).toContainText('E2E Router');
+  await expect(dialog.locator('.session-target')).toContainText('e2e_peer');
+  await expect(dialog).toContainText('Documentation Peer');
+  await dialog.getByRole('button', { name: '确认应用' }).click();
+  await expect(page.locator('.session-form-error')).toContainText('line 53');
+  await expect(local(page)).toHaveValue('192.0.2.65');
+  expect(h.errors).toEqual([]);
+});

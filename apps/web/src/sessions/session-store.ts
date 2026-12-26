@@ -6,7 +6,7 @@ import { useDashboardStore } from "../dashboard/dashboard-store";
 import { sameSession, sessionSource, type SessionSource } from "./session-context";
 import { createSessionDraft, toSessionMutationRequest, type SessionDraft } from "./session-draft";
 
-const { dashboard } = useDashboardStore();
+const { dashboard, selectionLock } = useDashboardStore();
 const draft = ref<SessionDraft | null>(null);
 const savedSignature = ref<string | null>(null);
 const savedSource = shallowRef<SessionSource | null>(null);
@@ -31,6 +31,10 @@ const contextKey = computed(() => {
 
 const draftSignature = computed(() => draft.value ? JSON.stringify(draft.value) : null);
 const dirty = computed(() => draftSignature.value !== savedSignature.value);
+
+watch([dirty, draftSignature, applyPending], () => {
+  selectionLock.value = dirty.value || applyPending.value ? Symbol("eBGP edit") : null;
+}, { flush: "sync" });
 
 function resetDraft(clearPreview = true): void {
   savedSource.value = currentSource.value;

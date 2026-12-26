@@ -13,6 +13,18 @@
 .session-section .protocol-action-bar { padding-block: 10px; }
 .session-section .protocol-action-state { overflow-wrap: anywhere; line-height: 1.5; }
 .session-section .pair-summary strong { overflow-wrap: anywhere; white-space: normal; }
+.session-target {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px 12px;
+  font-size: 13px;
+  color: var(--muted);
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+.session-target code { font-size: 12px; color: var(--accent); }
+.session-apply-dialog .session-target { font-weight: 650; margin-bottom: 10px; }
 .session-peer-comparison {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(min(225px, 100%), 1fr));

@@ -233,3 +233,38 @@ test("reviewing a peer never publishes its dashboard before confirmation or acro
   assert.equal(adoptDashboardSnapshot(compared, generation + 1), false);
   assert.equal(store.dashboard.value, dashboard);
 });
+
+test("a replacement Peer cannot take over an edited draft, including edits made after an earlier discard confirmation", async t => {
+  const previous = globalThis.window;
+  globalThis.window = Object.assign(new EventTarget(), { setTimeout, clearTimeout });
+  t.after(() => { clearDashboard(); globalThis.window = previous; });
+  const { dashboard } = initial();
+  const store = useDashboardStore();
+  setDashboardSnapshot(dashboard);
+  const generation = store.loadGeneration.value;
+  const replacement = structuredClone(dashboard);
+  replacement.inventoryRevision++;
+  replacement.selection.peerId = "other";
+  replacement.selectedPeer = { id: "other", nodeId: "one", session: null, protocol: null };
+  replacement.peers = [replacement.selectedPeer];
+  replacement.inventory.peers = replacement.peers;
+  replacement.inventory.sessions = [];
+  const first = Symbol("approved");
+  store.selectionLock.value = first;
+  let finish;
+  const input = new Promise(resolve => { finish = resolve; });
+  t.mock.method(globalThis, "fetch", async () => { await input; return Response.json(replacement); });
+  const pending = loadDashboard("one", "other", first);
+  store.selectionLock.value = Symbol("later edits");
+  finish();
+  assert.equal(await pending, null);
+  assert.equal(store.dashboard.value, dashboard);
+  assert.equal(store.loadGeneration.value, generation);
+  assert.equal(store.inventoryChanged.value, true);
+  assert.equal(store.selectionLost.value, true);
+  assert.equal(await loadDashboard("one", "p"), null);
+  assert.equal(adoptDashboardSnapshot(replacement, generation), false);
+  assert.deepEqual(await loadDashboard("one", "p", store.selectionLock.value), replacement);
+  assert.equal(store.selectionLost.value, false);
+  assert.equal(store.inventoryChanged.value, false);
+});

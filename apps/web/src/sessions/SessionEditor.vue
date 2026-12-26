@@ -47,7 +47,8 @@ interface SessionErrorData {
   events?: ChangeEvent[];
 }
 
-const props = withDefaults(defineProps<{ active?: boolean }>(), { active: true });
+const props = withDefaults(defineProps<{ active?: boolean; targetHidden?: boolean }>(), { active: true });
+const emit = defineEmits<{ locate: [] }>();
 const families: AddressFamily[] = ["ipv4", "ipv6"];
 const { dashboard, loading: dashboardLoading, loadGeneration, inventoryChanged } = useDashboardStore();
 const {
@@ -568,13 +569,14 @@ watch(hasConflict, blocked => {
 
 // A newly selected Peer starts with an already initialized draft signature. Force
 // one preview so a new session gets a visible block before it is saved.
-watch([contextKey, () => props.active], () => {
+watch([contextKey, () => props.active], ([key], [previousKey]) => {
   contextGeneration++;
   contextRequest?.abort();
   contextRequest = null;
   contextPending.value = false;
   inventoryRevision.value = null;
-  stateConflict.value = false;
+  // A round trip through read-only audit must not clear a disputed result.
+  if (key !== previousKey) stateConflict.value = false;
   comparison.value = null;
   policyActionContext.value = null;
   if (props.active && !dirty.value) resetDraft();
@@ -589,7 +591,7 @@ watch([contextKey, () => props.active], () => {
 }, { immediate: true });
 
 function protectUnload(event: BeforeUnloadEvent): void {
-  if ((props.active && dirty.value) || applyPending.value) { event.preventDefault(); event.returnValue = ""; }
+  if (dirty.value || applyPending.value) { event.preventDefault(); event.returnValue = ""; }
 }
 window.addEventListener("beforeunload", protectUnload);
 
@@ -611,6 +613,14 @@ onBeforeUnmount(() => {
       <span v-if="draft" class="compatibility-badge" :class="{ saved: existingSession && !dirty }" role="status" data-testid="session-draft-state">
         {{ dirty ? "有未应用修改" : existingSession ? "已保存配置" : "尚未配置" }}
       </span>
+    </div>
+    <div v-if="draft && node && peer" class="session-target">
+      <span>{{ node.name }} · {{ peer.name }}</span>
+      <code>{{ draft.protocolName || "协议名待填写" }}</code>
+    </div>
+    <div v-if="targetHidden" class="protocol-notice" role="status">
+      当前编辑的 Peer 不在本页列表中。
+      <button type="button" class="secondary-button" @click="emit('locate')">定位正在编辑的 Peer</button>
     </div>
     <div v-if="hasConflict" class="protocol-notice" role="alert">
       库存版本、远端或会话已变化。本地草稿已保留，核对后才能继续。
@@ -704,6 +714,10 @@ onBeforeUnmount(() => {
         eBGP · 仅应用当前已预检草稿
       </FormHeader>
       <div class="form-body">
+        <div class="session-target">
+          <span>{{ node?.name }} · {{ node?.id }}</span>
+          <code>{{ currentPreview?.session.protocolName }}</code>
+        </div>
         <div class="dialog-route"><span>{{ pairLocal }}</span><i></i><span>{{ peer?.name ?? "远端" }} · {{ pairRemote }}</span></div>
         <p class="dialog-note">将合并此节点的全部已启用会话，重新预检后更新该节点。</p>
         <details v-if="currentPreview" class="session-apply-diff"><summary>查看配置差异</summary><pre>{{ currentPreview.diff || '配置无变化' }}</pre></details>
