@@ -111,6 +111,21 @@ test("an interrupted download is not replayed and a later registration cannot fo
   assert.equal(restarted.pendingTasks().length, 0);
 });
 
+test("a wrong running version after file replacement stops the rest of the batch", async t => {
+  const { broker, token } = await connected(t);
+  const next = await broker.issueToken("next");
+  await broker.register(node("next", next));
+  broker.startBatchUpgrade(inputs("edge", "next"));
+  accept(broker, await broker.poll("edge", token, 1000), token);
+  await broker.register(node("edge", token, "wrong"));
+  await turn();
+  const job = broker.batchUpgradeStatus();
+  assert.equal(upgradeJob(job), true);
+  assert.deepEqual(job.items.map(item => item.status), ["failed", "skipped"]);
+  assert.match(job.items[0].error, /wrong.*new/);
+  assert.equal(broker.pendingTasks().length, 0);
+});
+
 test("registration deadline releases the slot without counting success or starting the next node", async t => {
   const { broker, token } = await connected(t);
   const next = await broker.issueToken("next");

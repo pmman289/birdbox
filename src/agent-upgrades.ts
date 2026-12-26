@@ -187,7 +187,9 @@ export class AgentUpgrades {
       job.currentNodeId = input.nodeId;
       const wait = await this.#install(item, input);
       if (wait) await this.#verify(item, wait);
-      stop = item.status === "unconfirmed" || !!this.history.warning;
+      // A replaced binary reporting the wrong version can affect the
+      // entire release. Do not propagate it to the rest of this batch.
+      stop = item.status === "unconfirmed" || (item.status === "failed" && !!wait) || !!this.history.warning;
     }
     if (this.#closed) return;
     finishJob(job);
