@@ -2,6 +2,7 @@ import type { Inventory, StaticRouteAction } from "../packages/contracts/src/inv
 import type { MutationService } from "./application-contracts.js";
 import { normalizeDirectProtocol, normalizeKernelProtocol } from "./bird-system-protocols.js";
 import { putResource } from "./inventory-domain.js";
+import { resolveSubmittedSecrets, reviewedCredentials } from "./inventory-redaction.js";
 import { normalizePipeProtocol } from "./bird-pipe.js";
 import { normalizeStaticProtocol, validateInventory } from "./bird.js";
 import { commitResourceChange, previewResourceChange, resourceDraft, resourceReceipt } from "./resource-change.js";
@@ -63,7 +64,7 @@ export function createRouteProtocolService(options: ResourceOperations): Operati
     const system = collection === "directProtocols" || collection === "kernelProtocols";
     const staleCode = system ? "PROTOCOL_PREVIEW_STALE" : label.toUpperCase() + "_PREVIEW_STALE";
 
-    const previews = new ResourceReviews({ label, staleCode, optionalHash: !system });
+    const previews = new ResourceReviews<unknown>({ label, staleCode, optionalHash: !system });
     const displayName = (resource: Resource) => system ? resource.label : resource.name;
 
     function candidate(current: Inventory, body: Body, resourceId?: string) {
@@ -73,7 +74,8 @@ export function createRouteProtocolService(options: ResourceOperations): Operati
       const previous = current[collection].find(item => item.id === id);
       if (resourceId && !previous) fail(404, `${label} 资源不存在`);
       if (!resourceId && previous) fail(409, "资源已存在，请重新加载", "STATE_CONFLICT");
-      const { state, resource } = putCandidate(resourceDraft(current, collection), collection, body, id);
+      const input = resolveSubmittedSecrets(body, review ? review.data : previous);
+      const { state, resource } = putCandidate(resourceDraft(current, collection), collection, input, id);
       review?.verify(resource.id, previewHash(resource));
       if (system && !resourceChangeNodeIds(current, previous ?? resource, resource).length) {
         fail(400, "请至少选择一个可用节点");
@@ -89,7 +91,7 @@ export function createRouteProtocolService(options: ResourceOperations): Operati
       const { configs, valid } = await previewResourceChange(options, collection, current, state, change, {
         signal, mainOnly: !system, style: system ? "compact" : "unified",
       });
-      const ticket = previews.issue(valid, resource.id, revision, previewHash(resource), undefined);
+      const ticket = previews.issue(valid, resource.id, revision, previewHash(resource), reviewedCredentials(resource));
       return { status: 200, payload: { ...ticket, resource, configs } };
     }
 

@@ -296,3 +296,17 @@ test("explicit iBGP session IDs cannot transfer settings to the opposite endpoin
   assert.equal(h.calls.length, 0);
   assert.deepEqual(await h.store.read(), before);
 });
+
+test("iBGP raw credentials stay bound to the correct reviewed side across order changes", async t => {
+ const h = await setupResourceApi(t);
+ const first = await preview(h, candidate());
+ for (const session of first.sessions) session.bgp.raw = 'password "sample-' + session.nodeId + '";';
+ const p = await preview(h, { ...first.domain, sessionUpdates: first.sessions });
+ assert.doesNotMatch(JSON.stringify(p), /sample-/);
+ const applied = await h.request("POST", "/api/ibgp-domains", { ...accepted(p), sessionUpdates: [...p.sessions].reverse() });
+ assert.equal(applied.statusCode, 201);
+ assert.doesNotMatch(applied.body, /sample-/);
+ const edited = await preview(h, { ...p.domain, sessionUpdates: [...p.sessions].reverse() });
+ assert.doesNotMatch(JSON.stringify(edited), /sample-/);
+ for (const session of (await h.store.read()).sessions) assert.equal(session.bgp.raw, 'password "sample-' + session.nodeId + '";');
+});

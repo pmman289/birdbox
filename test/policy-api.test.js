@@ -117,3 +117,21 @@ test("unterminated Function and Filter bodies are public input errors before sta
   }
   assert.deepEqual(h.calls, []);
 });
+
+test("policy source credentials never leak through preview, receipt or editor and cannot be copied with masks", async t => {
+  const h = await setupResourceApi(t);
+  const source = '# password "fixture-policy"\n' + body("filters").source;
+  const p = await preview(h, "filters", { ...body("filters"), source });
+  assert.doesNotMatch(JSON.stringify(p), /fixture-policy/);
+  const created = await h.request("POST", "/api/filters", accepted(p));
+  assert.equal(created.statusCode, 201);
+  assert.doesNotMatch(created.body, /fixture-policy/);
+  assert.equal((await h.store.read()).filters[0].source, source);
+  const context = await h.request("GET", "/api/filters/editor-context?id=" + p.resource.id);
+  assert.doesNotMatch(context.body, /fixture-policy/);
+  const edited = await h.request("PUT", "/api/filters/" + p.resource.id, { ...context.json().resource, label: "New" });
+  assert.equal(edited.statusCode, 200);
+  assert.equal((await h.store.read()).filters[0].source, source);
+  const rejected = await h.request("POST", "/api/filters", { ...body("filters"), source: p.resource.source });
+  assert.equal(rejected.json().code, "CREDENTIAL_SOURCE_MISSING");
+});

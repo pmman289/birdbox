@@ -181,3 +181,24 @@ test('Static duplicate preview with identical configuration skips remote BIRD st
   assert.equal(changed.valid, true);
   assert.equal(h.calls.filter(call => call.method === "bird.stage").length, 1);
 });
+
+test("Static source and route-specific credentials stay masked and bound to their route ID", async t => {
+  const h = await setup(t);
+  const raw = '# password "fixture-extra"';
+  const filter = { operations: [], custom: '# password "fixture-route"\nbgp_local_pref = 100;' };
+  const body = resource({ raw, routes: [route({ filter })] });
+  const response = await h.request("POST", "/api/statics/preview", body);
+  assert.equal(response.statusCode, 200);
+  assert.doesNotMatch(response.body, /fixture-/);
+  const p = response.json();
+  const created = await h.request("POST", "/api/statics", { ...p.resource, previewId: p.previewId, inventoryRevision: p.inventoryRevision });
+  assert.equal(created.statusCode, 201);
+  assert.doesNotMatch(created.body, /fixture-/);
+  const saved = (await h.store.read()).staticProtocols[0];
+  assert.equal(saved.raw, raw);
+  assert.equal(saved.routes[0].filter.custom, filter.custom);
+  const copy = created.json().resource;
+  copy.routes[0].id = "other";
+  const moved = await h.request("PUT", "/api/statics/" + copy.id, copy);
+  assert.equal(moved.json().code, "CREDENTIAL_SOURCE_MISSING");
+});

@@ -11,6 +11,7 @@ import { validateInventory } from "./bird.js";
 import { defineHash, irrRequest, materializeDefine } from "./define-snapshot.js";
 import { commitResourceChange, previewResourceChange, resourceDraft, resourceReceipt } from "./resource-change.js";
 import { ResourceReviews } from "./resource-review.js";
+import { resolveSubmittedSecrets, reviewedCredentials } from "./inventory-redaction.js";
 import { fail } from "./errors.js";
 import {
   findPolicyResource,
@@ -63,8 +64,12 @@ export function createPolicyApplicationService(
     if (resourceId && !previous) fail(404, "Define 不存在");
     const id = resourceId ?? review?.id ?? makeId("define");
     if (!resourceId && current.defines.some(item => item.id === id)) fail(409, "Define 已存在，请重新加载", "STATE_CONFLICT");
+    if (body.value && typeof body.value === "object") fail(400, "Define 表达式必须是文本或标量");
+    // Only the expression is source. Avoid walking large IRR prefix arrays.
+    const restored = Object.hasOwn(body, "value")
+      ? resolveSubmittedSecrets({ value: body.value }, review?.data ?? previous) : {};
     const input = {
-      ...previous, ...body,
+      ...previous, ...body, ...restored,
       ...(Object.hasOwn(body, "nodeId") && !Object.hasOwn(body, "nodeIds") ? { nodeIds: body.nodeId } : {}),
       id,
     };
@@ -88,8 +93,8 @@ export function createPolicyApplicationService(
   type PolicySourceKind = "functions" | "filters";
   const policyReview = { label: "策略", staleCode: "POLICY_PREVIEW_STALE", requireRevision: true };
   const policyPreviews = {
-    functions: new ResourceReviews(policyReview),
-    filters: new ResourceReviews(policyReview),
+    functions: new ResourceReviews<unknown>(policyReview),
+    filters: new ResourceReviews<unknown>(policyReview),
   };
   async function preparePolicy(kind: PolicySourceKind, body: Record<string, unknown>, resourceId?: string) {
     const current = await store.read();
@@ -102,7 +107,7 @@ export function createPolicyApplicationService(
     if (!resourceId && resources.some(item => item.id === id)) fail(409, "策略资源已存在，请重新加载", "STATE_CONFLICT");
     const input = {
       ...previous,
-      ...body,
+      ...resolveSubmittedSecrets(body, review ? review.data : previous),
       ...(Object.hasOwn(body, "nodeId") && !Object.hasOwn(body, "nodeIds") ? { nodeIds: body.nodeId } : {}),
       id,
     };
@@ -154,7 +159,7 @@ export function createPolicyApplicationService(
       putResource(policyResources(candidate, kind), resource);
       const inventory = validateInventory(candidate);
       const { valid, configs } = await previewResourceChange(operations, kind, current, inventory, prepared, { signal });
-      const ticket = policyPreviews[kind].issue(valid, resource.id, revision, previewHash(resource), undefined);
+      const ticket = policyPreviews[kind].issue(valid, resource.id, revision, previewHash(resource), reviewedCredentials(resource));
       return {
         status: 200,
         payload: {

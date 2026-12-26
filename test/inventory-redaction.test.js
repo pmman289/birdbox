@@ -126,3 +126,19 @@ test("comment text cannot absorb the opening quote of a following BIRD credentia
   assert.equal(result.config.split("\n").length, input.split("\n").length);
   assert.equal(redactPayload(result).config, result.config);
 });
+
+test("editable BIRD source has identical API and browser redaction, with exact-source recovery", () => {
+  const source = 'password /* rotated */\n "fixture-1";\nsecret "fixture-2";';
+  for (const key of ["raw", "bfdOptions", "inlineFilterSource", "source", "value", "custom"]) {
+    const original = { [key]: source };
+    const masked = redactPayload(original);
+    assert.doesNotMatch(JSON.stringify(masked), /fixture-/);
+    assert.deepEqual(JSON.parse(credentialSafeSummary(original)), masked);
+    assert.deepEqual(resolveSubmittedSecrets(masked, original), original);
+    assert.throws(() => resolveSubmittedSecrets(masked, null), { code: "CREDENTIAL_SOURCE_MISSING" });
+    assert.throws(() => resolveSubmittedSecrets(masked, masked), { code: "CREDENTIAL_SOURCE_MISSING" });
+    assert.throws(() => resolveSubmittedSecrets({ [key]: masked[key] + " # changed" }, original), { code: "CREDENTIAL_SOURCE_MISSING" });
+  }
+  const harmless = { raw: '# ********\ndescription "********";' };
+  assert.deepEqual(resolveSubmittedSecrets(harmless, null), harmless);
+});

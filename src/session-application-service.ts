@@ -20,7 +20,7 @@ import { configForNode, configBundleForNode, findNode, findPeer, findPolicyResou
 import type { InventoryStore } from "./store.js";
 import { errorContext, logger } from "./logger.js";
 import { extractBgpProtocolConfig } from "../packages/contracts/src/config-snippet.js";
-import { resolveSubmittedSecrets } from "./inventory-redaction.js";
+import { resolveSubmittedSecrets, reviewedCredentials } from "./inventory-redaction.js";
 import { configDiff } from "./config-diff.js";
 
 interface PreparedSession {
@@ -49,7 +49,9 @@ interface SessionApplicationServiceOptions {
 
 export class SessionApplicationService {
   readonly #options: SessionApplicationServiceOptions;
-  readonly #previews = new ResourceReviews<Pick<BgpSession, "nodeId" | "peerId" | "bgp">, Pick<BgpSession, "nodeId" | "peerId">>({
+  readonly #previews = new ResourceReviews<{
+    nodeId: string; peerId: string; credentials: unknown;
+  }, Pick<BgpSession, "nodeId" | "peerId">>({
     label: "eBGP", staleCode: "SESSION_PREVIEW_STALE",
   });
 
@@ -86,8 +88,9 @@ export class SessionApplicationService {
       const validation = publicValidation(await deploymentService.preflight(candidate.node, candidate.bundle, signal, new SshTargets(state)));
       await assertPreviewRevision(store, revision, signal);
       const candidateHash = previewHash(candidate.session);
-      const { id, nodeId, peerId, bgp } = candidate.session;
-      const ticket = this.#previews.issue(validation.ok, id, revision, candidateHash, { nodeId, peerId, bgp }, { nodeId, peerId });
+      const { id, nodeId, peerId } = candidate.session;
+      const credentials = reviewedCredentials(candidate.session);
+      const ticket = this.#previews.issue(validation.ok, id, revision, candidateHash, { nodeId, peerId, credentials }, { nodeId, peerId });
       logger.info("会话配置预检完成", { valid: validation.ok, durationMs: Date.now() - startedAt });
       return {
         status: validation.ok ? 200 : 422,
@@ -115,7 +118,7 @@ export class SessionApplicationService {
         if (review && (review.data.nodeId !== body.nodeId || review.data.peerId !== body.peerId)) {
           fail(409, "eBGP 会话与预检目标不一致，请重新预检", "SESSION_PREVIEW_STALE");
         }
-        candidate = this.#prepareSession(current, body, review?.id, review?.data.bgp);
+        candidate = this.#prepareSession(current, body, review?.id, review?.data.credentials);
         const { session, node } = candidate;
         review?.verify(session.id, previewHash(session));
         review?.assertActive();
@@ -174,7 +177,7 @@ export class SessionApplicationService {
     });
   }
 
-  #prepareSession(state: Inventory, payloadValue: unknown, candidateId?: string, reviewedBgp?: BgpSession["bgp"]): PreparedSession {
+  #prepareSession(state: Inventory, payloadValue: unknown, candidateId?: string, reviewed?: unknown): PreparedSession {
     const payload = record(payloadValue, "会话参数不能为空");
     const node = findNode(state, String(payload.nodeId ?? ""));
     const peer = findPeer(state, String(payload.peerId ?? ""));
@@ -215,7 +218,11 @@ export class SessionApplicationService {
     const existing = state.sessions.find((item) => item.nodeId === node.id && item.peerId === peer.id);
     const id = existing?.id ?? candidateId ?? this.#options.makeId("session");
     if (!existing && state.sessions.some(item => item.id === id)) fail(409, "会话 ID 已存在，请重新预检", "STATE_CONFLICT");
-    const requestedBgp = resolveSubmittedSecrets(payload.bgp, reviewedBgp ?? existing?.bgp ?? null);
+    const saved = !payload.id || payload.id === existing?.id ? existing : undefined;
+    const credentials = resolveSubmittedSecrets(
+      { bgp: payload.bgp, channels: requestedChannels },
+      candidateId ? reviewed : saved,
+    );
     const session = normalizeSession({
       id,
       nodeId: node.id,
@@ -225,8 +232,7 @@ export class SessionApplicationService {
       localAsn: payload.localAsn,
       localPort: payload.localPort,
       sessionType: "ebgp",
-      bgp: requestedBgp,
-      channels: requestedChannels,
+      ...credentials,
       enabled: payload.enabled !== false,
     });
     const candidate = { ...state, sessions: state.sessions.slice() };
