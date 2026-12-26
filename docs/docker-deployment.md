@@ -1,240 +1,404 @@
 # Docker Compose 部署流程
 
-根目录的 `docker-compose.yml` 使用 Docker Hub 镜像
-`pmman/birdbox:${BIRDBOX_IMAGE_TAG}`，并同时启动 MySQL 8.4。Birdbox 容器不以
-root 运行，根文件系统只读；SSH 私钥、`known_hosts` 和控制器运行数据保存在
-`birdbox_data` 卷，MySQL 数据保存在 `birdbox_mysql` 卷。
+当前源码为 **`0.39.0-alpha.1`，尚未发布**。要使用本次改动，选择[本地构建](#本地构建)。Docker Hub 部署请选择已发布版本，配套使用该版本的配置和说明。`latest` 可能指向预发布版本，也不会自动包含工作树中的代码。
 
 ## 前置条件
 
-- Docker Engine 24 或更新版本
-- Docker Compose v2
-- 宿主机可访问 Docker Hub
-- 反向代理或防火墙允许访问 Birdbox HTTP 端口
-- 管理 SSH 目标可以从 Birdbox 容器访问
+本文命令适用于 Linux、Bash、Docker Engine 24 或更新版本、支持 `--wait` 的 Compose v2。本地构建还需 BuildKit 和可用的依赖源。生产环境先准备受限管理网、节点可访问的 HTTPS 入口、独立加密备份位置和恢复演练环境。
+
+- **每个环境只运行一个控制器。** Agent 任务队列、长轮询、待下载的脚本、部分锁和事件保存在进程内。MySQL 锁无法共享这些状态。升级先停止旧控制器，禁止滚动重叠。
+- 控制器以 `10001:10001` 运行，根文件系统只读，移除全部 Linux capabilities，`/tmp` 使用 64 MiB 的 noexec 临时文件系统。`birdbox_data` 挂载到 `/var/lib/birdbox`。镜像没有本机 BIRD 服务。
+- MySQL 8.4 使用 `birdbox_mysql` 卷和 Compose 私网内的 `db:3306`，默认不发布数据库端口。卷名带项目名前缀。两个服务都配置了日志轮转。
+- 新节点优先用 Agent。节点主动回连控制器，不需要给 Agent 映射入站端口。已有 SSH 节点及待恢复的 SSH 目标仍需要控制器能连接目标的 SSH 端口。
 
 ## 首次部署
 
-从发布仓库获取 Compose 文件和环境模板：
+以下步骤用于新环境。在可信来源取得目标版本后，进入项目目录。只在没有 `.env` 时创建，已有部署按[升级和回滚](#升级和回滚)操作。
 
 ```bash
 git clone https://github.com/pmman289/birdbox.git
 cd birdbox
-cp .env.example .env
+(
+  set -euC
+  umask 077
+  test ! -e .env
+  test ! -L .env
+  cat .env.example > .env
+)
 ```
 
-编辑 `.env`，至少更改两个 MySQL 密码，并选择要部署的镜像 tag：
+在本地受保护的编辑器中更新 `.env`，保持权限 `0600`。使用密码管理器分别生成独立的 32 字节随机值，建议以 64 位十六进制保存。禁止把配置、密钥、完整安装链接或带凭据的命令提交 Git、发到工单或写入构建日志。
 
-```dotenv
-BIRDBOX_IMAGE_TAG=latest
-MYSQL_PASSWORD=<随机的应用数据库密码>
-MYSQL_ROOT_PASSWORD=<随机的数据库 root 密码>
-BIRDBOX_BIND_ADDRESS=127.0.0.1
-BIRDBOX_PORT=3000
-BIRDBOX_SECURE_COOKIE=true
-BIRDBOX_SHUTDOWN_TIMEOUT_MS=1800000
-BIRDBOX_PUBLIC_URL=https://birdbox.example.com
-# 反向代理所在地址；不要填 true，除非代理链完全由 Birdbox 控制。
-BIRDBOX_TRUST_PROXY=172.20.0.0/16
-BIRDBOX_METRICS_TOKEN=<随机的监控抓取令牌>
-# 首次初始化时可选，强烈建议公网部署设置。
-BIRDBOX_SETUP_TOKEN=<随机的初始化令牌>
-```
+| 设置 | 建议值或检查 |
+| --- | --- |
+| `MYSQL_DATABASE`、`MYSQL_USER` | 默认均为 `birdbox`。控制器用应用账户连接 |
+| `MYSQL_PASSWORD`、`MYSQL_ROOT_PASSWORD` | 两项必填、互不相同。既有库保留原密码。只改环境文件无法轮换库内密码 |
+| `BIRDBOX_SETUP_TOKEN` | 在允许其他人访问前设置独立初始化令牌。留空时未初始化的实例允许访问者直接设置管理员密码 |
+| `BIRDBOX_METRICS_TOKEN` | 留空关闭生产指标。启用时单独生成抓取令牌 |
+| `BIRDBOX_BIND_ADDRESS`、`BIRDBOX_PORT` | 默认宿主机 `127.0.0.1:3000` 映射到容器 `3000`。同机代理可保持默认。另机入口仅绑定受防火墙保护的必要接口 |
+| `BIRDBOX_PUBLIC_URL` | 写入节点可达的完整地址，如 `https://birdbox.example.net`，包含必要的外部端口。不能包含用户信息、查询、片段或通配监听地址。留空默认使用本机 HTTP，生产默认拒绝用回环地址生成远端 Agent 脚本 |
+| `BIRDBOX_SECURE_COOKIE` | HTTPS 部署建议设为 `true`。留空时按 HTTPS 公开地址或可信的 HTTPS 请求启用 Secure。旧配置里的 `false` 会覆盖自动判断，限本地 HTTP 试用 |
+| `BIRDBOX_TRUST_PROXY` | 直连保持 `false`。代理部署填写控制器实际看到的代理 IP 或最小可信 CIDR，多个值用逗号分隔。避免 `true`，纯数字跳数会被忽略 |
+| `BIRDBOX_SHUTDOWN_TIMEOUT_MS` | 默认 `1800000`，允许 `30000` 至 `1800000`。Compose 停止宽限期为 30 分 10 秒，外层编排也应留出更长时间 |
+| `BIRDBOX_IRR_SCHEDULER_INTERVAL_MS` | 默认 `60000`，允许 `250` 至 `3600000`。到期的 IRR 刷新可能部署变更，备份前需要排空控制器 |
 
-`.env` 含有凭据，不要提交 Git 或公开分享。示例使用 HTTPS，强制设置安全 Cookie。
-`BIRDBOX_SECURE_COOKIE` 留空时，只要公开地址是 HTTPS 或当前请求经过可信的 HTTPS 入口，
-控制器就会设置 `Secure`。显式指定 `true` 或 `false` 会覆盖自动判断。升级前检查旧
-`.env` 中是否保留了 `false`。端口默认只绑定宿主机
-`127.0.0.1`；只有防火墙和 HTTPS 入口已准备好时，才把
-`BIRDBOX_BIND_ADDRESS` 改为 `0.0.0.0`。
+### 数据库 TLS
 
-`latest` 适合作为首次安装的默认值。生产环境验证完成后，建议将
-`BIRDBOX_IMAGE_TAG` 固定为具体版本 tag 或镜像 digest，使升级和回滚结果可重复。
-如果使用 Agent 主动连接节点，`BIRDBOX_PUBLIC_URL` 必须填写节点实际可达的主控 URL；不要填写监听地址 `0.0.0.0`。
+内置数据库仅在私有网络连接，`BIRDBOX_DB_SSL` 未设时默认 `false`。显式赋值只接受小写 `true` 或 `false`，不要留空。跨主机部署先配置服务端证书与受信任的 DNS 名，再设 `BIRDBOX_DB_SSL=true`。控制器同时验证证书链和主机名。内置 Compose 使用的名称是 `db`，直接启用开关而未配置匹配证书会连接失败。
 
-### Agent 的端口映射
+私有 CA 需要通过 Compose 覆盖文件只读挂入控制器，并在该服务的 `environment` 中提供 `NODE_EXTRA_CA_CERTS` 容器内路径。更换数据库地址也要显式修改服务配置。TLS 模式拒绝直接写 IP 或 Unix 套接字，连接 URL 中不能混用 SSL 或 TLS 参数。详见[连接与审计](storage.md#连接与审计)。
 
-Agent 只向主控发起 HTTP/HTTPS 请求，不监听主控入站端口，也不需要在 Compose 中
-增加第二个 Agent 服务。Compose 的唯一端口映射是主控的宿主机端口到容器 `3000`：
+## 选择镜像
 
-```yaml
-ports:
-  - "${BIRDBOX_BIND_ADDRESS:-127.0.0.1}:${BIRDBOX_PORT:-3000}:3000"
-```
+两种方式任选一种。在 `.env` 中**增加**对应的 `COMPOSE_FILE`，后续备份、启动、恢复都使用同一设置。Linux 通过 `:` 合并文件。确认 Shell 中没有同名变量覆盖 `.env`，固定并记录项目名，避免换目录后误用新卷。参见 [Compose 环境变量](https://docs.docker.com/compose/how-tos/environment-variables/envvars/)和[项目名优先级](https://docs.docker.com/compose/how-tos/project-name/)。
 
-当 Agent 位于其它机器时，主控端口必须绑定到 Agent 可达的地址。例如主控局域网地址
-为 `172.20.177.34`，使用宿主机 `3500` 端口：
+配置检查始终使用 [`docker compose config --quiet`](https://docs.docker.com/reference/cli/docker/compose/config/)。直接输出展开后的完整配置可能泄露数据库密码和令牌。任一步失败都应停止，修复后重新检查。
 
-```dotenv
-BIRDBOX_BIND_ADDRESS=0.0.0.0
-BIRDBOX_PORT=3500
-BIRDBOX_PUBLIC_URL=http://172.20.177.34:3500
-```
+### 已发布镜像
 
-此时 Agent 连接 `http://172.20.177.34:3500`，容器内仍然访问 `3000`。防火墙只需
-放行 `3500/tcp`（或反向代理的 HTTPS 端口）；不需要开放任何 Agent 入站端口。
-使用反向代理时可将绑定地址保留为 `127.0.0.1`，但 `BIRDBOX_PUBLIC_URL` 必须是
-节点可以访问的完整 HTTPS URL，并且代理要转发 `/api/agent/*` 和文件下载接口。
-
-启动并检查服务：
+设置 `COMPOSE_FILE=docker-compose.yml`，把 `BIRDBOX_IMAGE_TAG` 改为已验证的版本标签，生产建议填入对应的 `版本标签@sha256:完整清单摘要`。基础文件使用 `pmman/birdbox:` 前缀。确认选定版本已存在且变更与数据库兼容，再准备镜像。
 
 ```bash
-docker compose config
-docker compose pull
-docker compose up -d
-docker compose ps
+(
+  set -eu
+  docker compose config --quiet
+  docker compose pull
+)
+```
+
+### 本地构建
+
+设置 `COMPOSE_FILE=docker-compose.yml:compose.build.yml`，为每次构建分配独立的 `BIRDBOX_LOCAL_TAG`，如 `0.39.0-alpha.1-local1`。可以把 `BIRDBOX_VCS_REF` 设为对应的提交号。覆盖文件使用 `birdbox-local:<本地标签>`，默认标签为 `source`，设置 `pull_policy: never`。只拉取数据库，构建控制器并保留其镜像 ID 与源码版本。
+
+```bash
+(
+  set -eu
+  docker compose config --quiet
+  docker compose pull db
+  docker compose build birdbox
+)
+```
+
+这相当于每次显式指定 `-f docker-compose.yml -f compose.build.yml`。本地构建不推送镜像，`BIRDBOX_IMAGE_TAG` 不参与本地控制器的选择。备份旧镜像后再更新本地标签，避免复用标签丢失回退依据。
+
+## HTTPS 反向代理
+
+先限制入口，只允许管理员和需要接入的节点。以下 Nginx 示例用于直接终止 TLS 的同机代理，域名、证书及两个文档示例网段必须换成实际值。若存在上游代理，先按可信来源还原真实客户端地址。不要把来访者自行提供的转发链当作登录限流依据。
+
+```nginx
+server {
+    listen 443 ssl;
+    server_name birdbox.example.net;
+    ssl_certificate     /etc/letsencrypt/live/birdbox.example.net/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/birdbox.example.net/privkey.pem;
+    allow 192.0.2.0/28;
+    allow 2001:db8:1::/64;
+    deny all;
+    access_log off;
+
+    location = /metrics { return 404; }
+
+    location / {
+        proxy_pass http://127.0.0.1:3000;
+        proxy_http_version 1.1;
+        client_max_body_size 20m;
+        proxy_read_timeout 1900s;
+        proxy_send_timeout 1900s;
+        proxy_set_header Host $http_host;
+        proxy_set_header X-Forwarded-Host $http_host;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header X-Forwarded-For $remote_addr;
+        proxy_set_header Forwarded "";
+    }
+}
+```
+
+- 代理保留外部 Host 及端口，便于同源校验。`BIRDBOX_TRUST_PROXY` 使用容器看到的代理源地址。宿主机代理经容器网桥转发，源地址可能与监听地址不同。
+- 保留 `/api/agent/` 下的下载、注册、轮询和结果回传，以及 `/api/nodes/setup-script/` 安装入口。安装 URL 含凭据，禁止中间缓存和记录完整请求路径。额外核对错误日志、网关与追踪平台的脱敏规则。
+- 控制器默认请求体上限 128 KiB，Agent 结果接口允许 20 MiB。长部署还需检查上游各层的超时。Nginx 的[代理读写超时](https://nginx.org/en/docs/http/ngx_http_proxy_module.html)约束相邻读写间隔。控制器另有请求头 30 秒、接收请求 120 秒及任务自身的期限。
+- 示例关闭公开指标入口。监控可经回环接口或另设只允许监控网访问的 HTTPS 入口抓取。
+
+## 启动和准入
+
+**只在新装空环境直接执行下列步骤。** 恢复备份和导入旧数据要先完成[恢复](#恢复)或[旧 JSON 迁移](#从旧-json-安装迁移)，不能提前初始化控制器。
+
+```bash
+(
+  set -eu
+  docker compose config --quiet
+  docker compose up -d --no-build --pull never
+  docker compose ps
+)
+```
+
+等待数据库与控制器健康检查。默认宿主机端口下，可在本机检查两个探针。
+
+```bash
 curl -fsS http://127.0.0.1:3000/api/health
+curl -fsS http://127.0.0.1:3000/api/ready
 ```
 
-MySQL 健康检查通过后 Birdbox 才会启动。首次打开 Web 页面时设置管理密码；新
-Compose 卷没有节点，按页面流程添加第一个 SSH 受管节点。
-Compose 会在停止 Birdbox 时为正在执行的远端部署保留 30 分 10 秒；应用本身默认在
-30 分钟后强制退出。若调整 `BIRDBOX_SHUTDOWN_TIMEOUT_MS`，编排平台的停止宽限期应
-始终比它更长。
+| 信号 | 放行条件 |
+| --- | --- |
+| `GET /api/health` | 进程可响应且数据库探测成功返回 `status=ok`。进行维护前还要看 `deploymentLocked=false`、`recovery=idle` |
+| `GET /api/ready` | 镜像健康检查使用此接口。数据库不可用、关闭排空或恢复待处理时返回 503。`status=ready` 时仍可能有普通部署正在进行 |
+| 管理员与节点 | 通过 HTTPS 核对初始化和登录，确认代理来源、证书和回连通道。节点 BGP 会话与路由需单独验证 |
 
-远端配置切换前，Birdbox 在 MySQL 中记录回滚所需的快照。节点应用成功后，控制器在同一笔
-事务中提交库存、切换恢复方向。进程中断或在线清理失败时，控制器会在部署锁内恢复。
-HTTP 先开放，便于 Agent 回连。查看 `GET /api/health` 中的 `recovery`，等待 `pending`
-或 `failed` 恢复到 `idle` 再提交变更。重试间隔从 5 秒逐步增加到 5 分钟。
+首次打开控制台时输入已设置的初始化令牌，为固定账户 `admin` 设置 10 至 128 个字符的独立密码。初始化完成后设置入口关闭。登录 Cookie 为 HttpOnly、SameSite=Strict，有效期 12 小时。初始化前后均限制来源，保持 HTTPS。若旧环境意外出现初始化界面，立即停止写入，核对项目名、数据库和挂载卷。
 
-收到 `DEPLOYMENT_CLEANUP_PENDING` 表示库存已提交，等待控制器清理即可。收到
-`COMMIT_OUTCOME_UNKNOWN` 表示提交结果暂时无法核实，应先检查恢复状态并刷新库存，
-避免重复创建或下发。如果库存与日志中的新旧快照都不匹配，控制器会阻止自动覆盖和继续
-部署。此时应保留现场，核对变更历史和同一时间点的 MySQL 与 `birdbox_data` 备份。
+新环境从“资源管理 → 受管节点”添加 Agent Include 节点。检查运行中的 BIRD 2、主配置、控制 Socket、device 协议及文件型 RPKI 依赖。准备脚本和下载地址按凭据保管。连接测试通过后 5 分钟内保存。已有 SSH、整文件部署、节点退役与失效凭据处理见[节点操作](node-operations.md)。
 
-## 升级和回滚
+## 部署中断恢复
 
-升级只修改 `.env` 的 `BIRDBOX_IMAGE_TAG`，然后拉取并重建 Birdbox 容器：
+启动时控制器先开放 HTTP 供 Agent 回连。`recovery=pending` 或 `failed` 时暂停新部署，按 5 秒至 5 分钟退避重试。此时 `/api/ready` 返回 503，**保持 Agent 请求能到达控制器**，不要让负载均衡器切断恢复通道或循环重启容器。
 
-```bash
-docker compose pull birdbox
-docker compose up -d --no-deps birdbox
-docker compose ps
-```
+控制器在远端切换前写入恢复日志，库存与提交方向在同一事务内提交。`DEPLOYMENT_CLEANUP_PENDING` 表示已提交，等待清理即可。`COMMIT_OUTCOME_UNKNOWN` 要等待数据库恢复并重新核对库存、日志和节点状态。出现恢复冲突，保留日志、节点备份和标记，暂停人工切换。详见[存储与恢复](storage.md#提交和故障处理)及[节点锁](node-operations.md#ssh-超时和节点上的配置锁)。
 
-数据库和 SSH 数据卷会被保留。回滚到上一个 tag 或 digest 使用相同命令。不要
-使用 `docker compose down -v`，除非明确要删除全部数据。
+## 日志和监控
+
+排障优先看 `docker compose ps` 与探针。在受限终端查看 `docker compose logs --tail=100 birdbox` 和 `docker compose logs --tail=100 db`，只转交经过脱敏的时间、请求 ID、错误码及恢复状态。
+
+控制器将人工变更请求及失败结果异步写入 MySQL 审计表，目标保留最近 50,000 条。Agent 注册、心跳、轮询和结果回传不逐条写入。登录后用 `GET /api/audit/page` 按条件分页，默认 25 条，`nextBefore` 按原字符串传给下页 `before`。兼容接口 `GET /api/audit/events?limit=100` 可查最近 1 至 1000 条。
+
+生产环境未设置 `BIRDBOX_METRICS_TOKEN` 时 `/metrics` 默认返回 **404**。启用后缺失或错误的 `Authorization: Bearer <令牌>` 返回 401。抓取器从密钥管理器读取令牌，禁止通过 URL 或命令行传递。除 HTTP 请求量、耗时和状态外，建议监控以下信号。
+
+| 指标 | 关注点 |
+| --- | --- |
+| `birdbox_agent_tasks_active` | `pending`、`queued` 和 `awaiting_confirmation` 之间可能重叠，按状态分别观察 |
+| `birdbox_agent_queue_bytes`、`birdbox_agent_waiting_polls` | 积压字节数与等待中的长轮询 |
+| `birdbox_agent_task_events_total` | `timeout`、`failed`、`late_result`、`redelivery` 的增量 |
+| `birdbox_audit_pending`、`birdbox_audit_errors_total` | 审计积压及 `storage`、`overload` 导致的写入失败或丢弃 |
+| `birdbox_recovery_active` | 持续为 1 时核对数据库与待恢复节点，结合 `/api/health` 判断 |
 
 ## 备份
 
-MySQL dump 和 Birdbox 数据卷必须一起备份；只有 MySQL dump 无法恢复控制器 SSH
-身份和 `known_hosts`：
+**采用停写备份。** 先冻结变更和外部数据库写入，等待部署结束、恢复状态为 `idle`，记录库存版本、会话数、镜像摘要、项目名与 SSH 公钥指纹。随后停止唯一控制器，确认已退出。内置 MySQL 只保留给备份连接，期间禁止其他写入和 DDL。仅看到 `deploymentLocked=false` 不能保证后续没有定时任务。
+
+一个恢复点包括数据库、整个 `birdbox_data`、镜像及对应的部署配置。数据库含认证、Agent 凭据摘要、草稿、审计与恢复日志，数据卷含 SSH 身份和 `known_hosts`。另外保留覆盖文件、证书、代理与防火墙设置、镜像来源及节点现场。独立备份节点上的 BIRD 配置、Include、事务标记、Agent 环境与系统规则。控制器备份不能恢复节点上的文件。
+
+### 内置数据库客户端
+
+以下 Bash 函数供本节备份和后续恢复共用。在操作端的当前 Shell 定义一次。使用应用用户，在数据库容器内生成仅所有者可读的临时[客户端选项文件](https://dev.mysql.com/doc/refman/8.4/en/password-security-user.html)，结束时移除。不要启用命令跟踪。示例接受常用的十六进制和 Base64 密码。旧密码含其他字符时，保留旧密码，改由凭据管理器提供经正确转义的受保护选项文件。
 
 ```bash
-docker compose exec -T db sh -c \
-  'MYSQL_PWD="$MYSQL_PASSWORD" exec mysqldump --single-transaction --no-tablespaces -u"$MYSQL_USER" "$MYSQL_DATABASE"' \
-  > "birdbox-mysql-$(date -u +%Y%m%dT%H%M%SZ).sql"
-
-docker compose exec -T birdbox tar czf - -C /var/lib/birdbox . \
-  > "birdbox-data-$(date -u +%Y%m%dT%H%M%SZ).tar.gz"
+birdbox_db_client() {
+  docker compose exec -T db sh -c '
+    set -eu
+    umask 077
+    case "$MYSQL_PASSWORD" in
+      ""|*[!a-zA-Z0-9_+/=-]*) exit 2 ;;
+    esac
+    cfg=$(mktemp /dev/shm/birdbox.XXXXXX)
+    cleanup_db() { rm -f -- "$cfg"; }
+    trap cleanup_db EXIT
+    printf "[client]\npassword=%s\n" "$MYSQL_PASSWORD" > "$cfg"
+    case "$1" in
+      dump)
+        mysqldump --defaults-extra-file="$cfg" --user="$MYSQL_USER" \
+          --single-transaction --no-tablespaces --set-gtid-purged=OFF \
+          --skip-add-drop-table --skip-add-locks "$MYSQL_DATABASE" ;;
+      tables)
+        mysql --defaults-extra-file="$cfg" --user="$MYSQL_USER" -N -B \
+          -e "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema=DATABASE()" \
+          "$MYSQL_DATABASE" ;;
+      rows)
+        mysql --defaults-extra-file="$cfg" --user="$MYSQL_USER" -N -B \
+          -e "SELECT COUNT(*) FROM birdbox_state" "$MYSQL_DATABASE" ;;
+      import)
+        mysql --defaults-extra-file="$cfg" --user="$MYSQL_USER" "$MYSQL_DATABASE" ;;
+      *) exit 2 ;;
+    esac
+  ' sh "$1"
+}
 ```
 
-备份文件也应按敏感凭据处理。恢复前停止 Birdbox，先恢复数据卷，再恢复 MySQL，
-最后执行 `docker compose up -d`。
+### 创建同批备份
 
-## 日志和故障排查
+示例适用于标准 Compose 和已初始化的数据库。将 `BACKUP_ROOT` 设为项目外部、仅备份管理员可访问的已加密绝对目录。确认备份空间充足，其他编排器不会自行拉起控制器。命令通过 [mysqldump](https://dev.mysql.com/doc/refman/8.4/en/mysqldump.html) 导出应用库，通过[一次性容器](https://docs.docker.com/reference/cli/docker/compose/run/)读取已停机控制器的数据卷。
 
 ```bash
-docker compose logs -f birdbox
-docker compose logs -f db
-docker compose ps
-docker compose exec birdbox id
+(
+  set -euo pipefail
+  umask 077
+  : "${BACKUP_ROOT:?}"
+  [[ "$BACKUP_ROOT" = /* && -d "$BACKUP_ROOT" && ! -L "$BACKUP_ROOT" ]]
+  docker compose config --quiet
+  app=$(docker compose ps -q birdbox)
+  db=$(docker compose ps -q db)
+  test -n "$app"
+  test -n "$db"
+  point=$(mktemp -d "$BACKUP_ROOT/birdbox-$(date -u +%Y%m%dT%H%M%SZ)-XXXXXX")
+  docker inspect --format '{{.Image}}' "$app" "$db" > "$point/image-ids"
+  docker compose stop birdbox
+  stopped=$(docker inspect --format '{{.State.Status}}:{{.State.ExitCode}}' "$app")
+  test "$stopped" = exited:0
+  rows=$(birdbox_db_client rows)
+  test "$rows" -gt 0
+  printf '%s\n' "$rows" > "$point/state-rows"
+  birdbox_db_client dump > "$point/mysql.sql"
+  test -s "$point/mysql.sql"
+  docker compose run --rm -T --no-deps --pull never --entrypoint sh birdbox -c '
+    set -eu
+    cd /var/lib/birdbox
+    test -s ssh/id_ed25519
+    test -s ssh/id_ed25519.pub
+    test -f ssh/known_hosts
+    tar czf - .
+  ' > "$point/data.tar.gz"
+  tar tzf "$point/data.tar.gz" > /dev/null
+  files=(.env docker-compose.yml)
+  if test -f compose.build.yml; then files+=(compose.build.yml); fi
+  cp -- "${files[@]}" "$point/"
+  cd "$point"
+  sha256sum -- mysql.sql data.tar.gz image-ids state-rows "${files[@]}" > SHA256SUMS
+  sha256sum --check --strict --quiet SHA256SUMS
+  printf '备份目录 %s\n' "$point"
+)
 ```
 
-Birdbox 控制器日志按 JSON 单行输出，包含时间、级别、操作、节点 ID、任务 ID 和耗时等字段，适合直接接入日志平台。日志不会记录 SSH 命令正文、控制器私钥、Agent 令牌或完整 BIRD 配置；页面里的变更日志只保留面向用户的关键变更。
+仅在全部成功后，将受信任的校验清单独立保存，为同一恢复点补齐部署记录和镜像归档，并执行隔离恢复演练。镜像 ID 用于核对本机构建物，另存仓库清单摘要或可恢复的镜像副本。遇到非正常退出、空文件或校验错误时保留现场，禁止将该批标为可恢复。常规备份完成后可用 `docker compose start birdbox` 恢复原实例。准备升级时保持停机。
 
-### 审计与 Prometheus 指标
+## 恢复
 
-控制器会把非 GET 的人工 API 变更异步写入 MySQL 的 `birdbox_audit_events` 表。登录管理员可以在浏览器登录状态下查询：
+**恢复到全新项目与空卷，原环境保持停机。** 在隔离主机阻断到生产 SSH、Agent、IRR 等目标的通信，避免生产 Agent 回连演练环境。先保存故障现场。选用同一批且来源可信的备份，在项目外核验独立保管的清单。只解包自己核实过的归档，校验和本身不能证明来源。
+
+### 检查新项目
+
+使用独立工作目录和 Docker 上下文，按备份准备匹配的旧镜像、MySQL 版本和配置。数据库连接只能指向本次隔离的内置 `db`。检查覆盖文件未复用外部卷、宿主机目录或外部数据库。将新的项目名（例如 `birdbox-restore-20261226a`）写到工作副本的 `.env`，在操作 Shell 中导出相同的 `COMPOSE_PROJECT_NAME`，每次尝试使用不同名称。先按[选择镜像](#选择镜像)只准备镜像。使用已归档的私有镜像时核对 ID，无需重建。
+
+以下 Bash 函数也用于旧 JSON 迁移。它只适配仓库默认命名规则。不要与其他人并发操作该项目。
 
 ```bash
-curl -fsS --cookie 'birdbox_session=<管理员会话 Cookie>' \
-  'http://127.0.0.1:3000/api/audit/events?limit=100'
+birdbox_check_new_project() (
+  set -euo pipefail
+  : "${COMPOSE_PROJECT_NAME:?}"
+  [[ "$COMPOSE_PROJECT_NAME" =~ ^birdbox-restore-[a-z0-9-]+$ ]]
+  docker compose config --quiet
+  ids=$(docker ps -aq --filter "label=com.docker.compose.project=$COMPOSE_PROJECT_NAME")
+  test -z "$ids"
+  volumes=$(docker volume ls --format '{{.Name}}')
+  networks=$(docker network ls --format '{{.Name}}')
+  while IFS= read -r name; do
+    case "$name" in
+      "${COMPOSE_PROJECT_NAME}_birdbox_mysql"|"${COMPOSE_PROJECT_NAME}_birdbox_data"|"${COMPOSE_PROJECT_NAME}_default")
+        exit 1 ;;
+    esac
+  done <<< "$volumes"$'\n'"$networks"
+)
 ```
 
-Agent 的注册、心跳、轮询和结果回传不会逐条写入审计表，避免长轮询造成表膨胀；Agent 状态仍会出现在结构化日志和指标中。
-审计表由数据库迁移自动创建，并保留最近 50,000 条记录。备份 MySQL 时会一并备份审计记录。
+### 恢复卷和数据库
 
-Prometheus 指标位于 `/metrics`。生产环境应设置一个随机的 `BIRDBOX_METRICS_TOKEN`，并只允许监控网络访问：
-
-```dotenv
-BIRDBOX_METRICS_TOKEN=<随机的只读抓取令牌>
-```
+在当前 Shell 中定义上述两个函数，设置 `RESTORE_POINT` 为已验证备份目录的绝对路径。只启动目标数据库，保持控制器关闭。下列步骤对数据卷和数据库分别检查是否为空，导入后核对状态行数。
 
 ```bash
-curl -fsS -H "Authorization: Bearer $BIRDBOX_METRICS_TOKEN" \
-  http://127.0.0.1:3000/metrics
+(
+  set -euo pipefail
+  umask 077
+  : "${RESTORE_POINT:?}"
+  [[ "$RESTORE_POINT" = /* && -d "$RESTORE_POINT" && ! -L "$RESTORE_POINT" ]]
+  (cd "$RESTORE_POINT" && sha256sum --check --strict --quiet SHA256SUMS)
+  test -s "$RESTORE_POINT/mysql.sql"
+  tar tzf "$RESTORE_POINT/data.tar.gz" > /dev/null
+  birdbox_check_new_project
+  docker compose run --rm -T --no-deps --pull never --entrypoint sh birdbox -c '
+    set -eu
+    cd /var/lib/birdbox
+    entries=$(ls -A .)
+    test -z "$entries"
+    test -w .
+    tar xzf -
+    test -s ssh/id_ed25519
+    test -s ssh/id_ed25519.pub
+    test -f ssh/known_hosts
+  ' < "$RESTORE_POINT/data.tar.gz"
+  docker compose up -d --pull never --wait --wait-timeout 180 db
+  count=$(birdbox_db_client tables)
+  test "$count" = 0
+  birdbox_db_client import < "$RESTORE_POINT/mysql.sql"
+  rows=$(birdbox_db_client rows)
+  test "$rows" = "$(cat "$RESTORE_POINT/state-rows")"
+)
 ```
 
-指标只包含请求方法、有限路由模板、状态类别和耗时，不包含节点名称、IP、路由前缀或配置内容。
+任何一步失败都**不要启动控制器，不要清空、覆盖或直接重试已写入的目标卷**。先排查来源、认证、权限和空间，保留失败现场，另选全新项目重做。检查导入错误时注意保护可能含数据的报错。
 
-## 反向代理与指标端点
+成功后按[只读核对步骤](storage.md#升级和核验)比对迁移版本、库存、会话和恢复方向，核验 SSH 公钥指纹、私钥与 `known_hosts`。有受管 SSH 目标或待恢复的 SSH 目标时，缺少原身份或对应主机记录会阻止启动。SSH 目录权限为 `0700`，私钥和 `known_hosts` 为 `0600`，公钥为 `0644`，文件应由控制器持有且不得是符号链接或多重硬链接。
 
-如果 Birdbox 位于 OpenResty、Nginx 或其它反向代理之后，必须把 `BIRDBOX_TRUST_PROXY`
-设置为实际代理 IP 或可信网段，多个地址用逗号分隔。只填写数字跳数会禁用转发头并给出
-启动警告。代理应覆盖客户端传来的 `X-Forwarded-For` 和 `X-Forwarded-Proto`，确保登录
-限流按真实来源区分客户端，并让控制器识别外部 HTTPS 请求。直接访问时保持 `false`。
+核对通过后，仍在隔离环境中执行 `docker compose up -d --no-deps --no-build --pull never birdbox`。检查探针、管理员登录、审计、草稿和路由配置。存在待恢复部署时，隔离状态下可能无法完成恢复。先核对日志、节点上的文件与实际状态，再安排唯一控制器接通目标完成恢复。评估备份之后的改密、会话撤销和 Agent 凭据轮换，必要时重新作废旧凭据。确认 `recovery=idle` 后才放行变更。
 
-`/metrics` 在生产环境未配置 `BIRDBOX_METRICS_TOKEN` 时默认返回 404。配置 Token 后，
-应只允许监控网络或反向代理访问该端点，并始终通过 Authorization Bearer 抓取。
+## 升级和回滚
 
-## 单副本约束
+1. 阅读[数据兼容说明](data-compatibility.md)，在隔离副本演练升级、重启和恢复。记录实际生效配置和镜像，锁定变更窗口，完成[同批备份](#备份)并保持旧控制器停机。
+2. 保持原项目名、两个卷、数据库版本与凭据。已发布镜像修改 `BIRDBOX_IMAGE_TAG`，执行 `docker compose config --quiet` 和 `docker compose pull birdbox`。私有构建改用唯一的 `BIRDBOX_LOCAL_TAG`，确认覆盖文件仍生效，执行 `docker compose config --quiet` 和 `docker compose build birdbox`。不要连带更新 MySQL。
+3. 所有检查通过且原库健康后，执行 `docker compose up -d --no-deps --no-build --pull never birdbox`。核对恢复日志、库存版本、会话数与 SSH 指纹。检查重启不会重复迁移，按节点分批核验实际状态。控制器更新不会自动替换已安装的 Agent。
+4. 如需回退，停止新版本并保全现场。先用能识别当前日志的版本处理未完成部署。将升级前的数据库、控制器卷和配置一起[恢复](#恢复)给匹配的旧镜像。逐项核对升级后已下发的路由和凭据变化，再切换入口。仅改镜像标签无法撤销库内迁移和节点变更。`inventory_before_v31_rN` 仅含旧库存，不足以恢复整个系统。
 
-当前 Agent Broker、任务队列、长轮询等待者、一次性脚本令牌、部署锁和变更事件保存在
-Birdbox 进程内存中。因此一个环境只能运行一个 Birdbox 控制器副本，不要设置
-`replicas>1`，也不要在负载均衡器后放置多个独立 Birdbox 容器。MySQL 的锁只能保证
-库存写入互斥，不能共享 Agent 任务队列。需要多副本时必须先引入共享 Broker/队列和
-持久化脚本令牌，并完成专门的高可用改造。
-
-若 Birdbox 无法启动，先检查 `docker compose ps` 中 MySQL 是否为 `healthy`，再
-检查 `.env` 中的数据库名称、用户和密码是否一致。健康接口只检查控制器进程和
-数据库连通性，不代表所有远端 BGP 会话已 Established；登录后应在拓扑和会话状态
-页面确认各节点状态。
+停机时先排空控制器，再停止数据库。不要使用 `docker compose down -v`、手工删除恢复日志或强行改低数据库版本。
 
 ## 从旧 JSON 安装迁移
 
-旧的直接 Node.js 安装可以在第一次连接 MySQL 时导入 `data/inventory.json` 和
-`data/auth.json`。Docker Hub 镜像本身不包含 `data/`，因此迁移时应先将旧文件
-放在当前目录的 `data/` 下，并在第一次启动前复制到 Birdbox 数据卷：
+仅用于原来以 `data/inventory.json` 为权威库存、尚未使用 MySQL 的安装。已使用 MySQL 时按[恢复](#恢复)处理。数据库没有库存行时才读取旧文件。`auth.json` 按一次性标记导入，旧文件中的登录会话失效。更早的 `session.json` 和种子节点需另行按[兼容说明](data-compatibility.md)核对，不要用缺少库存的目录触发全新初始化。
 
-容器不包含本机 BIRD daemon。若旧资产中存在 `transport: "local"` 节点，应先
-把它迁移为独立主机上的 SSH Include 节点；不要把仍依赖本机管理模式的资产直接
-用于容器部署。
+1. 停止旧控制器及所有写入者。离线备份旧数据、SSH 身份、节点现场和配置，核实旧库存、管理员账户及使用过的主机身份。`transport: "local"` 节点应先在支持本机 BIRD 的旧环境完成独立节点迁移。
+2. 按[检查新项目](#检查新项目)准备独立隔离环境、全新项目和对应的 Bash 函数。配置安全的初始化令牌，确认没有既有数据库或外部卷。只准备镜像，保持两个服务均未启动。
+3. 将 `LEGACY_DATA` 设为只读备份中 `data` 目录的绝对路径。以下示例默认已有管理员和 SSH 身份。只有确知旧系统从未设置管理员，才把 `auth_mode` 设为 `absent`。只有确知从无 SSH 身份、受管 SSH 节点及相关恢复目标，才把 `ssh_mode` 设为 `absent`。缺文件或无法确定来源时应先找回备份。
 
 ```bash
-docker compose pull birdbox
-docker compose run --rm --no-deps \
-  --user 0:0 \
-  --cap-add DAC_OVERRIDE \
-  --cap-add CHOWN \
-  --volume "$PWD/data:/migration:ro" \
-  --entrypoint sh birdbox -c '
-    cp /migration/inventory.json /var/lib/birdbox/inventory.json
-    if [ -f /migration/auth.json ]; then
-      cp /migration/auth.json /var/lib/birdbox/auth.json
-    fi
-    if [ -d /migration/ssh ]; then
-      mkdir -p /var/lib/birdbox/ssh
-      cp -R /migration/ssh/. /var/lib/birdbox/ssh/
-    fi
-    chown -R 10001:10001 /var/lib/birdbox
-  '
-docker compose up -d
+(
+  set -euo pipefail
+  umask 077
+  : "${LEGACY_DATA:?}"
+  [[ "$LEGACY_DATA" = /* && -d "$LEGACY_DATA" && ! -L "$LEGACY_DATA" ]]
+  auth_mode=required
+  ssh_mode=required
+  files=(inventory.json)
+  case "$auth_mode" in
+    required) files+=(auth.json) ;;
+    absent) [[ ! -e "$LEGACY_DATA/auth.json" && ! -L "$LEGACY_DATA/auth.json" ]] ;;
+    *) exit 2 ;;
+  esac
+  case "$ssh_mode" in
+    required)
+      [[ -d "$LEGACY_DATA/ssh" && ! -L "$LEGACY_DATA/ssh" ]]
+      files+=(ssh/id_ed25519 ssh/id_ed25519.pub ssh/known_hosts) ;;
+    absent) [[ ! -e "$LEGACY_DATA/ssh" && ! -L "$LEGACY_DATA/ssh" ]] ;;
+    *) exit 2 ;;
+  esac
+  for name in "${files[@]}"; do
+    src="$LEGACY_DATA/$name"
+    [[ -f "$src" && -r "$src" && ! -L "$src" ]]
+    test "$(stat -c %h -- "$src")" = 1
+    if [[ "$name" != ssh/known_hosts ]]; then test -s "$src"; fi
+  done
+  birdbox_check_new_project
+  tar -C "$LEGACY_DATA" -cf - -- "${files[@]}" |
+    docker compose run --rm -T --no-deps --pull never --entrypoint sh birdbox -c '
+      set -eu
+      umask 077
+      cd /var/lib/birdbox
+      entries=$(ls -A .)
+      test -z "$entries"
+      test -w .
+      tar xf -
+      for name do
+        test -f "$name"
+        test ! -L "$name"
+        if [ "$name" != ssh/known_hosts ]; then test -s "$name"; fi
+        chmod 0600 "$name"
+      done
+      if [ -d ssh ]; then
+        chmod 0700 ssh
+        chmod 0644 ssh/id_ed25519.pub
+      fi
+    ' sh "${files[@]}"
+)
 ```
 
-已经初始化过的 MySQL 状态不会再次读取旧 JSON。迁移前必须备份旧 JSON、SSH
-私钥和 MySQL 数据，避免把认证 hash 或路由凭据提交到仓库。上述命令会同时复制
-旧 `data/ssh/`，从而沿用控制器 SSH 身份。只有库存中没有受管节点时，Birdbox 才会
-在该目录不存在时生成新密钥；已有节点时身份文件或对应主机指纹缺失会拒绝启动。
+**任何错误都必须停止，不能执行启动命令。** 上例只允许指定文件进入空卷，按容器默认用户写入。`known_hosts` 仅在没有受管 SSH 目标时可以为空。若旧安装有非默认路径或只剩私钥，请先由管理员在受保护的副本中核实和整理原身份，避免生成替代密钥。
+
+复制成功后，手动复核目标文件与原件的一致性，再单独启动本项目的 `db` 并等待其健康。用[数据库客户端](#内置数据库客户端)执行 `birdbox_db_client tables`，仅在明确返回 `0` 后才按[启动和准入](#启动和准入)首次启动控制器。导入失败时保留源文件、目标卷和数据库，停止目标控制器并排查。核对库存版本、数量、管理员登录和主机指纹，通过恢复与灰度验收再切换。
 
 ## 删除节点
 
-从页面删除受管节点前，应先删除该节点的会话、Peer 和节点级资源。Birdbox 会先向
-目标应用空的受管 include，清除全局 RPKI 和策略声明，再提交库存删除。删除操作不会
-修改目标用户的 `authorized_keys` 或系统 BIRD 主配置；永久删除主机时，还应手动删除
-带 `restrict` 的 Birdbox 控制器公钥和相应的 `include` 行。
-
-节点永久离线且无法执行远端清理时，可在节点编辑框选择“强制删除”。该操作需要再次
-输入 `强制删除 <node.id>`，会级联删除其会话、Peer 和节点级资源，并返回 `cleanupRequired: true`。
-它不会清理远端生成配置、主配置中的 include 行或 `authorized_keys` 中的控制器公钥；
-主机恢复或重新投入使用前必须人工完成这些清理。
+优先使用正常删除，先核对依赖、配置清理与部署结果。仅在节点无法清理且已制定人工收尾计划时选择强制移除。离线移除后节点上的旧配置、规则、Agent 服务、SSH 公钥及主配置中的 Include 仍可能生效。主机恢复或重新投入使用前，按[节点退役说明](node-operations.md#选择接入操作)完成核对与清理。
