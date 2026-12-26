@@ -98,9 +98,8 @@ function emptyFilter(filter: StaticRouteFilter): boolean {
 function boundedOverrides<T>(
   values: Record<string, T>, fallback: (item: T) => boolean, limit: number, label: string,
 ): Record<string, T> {
-  const entries = Object.entries(values);
-  if (entries.length <= MAX_STATIC_OVERRIDES && Buffer.byteLength(JSON.stringify(values)) <= limit) return values;
-  const overrides = entries.filter(([, value]) => !fallback(value));
+  if (Object.keys(values).length <= MAX_STATIC_OVERRIDES && Buffer.byteLength(JSON.stringify(values)) <= limit) return values;
+  const overrides = Object.entries(values).filter(([, value]) => !fallback(value));
   assertValidation(overrides.length <= MAX_STATIC_OVERRIDES, `${label}最多支持 256 个条目`);
   const sparse = Object.fromEntries(overrides);
   assertValidation(Buffer.byteLength(JSON.stringify(sparse)) <= limit,
@@ -111,6 +110,7 @@ function boundedOverrides<T>(
 function normalizeOverrides<T>(
   value: unknown, family: AddressFamily, label: string, limit: number,
   normalize: (item: unknown, prefix: string) => T, fallback: (item: T) => boolean,
+  checkedActions?: Record<string, StaticRouteAction>,
 ): Record<string, T> {
   if (value == null) return {};
   const entries = Object.entries(record(value, `${label}必须是对象`));
@@ -119,7 +119,10 @@ function normalizeOverrides<T>(
   const seen = new Set<string>();
   let count = 0;
   for (const [prefixInput, item] of entries) {
-    const prefix = normalizeBirdPrefixPattern(prefixInput, family === "ipv4" ? 4 : 6);
+    // An exact action key in this same resource was already parsed for this family.
+    const prefix = checkedActions && Object.hasOwn(checkedActions, prefixInput)
+      ? prefixInput
+      : normalizeBirdPrefixPattern(prefixInput, family === "ipv4" ? 4 : 6);
     assertValidation(isExactPrefix(prefix), `Static CIDR 条目必须是完整 CIDR: ${prefixInput}`);
     assertValidation(!seen.has(prefix), `Static CIDR 条目重复: ${prefix}`);
     seen.add(prefix);
@@ -131,7 +134,17 @@ function normalizeOverrides<T>(
   return boundedOverrides(normalized, fallback, limit, label);
 }
 
+function matchesPrefixes(map: Record<string, unknown>, prefixes: string[]): boolean {
+  const keys = Object.keys(map);
+  return keys.length === prefixes.length && keys.every((key, index) => key === prefixes[index]);
+}
+
 export function bindStaticPrefixes(resource: StaticProtocol, exactPrefixes: string[]): StaticProtocol {
+  // Both maps have already passed value and byte limits in normalizeStaticProtocol.
+  // Rebuild them only when the linked Define changes their content or order.
+  if (matchesPrefixes(resource.routeActions, exactPrefixes) && matchesPrefixes(resource.routeFilters, exactPrefixes)) {
+    return resource;
+  }
   const routeActions: Record<string, StaticRouteAction> = {};
   const routeFilters: Record<string, StaticRouteFilter> = {};
   const sparse = exactPrefixes.length > MAX_STATIC_OVERRIDES;
@@ -197,6 +210,7 @@ function normalizeStaticRouteFilter(inputValue: unknown, prefix: string): Static
   const input = record(inputValue, `Static CIDR ${prefix} per-route 配置必须是对象`);
   const operationsInput = input.operations ?? [];
   assertValidation(Array.isArray(operationsInput), `Static CIDR ${prefix} 快捷操作必须是数组`);
+  if (!operationsInput.length && (input.custom == null || input.custom === "")) return { operations: [], custom: "" };
   assertValidation(operationsInput.length <= MAX_STATIC_ROUTE_FILTER_OPERATIONS, `Static CIDR ${prefix} 快捷操作最多支持 ${MAX_STATIC_ROUTE_FILTER_OPERATIONS} 项`);
   const custom = normalizeBirdBlockSource(input.custom, `Static CIDR ${prefix} 自定义 per-route 源码`);
   assertValidation(Buffer.byteLength(custom, "utf8") <= MAX_STATIC_ROUTE_FILTER_CUSTOM_LENGTH, `Static CIDR ${prefix} 自定义 per-route 源码不能超过 8 KiB`);
@@ -268,7 +282,7 @@ export function normalizeStaticProtocol(inputValue: unknown): StaticProtocol {
     (item, prefix) => normalizeStaticRouteAction(item, family, `Static CIDR ${prefix} 动作`),
     item => actionSignature(item) === inherited);
   const routeFilters = normalizeOverrides(input.routeFilters, family, "Static CIDR per-route 配置", MAX_STATIC_ROUTE_FILTER_TOTAL_LENGTH,
-    normalizeStaticRouteFilter, emptyFilter);
+    normalizeStaticRouteFilter, emptyFilter, routeActions);
   assertValidation((defineId === null) === (action === null), "Static CIDR Define 与标准动作必须同时设置");
   assertValidation(defineId !== null || !Object.keys(routeActions).length, "未选择 Static CIDR Define 时不能设置逐条动作");
   assertValidation(defineId !== null || !Object.keys(routeFilters).length, "未选择 Static CIDR Define 时不能设置 per-route 配置");

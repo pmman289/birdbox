@@ -105,6 +105,35 @@ test('Linked Define routes render native dual-stack forwarding and attributes, s
  const disabled = configForNode(state, state.nodes[0]); assert.match(disabled, /protocol static s0/); assert.match(disabled, /protocol static s1/); assert.doesNotMatch(disabled, /\n  route /);
 });
 
+test("pre-expanded Static overrides stay independent, validated and in Define order as entries change", () => {
+  const entries = ["198.51.100.0/24", "203.0.113.0/24"];
+  const define = { id: "routes", name: "ROUTES", label: "Manual", type: "cidr4", nodeIds: null, entries };
+  const base = resource({
+    routes: [], defineId: define.id, action: "blackhole",
+    routeActions: { [entries[0]]: "unreachable", [entries[1]]: "prohibit" },
+    routeFilters: Object.fromEntries(entries.map(prefix => [prefix, { operations: [], custom: "" }])),
+  });
+  const input = { nodes: [node], defines: [define], staticProtocols: [base] };
+  const [first] = validateInventory(input).staticProtocols;
+  assert.deepEqual(first.routeActions, base.routeActions);
+  assert.deepEqual(first.routeFilters, base.routeFilters);
+  assert.notEqual(first.routeFilters[entries[0]].operations, base.routeFilters[entries[0]].operations);
+  assert.notEqual(first.routeFilters[entries[0]].operations, first.routeFilters[entries[1]].operations);
+  const reordered = [...entries].reverse();
+  const [second] = validateInventory({ ...input, defines: [{ ...define, entries: reordered }] }).staticProtocols;
+  assert.deepEqual(Object.keys(second.routeActions), reordered);
+  assert.deepEqual(Object.keys(second.routeFilters), reordered);
+  assert.deepEqual(second.routeActions, first.routeActions);
+  const [changed] = validateInventory({ ...input, defines: [{ ...define, entries: [entries[1], "192.0.2.0/24"] }] }).staticProtocols;
+  assert.deepEqual(changed.routeActions, { [entries[1]]: "prohibit", "192.0.2.0/24": "blackhole" });
+  assert.deepEqual(Object.keys(changed.routeFilters), [entries[1], "192.0.2.0/24"]);
+  const filters = (extra) => normalizeStaticProtocol({ ...base, routeFilters: { ...base.routeFilters, ...extra } });
+  assert.throws(() => filters({ [" " + entries[0]]: {} }), /重复/);
+  assert.throws(() => filters({ "2001:db8::/32": {} }), /IPv4/);
+  assert.throws(() => filters({ [entries[1]]: { operations: {} } }), /数组/);
+  assert.throws(() => filters({ [entries[1]]: { custom: "{ bad; }" } }), /块内容/);
+});
+
 test("large IRR-backed Static resources retain sparse overrides across JSON upgrade, normalization and rendering", () => {
   const entries = Array.from({ length: 257 }, (_, i) => `10.${Math.floor(i / 256)}.${i % 256}.0/24`);
   const defined = { id: "routes", name: "ROUTES", label: "IRR", type: "cidr4", nodeIds: null, entries,
