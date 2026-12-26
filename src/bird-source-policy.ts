@@ -1,5 +1,6 @@
 import crypto from "node:crypto";
 import net from "node:net";
+import { fail } from "./errors.js";
 
 import type {
   KernelProtocol,
@@ -19,11 +20,16 @@ import {
   normalizeOptionalInteger,
 } from "./bird-normalize-common.js";
 
+import {
+  renderApplyScript, renderCleanupScript, renderSystemdInstallScript, renderSystemdUnit, type MappingRules,
+} from "./source-policy-scripts.js";
 import { canonicalIPv4Cidr, assertDisjointSources } from "./bird-source-selectors.js";
 export { sourcePolicyGatewayConflicts, type SourcePolicyGatewayConflict } from "./bird-source-selectors.js";
 
 type UnknownRecord = Record<string, unknown>;
 
+// agent/network.go validates both arrays of network.ip_rules against this limit.
+export const MAX_MANAGED_IP_RULES = 4096;
 export const MAX_SOURCE_POLICY_GROUPS = 16;
 export const MAX_SOURCE_POLICY_SOURCES_PER_GROUP = 64;
 export const SOURCE_POLICY_PRIORITY_MIN = 10000;
@@ -108,6 +114,13 @@ export function normalizeSourcePolicyEgress(inputValue: unknown): SourcePolicyEg
   };
 }
 
+/** Apply only to changes requiring an Agent RPC. Existing inventories and
+ * manual Linux mappings can contain a larger set and must remain readable. */
+export function assertAgentRuleBudget(node: ManagedNode, count: number): void {
+  if (node.transport === "agent" && count > MAX_MANAGED_IP_RULES) fail(400,
+    `节点 ${node.name} 的源地址出口规则共 ${count} 条，超过 Agent 的 ${MAX_MANAGED_IP_RULES} 条上限（含去重后的出口地址例外）`, "IP_RULE_LIMIT");
+}
+
 /** Each policy reserves a complete priority block even when only one group is active. */
 export function validateNodeSourcePolicies(name: string, policies: readonly SourcePolicyEgress[]): void {
   const active = policies.filter((policy) => policy.enabled);
@@ -168,6 +181,9 @@ export function prepareSourcePolicyEgress(
 ): SourcePolicyEgress {
   const requested = record(inputValue, "源地址出口映射不能为空");
   const input = { ...(previous ?? {}), ...requested } as UnknownRecord;
+  for (const [legacy, modern] of [["nodeId", "nodeIds"], ["mappings", "groups"], ["name", "label"]] as const) {
+    if (Object.hasOwn(requested, legacy) && !Object.hasOwn(requested, modern)) delete input[modern];
+  }
   const id = normalizeId(input.id ?? previous?.id ?? makeId("source_policy"), "源地址出口映射 ID");
   const rawGroups = input.groups ?? input.mappings;
   assertValidation(Array.isArray(rawGroups), "源地址出口映射必须包含出口组列表");
@@ -339,144 +355,9 @@ export function renderSourcePolicy(resource: SourcePolicyEgress, internalDefineN
   return output;
 }
 
-function shellRule(rule: SourcePolicyRuleInstruction, action: "add" | "del"): string {
-  const selector = rule.kind === "gateway"
-    ? `to '${rule.destination}'`
-    : `from '${rule.source}'`;
-  const table = rule.table === 254 ? "main" : String(rule.table);
-  return `ip -4 rule ${action} priority ${rule.priority} ${selector} table ${table}`;
-}
-
-function renderApplyScript(removeRules: readonly SourcePolicyRuleInstruction[], rules: readonly SourcePolicyRuleInstruction[]): string {
-  const removals = new Map<string, SourcePolicyRuleInstruction>();
-  for (const rule of [...removeRules, ...rules]) removals.set(ruleKey(rule), rule);
-  const lines = [
-    "#!/bin/sh",
-    "set -eu",
-    "[ \"$(id -u)\" -eq 0 ] || { echo '请使用 root 身份执行此脚本' >&2; exit 1; }",
-    "command -v ip >/dev/null 2>&1 || { echo '缺少 ip 命令' >&2; exit 1; }",
-    "",
-    "# 删除旧规则和目标规则，保证重复执行幂等。",
-    ...[...removals.values()].map((rule) => `${shellRule(rule, "del")} 2>/dev/null || true`),
-    "",
-    "# 添加当前映射集规则。",
-    ...rules.map((rule) => shellRule(rule, "add")),
-    "ip route flush cache 2>/dev/null || true",
-  ];
-  return `${lines.join("\n")}\n`;
-}
-
-function renderCleanupScript(removeRules: readonly SourcePolicyRuleInstruction[]): string | null {
-  if (!removeRules.length) return null;
-  return `${[
-    "#!/bin/sh",
-    "set -eu",
-    "[ \"$(id -u)\" -eq 0 ] || { echo '请使用 root 身份执行此脚本' >&2; exit 1; }",
-    ...removeRules.map((rule) => `${shellRule(rule, "del")} 2>/dev/null || true`),
-    "ip route flush cache 2>/dev/null || true",
-    "",
-  ].join("\n")}`;
-}
-
-function systemdPaths(resourceId: string): { unitName: string; unitPath: string; helperPath: string } {
-  const unitName = "birdbox-source-policy-" + resourceId + ".service";
-  return {
-    unitName,
-    unitPath: "/etc/systemd/system/" + unitName,
-    helperPath: "/usr/local/lib/birdbox/source-policy-" + resourceId + ".sh",
-  };
-}
-
-function renderSystemdHelperScript(
-  removeRules: readonly SourcePolicyRuleInstruction[],
-  rules: readonly SourcePolicyRuleInstruction[],
-): string {
-  const cleanupRules = uniqueRules([...removeRules, ...rules]);
-  const argument = "$" + "{1:-apply}";
-  return [
-    "#!/bin/sh",
-    "set -eu",
-    "[ \"$(id -u)\" -eq 0 ] || { echo '请使用 root 身份执行此脚本' >&2; exit 1; }",
-    "command -v ip >/dev/null 2>&1 || { echo '缺少 ip 命令' >&2; exit 1; }",
-    "",
-    "case \"" + argument + "\" in",
-    "  apply)",
-    "    # 删除旧规则和目标规则，保证更新、重启时幂等。",
-    ...uniqueRules([...removeRules, ...rules]).map((rule) => "    " + shellRule(rule, "del") + " 2>/dev/null || true"),
-    ...rules.map((rule) => "    " + shellRule(rule, "add")),
-    "    ip route flush cache 2>/dev/null || true",
-    "    ;;",
-    "  cleanup)",
-    ...cleanupRules.map((rule) => "    " + shellRule(rule, "del") + " 2>/dev/null || true"),
-    "    ip route flush cache 2>/dev/null || true",
-    "    ;;",
-    "  *)",
-    "    echo \"用法：$0 {apply|cleanup}\" >&2",
-    "    exit 2",
-    "    ;;",
-    "esac",
-    "",
-  ].join("\n");
-}
-
-function renderSystemdUnit(resourceId: string): string {
-  const paths = systemdPaths(resourceId);
-  return [
-    "[Unit]",
-    "Description=Birdbox source-policy egress " + resourceId,
-    "Wants=network-online.target",
-    "After=network-online.target bird.service",
-    "",
-    "[Service]",
-    "Type=oneshot",
-    "ExecStart=" + paths.helperPath + " apply",
-    "ExecStop=" + paths.helperPath + " cleanup",
-    "RemainAfterExit=yes",
-    "",
-    "[Install]",
-    "WantedBy=multi-user.target",
-    "",
-  ].join("\n");
-}
-
-function renderSystemdInstallScript(
-  resourceId: string,
-  removeRules: readonly SourcePolicyRuleInstruction[],
-  rules: readonly SourcePolicyRuleInstruction[],
-): string {
-  const paths = systemdPaths(resourceId);
-  const cleanupRules = uniqueRules([...removeRules, ...rules]);
-  if (!rules.length) {
-    return [
-      "#!/bin/sh",
-      "set -eu",
-      "[ \"$(id -u)\" -eq 0 ] || { echo '请使用 root 身份执行此脚本' >&2; exit 1; }",
-      "systemctl disable --now '" + paths.unitName + "' 2>/dev/null || true",
-      ...cleanupRules.map((rule) => shellRule(rule, "del") + " 2>/dev/null || true"),
-      "ip route flush cache 2>/dev/null || true",
-      "rm -f '" + paths.helperPath + "' '" + paths.unitPath + "'",
-      "systemctl daemon-reload",
-      "",
-    ].join("\n");
-  }
-  return [
-    "#!/bin/sh",
-    "set -eu",
-    "[ \"$(id -u)\" -eq 0 ] || { echo '请使用 root 身份执行此脚本' >&2; exit 1; }",
-    "install -d -m 0755 /usr/local/lib/birdbox",
-    "cat > '" + paths.helperPath + "' <<'BIRDBOX_SOURCE_POLICY_HELPER'",
-    renderSystemdHelperScript(removeRules, rules).trimEnd(),
-    "BIRDBOX_SOURCE_POLICY_HELPER",
-    "chmod 0755 '" + paths.helperPath + "'",
-    "cat > '" + paths.unitPath + "' <<'BIRDBOX_SOURCE_POLICY_UNIT'",
-    renderSystemdUnit(resourceId).trimEnd(),
-    "BIRDBOX_SOURCE_POLICY_UNIT",
-    "systemctl daemon-reload",
-    "systemctl enable '" + paths.unitName + "'",
-    "systemctl restart '" + paths.unitName + "'",
-    "systemctl --no-pager --full status '" + paths.unitName + "'",
-    "",
-  ].join("\n");
+function mappingRules(node: ManagedNode, resource: SourcePolicyEgress | null, id: string): MappingRules {
+  const active = resource?.enabled && resourceAppliesToNode(resource, node.id) && sourcePolicyForNode(resource, node);
+  return { id, sources: active ? sourcePolicyRules(active) : [], gateways: active ? sourcePolicyGatewayRules(active) : [] };
 }
 
 export function sourcePolicyManualPlan(
@@ -486,26 +367,29 @@ export function sourcePolicyManualPlan(
   operation: SourcePolicyManualPlan["operation"],
   birdConfig: string,
   nodeManagedRules: readonly SourcePolicyRuleInstruction[] | null = null,
+  nodePolicies: readonly SourcePolicyEgress[] = [],
 ): SourcePolicyManualPlan {
-  const scopedCurrent = current && sourcePolicyForNode(current, node);
-  const rules = scopedCurrent && scopedCurrent.enabled && resourceAppliesToNode(scopedCurrent, node.id) ? sourcePolicyRules(scopedCurrent) : [];
-  const gatewayRules = scopedCurrent && scopedCurrent.enabled && resourceAppliesToNode(scopedCurrent, node.id) ? sourcePolicyGatewayRules(scopedCurrent) : [];
-  // A disabled mapping never installs system rules, so it has nothing to clean up.
-  const oldRules = previous?.enabled && resourceAppliesToNode(previous, node.id) ? sourcePolicyRules(previous) : [];
-  const removeRules = oldRules;
-  const removeGatewayRules = previous?.enabled && resourceAppliesToNode(previous, node.id) ? sourcePolicyGatewayRules(previous) : [];
-  const managedRules = nodeManagedRules ? [...nodeManagedRules] : uniqueRules([...gatewayRules, ...rules]);
-  const removeManagedRules = uniqueRules([...removeGatewayRules, ...removeRules]);
+  const id = current?.id ?? previous?.id ?? "source_policy";
+  const mapping = mappingRules(node, current, id);
+  const old = mappingRules(node, previous, id);
+  const { sources: rules, gateways: gatewayRules } = mapping;
+  const removeRules = old.sources;
+  const ownRules = [...gatewayRules, ...rules];
+  const remaining = new Set((nodeManagedRules ?? ownRules).map(ruleKey));
+  const removeGatewayRules = old.gateways.filter(rule => !remaining.has(ruleKey(rule)));
+  const removeManagedRules = [...removeRules, ...removeGatewayRules];
   const platform = node.mainConfigPath === "/etc/bird.conf" ? "openwrt" : "linux";
   const management = node.transport === "agent" ? "agent" : node.transport === "local" ? "local" : "manual";
+  const managedRules = management === "agent" && nodeManagedRules ? [...nodeManagedRules] : ownRules;
   const upgradeRequired = management === "manual";
-  const applyScript = platform === "linux" && managedRules.length ? renderApplyScript(removeManagedRules, managedRules) : null;
+  const applyScript = platform === "linux" && rules.length ? renderApplyScript(mapping, removeManagedRules) : null;
   const cleanupScript = renderCleanupScript(removeManagedRules);
-  const systemdUnit = platform === "linux" && managedRules.length
-    ? renderSystemdUnit(current?.id ?? previous?.id ?? "source_policy")
-    : null;
-  const systemdInstallScript = platform === "linux" && (managedRules.length || removeManagedRules.length)
-    ? renderSystemdInstallScript(current?.id ?? previous?.id ?? "source_policy", removeManagedRules, managedRules)
+  const systemdUnit = platform === "linux" && rules.length ? renderSystemdUnit(mapping) : null;
+  const siblings = management === "agent" ? [] : nodePolicies
+    .filter(policy => policy.id !== id && resourceAppliesToNode(policy, node.id))
+    .map(policy => mappingRules(node, policy, policy.id));
+  const systemdInstallScript = platform === "linux" && (rules.length || removeManagedRules.length)
+    ? renderSystemdInstallScript(mapping, removeManagedRules, siblings)
     : null;
   const warning = upgradeRequired
     ? `节点“${node.name}”仍使用旧 SSH 管理方式。请先升级为 Agent，源地址出口系统规则才能自动下发。`

@@ -1,9 +1,10 @@
+import { isDeepStrictEqual } from "node:util";
 import type { SourcePolicyManualPlan } from "../packages/contracts/src/api.js";
 import type { Inventory, SourcePolicyEgress } from "../packages/contracts/src/inventory.js";
 import { resourceAppliesToNode } from "../packages/contracts/src/resource-scope.js";
 import type { MutationService } from "./application-contracts.js";
 import {
-  prepareSourcePolicyEgress, renderSourcePolicyEgress, sourcePolicyForNode, sourcePolicyGatewayConflicts,
+  assertAgentRuleBudget, MAX_MANAGED_IP_RULES, prepareSourcePolicyEgress, renderSourcePolicyEgress, sourcePolicyForNode, sourcePolicyGatewayConflicts,
   sourcePolicyManagedRulesForNode, sourcePolicyManualPlan, type SourcePolicyGatewayConflict,
 } from "./bird-source-policy.js";
 import { validateInventory } from "./bird.js";
@@ -22,6 +23,17 @@ type Operations = Pick<MutationService,
 
 function activeOn(state: Inventory, nodeId: string) {
   return state.sourcePolicies.filter(item => item.enabled && resourceAppliesToNode(item, nodeId));
+}
+
+function validateRuleChange(before: Inventory, after: Inventory, previous: SourcePolicyEgress | null, next: SourcePolicyEgress | null) {
+  for (const node of after.nodes) {
+    if (node.transport !== "agent") continue;
+    if (!(previous && resourceAppliesToNode(previous, node.id)) && !(next && resourceAppliesToNode(next, node.id))) continue;
+    const desired = sourcePolicyManagedRulesForNode(activeOn(after, node.id), node);
+    if (desired.length <= MAX_MANAGED_IP_RULES) continue;
+    const existing = sourcePolicyManagedRulesForNode(activeOn(before, node.id), node);
+    if (!isDeepStrictEqual(existing, desired)) assertAgentRuleBudget(node, desired.length);
+  }
 }
 
 function sourcePolicyPlans(
@@ -52,6 +64,7 @@ function sourcePolicyPlans(
       operation,
       nodeScopedSourcePolicy ? renderSourcePolicyEgress(nodeScopedSourcePolicy, internalDefineNames) : "",
       nodeManagedRules,
+      state.sourcePolicies,
     );
   });
 }
@@ -67,6 +80,7 @@ function conflictKey(conflict: SourcePolicyGatewayConflict): string {
 // survive a rename, but cannot authorize a new gateway or an additional node.
 function validateCandidate(before: Inventory, draft: Inventory, resource: SourcePolicyEgress, previous: SourcePolicyEgress | null) {
   const state = validateInventory(draft);
+  validateRuleChange(before, state, previous, resource);
   for (const node of state.nodes) {
     if (!resourceAppliesToNode(resource, node.id)) continue;
     const existing = previous && resourceAppliesToNode(previous, node.id);
@@ -156,7 +170,9 @@ export function createSourcePolicyService(operations: ResourceOperations): Opera
         assertInventoryRevision(body, store.revisionOf(before), "源地址出口");
         const index = draft.sourcePolicies.findIndex(item => item.id === resourceId);
         if (index < 0) fail(404, "源地址出口映射不存在");
-        return draft.sourcePolicies.splice(index, 1)[0]!;
+        const removed = draft.sourcePolicies.splice(index, 1)[0]!;
+        validateRuleChange(before, draft, removed, null);
+        return removed;
       }, (item, _draft, before) => resourceNodeIds(before, item));
       const manualPlans = sourcePolicyPlans(state, null, resource, "delete");
       event("warning", `已删除源地址出口映射 ${resource.label}；请完成待办的系统规则清理`);

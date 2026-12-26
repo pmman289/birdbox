@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
+import { assertAgentRuleBudget } from "../src/bird-source-policy.js";
 
 import {
   normalizeSourcePolicyEgress,
@@ -318,4 +319,72 @@ test("gateway overlap diagnostics preserve inventory order and include both IPv4
   assert.deepEqual(conflicts.map((item) => [item.gatewayGroupId, item.sourceGroupId]), [
     ["high", "high"], ["high", "low"], ["low", "high"], ["low", "mid"], ["mid", "high"],
   ]);
+});
+
+test("manual policy units own one source set while a shared gateway lives until its last dependent leaves", () => {
+  const a = resource({ id: "policy_a", groups: [resource().groups[0]] });
+  const b = resource({ id: "policy_b", rulePriorityBase: 12000,
+    groups: [{ ...a.groups[0], sources: ["198.51.100.100/32"], kernelTable: 333 }] });
+  const all = sourcePolicyManagedRules([a, b]);
+  const first = sourcePolicyManualPlan(local, a, null, "create", "", all);
+  const second = sourcePolicyManualPlan(local, b, null, "create", "", all);
+  for (const plan of [first, second]) {
+    assert.match(plan.systemdUnit, /Requires=birdbox-source-gateway-172_20_177_36\.service/);
+    assert.match(plan.systemdInstallScript, /StopWhenUnneeded=yes/);
+    assert.equal(plan.managedRules.filter(rule => rule.kind === "gateway").length, 1);
+    assert.doesNotMatch(plan.applyScript, /rule del .*to '172\.20\.177\.36/);
+  }
+  assert.doesNotMatch(first.systemdInstallScript + first.applyScript, /198\.51\.100\.100/);
+  assert.doesNotMatch(second.systemdInstallScript + second.applyScript, /162\.141\.136\.139/);
+  const removed = sourcePolicyManualPlan(local, null, a, "delete", "", sourcePolicyManagedRules([b]));
+  assert.equal(removed.applyScript, null);
+  assert.equal(removed.systemdUnit, null);
+  assert.match(removed.systemdInstallScript, /systemctl disable .*birdbox-source-policy-policy_a\.service/);
+  assert.doesNotMatch(removed.cleanupScript + removed.systemdInstallScript, /172\.20\.177\.36|198\.51\.100\.100/);
+  assert.ok(removed.removeManagedRules.every(rule => rule.kind === "source"));
+  const last = sourcePolicyManualPlan(local, null, b, "delete", "", []);
+  assert.match(last.systemdInstallScript, /birdbox-source-gateway-172_20_177_36\.service/);
+  assert.match(last.cleanupScript, /rule del .*to '172\.20\.177\.36\/32'/);
+  for (const plan of [first, second, removed, last]) {
+    for (const script of [plan.applyScript, plan.cleanupScript, plan.systemdInstallScript].filter(Boolean)) {
+      assert.equal(spawnSync("/bin/sh", ["-n"], { input: script, encoding: "utf8" }).status, 0);
+    }
+  }
+});
+
+test("old source mapping aliases override stored projections while retaining assigned IDs, tables and slots", () => {
+  const [group] = resource().groups;
+  const previous = resource({ groups: [group] });
+  const updated = prepareSourcePolicyEgress({
+    name: "Legacy", nodeId: "remote",
+    mappings: [{ gateway: group.egressAddress, sourcePrefixes: ["203.0.113.0/24"] }],
+  }, previous, [previous], () => "unexpected");
+  assert.equal(updated.label, "Legacy");
+  assert.deepEqual(updated.nodeIds, ["remote"]);
+  assert.deepEqual(updated.groups, [{ ...group, sources: ["203.0.113.0/24"] }]);
+  const modern = prepareSourcePolicyEgress({ ...updated, mappings: [], nodeId: "local" }, previous, [previous], () => "unexpected");
+  assert.deepEqual(modern, updated);
+});
+
+test("source-policy admission counts distinct gateways and excludes groups local to the Agent at the 4096 rule limit", () => {
+  const agent = { ...local, transport: "agent" };
+  const policies = Array.from({ length: 4 }, (_, index) => resource({
+    id: "policy_" + index, rulePriorityBase: 10000 + index * 1024,
+    groups: Array.from({ length: 16 }, (_, slot) => ({
+      id: "g_" + slot, egressAddress: "172.20.0." + (slot + 1), kernelTable: 400 + index * 16 + slot, ruleSlot: slot,
+      sources: Array.from({ length: slot === 0 ? 60 : 64 }, (_, i) => `10.${index}.${slot}.${i}/32`),
+    })),
+  }));
+  const input = { nodes: [agent], sourcePolicies: policies };
+  assert.equal(sourcePolicyManagedRulesForNode(policies, agent).length, 4096);
+  assert.doesNotThrow(() => validateInventory(input));
+  policies[0].groups[0].sources.push("10.0.0.60/32");
+  assert.doesNotThrow(() => validateInventory(input), "legacy inventories remain readable for remediation");
+  const bound = node => assertAgentRuleBudget(node, sourcePolicyManagedRulesForNode(policies, node).length);
+  assert.throws(() => bound(agent), /4096/);
+  assert.doesNotThrow(() => bound(local));
+  assert.doesNotThrow(() => bound({ ...agent, igpAddress: "172.20.0.1" }));
+  assert.doesNotThrow(() => validateInventory({ ...input, nodes: [{ ...agent, igpAddress: "172.20.0.1" }] }));
+  policies[3].enabled = false;
+  assert.doesNotThrow(() => validateInventory(input));
 });

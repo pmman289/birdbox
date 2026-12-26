@@ -79,7 +79,9 @@ Linux 节点提供幂等 root 脚本，脚本仅删除同一映射集上一次�
 ip -4 rule add priority 31504 from 162.141.136.139/32 table 200
 ```
 
-需要重启后恢复时，直接以 root 执行“systemd 安装/更新脚本”。脚本会写入 `/usr/local/lib/birdbox/source-policy-<id>.sh`、`/etc/systemd/system/birdbox-source-policy-<id>.service`，执行 `daemon-reload`、`enable` 和 `restart`。更新映射后重新执行新脚本即可；删除或停用映射时执行界面提供的 systemd 卸载脚本。
+需要重启后恢复时，以 root 执行当前计划的“systemd 安装/更新脚本”。每个映射使用独立的 `/usr/local/lib/birdbox/source-policy-<id>.sh` 和 `/etc/systemd/system/birdbox-source-policy-<id>.service`。启停服务只增删该映射的源规则。网关例外使用按 IPv4 地址命名的独立服务，例如 `birdbox-source-gateway-172_20_177_36.service`。各映射按需启动它，最后一个依赖停止后 systemd 自动停止网关服务。
+
+安装脚本检查同节点上仍在库存中的其他映射。对已安装且带旧版生成标记的服务，脚本会替换旧的整节点规则，并通过 `try-restart` 刷新正在运行的单元。手工修改过旧脚本的节点请核对生成标记和实际单元，再逐个更新。映射变更后使用最新安装脚本清理历史选择器。删除、移出节点或停用映射时执行该节点的卸载脚本，保留其他映射仍在使用的网关例外。
 
 只有尚未升级的旧 SSH OpenWrt 节点才显示 LuCI 的 IPv4 Rules 参数清单：Priority、Source、Destination（出口例外规则）和 Lookup table。Agent OpenWrt 节点使用结构化 RPC 自动更新规则，不需要手工操作。
 
@@ -103,6 +105,7 @@ ip -4 rule add priority 31504 from 162.141.136.139/32 table 200
 
 - 只接受精确 IPv4 CIDR，例如 `198.51.100.1/32` 或 `198.51.100.0/24`；不接受 BIRD 的 `+`、`-`、`{min,max}` 扩展语法。
 - 同一节点上，两个启用映射集不能使用重叠源 CIDR，也不能复用 Linux table 或规则 priority 范围。
+- 每个 Agent 节点最多接收 4096 条规则。统计启用的源 CIDR 和去重后的网关例外，排除本节点作为出口的组。超额历史库存可读取，编辑时可缩小源范围或停用映射。其他节点的独立变更不受影响。本机和旧 SSH 手工计划没有这项 RPC 限制。
 - 同一映射集内，同一出口地址只能出现一次；源 CIDR 不能重叠。
 - 远端出口地址必须能在节点的 `master4` 中解析为可用路由。BIRD 语法预检能验证生成配置，运行时仍应检查递归默认路由是否存在。
 - 选择内部 CIDR Define 时，Define 的作用域必须覆盖映射集的全部下发节点；这一依赖会递归参与作用域和环路校验。

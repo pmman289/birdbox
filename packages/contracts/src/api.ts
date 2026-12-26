@@ -404,7 +404,7 @@ export interface SourcePolicyManualPlan {
   removeRules: SourcePolicyRuleInstruction[];
   gatewayRules: SourcePolicyRuleInstruction[];
   removeGatewayRules: SourcePolicyRuleInstruction[];
-  /** Complete node-level rule set used by generated scripts and Agent reconcile. */
+  /** Agent plans report the full node rule set. Manual plans include this resource and its gateway dependencies. */
   managedRules: SourcePolicyRuleInstruction[];
   removeManagedRules: SourcePolicyRuleInstruction[];
   applyScript: string | null;
