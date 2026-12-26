@@ -13,3 +13,10 @@
 ## 同版本资源操作
 
 资源 editor-context 一次性返回库存版本、已保存资源和 scopeNodes（仅 id、name、routerId、transport）。只有原 ID 或显式 null 才能作为重新核对结果。删除使用快照内已保存范围。成功预检以非空票据和候选摘要、当前版本、匹配资源编号、有效的逐节点结果为准。写入凭据和状态回传在缺少必要字段时不得清空草稿。
+
+## 预检与交接
+
+- 浏览器向 POST /api/*/preview 发送 32 位十六进制 x-birdbox-review-id，并核对成功响应原样回传。反代必须透传该请求和响应头。凭证仍由独立的 previewId、candidateHash、版本和领域校验组成。
+- OSPF 草稿保存返回 savedAt，并按域核对草稿、版本和生效状态。只删除草稿传 draftOnly，不删除已生效的域。iBGP 返回变更配置与 unchangedNodeIds，两者并集与新旧成员范围一致。
+- 重装、升级脚本、切换管理方式均由当前页面携带 inventoryRevision。SSH 迁移凭据绑定 SSH 目标和 BIRD 路径。旧的未绑定凭据不能用来切换。
+- 单节点升级替换完成返回 202，等待同一实例 90 秒内重新注册目标版本。批量上限 100。回执未知或新版本不符时停止后续升级。agent_upgrade_status 保存最近一次单项和最近一批的有界摘要。

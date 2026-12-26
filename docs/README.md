@@ -1,14 +1,30 @@
-# Birdbox 发布与部署文档
+# Birdbox 文档
 
-- [开发架构](architecture.md)：当前技术栈、领域边界、依赖方向和数据所有权。
-- [开发规范](development.md)：TypeScript、Fastify、Vue、测试和 Code Review 门槛。
-- [数据兼容与迁移](data-compatibility.md)：库存、认证、数据库和历史 fixture 的兼容规则。
-- [源地址出口映射](source-policy-routing.md)：按源 IPv4 CIDR 选择动态解析的远端出口，并通过 Agent 自动维护策略路由规则；旧 SSH 节点提供升级提示和兼容计划。
-- [Docker Hub 发布流程](docker-release.md)：维护者或发布 agent 使用 `buildx` 构建、测试并推送 `pmman/birdbox:<tag>`，并构建、发布多架构 Agent。
-- [Docker Compose 部署流程](docker-deployment.md)：运维人员从 Docker Hub 拉取镜像并启动 Birdbox 与 MySQL。
-- [Agent 主动连接与升级](agent.md)：新增 Agent 节点、旧 SSH 节点升级、RPC 和安全要求。
-- [用户操作手册](user-guide.md)：面向网络管理员的部署、节点接入、eBGP、iBGP、OSPF 和全部资源使用流程，附真实界面截图。
-- [OSPF 测试分析与全量用例](ospf-test-plan.md)：OSPF 管理功能的测试分析、分层用例、并发/回滚故障注入、实机验证和发布放行标准。
+从 [用户操作手册](user-guide.md) 了解五个工作区。准备部署时先确认手头的源码或镜像版本。当前源码为 **`0.39.0-alpha.1`，尚未发布**。体验本次改动请按[本地构建](docker-deployment.md#本地构建)使用完整工作树。新环境的 `.env.example` 留空了两项数据库密码，请分别生成并设置。已有环境按升级流程保留原凭据。
 
-生产 Compose 文件是仓库根目录的 `docker-compose.yml`，默认使用
-`pmman/birdbox:latest`。通过 `.env` 中的 `BIRDBOX_IMAGE_TAG` 可以固定其它发布版本或 digest。
+## 部署与维护
+
+| 任务 | 从这里开始 |
+| --- | --- |
+| 首次安装、设置入口、升级或回退 | [Docker Compose 部署](docker-deployment.md) |
+| 规划维护窗口、核对数据和恢复未完成的部署 | [库存、审计与部署恢复](storage.md) · [数据兼容与迁移](data-compatibility.md) |
+| 接入、检查或移除设备，处理旧 SSH 节点 | [节点接入、预检与恢复](node-operations.md) · [Agent 安装与升级](agent.md) |
+| 核对网络、权限与灾难恢复演练 | [生产准入检查清单](production-readiness-checklist.md) |
+| 构建和发布正式版本 | [镜像和 Agent 发布流程](docker-release.md) |
+
+## 路由配置
+
+- [资源管理与路由协议操作](protocol-workflows.md) 覆盖策略引用、eBGP 会话、iBGP 双端和 OSPF 域。部署后到运行态确认邻接、路由表和转发路径。
+- [动态 Define](irr-as-set-defines.md) 说明如何获取 IRR AS-SET、核对候选前缀并安排同步。
+- [源地址出口映射](source-policy-routing.md) 说明如何核对逐节点规则变化、处理自动下发和手工任务，以及在缩小范围或删除映射后清理旧规则。
+
+## 开发与验证
+
+| 目标 | 参考 |
+| --- | --- |
+| 找到模块、状态所有者和故障恢复入口 | [开发架构](architecture.md) · [开发规范和验证步骤](development.md) |
+| 理解配置生成、节点通信及任务投递 | [从库存生成 BIRD 配置](bird-domain.md) · [Agent 通信与故障恢复](agent-protocol.md) |
+| 复核启动速度、配置生成和分页性能 | [性能对比说明](performance.md) |
+| 设计回归、故障注入和现场演练 | [全流程测试计划](full-flow-test-plan.md) · [OSPF 用例](ospf-test-plan.md) · [Kernel 导出策略测试](kernel-export-policy-test-plan.md) |
+
+目录内带日期的评审、重设计文档及 `*-verification.md` 记录对应版本的测试条件和观察结果。判断某个构建能否上线时，请对照该提交的实际验证记录，逐项核实仍需真实 MySQL、BIRD、容器或设备参与的检查。

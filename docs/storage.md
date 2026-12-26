@@ -16,6 +16,7 @@ Birdbox 的一个环境使用一个控制器和一个 MySQL 8.4 库。InnoDB 负
 | `inventory_source_policy_tasks` | v1 手工规则任务，首次产生时创建。按节点、目标和映射保留历史规则，最多 2,048 项或 4 MiB。与库存同事务保存，数据库不存生成的命令和安装脚本 |
 | `inventory_ibgp_layouts`、`inventory_ospf_layouts` | UI 坐标，按域和节点合并，与库存版本独立 |
 | `auth`、`agent_credentials` | 管理员认证和节点凭据摘要。登录会话及旧文件导入规则见[兼容说明](data-compatibility.md) |
+| `agent_upgrade_status` | v1 最近一次单节点升级与最近一批核验摘要。重启后等待已确认替换的节点重新注册，未知结果不会重放 |
 | `deployment_journal` | v1 恢复记录，保留事务 ID、方向、双向快照、节点目标、备份标记和未恢复节点 |
 | `deployment_cursor` | 缺少节点本地切换标记时记录部署 ID、已进入下发阶段的目标数量，复用一行，不复制配置正文 |
 | `birdbox_audit_events` | 自增主键及时间、路径索引。单个事件只写入有界字段，按插入序号定期清理，目标保留最近 50,000 条 |

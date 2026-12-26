@@ -1,6 +1,6 @@
 # Birdbox Agent 通信与故障恢复
 
-控制器和 Agent 使用协议版本 1，新增功能通过注册能力协商。节点主动发起请求，生产部署应使用 HTTPS。每份库存只运行一个控制器副本。注册状态、任务队列、短期回执和批量升级进度都在进程内存中，凭据摘要、激活顺序和部署恢复记录另行持久化。安装步骤见 [Agent 指南](agent.md)，接入、换机和运维回执见[节点运维](node-operations.md)。
+控制器和 Agent 使用协议版本 1，新增功能通过注册能力协商。节点主动发起请求，生产部署应使用 HTTPS。每份库存只运行一个控制器副本。注册状态、任务队列和短期回执保留在内存中，凭据摘要、激活顺序、最近一次单节点与批量升级核验摘要和部署恢复记录持久化到 MySQL。安装步骤见 [Agent 指南](agent.md)，接入、换机和运维回执见[节点运维](node-operations.md)。
 
 ## 接口与认证
 
@@ -66,12 +66,12 @@ Go Agent 保持一个长轮询，最多同时处理两个任务。轮询线程�
 
 | 请求 | 返回值与判定 |
 | --- | --- |
-| `GET /api/agent/status` | `agents` 为各注册实例的状态，`versions` 为版本摘要，`tasks` 汇总当前控制器的队列和计数 |
-| `POST /api/agent/nodes/:nodeId/upgrade` | 主控根据注册架构生成升级参数。成功返回 200 和任务结果，包含 `ok`、`stdout`、`stderr`。任务失败返回 502 |
+| `GET /api/agent/status` | `agents` 为各注册实例的状态，`versions` 为版本摘要，`tasks` 汇总当前控制器的队列和计数，`upgrade` 返回最近的单节点操作，`upgradeWarning` 提示存储异常 |
+| `POST /api/agent/nodes/:nodeId/upgrade` | 主控根据注册架构生成升级参数。替换文件后返回 202 和 `stage: "replaced"`，等待同一安装实例重新注册。已是目标版本返回 409，任务失败返回 502 |
 | `POST /api/agent/upgrades/batch` | `nodes` 提供 1 至 100 个带 `nodeId` 的对象，按 ID 去重并顺序处理。202 和 `job` 表示已受理 |
-| `GET /api/agent/upgrades/batch` | `job` 为最近一次任务或 `null`。`completed` 表示队列已处理完，逐项查看 `success`、`failed` 或 `skipped` |
+| `GET /api/agent/upgrades/batch` | `job` 为最近一次任务或 `null`。`completed` 表示队列已处理完，逐项查看 `success`、`failed`、`unconfirmed` 或 `skipped` |
 
-单节点与批量升级互斥。批量升级跳过离线、已是目标版本或等待期间重新注册的节点。前一节点出现 `AGENT_TIMEOUT` 时，后续项一律跳过。主控为每次升级分配最多 10 分钟。Agent 在替换前检查下载大小、SHA-256 和程序探测结果。安装结果先回传，确认后再请求服务重启。若升级回执不明或重启失败，旧进程可能仍在运行。最终以重新注册的 `agentVersion` 和在线状态为准。
+单节点与批量升级互斥。批量升级跳过离线、已是目标版本或等待期间重新注册的节点。回执不明或替换后注册版本不符时，后续项一律跳过。下载任务最多 10 分钟，文件替换后另等 90 秒核对注册版本。Agent 在替换前检查下载大小、SHA-256 和程序探测结果。安装结果先回传，确认后再请求服务重启。若升级回执不明或重启失败，旧进程可能仍在运行。最终以重新注册的 `agentVersion` 和在线状态为准。
 
 ## 异常与恢复
 

@@ -12,6 +12,8 @@
 | 原库存归档 | `inventory_before_v31_rN` | 需要改写数据库库存时保留第 N 版的原始 JSON |
 | 管理员认证 | `auth` | v2，账号、密码校验参数和会话 |
 | Agent 凭据 | `agent_credentials` | 按节点保存令牌摘要、激活和撤销状态 |
+| 升级核验 | `agent_upgrade_status` | 最近一次单节点和最近一批的核验摘要 |
+| 手工规则任务 | `inventory_source_policy_tasks` | 同一事务保存原目标及未确认的操作 |
 | 部署恢复 | `deployment_journal`、`deployment_cursor` | v1，双向快照和缺少节点切换标记时的进度 |
 | 拓扑坐标 | `inventory_ibgp_layouts`、`inventory_ospf_layouts` | iBGP 按域保存，OSPF 画布共享节点位置 |
 | OSPF 未应用草稿 | `inventory_ospf_drafts` | 按域保存内容、库存版本和保存时间 |
