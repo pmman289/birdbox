@@ -76,11 +76,20 @@ func (c *Client) serve(ctx context.Context, version string, wait func(context.Co
 	}
 }
 
+func drainsOnShutdown(method string) bool {
+	switch method {
+	case "bird.apply", "bird.rollback", "network.ip_rules", ruleTransactionMethod:
+		return true
+	default:
+		return false
+	}
+}
+
 // Let a file or rule switch already in progress finish on SIGTERM. Deadlines
 // from the controller and parent remain hard bounds. Disposable work and
 // downloads are cancelled immediately.
 func executionContext(parent context.Context, method string, grace time.Duration) (context.Context, context.CancelFunc) {
-	if parent.Err() != nil || (method != "bird.apply" && method != "bird.rollback" && method != "network.ip_rules") {
+	if parent.Err() != nil || !drainsOnShutdown(method) {
 		return context.WithCancel(parent)
 	}
 	base := context.WithoutCancel(parent)
@@ -165,6 +174,11 @@ func (c *Client) taskHeartbeats(ctx context.Context, t *task, cancel context.Can
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
+			// A slow previous heartbeat can leave both the tick and the
+			// cancellation ready. Do not send again after shutdown.
+			if ctx.Err() != nil {
+				return
+			}
 			var heartbeat struct {
 				Cancelled bool `json:"cancelled"`
 			}

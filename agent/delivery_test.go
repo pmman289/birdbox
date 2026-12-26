@@ -160,14 +160,25 @@ func TestRetryPolicyNeverExceedsDeadlineOrRetriesPermanentErrors(t *testing.T) {
 }
 
 func TestExecutionShutdownGrace(t *testing.T) {
-	for _, method := range []string{"bird.inspect", "bird.stage", "agent.self_upgrade", "bird.apply", "bird.rollback", "network.ip_rules"} {
-		t.Run(method, func(t *testing.T) {
+	for _, tc := range []struct {
+		method string
+		drain  bool
+	}{
+		{"bird.inspect", false},
+		{"bird.stage", false},
+		{"agent.self_upgrade", false},
+		{"network.ip_rules.inspect", false},
+		{"bird.apply", true},
+		{"bird.rollback", true},
+		{"network.ip_rules", true},
+		{"network.ip_rules.transaction", true},
+	} {
+		t.Run(tc.method, func(t *testing.T) {
 			ctx, stop := context.WithCancel(context.Background())
-			work, release := executionContext(ctx, method, 75*time.Millisecond)
+			work, release := executionContext(ctx, tc.method, 75*time.Millisecond)
 			defer release()
 			stop()
-			graceful := method == "bird.apply" || method == "bird.rollback" || method == "network.ip_rules"
-			if graceful != (work.Err() == nil) {
+			if tc.drain != (work.Err() == nil) {
 				t.Fatal("unexpected signal handling")
 			}
 			select {
@@ -175,15 +186,22 @@ func TestExecutionShutdownGrace(t *testing.T) {
 			case <-time.After(time.Second):
 				t.Fatal("task did not drain")
 			}
+
+			late, finish := executionContext(ctx, tc.method, time.Minute)
+			defer finish()
+			if !errors.Is(late.Err(), context.Canceled) {
+				t.Fatal("shutdown admitted a new task")
+			}
+
+			bounded, cancel := context.WithTimeout(context.Background(), time.Second)
+			defer cancel()
+			task, done := executionContext(bounded, tc.method, time.Minute)
+			defer done()
+			deadline, _ := bounded.Deadline()
+			if bound, ok := task.Deadline(); !ok || !bound.Equal(deadline) {
+				t.Fatal("grace extended the controller deadline")
+			}
 		})
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
-	defer cancel()
-	work, release := executionContext(ctx, "bird.apply", time.Minute)
-	defer release()
-	deadline, _ := ctx.Deadline()
-	if bound, ok := work.Deadline(); !ok || !bound.Equal(deadline) {
-		t.Fatal("grace extended the controller deadline")
 	}
 }
 

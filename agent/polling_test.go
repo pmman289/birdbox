@@ -99,7 +99,7 @@ func TestReadConcurrencyBoundAndSerialMutations(t *testing.T) {
 }
 
 func TestHeartbeatCancellationIsLimitedToDiscardableWork(t *testing.T) {
-	for _, method := range []string{"bird.stage", "bird.routes", "bird.apply", "bird.rollback", "network.ip_rules", "agent.self_upgrade"} {
+	for _, method := range []string{"bird.stage", "bird.routes", "bird.apply", "bird.rollback", "network.ip_rules", "network.ip_rules.transaction", "agent.self_upgrade"} {
 		t.Run(method, func(t *testing.T) {
 			ctx, stop := context.WithTimeout(context.Background(), time.Second)
 			defer stop()
