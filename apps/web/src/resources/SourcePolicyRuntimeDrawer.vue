@@ -72,7 +72,7 @@ onBeforeUnmount(() => { close(); window.removeEventListener('birdbox:source-poli
 .source-runtime-protocols { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; }
 .source-runtime-protocols details { min-width: 0; padding: 10px; border: 1px solid var(--line); border-radius: 5px; }
 .source-runtime-views { display: flex; flex-wrap: wrap; gap: 8px; margin: 18px 0; }
-.source-runtime-views [aria-pressed=true] { border-color: var(--green); color: var(--green-dark); background: var(--surface-soft); }
+.source-runtime-views [aria-pressed=true] { border-color: var(--accent); color: var(--accent-dark); background: var(--surface-soft); }
 .source-bird-query { display: flex; align-items: end; flex-wrap: wrap; gap: 10px; margin: 12px 0; }
 .source-bird-query label { flex: 1 1 180px; min-width: 0; }
 .source-runtime-content pre { max-width: 100%; max-height: 300px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; font-size: 11px; line-height: 1.6; }

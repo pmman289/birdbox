@@ -97,6 +97,7 @@ function move(route: StaticRoute, index: number, direction: 'up' | 'down') {
   </section>
 </template>
 <style scoped>
+.static-route-attributes { container-type: inline-size; }
 .static-direct-routes { min-width: 0; margin-top: 20px; }
 .static-section-heading { display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap; }
 .static-section-heading h3 { margin: 0; font-size: 13px; }

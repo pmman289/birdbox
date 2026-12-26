@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import UiIcon from "../shared/UiIcon.vue";
 import type { ManagedNode } from '@birdbox/contracts/inventory';
 import type { ResourceWorkspaceTarget } from '../shared/events';
 import { activeResourceFilters, familyResourceKinds, GLOBAL_SCOPE, resourceTypeOptions, scopedResourceKinds, type ResourceListQuery } from '../shared/resource-list';
@@ -10,7 +11,7 @@ const emit = defineEmits<{ reset: [] }>();
 <template>
   <form class="resource-list-filters" role="search" aria-label="资源筛选" @submit.prevent>
     <label class="resource-search-field" for="resourceKeyword">关键词
-      <span class="resource-search-input"><span aria-hidden="true">⌕</span><input id="resourceKeyword" v-model="query.keyword" type="search" autocomplete="off" placeholder="搜索名称、标识、地址或路由表"></span>
+      <span class="resource-search-input"><UiIcon name="search" :size="16" /><input id="resourceKeyword" v-model="query.keyword" type="search" autocomplete="off" placeholder="搜索名称、标识、地址或路由表"></span>
     </label>
     <label v-if="kind !== 'nodes'" for="resourceNodeFilter">节点范围
       <select id="resourceNodeFilter" v-model="query.nodeId"><option value="">全部节点</option><option v-if="scopedResourceKinds.has(kind)" :value="GLOBAL_SCOPE">仅全局资源</option><option v-for="node in props.nodes" :key="node.id" :value="node.id">{{ node.name }}</option></select>

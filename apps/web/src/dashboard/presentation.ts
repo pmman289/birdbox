@@ -1,3 +1,4 @@
+import type { AddressFamily } from "@birdbox/contracts/inventory";
 import type { DashboardPeer, DashboardResponse } from "@birdbox/contracts/api";
 
 export interface ProtocolPresentation {
@@ -14,4 +15,29 @@ export function protocolPresentation(dashboard: DashboardResponse | null, peer: 
   if (peer.protocol?.state) return { label: peer.protocol.state, className: "down" };
   if (peer.protocol?.configured === false) return { label: "未加载", className: "unknown" };
   return { label: "等待运行", className: "unknown" };
+}
+
+export function enabledFamilies(peer: DashboardPeer): AddressFamily[] {
+  return (["ipv4", "ipv6"] as const).filter((family) => peer.session?.channels[family]?.enabled);
+}
+
+export function familyLabel(family: AddressFamily): string {
+  return family === "ipv4" ? "IPv4" : "IPv6";
+}
+
+export function routeCount(peer: DashboardPeer, family: AddressFamily, direction: "imported" | "exported"): number | null {
+  const families = enabledFamilies(peer);
+  if (!families.includes(family)) return null;
+  const channel = peer.protocol?.channels?.[family];
+  const fallback = families.length === 1 ? peer.protocol : null;
+  return channel?.[direction] ?? fallback?.[direction] ?? null;
+}
+
+export function routesAvailable(peer: DashboardPeer, dashboard: DashboardResponse | null): boolean {
+  return Boolean(
+    peer.session?.enabled !== false
+      && enabledFamilies(peer).length
+      && dashboard?.runtime.reachable
+      && peer.protocol?.configured !== false,
+  );
 }

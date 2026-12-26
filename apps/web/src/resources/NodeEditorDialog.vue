@@ -1,4 +1,6 @@
 <script setup lang="ts">
+import UiIcon from "../shared/UiIcon.vue";
+import FormHeader from "../shared/FormHeader.vue";
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, toRaw } from "vue";
 
 import type {
@@ -27,6 +29,7 @@ type NodeSystemPreset = "linux" | "openwrt";
 const dialog = ref<HTMLDialogElement | null>(null);
 const cleanupDialog = ref<HTMLDialogElement | null>(null);
 const form = ref<HTMLFormElement | null>(null);
+const pathSettings = ref<HTMLDetailsElement | null>(null);
 const editingId = ref<string | null>(null);
 const pending = ref(false);
 const verified = ref(false);
@@ -159,7 +162,14 @@ function applySystemPreset(preset: NodeSystemPreset): void {
 function open(node: ManagedNode | null): void {
   resetDraft(node);
   if (!dialog.value?.open) dialog.value?.showModal();
-  void nextTick(() => document.querySelector<HTMLInputElement>("#nodeEditorName")?.focus());
+  void nextTick(() => {
+    if (pathSettings.value) {
+      const hasSpace = window.matchMedia("(min-width: 641px) and (min-height: 760px)").matches;
+      pathSettings.value.open = hasSpace && (!node || node.deploymentMode === "include");
+    }
+    dialog.value?.querySelector(".form-body")?.scrollTo({ top: 0 });
+    dialog.value?.querySelector<HTMLInputElement>("#nodeEditorName")?.focus({ preventScroll: true });
+  });
 }
 
 function closeEditor(): void {
@@ -435,80 +445,94 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <dialog id="nodeDialog" ref="dialog" class="editor-dialog" aria-labelledby="nodeDialogTitle" @cancel.prevent="close">
+  <dialog id="nodeDialog" ref="dialog" class="editor-dialog form-dialog node-form-dialog" aria-labelledby="nodeDialogTitle" @cancel.prevent="close">
     <form id="nodeForm" ref="form" novalidate :aria-busy="pending" @submit.prevent="save" @input="changed">
-      <div class="dialog-head"><span class="dialog-icon">N</span><div><p class="eyebrow">资产</p><h2 id="nodeDialogTitle">{{ editing ? "编辑受管节点" : "添加受管节点" }}</h2></div></div>
-      <div class="dialog-grid" :inert="pending">
-        <div class="field full-width"><label for="nodeEditorName">节点名称</label><input id="nodeEditorName" v-model.trim="draft.name" maxlength="80" required></div>
-        <template v-if="isSsh">
-          <div id="sshHostField" class="field"><label for="nodeEditorSshHost">SSH 连接地址</label><input id="nodeEditorSshHost" v-model.trim="draft.sshHost" placeholder="公网地址或可解析主机名" required><small v-if="editing">可修改为公网地址；已有会话和 IGP 地址不会被自动改写。</small></div>
-          <div class="field"><label for="nodeEditorSshUser">SSH 用户</label><input id="nodeEditorSshUser" v-model.trim="draft.sshUser" placeholder="birdbox" required :disabled="editing"></div>
-          <div class="field"><label for="nodeEditorSshPort">SSH 端口</label><input id="nodeEditorSshPort" v-model.number="draft.sshPort" type="number" min="1" max="65535" required><small v-if="editing">可修改为公网 SSH 服务端口。</small></div>
-        </template>
-        <div v-if="isAgent" class="field full-width"><div class="node-rpki-warning"><strong>Agent 模式</strong><p>{{ editing ? "节点主动连接主控。系统重装或迁移后，使用下方“重新安装”恢复接入，无需删除节点。" : "节点将主动连接主控，不需要公网 SSH 地址。请生成脚本，在目标节点以 root 执行并等待 Agent 注册后再测试连接。" }}</p></div></div>
-        <div class="field"><label for="nodeEditorRouterId">Router ID</label><input id="nodeEditorRouterId" v-model.trim="draft.routerId" required></div>
-        <div class="field"><label for="nodeEditorIgpAddress">IGP 地址（BGP 建邻）</label><input id="nodeEditorIgpAddress" v-model.trim="draft.igpAddress" placeholder="例如 10.0.0.1 或 2001:db8::1"><small>新建 iBGP/eBGP 会话会使用此地址；留空时需要在会话中手动选择本地地址。</small></div>
-        <div class="field"><label for="nodeEditorPort">默认会话端口</label><input id="nodeEditorPort" v-model.number="draft.listenPort" type="number" min="1" max="65535" required></div>
-        <details id="nodeBirdPaths" class="node-path-settings full-width" :open="!editing || draft.deploymentMode === 'include'">
-          <summary>系统 BIRD 路径</summary>
-          <div class="dialog-grid node-path-grid">
-            <div v-if="!editing" class="field full-width"><span class="field-label">系统预设</span><div class="segmented-control" role="radiogroup" aria-label="节点系统预设"><label><input :checked="systemPreset === 'linux'" type="radio" name="nodeSystemPreset" value="linux" @change="applySystemPreset('linux')"><span>Linux</span></label><label><input :checked="systemPreset === 'openwrt'" type="radio" name="nodeSystemPreset" value="openwrt" @change="applySystemPreset('openwrt')"><span>OpenWrt</span></label></div></div>
-            <div class="field full-width"><label for="nodeEditorMainConfigPath">主配置</label><input id="nodeEditorMainConfigPath" v-model.trim="draft.mainConfigPath" required :disabled="editing"></div>
-            <div class="field full-width"><label for="nodeEditorGeneratedConfigPath">生成配置</label><input id="nodeEditorGeneratedConfigPath" v-model.trim="draft.generatedConfigPath" required :disabled="editing"></div>
-            <div class="field full-width"><label for="nodeEditorSocketPath">控制 Socket</label><input id="nodeEditorSocketPath" v-model.trim="draft.socketPath" required :disabled="editing"></div>
-          </div>
-        </details>
-        <section v-if="!editing && globalRpkiResources.length" id="nodeGlobalRpkiWarning" class="node-rpki-warning full-width" role="status" aria-live="polite">
-          <div class="node-rpki-warning-head"><strong>全节点 RPKI 前置条件</strong><span>{{ globalRpkiResources.length }} 个资源</span></div>
-          <p>这些资源会自动应用到新节点。请在测试连接前完成对应处理；不适用于该节点时，请先到 RPKI 资源中把作用域改为指定节点。</p>
-          <ul><li v-for="resource in globalRpkiResources" :key="resource.id"><strong>{{ resource.label }}</strong><div v-for="detail in rpkiResourceDetails(resource)" :key="`${resource.id}:${detail.label}:${detail.value}`"><span>{{ detail.label }}</span><code>{{ detail.value }}</code></div><p class="node-rpki-action"><span>处理</span>{{ rpkiResourceAction(resource) }}</p></li></ul>
-        </section>
-        <section v-if="!editing && globalSourcePolicies.length" id="nodeGlobalSourcePolicyWarning" class="node-rpki-warning full-width" role="status" aria-live="polite">
-          <div class="node-rpki-warning-head"><strong>全节点源地址出口映射</strong><span>{{ globalSourcePolicies.length }} 个映射集</span></div>
-          <p>新节点接入时会自动下发这些 BIRD 映射和系统 ip rule。若映射仍包含旧 SSH 节点，请先升级该节点为 Agent，旧节点不会被自动执行规则。</p>
-          <ul><li v-for="resource in globalSourcePolicies" :key="resource.id"><strong>{{ resource.label }}</strong><div><span>规模</span><code>{{ resource.groups.length }} 个出口组 · {{ resource.groups.reduce((count, group) => count + group.sources.length, 0) }} 条源 CIDR</code></div><p class="node-rpki-action"><span>处理</span>不适用于该节点时，请先把映射集作用域改为指定节点。</p></li></ul>
-        </section>
-        <section v-if="!editing || isAgent || isSsh" id="nodeOnboardingPanel" class="node-onboarding full-width">
-          <div class="node-onboarding-head"><strong>{{ editing ? "重新安装" : "节点接入" }}</strong><span :class="onboardingState" role="status">{{ onboardingStatus }}</span></div>
-          <p v-if="!editing" class="dialog-note">测试连接会检查 BIRD 和候选配置。通过后请在 5 分钟内点击“保存节点”，届时会向该节点下发适用的全局配置和系统规则。</p>
-          <template v-if="editing">
-            <p class="dialog-note">① 生成脚本，在重装或迁移后的节点以 root 执行。脚本沿用已保存的节点身份和 BIRD 路径；请先安装并启动 BIRD 2。</p>
-            <p v-if="isAgent" class="dialog-note">可以随时重新获取脚本，原 Agent 凭据继续有效。迁移时请停止旧主机上的 Agent，避免两台主机同时使用同一节点身份。</p>
-            <p class="dialog-note">② 执行成功后测试连接。③ 点击“保存节点”，预检并重新下发已有配置。节点、会话、策略及 OSPF 配置均会保留；生成脚本不会自动下发这些配置。</p>
-            <p v-if="isSsh" class="dialog-note">迁移后可修改上方 SSH 地址和端口，再测试连接并保存；会话地址和 IGP 地址需自行核对。</p>
+      <FormHeader title-id="nodeDialogTitle" icon="server" :title="editing ? '编辑受管节点' : '添加受管节点'" :busy="pending" @close="close">
+        <template v-if="isAgent">Agent 主动连接主控，无需公网 SSH 地址</template>
+        <template v-else-if="isSsh">通过 SSH 管理节点的 BIRD 配置</template>
+        <template v-else>管理本机的 BIRD 配置</template>
+      </FormHeader>
+      <div class="form-body">
+        <div class="dialog-grid" :inert="pending">
+          <div class="field"><label for="nodeEditorName">节点名称</label><input id="nodeEditorName" v-model.trim="draft.name" maxlength="80" required></div>
+          <div class="field"><label for="nodeEditorRouterId">Router ID</label><input id="nodeEditorRouterId" v-model.trim="draft.routerId" placeholder="例如 10.0.0.1" required></div>
+          <div class="field"><label for="nodeEditorIgpAddress">IGP 地址（BGP 建邻）</label><input id="nodeEditorIgpAddress" v-model.trim="draft.igpAddress" aria-describedby="nodeIgpHint" placeholder="IPv4 或 IPv6，可选"><small id="nodeIgpHint">新建 iBGP / eBGP 时自动填入，留空可手动选择。</small></div>
+          <div class="field"><label for="nodeEditorPort">默认会话端口</label><input id="nodeEditorPort" v-model.number="draft.listenPort" type="number" inputmode="numeric" min="1" max="65535" required></div>
+          <template v-if="isSsh">
+            <div id="sshHostField" class="field full-width"><label for="nodeEditorSshHost">SSH 连接地址</label><input id="nodeEditorSshHost" v-model.trim="draft.sshHost" placeholder="公网地址或可解析主机名" required><small v-if="editing">可修改为公网地址；已有会话和 IGP 地址不会被自动改写。</small></div>
+            <div class="field"><label for="nodeEditorSshUser">SSH 用户</label><input id="nodeEditorSshUser" v-model.trim="draft.sshUser" placeholder="birdbox" required :disabled="editing"></div>
+            <div class="field"><label for="nodeEditorSshPort">SSH 端口</label><input id="nodeEditorSshPort" v-model.number="draft.sshPort" type="number" inputmode="numeric" min="1" max="65535" required><small v-if="editing">可修改为公网 SSH 服务端口。</small></div>
           </template>
-          <div class="node-onboarding-actions">
-            <button v-if="editing" id="reinstallNodeButton" class="secondary-button" type="button" :disabled="pending" @click="generateScript('reinstall')">生成重新安装脚本</button>
-            <button v-else id="generateNodeSetupButton" class="secondary-button" type="button" :disabled="pending" @click="generateScript('setup')">{{ pending && onboardingStatus === "正在生成" ? "正在生成" : "生成准备脚本" }}</button>
-            <button id="testNodeConnectionButton" class="secondary-button" type="button" :disabled="pending" @click="testConnection">测试连接</button>
+          <div v-if="!editing" class="field node-system-preset full-width">
+            <span class="field-label">系统预设</span>
+            <div class="segmented-control" role="radiogroup" aria-label="节点系统预设">
+              <label><input :checked="systemPreset === 'linux'" type="radio" name="nodeSystemPreset" value="linux" @change="applySystemPreset('linux')"><span>Linux</span></label>
+              <label><input :checked="systemPreset === 'openwrt'" type="radio" name="nodeSystemPreset" value="openwrt" @change="applySystemPreset('openwrt')"><span>OpenWrt</span></label>
+            </div>
           </div>
-          <div v-if="setup" id="nodeSetupGuide" class="node-setup-guide">
-            <div class="setup-command"><div class="setup-guide-heading"><span>直接粘贴到目标节点 Shell（URL 15 分钟内有效，最多下载 3 次）</span><button id="copyNodeSetupCommandButton" class="compact-command" type="button" @click="copyDirectSetupCommand">复制执行命令</button></div><code id="nodeSetupCommand">{{ directSetupCommand }}</code></div>
-            <div class="setup-guide-heading"><span>完整脚本（可手动复制到节点）</span><button id="copyNodeSetupButton" class="compact-command" type="button" @click="copyScript">复制完整脚本</button></div>
-            <pre id="nodeSetupScript">{{ setup.script }}</pre>
-            <div class="setup-include"><span>脚本将自动写入主配置</span><code id="nodeIncludeLine">{{ setup.includeLine }}</code></div>
-          </div>
-        </section>
-        <section v-if="editing && isSsh" id="nodeAgentUpgradePanel" class="node-onboarding full-width">
-          <div class="node-onboarding-head"><strong>升级为 Agent 管理</strong><span :class="onboardingState">{{ onboardingStatus }}</span></div>
-          <p class="dialog-note">先生成并在节点上执行升级脚本，确认 Agent 已连接后，再点击切换。旧 SSH 配置在切换前不会改变。</p>
-          <div class="node-onboarding-actions"><button class="secondary-button" type="button" :disabled="pending" @click="generateScript('upgrade')">生成升级脚本</button><button class="primary-button" type="button" :disabled="pending" @click="promoteToAgent">切换为 Agent</button></div>
-        </section>
-        <section v-if="editing && isAgent" id="nodeAgentSelfUpgradePanel" class="node-onboarding full-width">
-          <div class="node-onboarding-head"><strong>Agent 版本</strong><span :class="agentStatus?.connected ? 'ready' : 'error'">{{ agentStatus?.connected ? `在线 · ${agentStatus.agentVersion}` : "未连接" }}</span></div>
-          <p class="dialog-note">控制器会按节点架构下载当前发布版本，校验 SHA-256 后原子替换 Agent 并重启服务。节点现有 BIRD 配置不会改变。</p>
-          <p v-if="agentStatus" class="node-agent-meta">{{ agentStatus.platform ?? "未知系统" }} · {{ agentStatus.architecture ?? "未知架构" }}<span v-if="agentStatus.hostname"> · {{ agentStatus.hostname }}</span></p>
-          <div class="node-onboarding-actions"><button class="secondary-button" type="button" :disabled="pending || reading || waiting || !agentStatus?.connected" @click="upgradeAgent">{{ upgrading ? "正在升级 Agent" : "升级到当前版本" }}</button><button class="compact-command" type="button" :disabled="pending || reading" @click="loadAgentStatus">刷新状态</button></div>
-          <p v-if="agentUpgradeStatus" class="dialog-note" role="status" aria-live="polite">{{ agentUpgradeStatus }}</p>
-        </section>
+          <details id="nodeBirdPaths" ref="pathSettings" class="node-path-settings full-width">
+            <summary>
+              <UiIcon name="next" :size="16" />系统 BIRD 路径
+              <small>{{ editing ? '查看配置' : '查看或修改' }}</small>
+            </summary>
+            <div class="dialog-grid node-path-grid">
+              <div class="field full-width"><label for="nodeEditorMainConfigPath">主配置</label><input id="nodeEditorMainConfigPath" v-model.trim="draft.mainConfigPath" required :disabled="editing"></div>
+              <div class="field"><label for="nodeEditorGeneratedConfigPath">生成配置</label><input id="nodeEditorGeneratedConfigPath" v-model.trim="draft.generatedConfigPath" required :disabled="editing"></div>
+              <div class="field"><label for="nodeEditorSocketPath">控制 Socket</label><input id="nodeEditorSocketPath" v-model.trim="draft.socketPath" required :disabled="editing"></div>
+            </div>
+          </details>
+          <section v-if="!editing && globalRpkiResources.length" id="nodeGlobalRpkiWarning" class="node-rpki-warning full-width" role="status" aria-live="polite">
+            <div class="node-rpki-warning-head"><strong>全节点 RPKI 前置条件</strong><span>{{ globalRpkiResources.length }} 个资源</span></div>
+            <p>这些资源会自动应用到新节点。请在测试连接前完成对应处理；不适用于该节点时，请先到 RPKI 资源中把作用域改为指定节点。</p>
+            <ul><li v-for="resource in globalRpkiResources" :key="resource.id"><strong>{{ resource.label }}</strong><div v-for="detail in rpkiResourceDetails(resource)" :key="`${resource.id}:${detail.label}:${detail.value}`"><span>{{ detail.label }}</span><code>{{ detail.value }}</code></div><p class="node-rpki-action"><span>处理</span>{{ rpkiResourceAction(resource) }}</p></li></ul>
+          </section>
+          <section v-if="!editing && globalSourcePolicies.length" id="nodeGlobalSourcePolicyWarning" class="node-rpki-warning full-width" role="status" aria-live="polite">
+            <div class="node-rpki-warning-head"><strong>全节点源地址出口映射</strong><span>{{ globalSourcePolicies.length }} 个映射集</span></div>
+            <p>新节点接入时会自动下发这些 BIRD 映射和系统 ip rule。若映射仍包含旧 SSH 节点，请先升级该节点为 Agent，旧节点不会被自动执行规则。</p>
+            <ul><li v-for="resource in globalSourcePolicies" :key="resource.id"><strong>{{ resource.label }}</strong><div><span>规模</span><code>{{ resource.groups.length }} 个出口组 · {{ resource.groups.reduce((count, group) => count + group.sources.length, 0) }} 条源 CIDR</code></div><p class="node-rpki-action"><span>处理</span>不适用于该节点时，请先把映射集作用域改为指定节点。</p></li></ul>
+          </section>
+          <section v-if="!editing || isAgent || isSsh" id="nodeOnboardingPanel" class="node-onboarding full-width">
+            <div class="node-onboarding-head"><strong>{{ editing ? "重新安装" : "节点接入" }}</strong><span :class="onboardingState" role="status">{{ onboardingStatus }}</span></div>
+            <p v-if="!editing" class="dialog-note">在目标节点以 root 执行接入脚本，等待 Agent 注册后测试连接。BIRD 和候选配置检查通过后，请在 5 分钟内保存节点，届时将下发适用的全局配置和系统规则。</p>
+            <template v-if="editing">
+              <p class="dialog-note">① 生成脚本，在重装或迁移后的节点以 root 执行。脚本沿用已保存的节点身份和 BIRD 路径；请先安装并启动 BIRD 2。</p>
+              <p v-if="isAgent" class="dialog-note">可以随时重新获取脚本，原 Agent 凭据继续有效。迁移时请停止旧主机上的 Agent，避免两台主机同时使用同一节点身份。</p>
+              <p class="dialog-note">② 执行成功后测试连接。③ 点击“保存节点”，预检并重新下发已有配置。节点、会话、策略及 OSPF 配置均会保留；生成脚本不会自动下发这些配置。</p>
+              <p v-if="isSsh" class="dialog-note">迁移后可修改上方 SSH 地址和端口，再测试连接并保存；会话地址和 IGP 地址需自行核对。</p>
+            </template>
+            <div class="node-onboarding-actions">
+              <button v-if="editing" id="reinstallNodeButton" class="secondary-button" type="button" :disabled="pending" @click="generateScript('reinstall')">生成重新安装脚本</button>
+              <button v-else id="generateNodeSetupButton" class="secondary-button" type="button" :disabled="pending" @click="generateScript('setup')">{{ pending && onboardingStatus === "正在生成" ? "正在生成" : "生成准备脚本" }}</button>
+              <button id="testNodeConnectionButton" class="secondary-button" type="button" :disabled="pending" @click="testConnection">测试连接</button>
+            </div>
+            <div v-if="setup" id="nodeSetupGuide" class="node-setup-guide">
+              <div class="setup-command"><div class="setup-guide-heading"><span>直接粘贴到目标节点 Shell（URL 15 分钟内有效，最多下载 3 次）</span><button id="copyNodeSetupCommandButton" class="secondary-button compact-command" type="button" @click="copyDirectSetupCommand">复制执行命令</button></div><code id="nodeSetupCommand">{{ directSetupCommand }}</code></div>
+              <div class="setup-guide-heading"><span>完整脚本（可手动复制到节点）</span><button id="copyNodeSetupButton" class="secondary-button compact-command" type="button" @click="copyScript">复制完整脚本</button></div>
+              <pre id="nodeSetupScript">{{ setup.script }}</pre>
+              <div class="setup-include"><span>脚本将自动写入主配置</span><code id="nodeIncludeLine">{{ setup.includeLine }}</code></div>
+            </div>
+          </section>
+          <section v-if="editing && isSsh" id="nodeAgentUpgradePanel" class="node-onboarding full-width">
+            <div class="node-onboarding-head"><strong>升级为 Agent 管理</strong><span :class="onboardingState">{{ onboardingStatus }}</span></div>
+            <p class="dialog-note">先生成并在节点上执行升级脚本，确认 Agent 已连接后，再点击切换。旧 SSH 配置在切换前不会改变。</p>
+            <div class="node-onboarding-actions"><button class="secondary-button" type="button" :disabled="pending" @click="generateScript('upgrade')">生成升级脚本</button><button class="primary-button" type="button" :disabled="pending" @click="promoteToAgent">切换为 Agent</button></div>
+          </section>
+          <section v-if="editing && isAgent" id="nodeAgentSelfUpgradePanel" class="node-onboarding full-width">
+            <div class="node-onboarding-head"><strong>Agent 版本</strong><span :class="agentStatus?.connected ? 'ready' : 'error'">{{ agentStatus?.connected ? `在线 · ${agentStatus.agentVersion}` : "未连接" }}</span></div>
+            <p class="dialog-note">控制器会按节点架构下载当前发布版本，校验 SHA-256 后原子替换 Agent 并重启服务。节点现有 BIRD 配置不会改变。</p>
+            <p v-if="agentStatus" class="node-agent-meta">{{ agentStatus.platform ?? "未知系统" }} · {{ agentStatus.architecture ?? "未知架构" }}<span v-if="agentStatus.hostname"> · {{ agentStatus.hostname }}</span></p>
+            <div class="node-onboarding-actions"><button class="secondary-button" type="button" :disabled="pending || reading || waiting || !agentStatus?.connected" @click="upgradeAgent">{{ upgrading ? "正在升级 Agent" : "升级到当前版本" }}</button><button class="secondary-button compact-command" type="button" :disabled="pending || reading" @click="loadAgentStatus">刷新状态</button></div>
+            <p v-if="agentUpgradeStatus" class="dialog-note" role="status" aria-live="polite">{{ agentUpgradeStatus }}</p>
+          </section>
+        </div>
+        <InventoryConflict v-if="conflict" direct-edit :conflict="conflict" @compare="review.compare" @accept="resolveConflict" />
       </div>
-      <InventoryConflict v-if="conflict" direct-edit :conflict="conflict" @compare="review.compare" @accept="resolveConflict" />
-      <div class="dialog-actions split-actions">
+      <div class="dialog-actions form-footer">
         <div v-if="editing" id="nodeRetireActions" class="node-retire-actions">
           <button id="deleteNodeButton" class="text-danger-button" type="button" :disabled="pending || !!conflict" @click="retire(false)">删除节点</button>
           <details><summary>节点无法连接时删除</summary><button id="forceDeleteNodeButton" class="text-danger-button" type="button" :disabled="pending || !!conflict" @click="retire(true)">强制删除</button></details>
         </div>
-        <span></span>
+        <span v-else class="protocol-save-hint">{{ verified ? '连接测试已通过，请在 5 分钟内保存' : '通过连接测试后即可保存' }}</span>
         <button class="secondary-button" type="button" data-close="nodeDialog" :disabled="pending" @click="close">取消</button>
         <button id="saveNodeButton" class="primary-button" type="submit" :disabled="saveDisabled">{{ pending ? (editing ? "正在更新节点" : "正在添加节点") : "保存节点" }}</button>
       </div>

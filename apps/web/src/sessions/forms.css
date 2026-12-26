@@ -1,0 +1,55 @@
+/* Match controls to the width of the actual editor, including side-by-side iBGP. */
+.protocol-step-number { background: var(--accent-soft); }
+.session-section .protocol-config-section { padding-block: 14px; }
+.session-section .connection-heading { align-items: center; }
+.session-section .session-enabled-row { margin-left: auto; min-height: 34px; gap: 12px; }
+.session-connection-fields {
+  grid-column: 1 / -1;
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px 14px;
+}
+.session-section [data-field="connectionMode"] .session-options { padding-top: 0; border-top: 0; }
+.session-section .protocol-action-bar { padding-block: 10px; }
+.session-section .protocol-action-state { overflow-wrap: anywhere; line-height: 1.5; }
+.policy-action-dialog { --form-width: 680px; }
+
+.session-options, .channel-advanced-settings, .advanced-settings { container-type: inline-size; }
+.bgp-transport-options { grid-template-columns: repeat(3, minmax(0, 1fr)); margin-bottom: 12px; }
+:is(.option-grid, .ibgp-form-grid) .compact-toggle span { white-space: normal; overflow-wrap: anywhere; }
+.option-grid .field > label { overflow-wrap: anywhere; }
+.option-grid :is(input, select), .limit-grid :is(input, select) { min-width: 0; max-width: 100%; }
+.advanced-group :is(.field, .compact-toggle) { align-self: end; }
+
+@container (min-width: 485px) {
+  .session-section .protocol-action-bar {
+    grid-template-columns: minmax(0, 1fr) minmax(240px, auto);
+    align-items: center;
+    gap: 12px;
+  }
+  .session-section .protocol-action-bar .form-actions { grid-column: auto; }
+  .session-section .protocol-action-bar button { padding-inline: 12px; }
+}
+@container (max-width: 484px) {
+  .session-connection-field { grid-column: 1 / -1; }
+  .limit-grid { grid-template-columns: minmax(0, 1fr) minmax(100px, .9fr); }
+  .session-section .protocol-workflow button { padding-inline: 6px; gap: 6px; }
+  .bgp-transport-options { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .bgp-transport-options .field:last-child { grid-column: 1 / -1; }
+  .ibgp-form-grid { grid-template-columns: minmax(0, 1fr); }
+}
+@container (max-width: 383px) {
+  .session-section .protocol-step-number { display: none; }
+  .session-section .protocol-workflow ol { gap: 6px; }
+  .session-section .protocol-workflow button { min-height: 38px; padding-inline: 2px; text-align: center; }
+  .session-section .protocol-workflow strong { font-size: 11px; }
+  .session-section .protocol-action-state { font-size: 11px; }
+  .option-grid:not(.bgp-transport-options) { grid-template-columns: minmax(0, 1fr); }
+  .session-options .bgp-transport-options + .option-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .advanced-content { padding-left: 10px; }
+}
+@container (max-width: 275px) {
+  .session-connection-fields, .session-options .option-grid, .session-options .bgp-transport-options + .option-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}

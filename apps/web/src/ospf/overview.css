@@ -1,0 +1,85 @@
+.ospf-overview { display: grid; gap: 16px; margin-bottom: 16px; }
+.ospf-overview-head, .ospf-actions, .ospf-domain-controls {
+  display: flex; align-items: center; gap: 10px; flex-wrap: wrap; min-width: 0;
+}
+.ospf-overview-head { gap: 16px; justify-content: space-between; }
+.ospf-actions button { display: inline-flex; align-items: center; justify-content: center; gap: 0; }
+.ospf-actions .ui-icon { margin-right: 6px; }
+.ospf-actions button, .ospf-domain-controls button { min-height: 38px; white-space: nowrap; font-size: 13px; }
+.ospf-domain-controls { gap: 8px; }
+.ospf-domain-controls select, .ospf-domain-name { font-size: 13px; }
+.ospf-domain-picker { flex: 0 1 210px; min-width: 0; }
+.ospf-edit-name { position: relative; flex: 0 1 270px; min-width: 0; }
+.ospf-edit-name .ui-icon { position: absolute; top: 50%; left: 11px; transform: translateY(-50%); color: var(--muted); }
+.ospf-domain-name { padding-left: 36px; }
+.ospf-domain-controls .text-danger-button { padding-inline: 9px; }
+.ospf-action-help { color: var(--muted); margin-inline-start: auto; font-size: 12px; }
+.ospf-health-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 14px; }
+.ospf-health-card {
+  display: grid; align-content: space-between; gap: 3px; min-width: 0; padding: 14px 18px;
+  border: 1px solid var(--line); border-radius: var(--radius); box-shadow: var(--shadow-soft); background: var(--surface);
+}
+.ospf-health-card span { display: flex; gap: 7px; align-items: center; color: var(--ink-soft); font-weight: 550; font-size: 13px; }
+.ospf-health-card .ui-icon { color: var(--accent); }
+.ospf-health-card strong { font-size: 18px; overflow-wrap: anywhere; line-height: 1.5; }
+.ospf-health-card small { color: var(--muted); font-size: 12px; }
+.ospf-health-card.warning :is(.ui-icon, strong) { color: var(--amber); }
+@media (max-width: 1099px) {
+  .ospf-action-help { margin: 0; flex: 1 0 100%; }
+  .ospf-edit-name { flex: 1; }
+}
+@media (max-width: 820px) {
+  .ospf-health-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+  .ospf-health-card { padding: 12px; }
+  .ospf-health-card strong { font-size: 16px; }
+}
+.health-disclosure { display: none; }
+.ospf-topology-panel > :is(.panel-head, .connection-bar) { min-height: 52px; }
+@media (max-width: 700px) {
+  .ospf-overview { gap: 10px; margin-bottom: 12px; }
+  .ospf-overview-head { gap: 12px; }
+  .ospf-overview .section-note, .ospf-overview:not(.expanded) :is(.ospf-health-grid, .ospf-action-help) { display: none; }
+  .ospf-actions { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 6px; width: 100%; }
+  .ospf-actions button { padding: 6px 1px; font-size: 12px; }
+  .ospf-actions :is(span, .ui-icon) { display: none; }
+  .ospf-edit-name, .ospf-domain-picker { flex: 1 1 0; }
+  .ospf-domain-picker select { padding-inline: 5px; }
+  .ospf-domain-controls button { font-size: 12px; padding-inline: 6px; }
+  .ospf-domain-controls .text-danger-button { padding-inline: 2px; }
+  .ospf-domain-controls:has(.ospf-domain-picker) .ui-icon { display: none; }
+  .ospf-domain-controls:has(.ospf-domain-picker) input { padding-inline: 7px; }
+  .ospf-action-help { font-size: 11px; }
+  .health-disclosure {
+    display: flex; align-items: center; gap: 6px; width: 100%; padding: 9px 10px;
+    color: var(--ink-soft); border-radius: 9px; border: 1px solid var(--line);
+    background: var(--surface); font-size: 12px;
+  }
+  .health-disclosure strong { margin-left: auto; }
+  .health-disclosure svg { transition: transform var(--motion-base) var(--ease); }
+  .expanded .health-disclosure svg { transform: rotate(180deg); }
+  .expanded .ospf-health-grid { animation: panel-in var(--motion-base) var(--ease); }
+  .ospf-health-card small { font-size: 11px; }
+  .ospf-health-card span { font-size: 12px; }
+  .ospf-topology-panel > :is(.panel-head, .connection-bar) { min-height: 94px; }
+  .ospf-topology-panel .ospf-topology-canvas { height: clamp(325px, 48svh, 520px); min-height: 0; }
+}
+
+.ospf-add-link-grid .link-endpoint { width: 100%; justify-content: flex-start; background: var(--surface-soft); margin-bottom: 12px; font-size: 13px; }
+.link-endpoint .ui-icon { margin-left: auto; }
+.ospf-add-link .link-endpoint:hover { border-color: var(--accent-border); background: var(--accent-soft); }
+.ospf-inspector-head > div:first-child { min-width: 0; overflow-wrap: anywhere; }
+.ospf-inspector-runtime-summary .ospf-runtime-error {
+  grid-column: 1 / -1; margin: 0; overflow-wrap: anywhere; max-height: 100px; overflow-y: auto;
+}
+.ospf-inspector-runtime-summary .runtime-summary-card {
+  background: var(--surface); border-color: var(--line); color: var(--muted); font-size: 12px;
+}
+.ospf-inspector-runtime-summary .runtime-summary-card strong { font-size: 17px; color: var(--ink); }
+.ospf-inspector-runtime-summary .runtime-summary-card:is(:hover, :focus-visible) {
+  color: var(--accent); border-color: var(--accent-border); background: var(--accent-soft);
+}
+.ospf-editor-head > div:first-child { min-width: 0; overflow-wrap: anywhere; }
+.ospf-editor-head h3 { margin: 0 0 4px; font-size: 16px; }
+.ospf-editor-head > div:first-child > span { font: 12px var(--font-mono); color: var(--muted); }
+.ospf-link-config-hint { font-size: 12px; color: var(--muted); }
+.ospf-topology-node { z-index: 2; }

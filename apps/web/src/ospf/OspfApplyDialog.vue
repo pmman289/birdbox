@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import FormHeader from "../shared/FormHeader.vue";
 import { nextTick, ref, watch } from "vue";
 
 export interface OspfApplyNode {
@@ -47,16 +48,11 @@ function close(): void {
 </script>
 
 <template>
-  <dialog ref="dialog" class="route-dialog ospf-apply-dialog" aria-labelledby="ospfApplyDialogTitle" @cancel.prevent="close" @close="emit('close')">
-    <div class="route-dialog-shell">
-      <header class="route-dialog-head">
-        <div>
-          <p class="eyebrow">OSPF APPLY</p>
-          <h2 id="ospfApplyDialogTitle">应用 OSPF 配置</h2>
-          <span>{{ domainName }} · 已完成服务端预检</span>
-        </div>
-        <button class="icon-button" type="button" aria-label="关闭 OSPF 应用确认" title="关闭" :disabled="pending" @click="close">×</button>
-      </header>
+  <dialog ref="dialog" class="form-dialog ospf-apply-dialog" aria-labelledby="ospfApplyDialogTitle" @cancel.prevent="close" @close="emit('close')">
+    <FormHeader title-id="ospfApplyDialogTitle" title="应用 OSPF 配置" icon="topology" close-label="关闭 OSPF 应用确认" :busy="pending" @close="close">
+      {{ domainName }} · 已完成服务端预检
+    </FormHeader>
+    <div class="form-body">
       <div class="ospf-apply-copy">
         <strong v-if="nodes.length">{{ completed ? '已完成' : '即将更新' }} {{ nodes.length }} 个节点</strong>
         <strong v-else>仅保存域信息</strong>
@@ -70,12 +66,12 @@ function close(): void {
         </div>
       </div>
       <p v-if="error" class="field-error" role="alert">{{ error }}</p>
-      <div class="dialog-actions">
-        <button v-if="!completed" class="secondary-button" type="button" :disabled="pending" @click="close">取消</button>
-        <button v-if="completed" class="primary-button" type="button" @click="close">完成</button>
-        <button v-else-if="error" class="secondary-button" type="button" :disabled="pending" @click="emit('retry')">重新预检并重试</button>
-        <button v-else class="primary-button" type="button" :disabled="pending" @click="emit('confirm')">{{ pending ? "正在应用…" : "确认应用" }}</button>
-      </div>
+    </div>
+    <div class="dialog-actions form-footer">
+      <button v-if="!completed" class="secondary-button" type="button" :disabled="pending" @click="close">取消</button>
+      <button v-if="completed" class="primary-button" type="button" @click="close">完成</button>
+      <button v-else-if="error" class="secondary-button" type="button" :disabled="pending" @click="emit('retry')">重新预检并重试</button>
+      <button v-else class="primary-button" type="button" :disabled="pending" @click="emit('confirm')">{{ pending ? "正在应用…" : "确认应用" }}</button>
     </div>
   </dialog>
 </template>

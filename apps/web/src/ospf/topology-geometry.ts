@@ -1,12 +1,12 @@
+import { TOPOLOGY_HEIGHT, TOPOLOGY_WIDTH } from "../topology/geometry";
+export { TOPOLOGY_HEIGHT, TOPOLOGY_WIDTH, MIN_TOPOLOGY_SCALE, fitTopology } from "../topology/geometry";
+
 export interface OspfNodePosition {
   x: number;
   y: number;
   locked?: boolean;
 }
 
-export const TOPOLOGY_WIDTH = 2400;
-export const TOPOLOGY_HEIGHT = 1600;
-export const MIN_TOPOLOGY_SCALE = 0.25;
 const centerX = TOPOLOGY_WIDTH / 2;
 const centerY = TOPOLOGY_HEIGHT / 2;
 
@@ -36,22 +36,6 @@ export function defaultTopologyPosition(index: number, total: number): OspfNodeP
   return {
     x: Math.max(100, centerX - (columns - 1) * spacingX / 2) + (index % columns) * spacingX,
     y: Math.max(80, centerY - (rows - 1) * spacingY / 2) + Math.floor(index / columns) * spacingY,
-  };
-}
-
-export function fitTopology(points: OspfNodePosition[], width: number, height: number) {
-  if (!points.length || !width || !height) return { scale: 1, pan: { x: 0, y: 0 } };
-  const xs = points.map(p => p.x), ys = points.map(p => p.y);
-  const minX = Math.min(...xs), maxX = Math.max(...xs);
-  const minY = Math.min(...ys), maxY = Math.max(...ys);
-  // Reserve room for the zoom controls and keep cards readable on large maps.
-  const spanX = maxX - minX + 200, spanY = maxY - minY + 100;
-  const fit = Math.min(1, (width - 16) / spanX, (height - 56) / spanY);
-  // Start on an exact percentage so a zoom-in/out pair is reversible.
-  const scale = Math.max(MIN_TOPOLOGY_SCALE, Math.floor(fit * 100) / 100);
-  return {
-    scale,
-    pan: { x: (centerX - (minX + maxX) / 2) * scale, y: (centerY - (minY + maxY) / 2) * scale - 20 },
   };
 }
 

@@ -1,13 +1,13 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref, shallowRef, toRef, useTemplateRef, watch } from "vue";
+import { computed, onBeforeUnmount, onMounted, ref, shallowRef, useTemplateRef, watch } from "vue";
 import type { RoutePathResponse } from "@birdbox/contracts/api";
 import { api } from "../shared/api-client";
 import type { EditorLink } from "./domain-draft";
 import { traceRoutePath, type PathNode, type PathStep } from "./route-path";
 import {
-  groupParallelLinks, topologyLines, TOPOLOGY_HEIGHT, TOPOLOGY_WIDTH, type OspfNodePosition,
+  groupParallelLinks, projectPosition, topologyLines, TOPOLOGY_HEIGHT, TOPOLOGY_WIDTH, type OspfNodePosition,
 } from "./topology-geometry";
-import { useTopologyViewport } from "./use-topology-viewport";
+import { useTopologyViewport } from "../topology/use-topology-viewport";
 
 const props = defineProps<{
   initialNodeId: string;
@@ -26,9 +26,10 @@ const names = computed(() => new Map(props.nodes.map(node => [node.id, node.name
 const activeNodes = computed(() => new Set(steps.value.flatMap(step =>
   step.nextNodeId ? [step.nodeId, step.nextNodeId] : [step.nodeId])));
 const {
-  topologyScale, topologyPan, topologyPosition, centerTopologyView,
-  zoomTopology, handleTopologyWheel, startTopologyPan, moveTopologyPan, stopTopologyPan,
-} = useTopologyViewport(useTemplateRef<HTMLElement>("topologyCanvas"), toRef(props, "positions"));
+  scale: topologyScale, position: topologyPosition, center: centerTopologyView,
+  zoom: zoomTopology, viewportEvents, worldStyle,
+} = useTopologyViewport(useTemplateRef<HTMLElement>("topologyCanvas"), compact =>
+  new Map(Object.entries(props.positions).map(([id, point]) => [id, projectPosition(point, compact)])));
 
 const lines = computed(() => {
   const positions = topologyLines(groupParallelLinks(props.links), topologyPosition);
@@ -126,13 +127,10 @@ onBeforeUnmount(() => {
           <span>{{ Math.round(topologyScale * 100) }}%</span>
         </div>
         <div
-          ref="topologyCanvas" class="ospf-path-viewport" @wheel.prevent="handleTopologyWheel"
-          @pointerdown="startTopologyPan" @pointermove="moveTopologyPan" @pointerup="stopTopologyPan"
-          @pointercancel="stopTopologyPan" @lostpointercapture="stopTopologyPan"
+          ref="topologyCanvas" class="ospf-path-viewport" v-on="viewportEvents"
         >
           <div
-            class="ospf-path-world"
-            :style="{ transform: `translate(${topologyPan.x}px, ${topologyPan.y}px) scale(${topologyScale})` }"
+            class="ospf-path-world topology-world" :style="worldStyle"
           >
             <svg :viewBox="`0 0 ${TOPOLOGY_WIDTH} ${TOPOLOGY_HEIGHT}`" role="img" aria-label="OSPF 路径拓扑">
               <line v-for="item in lines" :key="item.id" v-bind="item.line" class="ospf-path-link" :class="item.arrow ? 'active' : 'dim'" />

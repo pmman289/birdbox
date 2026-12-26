@@ -1,4 +1,6 @@
 <script setup lang="ts">
+import NullableNumberInput from "../shared/NullableNumberInput.vue";
+import FormHeader from "../shared/FormHeader.vue";
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref } from "vue";
 
 import type { PeerMutationRequest, PeerMutationResponse } from "@birdbox/contracts/api";
@@ -17,7 +19,7 @@ const form = ref<HTMLFormElement | null>(null);
 const editingId = ref<string | null>(null);
 const nodeId = ref("");
 const pending = ref(false);
-const draft = reactive<PeerMutationRequest>({ name: "", address: "", asn: 0, port: 179 });
+const draft = reactive<Omit<PeerMutationRequest, "asn"> & { asn: number | null }>({ name: "", address: "", asn: null, port: 179 });
 const { dashboard } = useDashboardStore();
 const review = useInventoryReview(inventory => inventory.peers);
 const { conflict } = review;
@@ -41,7 +43,7 @@ function open(peer: Peer | null): void {
   review.begin(peer);
   editingId.value = peer?.id ?? null;
   nodeId.value = selectedNodeId;
-  Object.assign(draft, { name: peer?.name ?? "", address: peer?.address ?? "", asn: peer?.asn ?? 0, port: peer?.port ?? 179 });
+  Object.assign(draft, { name: peer?.name ?? "", address: peer?.address ?? "", asn: peer?.asn ?? null, port: peer?.port ?? 179 });
   if (form.value) clearFormValidation(form.value);
   if (!dialog.value?.open) dialog.value?.showModal();
   void nextTick(() => document.querySelector<HTMLInputElement>("#peerEditorName")?.focus());
@@ -132,19 +134,25 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <dialog id="peerDialog" ref="dialog" class="editor-dialog" aria-labelledby="peerDialogTitle" @cancel.prevent="close">
+  <dialog id="peerDialog" ref="dialog" class="editor-dialog form-dialog peer-form-dialog" aria-labelledby="peerDialogTitle" @cancel.prevent="close">
     <form id="peerForm" ref="form" novalidate :aria-busy="pending" @submit.prevent="save">
-      <div class="dialog-head"><span class="dialog-icon remote">P</span><div><p class="eyebrow">远端定义</p><h2 id="peerDialogTitle">{{ editing ? "编辑外部 Peer" : "添加外部 Peer" }}</h2></div></div>
-      <div class="dialog-grid" :inert="pending">
-        <div id="peerNodeField" class="field full-width"><label for="peerEditorNodeId">所属节点</label><select id="peerEditorNodeId" v-model="nodeId" required :disabled="editing"><option v-for="node in nodes" :key="node.id" :value="node.id">{{ node.name }}</option></select></div>
-        <div class="field full-width"><label for="peerEditorName">Peer 名称</label><input id="peerEditorName" v-model.trim="draft.name" maxlength="80" required></div>
-        <div class="field"><label for="peerEditorAddress">邻居地址</label><input id="peerEditorAddress" v-model.trim="draft.address" required></div>
-        <div class="field"><label for="peerEditorAsn">远端 ASN</label><input id="peerEditorAsn" v-model.number="draft.asn" type="number" min="1" max="4294967295" required></div>
-        <div class="field"><label for="peerEditorPort">BGP 端口</label><input id="peerEditorPort" v-model.number="draft.port" type="number" min="1" max="65535" required></div>
+      <FormHeader title-id="peerDialogTitle" icon="globe" :title="editing ? '编辑外部 Peer' : '添加外部 Peer'" :busy="pending" @close="close">
+        指定本地节点和远端 BGP 邻居
+      </FormHeader>
+      <div class="form-body">
+        <div class="dialog-grid" :inert="pending">
+          <div id="peerNodeField" class="field"><label for="peerEditorNodeId">所属节点</label><select id="peerEditorNodeId" v-model="nodeId" required :disabled="editing"><option v-for="node in nodes" :key="node.id" :value="node.id">{{ node.name }}</option></select></div>
+          <div class="field"><label for="peerEditorName">Peer 名称</label><input id="peerEditorName" v-model.trim="draft.name" maxlength="80" required></div>
+          <div class="field full-width"><label for="peerEditorAddress">邻居地址</label><input id="peerEditorAddress" v-model.trim="draft.address" placeholder="IPv4 或 IPv6 地址" required></div>
+          <div class="peer-numbers full-width">
+            <div class="field"><label for="peerEditorAsn">远端 ASN</label><NullableNumberInput id="peerEditorAsn" v-model="draft.asn" min="1" max="4294967295" placeholder="例如 64513" required /></div>
+            <div class="field"><label for="peerEditorPort">BGP 端口</label><input id="peerEditorPort" v-model.number="draft.port" type="number" inputmode="numeric" min="1" max="65535" required></div>
+          </div>
+        </div>
+        <InventoryConflict v-if="conflict" direct-edit :conflict="conflict" @compare="review.compare" @accept="resolveConflict" />
       </div>
-      <InventoryConflict v-if="conflict" direct-edit :conflict="conflict" @compare="review.compare" @accept="resolveConflict" />
-      <div class="dialog-actions split-actions">
-        <button v-if="editing" id="deletePeerButton" class="text-danger-button" type="button" :disabled="pending || !!conflict" @click="remove">删除 Peer</button><span></span>
+      <div class="dialog-actions form-footer">
+        <button v-if="editing" id="deletePeerButton" class="text-danger-button" type="button" :disabled="pending || !!conflict" @click="remove">删除 Peer</button>
         <button class="secondary-button" type="button" data-close="peerDialog" :disabled="pending" @click="close">取消</button>
         <button id="savePeerButton" class="primary-button" type="submit" :disabled="pending || !!conflict">{{ pending ? (editing ? "正在更新 Peer" : "正在添加 Peer") : "保存 Peer" }}</button>
       </div>

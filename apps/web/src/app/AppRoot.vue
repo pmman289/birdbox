@@ -1,16 +1,22 @@
 <script setup lang="ts">
+import FormHeader from "../shared/FormHeader.vue";
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref } from "vue";
 
 import type { AuthStatusResponse } from "@birdbox/contracts/auth";
 
+import ConsoleHeader from "./ConsoleHeader.vue";
+import QuickJump from "./QuickJump.vue";
+import ToastRegion from "./ToastRegion.vue";
+import type { Destination, Workspace } from "./navigation";
+import UiIcon from "../shared/UiIcon.vue";
 import AccountSessions from "../account-sessions/AccountSessions.vue";
 import AuthView from "../auth/AuthView.vue";
 import DashboardOverview from "../dashboard/DashboardOverview.vue";
+import { isEbgpDashboardPeer } from "../dashboard/peer-kind";
 import DashboardRuntime from "../dashboard/DashboardRuntime.vue";
 import RouteDetailsDialog from "../dashboard/RouteDetailsDialog.vue";
 import ProtocolDetailsDialog from "../dashboard/ProtocolDetailsDialog.vue";
 import RoutePathDialog from "../dashboard/RoutePathDialog.vue";
-import SessionControlButton from "../dashboard/SessionControlButton.vue";
 import { clearDashboard, loadDashboard, refreshDashboardRuntime, useDashboardStore } from "../dashboard/dashboard-store";
 import ResourceWorkspace from "../resources/ResourceWorkspace.vue";
 import SessionEditor from "../sessions/SessionEditor.vue";
@@ -21,18 +27,14 @@ import { api, invalidateApiSession } from "../shared/api-client";
 import type { MutationStartEventDetail, ResourceWorkspaceTarget, ToastType } from "../shared/events";
 import type { MutationWaitPresentation } from "../shared/interaction-state";
 
-interface ToastItem {
-  id: number;
-  message: string;
-  type: ToastType;
-}
-
 const THEME_STORAGE_KEY = "birdbox-theme";
 const RUNTIME_REFRESH_INTERVAL_MS = 3_000;
 const authenticated = ref(false);
 const ibgpWorkspace = ref<InstanceType<typeof IbgpWorkspace> | null>(null);
 const ospfWorkspace = ref<InstanceType<typeof OspfWorkspace> | null>(null);
-type Workspace = "sessionWorkspace" | "resourceWorkspace" | "ibgpWorkspace" | "ospfWorkspace";
+const overview = ref<InstanceType<typeof DashboardOverview>>();
+const quickJump = ref<InstanceType<typeof QuickJump>>();
+const notices = ref<InstanceType<typeof ToastRegion>>();
 const activeWorkspace = ref<Workspace>("sessionWorkspace");
 const openedWorkspaces = reactive(new Set<Workspace>());
 const accountDialog = ref<HTMLDialogElement | null>(null);
@@ -48,10 +50,9 @@ const ospfWarningAcknowledged = ref(false);
 const dashboardError = ref(false);
 const recoveryState = ref<"idle" | "pending" | "failed">("idle");
 const theme = ref<"light" | "dark">("light");
-const toasts = ref<ToastItem[]>([]);
 const mutations = reactive(new Map<number, MutationWaitPresentation>());
 const { dashboard, loading } = useDashboardStore();
-let toastSequence = 0;
+const hasExternalPeers = computed(() => dashboard.value?.peers.some(isEbgpDashboardPeer) ?? false);
 let sessionGeneration = 0;
 let authMonitorTimer: number | null = null;
 let runtimeMonitorTimer: number | null = null;
@@ -69,7 +70,8 @@ const globalHealth = computed(() => {
   if (dashboardError.value) return { status: "error", text: "控制器异常" };
   if (!dashboard.value) return { status: "", text: "正在连接" };
   const health = dashboard.value.health;
-  return { status: health.status, text: `${health.onlineNodes}个节点在线，${health.normalSessions}个会话正常` };
+  if (!health.totalNodes) return { status: "", text: "暂无受管节点" };
+  return { status: health.status, text: `${health.onlineNodes}/${health.totalNodes} 节点在线 · ${health.normalSessions}/${health.activeSessions} 会话正常` };
 });
 const globalHealthDetails = computed(() => {
   if (recoveryState.value !== "idle") {
@@ -80,6 +82,7 @@ const globalHealthDetails = computed(() => {
   if (dashboardError.value) return ["控制器请求失败，请检查 Birdbox 服务日志和网络连接。"];
   const health = dashboard.value?.health;
   if (!health) return ["正在获取受管节点状态…"];
+  if (!health.totalNodes) return ["添加节点后，可在这里查看连接状态。"];
   const details = health.nodeStatuses?.map((node) => {
     if (node.status === "error") {
       const reason = node.error || (!node.reachable ? "SSH 不可达" : "BIRD 未运行");
@@ -92,7 +95,6 @@ const globalHealthDetails = computed(() => {
   });
   return details?.length ? details : [health.status === "ready" ? "所有受管节点和会话状态正常。" : globalHealth.value.text];
 });
-const themeActionLabel = computed(() => theme.value === "dark" ? "切换到白色模式" : "切换到暗色模式");
 
 function errorText(error: unknown, fallback: string): string {
   return error instanceof Error ? error.message : fallback;
@@ -118,23 +120,10 @@ function applyTheme(next: "light" | "dark", persist = false): void {
       // Storage can be unavailable in restricted browser contexts.
     }
   }
-  void nextTick(() => {
-    document.querySelectorAll<HTMLButtonElement>("[data-theme-toggle]").forEach((button) => {
-      const label = next === "dark" ? "切换到白色模式" : "切换到暗色模式";
-      button.title = label;
-      button.setAttribute("aria-label", label);
-      const icon = button.querySelector("span");
-      if (icon) icon.textContent = next === "dark" ? "☀" : "☾";
-    });
-  });
 }
 
 function toggleTheme(): void {
   applyTheme(theme.value === "dark" ? "light" : "dark", true);
-}
-
-function handleDelegatedThemeToggle(event: MouseEvent): void {
-  if ((event.target as Element | null)?.closest("[data-theme-toggle]")) toggleTheme();
 }
 
 function followSystemTheme(event: MediaQueryListEvent): void {
@@ -142,11 +131,7 @@ function followSystemTheme(event: MediaQueryListEvent): void {
 }
 
 function toast(message: string, type: ToastType = ""): void {
-  const item = { id: ++toastSequence, message, type };
-  toasts.value.push(item);
-  window.setTimeout(() => {
-    toasts.value = toasts.value.filter((candidate) => candidate.id !== item.id);
-  }, 4300);
+  notices.value?.show(message, type);
 }
 
 async function refresh(nodeId = dashboard.value?.node?.id ?? null, peerId = dashboard.value?.selectedPeer?.id ?? null): Promise<boolean> {
@@ -209,7 +194,7 @@ function showAuthentication(status: Pick<AuthStatusResponse, "configured" | "set
   openedWorkspaces.clear();
   ospfWarningAcknowledged.value = false;
   clearPasswordForm();
-  toasts.value = [];
+  notices.value?.clear();
   recoveryState.value = "idle";
   dashboardError.value = false;
   clearDashboard();
@@ -275,11 +260,13 @@ function activateWorkspace(workspace: Workspace, resourceTarget: ResourceWorkspa
   }
   openedWorkspaces.add(workspace);
   activeWorkspace.value = workspace;
-  if (!resourceTarget) return;
-  window.dispatchEvent(new CustomEvent("birdbox:resource-tab-select", { detail: { target: resourceTarget } }));
+  if (resourceTarget) window.dispatchEvent(new CustomEvent("birdbox:resource-tab-select", { detail: { target: resourceTarget } }));
   void nextTick(() => {
+    if (activeWorkspace.value !== workspace) return;
+    window.scrollTo({ top: 0, behavior: "instant" });
+    if (!resourceTarget) return;
     const section = document.querySelector<HTMLElement>(`#resource-${resourceTarget}`);
-    section?.scrollIntoView({ behavior: "smooth", block: "start" });
+    section?.querySelector<HTMLElement>("h3")?.focus({ preventScroll: true });
     section?.classList.add("resource-highlight");
     window.setTimeout(() => section?.classList.remove("resource-highlight"), 1200);
   });
@@ -295,13 +282,16 @@ function closeOspfWarning(): void {
   ospfWarningDialog.value?.close();
 }
 
-function moveWorkspaceTab(event: KeyboardEvent, current: number): void {
-  if (!["ArrowRight", "ArrowDown", "ArrowLeft", "ArrowUp", "Home", "End"].includes(event.key)) return;
-  event.preventDefault();
-  const next = event.key === "Home" ? 0 : event.key === "End" ? 3 : (current + (event.key === "ArrowLeft" || event.key === "ArrowUp" ? -1 : 1) + 4) % 4;
-  const workspace = next === 0 ? "sessionWorkspace" : next === 1 ? "ibgpWorkspace" : next === 2 ? "ospfWorkspace" : "resourceWorkspace";
-  activateWorkspace(workspace);
-  void nextTick(() => document.querySelector<HTMLButtonElement>(`[data-workspace="${workspace}"]`)?.focus());
+async function navigate(target: Destination): Promise<void> {
+  if (target.kind === "workspace") {
+    activateWorkspace(target.id);
+  } else if (target.kind === "resource") {
+    activateWorkspace("resourceWorkspace", target.id);
+  } else {
+    activateWorkspace("sessionWorkspace");
+    if (activeWorkspace.value !== "sessionWorkspace") return;
+    await overview.value?.jumpTo(target.nodeId, target.peerId);
+  }
 }
 
 function clearPasswordForm(): void {
@@ -382,10 +372,14 @@ function handleWorkspaceResourceOpen(event: CustomEvent<{ target: ResourceWorksp
   activateWorkspace("resourceWorkspace", event.detail.target);
 }
 
+async function selectDashboard(nodeId: string | null, peerId: string | null): Promise<boolean> {
+  const current = dashboard.value?.selection;
+  if ((nodeId !== current?.nodeId || peerId !== current?.peerId) && !confirmLeaveSession()) return false;
+  return refresh(nodeId, peerId);
+}
+
 function handleDashboardSelection(event: CustomEvent<{ nodeId: string | null; peerId: string | null }>): void {
-  const { nodeId, peerId } = event.detail;
-  if ((nodeId !== dashboard.value?.node?.id || peerId !== dashboard.value?.selectedPeer?.id) && !confirmLeaveSession()) return;
-  void refresh(event.detail.nodeId, event.detail.peerId);
+  void selectDashboard(event.detail.nodeId, event.detail.peerId);
 }
 
 function handleAuthRequired(): void {
@@ -398,7 +392,6 @@ onMounted(() => {
   applyTheme(theme.value);
   systemThemeQuery = window.matchMedia("(prefers-color-scheme: dark)");
   systemThemeQuery.addEventListener("change", followSystemTheme);
-  document.addEventListener("click", handleDelegatedThemeToggle);
   document.addEventListener("visibilitychange", handleVisibilityChange);
   window.addEventListener("birdbox:authenticated", showApplication);
   window.addEventListener("birdbox:auth-required", handleAuthRequired);
@@ -418,7 +411,6 @@ onBeforeUnmount(() => {
   stopRuntimeMonitor();
   if (reconciliationTimer !== null) window.clearTimeout(reconciliationTimer);
   systemThemeQuery?.removeEventListener("change", followSystemTheme);
-  document.removeEventListener("click", handleDelegatedThemeToggle);
   document.removeEventListener("visibilitychange", handleVisibilityChange);
   window.removeEventListener("birdbox:authenticated", showApplication);
   window.removeEventListener("birdbox:auth-required", handleAuthRequired);
@@ -433,39 +425,25 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <AuthView />
+  <AuthView :theme="theme" @toggle-theme="toggleTheme" />
 
-  <header v-if="authenticated" id="appHeader" class="app-header">
-    <div class="brand-block"><div class="brand-mark" aria-hidden="true">B</div><div><h1>Birdbox</h1><p>BIRD 2 控制台</p></div></div>
-    <div class="header-actions">
-      <div class="global-state-wrap">
-        <span id="globalState" class="global-state" :class="globalHealth.status" :title="globalHealthDetails.join('\n')" :aria-label="globalHealth.text" aria-describedby="globalStateTooltip" tabindex="0"><i></i>{{ globalHealth.text }}</span>
-        <div id="globalStateTooltip" class="global-state-tooltip" role="tooltip">
-          <strong>节点状态详情</strong>
-          <span v-for="detail in globalHealthDetails" :key="detail">{{ detail }}</span>
-        </div>
-      </div>
-      <button id="themeToggle" class="icon-button theme-toggle" type="button" :title="themeActionLabel" :aria-label="themeActionLabel" @click="toggleTheme"><span aria-hidden="true">{{ theme === "dark" ? "☀" : "☾" }}</span></button>
-      <button id="accountButton" class="header-command" type="button" @click="openAccountSettings">设置</button>
-      <button id="logoutButton" class="header-command" type="button" @click="logout">退出</button>
-      <button id="refreshButton" class="icon-button" :class="{ loading }" type="button" title="刷新状态" aria-label="刷新状态" :aria-busy="loading" :disabled="loading" @click="refresh()">↻</button>
-    </div>
-  </header>
+  <ConsoleHeader v-if="authenticated" :theme="theme" :active="activeWorkspace"
+    :health="globalHealth" :details="globalHealthDetails" :loading="loading"
+    @toggle-theme="toggleTheme" @select="activateWorkspace" @refresh="refresh()"
+    @jump="quickJump?.open()" @settings="openAccountSettings" @logout="logout" />
+  <QuickJump v-if="authenticated" ref="quickJump" @navigate="navigate" />
 
   <main v-if="authenticated" id="appMain">
-    <nav class="workspace-tabs" role="tablist" aria-label="Birdbox 工作区">
-      <button id="sessionWorkspaceTab" class="workspace-tab" :class="{ active: activeWorkspace === 'sessionWorkspace' }" type="button" role="tab" :aria-selected="activeWorkspace === 'sessionWorkspace'" aria-controls="sessionWorkspace" data-workspace="sessionWorkspace" :tabindex="activeWorkspace === 'sessionWorkspace' ? 0 : -1" @click="activateWorkspace('sessionWorkspace')" @keydown="moveWorkspaceTab($event, 0)">eBGP 管理</button>
-      <button id="ibgpWorkspaceTab" class="workspace-tab" :class="{ active: activeWorkspace === 'ibgpWorkspace' }" type="button" role="tab" :aria-selected="activeWorkspace === 'ibgpWorkspace'" aria-controls="ibgpWorkspace" data-workspace="ibgpWorkspace" :tabindex="activeWorkspace === 'ibgpWorkspace' ? 0 : -1" @click="activateWorkspace('ibgpWorkspace')" @keydown="moveWorkspaceTab($event, 1)">iBGP 管理</button>
-      <button id="ospfWorkspaceTab" class="workspace-tab" :class="{ active: activeWorkspace === 'ospfWorkspace' }" type="button" role="tab" :aria-selected="activeWorkspace === 'ospfWorkspace'" aria-controls="ospfWorkspace" data-workspace="ospfWorkspace" :tabindex="activeWorkspace === 'ospfWorkspace' ? 0 : -1" @click="activateWorkspace('ospfWorkspace')" @keydown="moveWorkspaceTab($event, 2)">OSPF 管理</button>
-      <button id="resourceWorkspaceTab" class="workspace-tab" :class="{ active: activeWorkspace === 'resourceWorkspace' }" type="button" role="tab" :aria-selected="activeWorkspace === 'resourceWorkspace'" aria-controls="resourceWorkspace" data-workspace="resourceWorkspace" :tabindex="activeWorkspace === 'resourceWorkspace' ? 0 : -1" @click="activateWorkspace('resourceWorkspace')" @keydown="moveWorkspaceTab($event, 3)">资源管理</button>
-    </nav>
-
+    <div v-if="dashboardError" role="alert" class="dashboard-alert">
+      <UiIcon name="warning" />
+      <span>{{ dashboard ? '刷新失败，当前显示上次获取的数据。' : '无法加载控制器数据，请检查网络和服务状态。' }}</span>
+      <button class="secondary-button" :disabled="loading" @click="refresh()">重试</button>
+    </div>
     <div id="sessionWorkspace" class="workspace-panel" role="tabpanel" aria-labelledby="sessionWorkspaceTab" :hidden="activeWorkspace !== 'sessionWorkspace'">
-      <div id="dashboardOverviewApp" class="dashboard-overview-host"><DashboardOverview /></div>
-      <div class="workspace-grid session-workspace-grid" :class="{ 'single-column': !dashboard?.node }">
-        <div id="sessionEditorApp"><SessionEditor /></div>
+      <div id="dashboardOverviewApp" class="dashboard-overview-host"><DashboardOverview ref="overview" :select="selectDashboard" /></div>
+      <div v-show="dashboard?.node" class="session-workspace-grid" :class="{ 'single-column': !hasExternalPeers }">
+        <div v-show="hasExternalPeers" id="sessionEditorApp"><SessionEditor /></div>
         <section v-if="dashboard?.node" class="inspect-section" aria-labelledby="inspectTitle">
-          <div class="section-heading compact"><div><p class="eyebrow">运行详情</p><h2 id="inspectTitle">节点会话</h2></div><div id="sessionControlApp"><SessionControlButton /></div></div>
           <div id="dashboardRuntimeApp"><DashboardRuntime /></div>
         </section>
       </div>
@@ -483,7 +461,7 @@ onBeforeUnmount(() => {
   </main>
 
   <div id="operationStatus" class="visually-hidden" role="status" aria-live="polite">{{ mutationPresentation?.title ?? "" }}</div>
-  <div id="toastRegion" class="toast-region" aria-live="assertive"><div v-for="item in toasts" :key="item.id" class="toast" :class="item.type">{{ item.message }}</div></div>
+  <ToastRegion v-if="authenticated" ref="notices" />
   <div v-if="authenticated" id="routeDetailsApp"><RouteDetailsDialog /></div>
   <div v-if="authenticated" id="protocolDetailsApp"><ProtocolDetailsDialog /></div>
   <div v-if="authenticated" id="routePathApp"><RoutePathDialog /></div>
@@ -493,25 +471,29 @@ onBeforeUnmount(() => {
   </dialog>
 
   <dialog v-if="authenticated" id="ospfWarningDialog" ref="ospfWarningDialog" class="editor-dialog ospf-warning-dialog" aria-labelledby="ospfWarningTitle" aria-describedby="ospfWarningDetail" @cancel.prevent="closeOspfWarning">
-    <div class="dialog-head"><span class="dialog-icon warning">!</span><div><p class="eyebrow">OSPF MANAGEMENT</p><h2 id="ospfWarningTitle">应用 OSPF 配置前请确认</h2></div></div>
+    <div class="dialog-head"><span class="dialog-icon warning"><UiIcon name="warning" :size="22" /></span><div><p class="eyebrow">OSPF MANAGEMENT</p><h2 id="ospfWarningTitle">应用 OSPF 配置前请确认</h2></div></div>
     <p id="ospfWarningDetail" class="ospf-warning-copy">保存并应用会对受管节点执行 BIRD 配置检查、部署和重载。建议先执行预检，并确认已有配置备份和可用的回滚条件。</p>
     <div class="dialog-actions"><button class="secondary-button" type="button" @click="closeOspfWarning">返回</button><button class="primary-button danger" type="button" @click="confirmOspfWarning">我已了解风险，继续</button></div>
   </dialog>
 
-  <dialog v-if="authenticated" id="passwordDialog" ref="accountDialog" class="editor-dialog account-settings-dialog" aria-labelledby="passwordDialogTitle" @cancel.prevent="closeAccountSettings">
+  <dialog v-if="authenticated" id="passwordDialog" ref="accountDialog" class="editor-dialog form-dialog account-settings-dialog" aria-labelledby="passwordDialogTitle" @cancel.prevent="closeAccountSettings">
     <form id="passwordForm" ref="passwordForm" :aria-busy="passwordPending" @submit.prevent="changePassword">
-      <div class="dialog-head"><span class="dialog-icon">A</span><div><p class="eyebrow">ADMIN</p><h2 id="passwordDialogTitle">账户设置</h2></div></div>
-      <div id="accountSessionsApp"><AccountSessions /></div>
-      <section class="password-settings-section" aria-labelledby="changePasswordTitle">
-        <h3 id="changePasswordTitle">修改管理密码</h3>
-        <div class="dialog-grid single-column-dialog account-password-fields">
-          <div class="field full-width"><label for="currentPassword">当前密码</label><input id="currentPassword" v-model="currentPassword" type="password" maxlength="128" autocomplete="current-password" required></div>
-          <div class="field full-width"><label for="newPassword">新密码</label><input id="newPassword" v-model="newPassword" type="password" minlength="10" maxlength="128" autocomplete="new-password" required></div>
-          <div class="field full-width"><label for="newPasswordConfirmation">确认新密码</label><input id="newPasswordConfirmation" v-model="newPasswordConfirmation" type="password" minlength="10" maxlength="128" autocomplete="new-password" required></div>
-          <p v-if="passwordError" id="passwordError" class="auth-error full-width" role="alert">{{ passwordError }}</p>
-        </div>
-      </section>
-      <div class="dialog-actions"><button class="secondary-button" type="button" data-close="passwordDialog" :disabled="passwordPending" @click="closeAccountSettings">关闭</button><button id="savePasswordButton" class="primary-button" type="submit" :disabled="passwordPending">{{ passwordPending ? "正在更新密码" : "更新密码" }}</button></div>
+      <FormHeader title-id="passwordDialogTitle" title="账户设置" icon="user" :busy="passwordPending" close-label="返回控制台" @close="closeAccountSettings">
+        管理登录会话与访问密码
+      </FormHeader>
+      <div class="form-body">
+        <div id="accountSessionsApp"><AccountSessions /></div>
+        <section class="password-settings-section" aria-labelledby="changePasswordTitle">
+          <h3 id="changePasswordTitle">修改管理密码</h3>
+          <div class="dialog-grid account-password-fields">
+            <div class="field full-width"><label for="currentPassword">当前密码</label><input id="currentPassword" v-model="currentPassword" type="password" maxlength="128" autocomplete="current-password" required></div>
+            <div class="field"><label for="newPassword">新密码</label><input id="newPassword" placeholder="至少 10 个字符" v-model="newPassword" type="password" minlength="10" maxlength="128" autocomplete="new-password" required></div>
+            <div class="field"><label for="newPasswordConfirmation">确认新密码</label><input id="newPasswordConfirmation" v-model="newPasswordConfirmation" type="password" minlength="10" maxlength="128" autocomplete="new-password" required></div>
+            <p v-if="passwordError" id="passwordError" class="auth-error full-width" role="alert">{{ passwordError }}</p>
+          </div>
+        </section>
+      </div>
+      <div class="dialog-actions form-footer"><button class="secondary-button" type="button" data-close="passwordDialog" :disabled="passwordPending" @click="closeAccountSettings">关闭</button><button id="savePasswordButton" class="primary-button" type="submit" :disabled="passwordPending">{{ passwordPending ? "正在更新密码" : "更新密码" }}</button></div>
     </form>
   </dialog>
 </template>

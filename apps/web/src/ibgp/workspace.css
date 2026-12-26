@@ -1,0 +1,72 @@
+.ibgp-connection-panel { scroll-margin-top: 16px; }
+.ibgp-connection-panel .panel-head { flex-wrap: wrap; gap: 8px; margin-bottom: 10px; }
+.ibgp-connection-panel h3 { display: flex; align-items: center; gap: 8px; font-size: 17px; }
+.ibgp-connection-panel h3 svg { color: var(--accent); }
+.ibgp-map-actions { display: flex; gap: 8px; align-items: center; }
+.ibgp-map-actions button { min-height: 36px; padding: 6px 10px; font-size: 13px; }
+.ibgp-map-actions button:last-child { color: var(--accent); background: var(--accent-soft); border-color: var(--accent-border); }
+.ibgp-map-hint { display: flex; gap: 12px; align-items: center; justify-content: space-between; font-size: 12px; color: var(--muted); }
+.ibgp-pair-workspace { scroll-margin-top: 14px; }
+.ibgp-pair-heading { flex-wrap: wrap; }
+.ibgp-pair-heading > div, .ibgp-pair-heading .ibgp-status { min-width: 0; white-space: normal; overflow-wrap: anywhere; }
+.ibgp-pair-heading .ibgp-pair-status { display: flex; margin-left: 0; flex-wrap: wrap; gap: 8px 14px; }
+.ibgp-pair-heading .ibgp-pair-jump { display: flex; gap: 6px; flex-wrap: wrap; }
+.ibgp-pair-jump button[aria-pressed=true] { border-color: var(--accent-border); background: var(--accent-soft); color: var(--accent); }
+.ibgp-pair-workspace .ibgp-mobile-back { display: none; }
+.ibgp-choices h3 { margin: 0; font-size: 17px; }
+.ibgp-choices p { color: var(--muted); font-size: 13px; margin: 6px 0 16px; overflow-wrap: anywhere; }
+.ibgp-choice-list { display: grid; max-height: 470px; overflow-y: auto; gap: 8px; }
+.ibgp-choice-list button {
+  display: grid; grid-template-columns: 22px minmax(0, 1fr) 16px; gap: 10px; padding: 12px;
+  align-items: center; text-align: left; color: var(--ink); background: var(--surface-soft);
+  border: 1px solid var(--line); border-radius: 8px; font-size: 13px;
+}
+.ibgp-choice-list button:hover { border-color: var(--accent-border); background: var(--accent-soft); }
+.ibgp-choice-list button:focus-visible { outline-offset: -2px; }
+.ibgp-choice-list button span { overflow-wrap: anywhere; }
+.ibgp-choice-list button small { display: block; color: var(--muted); margin-top: 3px; font: 12px var(--font-mono); }
+.ibgp-choice-list button svg { color: var(--accent); }
+@media (max-width: 1099px) {
+  .ibgp-pair-workspace .ibgp-mobile-back { display: inline-flex; margin-bottom: 12px; color: var(--accent); font-size: 13px; }
+  .ibgp-choices { display: none; }
+}
+.ibgp-stage { display: flex; gap: 16px; margin-bottom: 16px; align-items: center; justify-content: space-between; }
+.ibgp-stage .protocol-workflow, .ibgp-stage .protocol-context-strip { margin: 0; }
+.ibgp-stage .protocol-context-strip { padding: 0; background: none; border: none; }
+.ibgp-stage .protocol-workflow button { gap: 8px; align-items: center; padding: 6px 13px 6px 9px; }
+.ibgp-pair-heading .pair-title { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 14px; width: 100%; }
+.pair-title h3 { font-size: 17px; margin-right: auto; }
+.pair-title .compact-toggle { align-self: center; min-height: 32px; padding: 4px 8px; border-color: var(--line); }
+.ibgp-pair-heading .ibgp-pair-jump button { min-height: 36px !important; overflow-wrap: anywhere; font-size: 12px; }
+.ibgp-pair-workspace > .protocol-help { margin: 0 0 16px; }
+.ibgp-domain-strip { grid-template-columns: minmax(0, 1.4fr) minmax(0, 1fr); width: 100%; }
+.ibgp-map-hint { min-height: 42px; }
+.ibgp-touch-hint { display: none; }
+.ibgp-connection-panel .connection-bar { padding: 3px; }
+@media (max-width: 820px) {
+  .ibgp-stage { flex-direction: column; align-items: stretch; gap: 10px; }
+  .ibgp-stage .protocol-context-strip { justify-content: space-between; }
+  .ibgp-stage .protocol-workflow button { gap: 5px; padding-inline: 5px; }
+}
+@media (max-width: 700px) {
+  .ibgp-heading { margin-bottom: 12px; }
+  .ibgp-heading .section-note { display: none; }
+  .ibgp-heading:not(:has(select)) { align-items: center; }
+  .ibgp-heading .ibgp-toolbar:not(:has(select)) { width: auto; }
+  .ibgp-toolbar select { min-width: 100px; }
+  .ibgp-toolbar button { padding-inline: 8px; font-size: 12px; }
+  .ibgp-toolbar .text-danger-button { padding-inline: 4px; }
+  .ibgp-map-actions button { font-size: 12px; padding-inline: 7px; }
+  .ibgp-connection-panel { min-height: 92px; display: grid; align-content: center; }
+  .ibgp-connection-panel.choosing .panel-head { display: none; }
+  .ibgp-map-hint { min-height: 32px; flex-wrap: wrap; gap: 6px; }
+  .ibgp-desktop-hint { display: none; }
+  .ibgp-touch-hint { display: inline; }
+  .ibgp-connection-panel .connection-bar .connection-hint { padding: 3px 32px 3px 7px; }
+  .ibgp-connection-panel .connection-bar { padding: 6px; }
+  .ibgp-pair-jump button { flex: 1; }
+}
+@media (max-width: 369px) {
+  .ibgp-toolbar .ui-icon, .ibgp-stage .protocol-step-number { display: none; }
+  .ibgp-stage .protocol-workflow button { justify-content: center; text-align: center; min-height: 36px; }
+}

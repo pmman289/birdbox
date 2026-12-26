@@ -77,7 +77,7 @@ const visibleFilters = computed(() =>
     <div class="subsection-head ibgp-side-heading">
       <div>
         <div class="ibgp-side-title"><span class="ibgp-side-label">{{ side === "left" ? "端点 A" : "端点 B" }}</span><h3>{{ nodeName }}</h3></div>
-        <span>连接到 {{ peer.name }} · {{ peer.address }}</span>
+        <span>连接到 {{ peer.name }} · {{ peer.address || "待设置 IGP 地址" }}</span>
       </div>
       <span class="status-pill unconfigured">iBGP</span>
     </div>
@@ -92,25 +92,27 @@ const visibleFilters = computed(() =>
           maxlength="48"
         />
       </div>
-      <div class="field ibgp-transport-field">
-        <label :for="`${formId}-local-address`">本端 BGP 地址（IGP / Loopback）</label>
-        <input
-          :id="`${formId}-local-address`"
-          v-model.trim="localAddress"
-          placeholder="IPv4 或 IPv6 地址"
-          autocomplete="off"
-        />
-        <small class="field-hint">同域内使用该节点原地址的会话会同步更新。</small>
-      </div>
       <div class="field">
         <label :for="`${formId}-port`">本地端口</label
         ><input
           :id="`${formId}-port`"
           v-model.number="model.localPort"
           type="number"
+          inputmode="numeric"
           min="1"
           max="65535"
         />
+      </div>
+      <div class="field full-width ibgp-transport-field">
+        <label :for="`${formId}-local-address`">本端 BGP 地址（IGP / Loopback）</label>
+        <input
+          :id="`${formId}-local-address`"
+          v-model.trim="localAddress"
+          placeholder="IPv4 或 IPv6 地址"
+          autocomplete="off"
+          :aria-describedby="`${formId}-address-hint`"
+        />
+        <small :id="`${formId}-address-hint`" class="field-hint">同域内使用该节点原地址的会话会同步更新。</small>
       </div>
       <label class="compact-toggle"
         ><span>将对端作为 RR Client</span
@@ -118,12 +120,12 @@ const visibleFilters = computed(() =>
           aria-hidden="true"
         ></i
       ></label>
-      <div class="field full-width">
+      <div class="field">
         <label :for="clusterInputId">本端 RR Cluster ID</label
         ><input
           :id="clusterInputId"
           v-model.trim="model.bgp.rrClusterId"
-          placeholder="可选；同一 RR 集群通常保持一致"
+          placeholder="可选，同一集群保持一致"
         />
       </div>
     </div>

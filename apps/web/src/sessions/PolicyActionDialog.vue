@@ -1,5 +1,6 @@
 <script setup lang="ts">
-import { computed, nextTick, ref } from "vue";
+import FormHeader from "../shared/FormHeader.vue";
+import { computed, useId, nextTick, ref } from "vue";
 
 import type { ResourceMutationResponse } from "@birdbox/contracts/api";
 import type {
@@ -20,6 +21,7 @@ import { resourceScopeShortLabel } from "../shared/resource-scope";
 type Direction = "import" | "export";
 type ActionType = "local_pref" | "prepend" | "community";
 
+const fieldId = useId();
 const props = defineProps<{
   localAsn: number | null;
   nodeId?: string | null;
@@ -236,161 +238,158 @@ defineExpose({ open });
 <template>
   <dialog
     ref="dialog"
-    class="editor-dialog policy-action-dialog"
+    class="editor-dialog form-dialog policy-action-dialog"
+    :aria-labelledby="fieldId + '-title'"
     @cancel.prevent="close"
   >
     <form ref="form" @submit.prevent="save">
-      <div class="dialog-head">
-        <span class="dialog-icon">F</span>
-        <div>
-          <p class="eyebrow">POLICY ACTION</p>
-          <h2>生成策略属性动作</h2>
-        </div>
-      </div>
-      <div class="dialog-grid">
-        <div class="field full-width">
-          <label>显示名称 / 备注</label
-          ><input
-            v-model="label"
-            maxlength="80"
-            required
-            @input="syncGeneratedName"
-          />
-        </div>
-        <div class="field full-width">
-          <label>BIRD Function 名称</label
-          ><input
-            v-model="name"
-            pattern="[A-Za-z_][A-Za-z0-9_]*"
-            maxlength="64"
-            required
-          />
-        </div>
-        <div class="field full-width">
-          <label>筛选表达式</label
-          ><textarea
-            v-model="condition"
-            class="compact-code-editor policy-action-condition"
-            spellcheck="false"
-            required
-            placeholder="net ~ CUSTOMER_ROUTES"
-          ></textarea
-          ><small class="field-help"
-            >填写 BIRD 表达式本身，不需要写 if 或 then。</small
-          >
-        </div>
-        <div class="field full-width">
-          <label>快速插入 CIDR Define</label
-          ><select
-            @change="
-              insertDefine(($event.currentTarget as HTMLSelectElement).value)
-            "
-          >
-            <option value="">不选择</option>
-            <option
-              v-for="resource in availableDefines"
-              :key="resource.id"
-              :value="resource.name"
-            >
-              {{ resource.name }} · {{ resourceScopeShortLabel(resource, nodeId) }}
-            </option>
-          </select>
-        </div>
-        <div class="field full-width">
-          <label>属性动作</label
-          ><select
-            v-model="action"
-            @change="
-              label = defaultLabel();
-              syncGeneratedName();
-            "
-          >
-            <option
-              v-for="option in actionOptions"
-              :key="option.value"
-              :value="option.value"
-            >
-              {{ option.label }}
-            </option>
-          </select>
-        </div>
-        <div v-if="action === 'local_pref'" class="field full-width">
-          <label>Local Preference</label
-          ><input
-            v-model.number="localPref"
-            type="number"
-            min="0"
-            max="4294967295"
-            required
-            placeholder="例如 200"
-          />
-        </div>
-        <template v-if="action === 'prepend'">
+      <FormHeader :title-id="fieldId + '-title'" title="生成策略属性动作" icon="policy" :busy="pending" @close="close">
+        设置匹配条件和动作，生成可复用的 BIRD Function。
+      </FormHeader>
+      <div class="form-body">
+        <div class="dialog-grid">
           <div class="field">
-            <label>prepend ASN</label
-            ><select v-model="prependMode">
-              <option value="local">本地 ASN</option>
-              <option value="custom">自定义 ASN</option>
-            </select>
-          </div>
-          <div class="field">
-            <label>自定义 ASN</label
-            ><input
-              v-model.number="prependAsn"
-              type="number"
-              min="1"
-              max="4294967295"
-              :disabled="prependMode !== 'custom'"
-              :required="prependMode === 'custom'"
+            <label :for="fieldId + '-label'">显示名称 / 备注</label>
+            <input :id="fieldId + '-label'"
+              v-model="label"
+              maxlength="80"
+              required
+              @input="syncGeneratedName"
             />
           </div>
           <div class="field">
-            <label>次数</label
-            ><input
-              v-model.number="prependCount"
-              type="number"
-              min="1"
-              max="20"
+            <label :for="fieldId + '-name'">BIRD Function 名称</label>
+            <input :id="fieldId + '-name'"
+              v-model="name"
+              pattern="[A-Za-z_][A-Za-z0-9_]*"
+              maxlength="64"
               required
             />
           </div>
-        </template>
-        <template v-if="action === 'community'">
-          <div class="field">
-            <label>Community 操作</label
-            ><select v-model="communityOperation">
-              <option value="add">添加</option>
-              <option value="delete">删除指定值</option>
-              <option value="empty">删除全部</option>
-            </select>
-          </div>
-          <div class="field">
-            <label>Community 类型</label
-            ><select
-              v-model="communityKind"
-              :disabled="communityOperation === 'empty'"
-            >
-              <option value="standard">Standard</option>
-              <option value="large">Large</option>
-            </select>
-          </div>
           <div class="field full-width">
-            <label>Community 值</label
-            ><textarea
-              v-model="communityValues"
-              class="compact-code-editor"
+            <label :for="fieldId + '-condition'">筛选表达式</label>
+            <textarea :id="fieldId + '-condition'"
+              v-model="condition"
+              class="compact-code-editor policy-action-condition"
               spellcheck="false"
-              :disabled="communityOperation === 'empty'"
-              :required="communityOperation !== 'empty'"
-              placeholder="65001:100&#10;65001:200"
-            ></textarea>
+              required
+              placeholder="net ~ CUSTOMER_ROUTES"
+            ></textarea
+            ><small class="field-help"
+              >填写 BIRD 表达式本身，不需要写 if 或 then。</small
+            >
           </div>
-        </template>
-        <p class="auth-error full-width" role="alert" :hidden="!errorMessage">
-          {{ errorMessage }}
-        </p>
+          <div class="field">
+            <label :for="fieldId + '-insertDefine'">快速插入 CIDR Define</label>
+            <select :id="fieldId + '-insertDefine'"
+              @change="
+                insertDefine(($event.currentTarget as HTMLSelectElement).value)
+              "
+            >
+              <option value="">不选择</option>
+              <option
+                v-for="resource in availableDefines"
+                :key="resource.id"
+                :value="resource.name"
+              >
+                {{ resource.name }} · {{ resourceScopeShortLabel(resource, nodeId) }}
+              </option>
+            </select>
+          </div>
+          <div class="field">
+            <label :for="fieldId + '-action'">属性动作</label>
+            <select :id="fieldId + '-action'"
+              v-model="action"
+              @change="
+                label = defaultLabel();
+                syncGeneratedName();
+              "
+            >
+              <option
+                v-for="option in actionOptions"
+                :key="option.value"
+                :value="option.value"
+              >
+                {{ option.label }}
+              </option>
+            </select>
+          </div>
+          <div v-if="action === 'local_pref'" class="field full-width">
+            <label :for="fieldId + '-localPref'">Local Preference</label>
+            <input :id="fieldId + '-localPref'"
+              v-model.number="localPref"
+              type="number"
+              min="0"
+              max="4294967295"
+              required
+              placeholder="例如 200"
+            />
+          </div>
+          <template v-if="action === 'prepend'">
+            <div class="field">
+              <label :for="fieldId + '-prependMode'">prepend ASN</label><select :id="fieldId + '-prependMode'" v-model="prependMode">
+                <option value="local">本地 ASN</option>
+                <option value="custom">自定义 ASN</option>
+              </select>
+            </div>
+            <div class="field">
+              <label :for="fieldId + '-prependAsn'">自定义 ASN</label>
+              <input :id="fieldId + '-prependAsn'"
+                v-model.number="prependAsn"
+                type="number"
+                min="1"
+                max="4294967295"
+                :disabled="prependMode !== 'custom'"
+                :required="prependMode === 'custom'"
+              />
+            </div>
+            <div class="field">
+              <label :for="fieldId + '-prependCount'">次数</label>
+              <input :id="fieldId + '-prependCount'"
+                v-model.number="prependCount"
+                type="number"
+                min="1"
+                max="20"
+                required
+              />
+            </div>
+          </template>
+          <template v-if="action === 'community'">
+            <div class="field">
+              <label :for="fieldId + '-communityOperation'">Community 操作</label><select :id="fieldId + '-communityOperation'" v-model="communityOperation">
+                <option value="add">添加</option>
+                <option value="delete">删除指定值</option>
+                <option value="empty">删除全部</option>
+              </select>
+            </div>
+            <div class="field">
+              <label :for="fieldId + '-communityKind'">Community 类型</label>
+              <select :id="fieldId + '-communityKind'"
+                v-model="communityKind"
+                :disabled="communityOperation === 'empty'"
+              >
+                <option value="standard">Standard</option>
+                <option value="large">Large</option>
+              </select>
+            </div>
+            <div class="field full-width">
+              <label :for="fieldId + '-communityValues'">Community 值</label>
+              <textarea :id="fieldId + '-communityValues'"
+                v-model="communityValues"
+                class="compact-code-editor"
+                spellcheck="false"
+                :disabled="communityOperation === 'empty'"
+                :required="communityOperation !== 'empty'"
+                placeholder="65001:100&#10;65001:200"
+              ></textarea>
+            </div>
+          </template>
+          <p class="auth-error full-width" role="alert" :hidden="!errorMessage">
+            {{ errorMessage }}
+          </p>
+        </div>
       </div>
-      <div class="dialog-actions">
+      <div class="dialog-actions form-footer">
         <button
           class="secondary-button"
           type="button"

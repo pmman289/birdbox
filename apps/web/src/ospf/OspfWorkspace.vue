@@ -1,4 +1,7 @@
 <script setup lang="ts">
+import FormHeader from "../shared/FormHeader.vue";
+import { scrollBehavior } from "../shared/motion";
+import UiIcon from "../shared/UiIcon.vue";
 import { credentialSafeSummary } from "@birdbox/contracts/credential-fields";
 import { runtimeStateClass } from "./runtime-summary";
 import { useOspfRuntime } from "./use-ospf-runtime";
@@ -6,19 +9,26 @@ import { useLinkInterfaces } from "./use-link-interfaces";
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, useTemplateRef, watch } from "vue";
 import PolicyEditor from "../sessions/PolicyEditor.vue";
 import {
-  defaultTopologyPosition, groupParallelLinks, nodePairKey, topologyLines,
+  defaultTopologyPosition, groupParallelLinks, nodePairKey, topologyLines, projectPosition, unprojectPosition,
   TOPOLOGY_HEIGHT, TOPOLOGY_WIDTH, type OspfNodePosition,
 } from "./topology-geometry";
 import { domainLink, domainSelection, editorLink, readDomains, rebaseDomain, type DomainSnapshot, type EditorLink as OspfLink } from "./domain-draft";
 import { defaultProtocolOptions, domainSignature, emptyInterfaceOptions } from "./domain-signature";
 import { useOspfPreview } from "./use-ospf-preview";
-import { useTopologyViewport } from "./use-topology-viewport";
+import { useTopologyViewport } from "../topology/use-topology-viewport";
+import { useConnectionSelection } from "../topology/use-connection-selection";
+import ConnectionBar from "../topology/ConnectionBar.vue";
+import TopologyConnector from "../topology/TopologyConnector.vue";
+import TopologyControls from "../topology/TopologyControls.vue";
 import OspfRoutePathDialog from "./OspfRoutePathDialog.vue";
 import type { PathNode } from "./route-path";
 import OspfOverview from "./OspfOverview.vue";
 import OspfApplyDialog, { type OspfApplyNode } from "./OspfApplyDialog.vue";
 import OspfRuntimeDrawer from "./OspfRuntimeDrawer.vue";
 import OspfInterfaceField from "./OspfInterfaceField.vue";
+import OspfAreaEntries from "./OspfAreaEntries.vue";
+import OspfVirtualLinks from "./OspfVirtualLinks.vue";
+import OspfPasswordFields from "./OspfPasswordFields.vue";
 import type {
   ChannelPolicy,
   PolicyDefine,
@@ -92,14 +102,17 @@ const overviewNodes = computed(() => nodes.value.filter((node) => nodeConfigs.va
   v3: nodeConfigs.value[node.id]?.versions.includes("ospfv3") ? node.v3 : "未启用",
   neighbors: node.neighbors,
   routes: node.routes,
-  error: runtimeByNode.value[node.id]?.error ?? null,
+  error: runtimeLoadError.value || runtimeByNode.value[node.id]?.error || null,
 })));
+const selectedRuntimeError = computed(() => runtimeLoadError.value || selectedRuntime.value.error);
+const hasSelectedRuntime = computed(() => !!runtimeByNode.value[selectedNodeId.value] && !selectedRuntimeError.value);
 type OspfInspectorTarget =
   | { kind: "domain" }
   | { kind: "node"; nodeId: string }
   | { kind: "link"; linkId: string }
   | { kind: "area"; areaId: string };
 const inspectorTarget = ref<OspfInspectorTarget>({ kind: "domain" });
+const showNodePanel = computed(() => ["domain", "node"].includes(inspectorTarget.value.kind));
 const inspectorElement = ref<HTMLElement | null>(null);
 async function revealInspector(): Promise<void> {
   await nextTick();
@@ -160,10 +173,6 @@ function ensurePasswordOptions(options: OspfInterfaceOptions): OspfPasswordOptio
   if (!options.passwordOptions) options.passwordOptions = {};
   return options.passwordOptions;
 }
-function ensureVirtualPasswordOptions(link: OspfVirtualLink): OspfPasswordOptions {
-  if (!link.passwordOptions) link.passwordOptions = {};
-  return link.passwordOptions;
-}
 function stabilizeDraftForSerialization(): void {
   for (const link of links.value) ensureLinkEndpointOptions(link);
   for (const area of configuredAreas.value) if (!areaOptions.value[area]) areaOptions.value = { ...areaOptions.value, [area]: {} };
@@ -200,40 +209,23 @@ function setNeighborText(link: OspfLink, value: string): void {
 const search = ref("");
 const links = ref<OspfLink[]>([]);
 const selectedLinkId = ref<string | null>(null);
-const showAddLink = ref(false);
-const addLinkPanel = ref<HTMLElement | null>(null);
-const linkConnectMode = ref(false);
-const linkConnectFirstNodeId = ref<string | null>(null);
-const linkDraftFrom = ref("");
-const linkDraftTo = ref("");
+const addLinkPanel = useTemplateRef<HTMLDialogElement>("addLinkPanel");
 const linkDraftLocalInterface = ref("");
 const linkDraftRemoteInterface = ref("");
 const linkDraftArea = ref("0.0.0.0");
 const linkDraftError = ref("");
-const linkSelectionStep = computed<"a" | "b" | "config">(() => {
-  if (!showAddLink.value || !linkConnectMode.value) return "config";
-  return linkConnectFirstNodeId.value ? "b" : "a";
-});
-const linkSelectionFromId = computed(() =>
-  linkConnectMode.value ? linkConnectFirstNodeId.value : linkDraftFrom.value,
-);
-const linkSelectionToId = computed(() =>
-  linkConnectMode.value ? null : linkDraftTo.value,
-);
-const linkSelectionFromNode = computed(() =>
-  nodes.value.find((node) => node.id === linkSelectionFromId.value) ?? null,
-);
-const linkSelectionToNode = computed(() =>
-  nodes.value.find((node) => node.id === linkSelectionToId.value) ?? null,
-);
-const linkSelectionHint = computed(() => {
-  if (linkSelectionStep.value === "a") {
-    return "第 1 步 · 选择端点 A：点击拓扑中的一个节点。";
-  }
-  if (linkSelectionStep.value === "b") {
-    return `第 2 步 · 选择端点 B：已选 A“${linkSelectionFromNode.value?.name ?? "当前节点"}”，点击任意其他节点完成配对。`;
-  }
-  return `已完成端点选择：${linkSelectionFromNode.value?.name ?? linkDraftFrom.value} ↔ ${linkSelectionToNode.value?.name ?? linkDraftTo.value}。请确认两端接口和 Area。`;
+const connection = useConnectionSelection(() => nodes.value, revealAddLinkConfig);
+const {
+  step: linkSelectionStep, first: linkSelectionFromId, second: linkSelectionToId,
+  from: linkSelectionFromNode, to: linkSelectionToNode, choosing: linkConnectMode,
+} = connection;
+const showAddLink = computed(() => linkSelectionStep.value !== "idle");
+watch(linkSelectionFromId, () => { linkDraftLocalInterface.value = ""; }, { flush: "sync" });
+watch(linkSelectionToId, () => { linkDraftRemoteInterface.value = ""; }, { flush: "sync" });
+watch(linkSelectionStep, step => {
+  if (step !== "config") addLinkPanel.value?.close();
+  if (step === "idle") linkDraftArea.value = "0.0.0.0";
+  linkDraftError.value = "";
 });
 const defaultImportPolicy = (): ChannelPolicy => ({
   mode: "combined",
@@ -343,6 +335,11 @@ const selectedLink = computed(
 );
 type OspfEndpoint = "from" | "to";
 const selectedLinkEndpoint = ref<OspfEndpoint>("from");
+const endpointNames = computed(() => {
+  const link = selectedLink.value;
+  const name = (id: string) => nodes.value.find((node) => node.id === id)?.name ?? id;
+  return { from: link ? name(link.from) : "", to: link ? name(link.to) : "" };
+});
 function cloneInterfaceOptions(value: OspfInterfaceOptions | undefined): OspfInterfaceOptions {
   return JSON.parse(JSON.stringify(value ?? emptyInterfaceOptions())) as OspfInterfaceOptions;
 }
@@ -366,16 +363,29 @@ const globalNodePosition = ref<Record<string, OspfNodePosition>>({});
 
 const dragging = ref<{ id: string; dx: number; dy: number; start: OspfNodePosition; moved: boolean; pointerId: number; target: HTMLElement } | null>(null);
 const suppressNodeClickId = ref<string | null>(null);
-let suppressNodeClickTimer: number | null = null;
 const topologyCanvas = useTemplateRef<HTMLElement>("topologyCanvas");
 const {
-  topologyScale, topologyPan, topologyPosition, topologyCanvasPoint,
-  centerTopologyView, zoomTopology, handleTopologyWheel, startTopologyPan, moveTopologyPan, stopTopologyPan,
-} = useTopologyViewport(topologyCanvas, nodePosition);
+  scale: topologyScale, position: topologyPosition, center: centerTopologyView,
+  compact: compactMap, zoom: zoomTopology, pointAt, viewportEvents, worldStyle, focusPoint,
+} = useTopologyViewport(topologyCanvas, compact => new Map(Object.entries(nodePosition.value)
+  .map(([id, point]) => [id, projectPosition(point, compact)])));
+function topologyCanvasPoint(x: number, y: number) {
+  const point = pointAt(x, y);
+  return point && unprojectPosition(point, compactMap.value);
+}
+function locateNode(id: string): void {
+  if (linkConnectMode.value) connection.choose(id);
+  else focusPoint(topologyPosition(id));
+}
 const layoutSaving = ref(false);
 const layoutSaveError = ref("");
 let layoutSaveQueue: Promise<void> = Promise.resolve();
-watch(() => props.active, active => { if (!active) pathStart.value = null; });
+watch(() => props.active, active => {
+  if (active) return;
+  pathStart.value = null;
+  connection.clear();
+  cancelNodeDrag();
+});
 let domainRequestGeneration = 0;
 let domainAbortController: AbortController | null = null;
 const selectedNode = computed(
@@ -442,60 +452,43 @@ const topologyLinks = computed(() => {
     (link) => nodeIds.has(link.from) && nodeIds.has(link.to),
   );
 });
-// The domain inspector is the first screen most users see. Keep the next
-// action derived from the actual draft so the page explains what to do instead
-// of presenting a collection of unrelated controls.
-const setupNodeReady = computed(() => Object.values(nodeConfigs.value).filter((config) => config.enabled).length >= 2);
-const setupLinkReady = computed(() => topologyLinks.value.length > 0);
-const setupAreaReady = computed(() => setupLinkReady.value && configuredAreas.value.length > 0);
-const setupCurrentStep = computed<"node" | "link" | "area" | "preview">(() => {
-  if (!setupNodeReady.value) return "node";
-  if (!setupLinkReady.value) return "link";
-  if (!setupAreaReady.value) return "area";
-  return "preview";
+const linkChoices = computed(() => {
+  const names = new Map(nodes.value.map(node => [node.id, node.name]));
+  return topologyLinks.value.map(link => ({
+    id: link.id,
+    label: `${names.get(link.from)} (${link.localInterface}) ↔ ${names.get(link.to)} (${link.remoteInterface})`,
+  }));
 });
-const setupCompletedSteps = computed(() => [
-  setupNodeReady.value,
-  setupLinkReady.value,
-  setupAreaReady.value,
-  previewValidated.value,
-].filter(Boolean).length);
-const setupTitle = computed(() => {
-  if (!setupNodeReady.value) return "先选择至少两个受管节点";
-  if (!setupLinkReady.value) return "下一步：添加一条连接";
-  if (!setupAreaReady.value) return "检查连接所属 Area";
-  return previewValidated.value ? "配置已预检，可以应用" : "配置已完成，可以预检";
-});
-const setupDescription = computed(() => {
-  if (!setupNodeReady.value) return "先在拓扑或节点编辑器中启用两个节点，OSPF 才能建立邻接。";
-  if (!setupLinkReady.value) return "点击“添加连接”，再在拓扑上依次点选两个不同节点，接口会自动发现。";
-  if (!setupAreaReady.value) return "确认链路使用的 Area；默认使用 Backbone Area 0.0.0.0。";
-  return previewValidated.value
-    ? "变更摘要已经生成，确认受影响节点后即可应用。"
-    : "服务端会为每个节点生成配置并检查错误，预检通过后才能应用。";
-});
-const setupActionLabel = computed(() => {
-  if (!setupNodeReady.value) return "开始选择节点";
-  if (!setupLinkReady.value) return "添加连接";
-  if (!setupAreaReady.value) return "检查 Area";
-  return previewValidated.value ? "查看变更" : "预检并查看变更";
+function editLink(id: string): void {
+  const link = topologyLinks.value.find(link => link.id === id);
+  if (link) selectLink(link);
+}
+// Linking enables both endpoints in the draft. There is no separate step
+// for adding them to the domain or configuring the default Area.
+const setup = computed(() => {
+  if (nodes.value.length < 2) return {
+    step: 1, title: "还需要受管节点", action: "管理受管节点",
+    detail: "在资源管理中添加至少两个节点，即可建立链路。",
+  };
+  if (!topologyLinks.value.length) return {
+    step: 1, title: "从加号拖出第一条链路", action: "选择链路端点",
+    detail: "也可以点加号，再点另一个节点。确认两端接口与 Area 后，两个节点会加入草稿。",
+  };
+  if (!previewValidated.value) return {
+    step: 2, title: "检查两端配置", action: "预检并查看变更",
+    detail: "点击线路可修改接口、Area 和 Cost。预检会检查各节点的配置，不会下发变更。",
+  };
+  return {
+    step: 3, title: "配置已通过预检", action: "查看变更",
+    detail: "核对各节点的变更和应用范围，确认后再下发。",
+  };
 });
 function startNextOspfStep(): void {
-  if (setupCurrentStep.value === "node") {
-    const node = nodes.value.find((item) => !nodeConfigs.value[item.id]) ?? nodes.value[0];
-    if (node) selectNode(node);
-    return;
-  }
-  if (setupCurrentStep.value === "link") {
-    openAddLink();
-    return;
-  }
-  if (setupCurrentStep.value === "area") {
-    selectAreaInspector(configuredAreas.value[0] ?? "0.0.0.0");
-    return;
-  }
-  if (previewValidated.value) openOspfPreview();
-  else void previewOspf();
+  if (nodes.value.length < 2) {
+    window.dispatchEvent(new CustomEvent("birdbox:workspace-resource-open", { detail: { target: "nodes" } }));
+  } else if (setup.value.step === 1) openAddLink();
+  else if (setup.value.step === 2) void previewOspf();
+  else openOspfPreview();
 }
 function ensureNodePositions(nextNodes: OspfNode[] = nodes.value): void {
   const validIds = new Set(nextNodes.map((node) => node.id));
@@ -514,6 +507,7 @@ function ensureNodePositions(nextNodes: OspfNode[] = nodes.value): void {
 }
 function resetTopologyLayout(): void {
   if (ospfActionPending.value) return;
+  if (!window.confirm("重新排列并保存所有节点的位置？这将覆盖原有布局。若只想看全节点，请使用画布上的适应视图按钮。")) return;
   const next: Record<string, OspfNodePosition> = {};
   nodes.value.forEach((node, index) => {
     next[node.id] = defaultTopologyPosition(index, nodes.value.length);
@@ -650,6 +644,7 @@ function domainPayload(includeLayout = false) {
   };
 }
 function clearOspfDraft(): void {
+  connection.clear();
   pathStart.value = null;
   resetRuntime();
   resetConflict();
@@ -680,6 +675,7 @@ function selectOspfDomain(domainId: string, latest = false): void {
   const selection = domainSelection(snapshot, domainId, latest);
   const domain = selection.domain;
   if (!domain) return;
+  connection.clear();
   resetConflict();
   pathStart.value = null;
   storedDraft.value = selection.stored;
@@ -987,15 +983,8 @@ function removeSelectedNodeFromDomain(): void {
   if (selectedNodeId.value) loadNodeConfig(selectedNodeId.value);
   selectDomainInspector();
 }
-function handleTopologyClick(event: MouseEvent): void {
-  const target = (event.target as HTMLElement | null)?.closest<HTMLElement>(".ospf-link-hit-button");
-  const linkId = target?.dataset.linkId;
-  if (!linkId) return;
-  const link = topologyLinks.value.find((item) => item.id === linkId);
-  if (link) selectLink(link);
-}
 function selectLink(link: OspfLink): void {
-  if (ospfActionPending.value) return;
+  if (ospfActionPending.value || linkConnectMode.value) return;
   // Node fields live in the inspector refs until the next node is selected.
   // Persist them before switching to a link editor so a user can move through
   // the topology without silently losing the current node draft.
@@ -1033,7 +1022,7 @@ function ospfPolicySummary(policy: ChannelPolicy): string {
   const count = policy.steps.filter(step => step.type === "function").length;
   return count ? `${count} 个 Function · ${action}` : action;
 }
-const { interfacesForNode, interfaceSource } = useLinkInterfaces(
+const { interfacesForNode, interfaceSource, discoveryHint } = useLinkInterfaces(
   () => dashboard.value?.inventory.nodes ?? [],
   () => {
     if (!props.active) return [];
@@ -1043,60 +1032,25 @@ const { interfacesForNode, interfaceSource } = useLinkInterfaces(
   },
 );
 
-function resetLinkDraft(): void {
-  linkDraftError.value = "";
-  linkDraftLocalInterface.value = "";
-  linkDraftRemoteInterface.value = "";
-}
-function selectLinkSelectionStep(step: "a" | "b" | "config"): void {
-  if (!showAddLink.value || ospfActionPending.value) return;
-  linkDraftError.value = "";
-  if (step === "a") {
-    linkConnectMode.value = true;
-    linkConnectFirstNodeId.value = null;
-    linkDraftLocalInterface.value = "";
-    linkDraftRemoteInterface.value = "";
-    return;
-  }
-  if (step === "b") {
-    if (!linkConnectFirstNodeId.value) return;
-    linkConnectMode.value = true;
-    linkDraftRemoteInterface.value = "";
-    return;
-  }
-  if (linkConnectFirstNodeId.value && linkDraftTo.value && linkDraftTo.value !== linkConnectFirstNodeId.value) {
-    linkConnectMode.value = false;
-  }
-}
 function openAddLink(): void {
-  const first = nodes.value[0]?.id ?? "";
-  const second = nodes.value.find((node) => node.id !== first)?.id ?? first;
-  if (!nodes.value.some((node) => node.id === linkDraftFrom.value)) linkDraftFrom.value = first;
-  if (!nodes.value.some((node) => node.id === linkDraftTo.value) || linkDraftTo.value === linkDraftFrom.value) linkDraftTo.value = second;
-  showAddLink.value = true;
-  linkConnectMode.value = true;
-  linkConnectFirstNodeId.value = null;
-  resetLinkDraft();
+  if (ospfActionPending.value || !ospfDomainsReady.value) return;
+  connection.start();
+  void nextTick(() => topologyCanvas.value?.scrollIntoView({ block: "nearest", behavior: scrollBehavior() }));
 }
-function revealAddLinkConfig(): void {
-  if (!window.matchMedia("(max-width: 700px)").matches) return;
-  void nextTick(() => addLinkPanel.value?.scrollIntoView({ behavior: "smooth", block: "start" }));
+async function revealAddLinkConfig(): Promise<void> {
+  await nextTick();
+  if (linkSelectionStep.value === "config" && !addLinkPanel.value?.open) addLinkPanel.value?.showModal();
 }
 function closeAddLink(): void {
-  showAddLink.value = false;
-  linkConnectMode.value = false;
-  linkConnectFirstNodeId.value = null;
-  linkDraftError.value = "";
+  connection.clear();
 }
 function addLink(): void {
   if (ospfActionPending.value) return;
-  // Preserve edits in the currently selected node before the link operation
-  // updates either endpoint's saved config.
-  if (selectedNodeId.value) saveSelectedNodeConfig();
-  const from = linkDraftFrom.value;
-  const to = linkDraftTo.value;
-  const localInterface = linkDraftLocalInterface.value;
-  const remoteInterface = linkDraftRemoteInterface.value;
+  const from = linkSelectionFromId.value;
+  const to = linkSelectionToId.value;
+  if (!from || !to || !linkSelectionFromNode.value || !linkSelectionToNode.value) return;
+  const localInterface = linkDraftLocalInterface.value.trim();
+  const remoteInterface = linkDraftRemoteInterface.value.trim();
   if (from === to) {
     linkDraftError.value = "本端和对端必须是不同节点";
     return;
@@ -1105,6 +1059,8 @@ function addLink(): void {
     linkDraftError.value = "请选择两端接口";
     return;
   }
+  // Preserve endpoint edits only after the user has confirmed a valid pair.
+  if (selectedNodeId.value) saveSelectedNodeConfig();
   const endpointUsesInterface = (link: OspfLink, nodeId: string, interfaceName: string): boolean =>
     (link.from === nodeId && link.localInterface === interfaceName)
     || (link.to === nodeId && link.remoteInterface === interfaceName);
@@ -1189,18 +1145,21 @@ function addLink(): void {
     }
   }
   selectedLinkId.value = id;
+  selectedLinkEndpoint.value = "from";
   inspectorTarget.value = { kind: "link", linkId: id };
   selectedAreaId.value = null;
   closeAddLink();
+  void revealInspector();
 }
 function startNodeDrag(event: PointerEvent, node: OspfNode): void {
-  if (ospfActionPending.value || event.button !== 0 || !event.isPrimary || dragging.value) return;
+  suppressNodeClickId.value = null;
+  if (linkConnectMode.value || ospfActionPending.value || event.button !== 0 || !event.isPrimary || dragging.value) return;
   const target = event.currentTarget as HTMLElement;
   event.preventDefault();
   const pointAtPointer = topologyCanvasPoint(event.clientX, event.clientY);
   if (!pointAtPointer) return;
   const point = nodePosition.value[node.id];
-  if (!point) return;
+  if (!point || point.locked) return;
   dragging.value = {
     id: node.id,
     start: point,
@@ -1223,67 +1182,31 @@ function dragNode(event: PointerEvent): void {
   drag.moved = true;
   nodePosition.value = { ...nodePosition.value, [drag.id]: { ...drag.start, x, y } };
 }
-function handleNodeClick(node: OspfNode): void {
-  if (suppressNodeClickId.value === node.id) {
+function handleNodeClick(event: MouseEvent, node: OspfNode): void {
+  if (event.detail > 0 && suppressNodeClickId.value === node.id) {
     suppressNodeClickId.value = null;
     return;
   }
-  if (linkConnectMode.value) {
-    if (!linkConnectFirstNodeId.value) {
-      linkConnectFirstNodeId.value = node.id;
-      linkDraftFrom.value = node.id;
-      linkDraftTo.value = nodes.value.find((item) => item.id !== node.id)?.id ?? "";
-      linkDraftError.value = `已选择 ${node.name}，请再选择一个不同节点`;
-      return;
-    }
-    if (linkConnectFirstNodeId.value === node.id) {
-      linkDraftError.value = "请选择另一个节点，不能创建自连接";
-      return;
-    }
-    linkDraftFrom.value = linkConnectFirstNodeId.value;
-    linkDraftTo.value = node.id;
-    linkDraftLocalInterface.value = "";
-    linkDraftRemoteInterface.value = "";
-    linkDraftError.value = "已选择两端节点，请确认自动发现的接口后创建链路";
-    linkConnectMode.value = false;
-    revealAddLinkConfig();
-    return;
-  }
-  selectNode(node);
+  if (linkConnectMode.value) connection.choose(node.id);
+  else selectNode(node);
 }
-function stopNodeDrag(event?: PointerEvent): void {
-  const dragged = dragging.value;
-  if (dragged && event && event.pointerId !== dragged.pointerId) return;
+function cancelNodeDrag(): void {
+  const drag = dragging.value;
   dragging.value = null;
-  if (!dragged) return;
-  if (dragged.target.hasPointerCapture(dragged.pointerId)) {
-    dragged.target.releasePointerCapture(dragged.pointerId);
-  }
-  if (event?.type === "pointercancel") {
-    if (dragged.moved) nodePosition.value = { ...nodePosition.value, [dragged.id]: dragged.start };
-    return;
-  }
-  suppressNodeClickId.value = dragged.id;
-  if (suppressNodeClickTimer !== null) window.clearTimeout(suppressNodeClickTimer);
-  suppressNodeClickTimer = window.setTimeout(() => {
-    suppressNodeClickId.value = null;
-    suppressNodeClickTimer = null;
-  }, 200);
-  if (!dragged.moved) {
-    const node = nodes.value.find((item) => item.id === dragged.id);
-    if (node) {
-      // Pointer-up handles both ordinary selection and connection mode.
-      // Suppress only the synthetic click that follows this same gesture.
-      suppressNodeClickId.value = null;
-      handleNodeClick(node);
-      suppressNodeClickId.value = dragged.id;
-    }
-  }
-  if (dragged.moved) {
-    // A drag must not overwrite another editor's positions for unrelated nodes.
-    const snapshot = { [dragged.id]: { ...nodePosition.value[dragged.id]! } };
-    layoutSaveQueue = layoutSaveQueue.then(() => saveLayout(snapshot));
-  }
+  if (!drag) return;
+  if (drag.moved) nodePosition.value = { ...nodePosition.value, [drag.id]: drag.start };
+  if (drag.target.hasPointerCapture(drag.pointerId)) drag.target.releasePointerCapture(drag.pointerId);
+}
+function stopNodeDrag(event: PointerEvent): void {
+  const drag = dragging.value;
+  if (!drag || event.pointerId !== drag.pointerId) return;
+  if (event.type !== "pointerup") return cancelNodeDrag();
+  dragging.value = null;
+  if (!drag.moved) return;
+  suppressNodeClickId.value = drag.id;
+  // Save only the moved card. A click, cancelled drag or wire gesture never patches layout.
+  const snapshot = { [drag.id]: { ...nodePosition.value[drag.id]! } };
+  layoutSaveQueue = layoutSaveQueue.then(() => saveLayout(snapshot));
 }
 async function saveLayout(snapshot: Record<string, OspfNodePosition> = nodePosition.value): Promise<void> {
   layoutSaving.value = true;
@@ -1323,9 +1246,7 @@ async function saveLayout(snapshot: Record<string, OspfNodePosition> = nodePosit
   }
 }
 onMounted(() => {
-  window.addEventListener("pointermove", dragNode);
-  window.addEventListener("pointerup", stopNodeDrag);
-  window.addEventListener("pointercancel", stopNodeDrag);
+  window.addEventListener("blur", cancelNodeDrag);
 });
 async function loadOspfDomains(saved?: OspfDomainListResponse, preferActive = false): Promise<void> {
   const requestGeneration = ++domainRequestGeneration;
@@ -1391,10 +1312,7 @@ onBeforeUnmount(() => {
   resetConflict();
   domainRequestGeneration += 1;
   domainAbortController?.abort();
-  window.removeEventListener("pointermove", dragNode);
-  window.removeEventListener("pointerup", stopNodeDrag);
-  window.removeEventListener("pointercancel", stopNodeDrag);
-  if (suppressNodeClickTimer !== null) window.clearTimeout(suppressNodeClickTimer);
+  window.removeEventListener("blur", cancelNodeDrag);
 });
 </script>
 
@@ -1438,88 +1356,47 @@ onBeforeUnmount(() => {
     </section>
     <div class="ospf-workbench">
     <section class="ospf-topology-panel" :inert="ospfActionPending !== null">
-      <div class="panel-head">
+      <div v-if="!showAddLink" class="panel-head">
         <div>
-          <h3>OSPF 拓扑</h3>
-          <small
-            >拖动节点调整位置，拖动空白区域平移大型画布；添加链路时按步骤选择端点 A 和端点 B</small
-          >
+          <h3><UiIcon name="topology" :size="19" />OSPF 拓扑</h3>
+          <small>拖动卡片移位，从加号拖出连线</small>
+          <span v-if="layoutSaving" class="ospf-layout-status" role="status">位置保存中…</span>
+          <span v-else-if="layoutSaveError" class="ospf-layout-status error" role="status" :title="layoutSaveError">布局保存失败</span>
         </div>
         <div class="ospf-topology-actions">
-          <span class="status-dot-label"
-            ><i />{{ topologyLinks.length }} 条链路</span
-          ><span v-if="layoutSaving" class="ospf-layout-status">位置保存中…</span
-          ><span v-else-if="layoutSaveError" class="ospf-layout-status error" role="status" :title="layoutSaveError">布局保存失败</span
-          ><span v-else-if="nodes.length" class="ospf-layout-status">位置已保存</span
-          ><button
+          <button
             class="secondary-button compact-button"
             type="button"
             @click="resetTopologyLayout"
             :disabled="!nodes.length"
           >
-            重置拓扑
-          </button
-          ><button
+            重新排列
+          </button>
+          <button
             class="secondary-button compact-button"
             type="button"
             @click="pathStart = selectedNodeId"
             :disabled="!selectedNodeId"
           >
             查询路径
-          </button
-          ><button
-            class="secondary-button compact-button"
+          </button>
+          <button
+            class="secondary-button compact-button add-ospf-link"
             type="button"
+            aria-label="＋ 添加链路"
             @click="openAddLink"
-            :disabled="nodes.length < 2"
+            :disabled="nodes.length < 2 || !ospfDomainsReady"
           >
-            ＋ 添加链路
+            <UiIcon name="plus" :size="16" />添加链路
           </button>
         </div>
       </div>
-      <div v-if="showAddLink" class="ospf-link-selection-flow" aria-label="添加 OSPF 链路步骤">
-        <button
-          type="button"
-          class="ospf-link-selection-step"
-          :class="{ active: linkSelectionStep === 'a', done: !!linkSelectionFromNode }"
-          @click="selectLinkSelectionStep('a')"
-        ><span>1</span><strong>选择端点 A</strong><small>拓扑节点</small></button>
-        <button
-          type="button"
-          class="ospf-link-selection-step"
-          :class="{ active: linkSelectionStep === 'b', done: !!linkSelectionToNode }"
-          :disabled="!linkSelectionFromNode"
-          @click="selectLinkSelectionStep('b')"
-        ><span>2</span><strong>选择端点 B</strong><small>拓扑节点</small></button>
-        <button
-          type="button"
-          class="ospf-link-selection-step"
-          :class="{ active: linkSelectionStep === 'config' }"
-          :disabled="!linkSelectionToNode"
-          @click="selectLinkSelectionStep('config')"
-        ><span>3</span><strong>配置链路</strong><small>接口与 Area</small></button>
-        <p class="ospf-link-selection-hint" role="status" aria-live="polite">{{ linkSelectionHint }}</p>
-      </div>
-      <div
-        ref="topologyCanvas"
-        class="ospf-topology-canvas"
-        :class="{
-          'ospf-link-selection-active': showAddLink,
-          'ospf-link-selecting-a': showAddLink && linkSelectionStep === 'a',
-          'ospf-link-selecting-b': showAddLink && linkSelectionStep === 'b',
-        }"
-        @wheel.prevent="handleTopologyWheel"
-        @click="handleTopologyClick"
-        @pointerdown="startTopologyPan"
-        @pointermove="moveTopologyPan"
-        @pointerup="stopTopologyPan"
-        @pointercancel="stopTopologyPan"
-        @lostpointercapture="stopTopologyPan"
-      >
-        <div
-          class="ospf-topology-world"
-          :style="{ transform: `translate(${topologyPan.x}px, ${topologyPan.y}px) scale(${topologyScale})` }"
-        >
+      <ConnectionBar v-else protocol="ospf" :step="linkSelectionStep"
+        :from="linkSelectionFromNode?.name" :to="linkSelectionToNode?.name"
+        @change="connection.change" @edit="revealAddLinkConfig" @cancel="closeAddLink" />
+      <div ref="topologyCanvas" class="ospf-topology-canvas topology-surface"
+        :class="{ 'choosing-endpoint': linkConnectMode, zoomed: topologyScale > 1 }" v-on="viewportEvents">
+        <div class="ospf-topology-world topology-world" :style="worldStyle">
           <svg :viewBox="`0 0 ${TOPOLOGY_WIDTH} ${TOPOLOGY_HEIGHT}`" role="img" aria-label="OSPF 节点拓扑">
           <g v-for="link in topologyLinks" :key="link.id">
             <line
@@ -1528,14 +1405,14 @@ onBeforeUnmount(() => {
             />
             <line
               v-bind="linkGeometry(link)"
-              class="ospf-link-hit"
+              class="ospf-link-hit" data-edge
               @click.stop="selectLink(link)"
             />
           </g>
           <g
             v-for="link in topologyLinks"
             :key="`${link.id}-label`"
-            class="ospf-link-label"
+            class="ospf-link-label" :class="{ selected: selectedLinkId === link.id }" data-edge
             :transform="`translate(${(linkGeometry(link).x1 + linkGeometry(link).x2) / 2},${(linkGeometry(link).y1 + linkGeometry(link).y2) / 2})`"
           >
             <rect
@@ -1549,12 +1426,13 @@ onBeforeUnmount(() => {
             <text text-anchor="middle" y="4" @click.stop="selectLink(link)">
               Cost {{ linkCostInput(link) }}
             </text>
-          </g></svg
-          ><button
+          </g></svg>
+        <button
           v-for="link in topologyLinks"
           :key="`${link.id}-hit-button`"
           type="button"
           class="ospf-link-hit-button"
+          :disabled="linkConnectMode || !!ospfActionPending"
           :aria-label="`编辑 ${link.from} 到 ${link.to} 的 OSPF 链路`"
           :data-link-id="link.id"
           :style="{
@@ -1569,13 +1447,15 @@ onBeforeUnmount(() => {
           :key="node.id"
           type="button"
           class="ospf-topology-node"
+          :data-topology-node="node.id"
+          :title="node.name + (linkConnectMode ? ' · 选择端点' : ' · 点击编辑，拖动移位')"
           :draggable="false"
           :class="{
-            selected: selectedNodeId === node.id,
+            selected: inspectorTarget.kind === 'node' && selectedNodeId === node.id,
             dragging: dragging?.id === node.id,
-            'connect-source': showAddLink && linkConnectFirstNodeId === node.id,
-            'connect-target': showAddLink && (linkSelectionStep === 'a' || (linkSelectionStep === 'b' && linkConnectFirstNodeId !== node.id)),
-            'connect-target-selected': showAddLink && linkSelectionStep === 'config' && linkDraftTo === node.id,
+            'connect-source': showAddLink && linkSelectionFromId === node.id,
+            'connect-target': showAddLink && (linkSelectionStep === 'a' || (linkSelectionStep === 'b' && linkSelectionFromId !== node.id)),
+            'connect-target-selected': showAddLink && linkSelectionStep === 'config' && linkSelectionToId === node.id,
           }"
           :style="{
             left: `${(topologyPosition(node.id).x / TOPOLOGY_WIDTH) * 100}%`,
@@ -1585,102 +1465,80 @@ onBeforeUnmount(() => {
           @pointermove.stop="dragNode"
           @pointerup.stop.prevent="stopNodeDrag"
           @pointercancel.stop.prevent="stopNodeDrag"
+          @lostpointercapture.stop="stopNodeDrag"
           @dragstart.prevent
-          @click.stop.prevent="handleNodeClick(node)"
+          @click.stop.prevent="handleNodeClick($event, node)"
         >
-          <span v-if="showAddLink && linkConnectFirstNodeId === node.id" class="ospf-node-endpoint-badge ospf-node-endpoint-a">A</span>
-          <span v-else-if="showAddLink && !linkConnectMode && linkDraftTo === node.id" class="ospf-node-endpoint-badge ospf-node-endpoint-b">B</span>
-          <span class="ospf-node-status" /><strong>{{ node.name }}</strong
-          ><small>{{ node.routerId }}</small
-          ><em>{{ node.neighbors }} 邻居 · {{ node.routes }} 路由</em>
+          <span v-if="showAddLink && linkSelectionFromId === node.id" class="ospf-node-endpoint-badge ospf-node-endpoint-a">A</span>
+          <span v-else-if="showAddLink && !linkConnectMode && linkSelectionToId === node.id" class="ospf-node-endpoint-badge ospf-node-endpoint-b">B</span>
+          <span class="ospf-node-status" :class="{ enabled: nodeConfigs[node.id]?.enabled, error: runtimeLoadError || runtimeByNode[node.id]?.error }" />
+          <strong>{{ node.name }}</strong>
+          <small>{{ node.routerId }}</small>
+          <em v-if="!nodeConfigs[node.id]">未加入域</em>
+          <em v-else-if="!nodeConfigs[node.id]?.enabled">已停用</em>
+          <em v-else-if="runtimeLoadError || runtimeByNode[node.id]?.error">运行态获取失败</em>
+          <em v-else-if="!runtimeByNode[node.id]">等待运行数据</em>
+          <em v-else>{{ node.neighbors }} 邻居 · {{ node.routes }} 路由</em>
         </button>
+        <TopologyConnector :nodes="nodes" :position="topologyPosition" :offset="89" :half-height="40"
+          :from="linkConnectMode ? linkSelectionFromId : null"
+          :disabled="!active || !ospfDomainsReady || !!ospfActionPending || !!dragging"
+          @choose="connection.port" @connect="connection.connect" />
+        </div>
+        <TopologyControls protocol="ospf" :scale="topologyScale" :nodes="nodes" :choosing="linkConnectMode" :first="linkSelectionFromId" :links="linkChoices"
+          @zoom="zoomTopology" @center="centerTopologyView" @locate="locateNode" @edit="editLink" />
       </div>
-        <div class="ospf-topology-zoom" role="group" aria-label="拓扑缩放">
-          <button type="button" class="icon-button" aria-label="放大拓扑" @click="zoomTopology(0.1)">＋</button>
-          <span>{{ Math.round(topologyScale * 100) }}%</span>
-          <button type="button" class="icon-button" aria-label="缩小拓扑" @click="zoomTopology(-0.1)">−</button>
-          <button type="button" class="secondary-button compact-button" @click="centerTopologyView">重置</button>
-        </div>
-      </div>
-      <div v-if="showAddLink" ref="addLinkPanel" class="ospf-add-link">
-        <div class="ospf-add-link-head">
-          <strong>添加 OSPF 链路</strong
-          ><button
-            class="icon-button"
-            type="button"
-            title="关闭"
-            @click="closeAddLink"
-          >
-            ×
-          </button>
-        </div>
-        <p class="ospf-connect-hint" role="status" aria-live="polite">{{ linkSelectionHint }}</p>
-        <div class="ospf-link-selection-summary" aria-label="当前链路端点">
-          <button
-            type="button"
-            class="ospf-link-endpoint-card"
-            :class="{ active: linkSelectionStep === 'a', ready: !!linkSelectionFromNode }"
-            @click="selectLinkSelectionStep('a')"
-          ><small>端点 A</small><strong>{{ linkSelectionFromNode?.name ?? '待选择' }}</strong></button>
-          <span aria-hidden="true">↔</span>
-          <button
-            type="button"
-            class="ospf-link-endpoint-card"
-            :class="{ active: linkSelectionStep === 'b', ready: !!linkSelectionToNode }"
-            :disabled="!linkSelectionFromNode"
-            @click="selectLinkSelectionStep('b')"
-          ><small>端点 B</small><strong>{{ linkSelectionToNode?.name ?? '待选择' }}</strong></button>
-        </div>
-        <div class="ospf-add-link-grid">
-          <div class="field">
-            <label>本端接口</label>
-            <OspfInterfaceField
-              :key="linkDraftFrom"
-              v-model="linkDraftLocalInterface"
-              :node-name="linkSelectionFromNode?.name ?? '本端'"
-              :choices="interfacesForNode(linkDraftFrom)"
-              :disabled="!linkSelectionToNode"
-            />
+      <dialog ref="addLinkPanel" class="form-dialog ospf-add-link" aria-labelledby="ospfCreateLinkTitle" @cancel.prevent="closeAddLink">
+        <form v-if="linkSelectionFromNode && linkSelectionToNode" @submit.prevent="addLink">
+          <FormHeader title-id="ospfCreateLinkTitle" title="添加 OSPF 链路" icon="link" close-label="关闭添加链路" @close="closeAddLink">
+            确认两端接口。创建后会在当前草稿中启用两个端点。
+          </FormHeader>
+          <div class="form-body">
+            <div class="dialog-grid ospf-add-link-grid">
+              <div class="field">
+                <button class="link-endpoint" type="button" title="重新选择端点 A" @click="connection.change('a')">
+                  <b>A</b><span>{{ linkSelectionFromNode.name }}</span><UiIcon name="edit" :size="14" />
+                </button>
+                <label for="newLinkInterfaceA">本端接口</label>
+                <OspfInterfaceField id="newLinkInterfaceA" :key="linkSelectionFromNode.id" v-model="linkDraftLocalInterface"
+                  :node-name="linkSelectionFromNode.name" :choices="interfacesForNode(linkSelectionFromNode.id)" />
+                <small class="field-hint" role="status">{{ discoveryHint(linkSelectionFromNode.id) }}</small>
+              </div>
+              <div class="field">
+                <button class="link-endpoint" type="button" title="重新选择端点 B" @click="connection.change('b')">
+                  <b>B</b><span>{{ linkSelectionToNode.name }}</span><UiIcon name="edit" :size="14" />
+                </button>
+                <label for="newLinkInterfaceB">对端接口</label>
+                <OspfInterfaceField id="newLinkInterfaceB" :key="linkSelectionToNode.id" v-model="linkDraftRemoteInterface"
+                  :node-name="linkSelectionToNode.name" :choices="interfacesForNode(linkSelectionToNode.id)" />
+                <small class="field-hint" role="status">{{ discoveryHint(linkSelectionToNode.id) }}</small>
+              </div>
+              <div class="field full-width">
+                <label for="newLinkArea">Area</label>
+                <input id="newLinkArea" v-model="linkDraftArea" placeholder="0.0.0.0" />
+              </div>
+            </div>
+            <p v-if="linkDraftError" class="ospf-form-error" role="alert">{{ linkDraftError }}</p>
           </div>
-          <div class="field">
-            <label>对端接口</label>
-            <OspfInterfaceField
-              :key="linkDraftTo"
-              v-model="linkDraftRemoteInterface"
-              :node-name="linkSelectionToNode?.name ?? '对端'"
-              :choices="interfacesForNode(linkDraftTo)"
-              :disabled="!linkSelectionToNode"
-            />
+          <div class="dialog-actions form-footer ospf-add-link-actions">
+            <button class="secondary-button" type="button" @click="closeAddLink">取消</button>
+            <button class="primary-button" type="submit">创建链路</button>
           </div>
-          <div class="field">
-            <label>Area</label
-            ><input v-model="linkDraftArea" :disabled="!linkSelectionToNode" placeholder="0.0.0.0" />
-          </div>
-        </div>
-        <p v-if="linkDraftError" class="ospf-form-error" role="alert">
-          {{ linkDraftError }}
-        </p>
-        <div class="ospf-add-link-actions">
-          <button class="secondary-button" type="button" @click="closeAddLink">
-            取消</button
-          ><button class="primary-button" type="button" @click="addLink">
-            创建链路
-          </button>
-        </div>
-      </div>
-
+        </form>
+      </dialog>
     </section>
     <aside id="ospf-inspector" ref="inspectorElement" class="ospf-inspector" :inert="ospfActionPending !== null">
       <div class="ospf-inspector-head">
         <div>
-          <p class="eyebrow">当前编辑对象</p>
           <h3>{{ inspectorTarget.kind === 'link' ? '链路配置' : inspectorTarget.kind === 'node' ? '节点配置' : inspectorTarget.kind === 'area' ? 'Area 配置' : 'OSPF 域' }}</h3>
           <p class="ospf-object-name">{{ inspectorTarget.kind === 'node' ? selectedNode?.name : inspectorTarget.kind === 'link' && selectedLink ? `${nodes.find(node => node.id === selectedLink!.from)?.name} ↔ ${nodes.find(node => node.id === selectedLink!.to)?.name}` : inspectorTarget.kind === 'area' ? `Area ${selectedAreaId}` : ospfDomainName }}</p>
           <small v-if="hasUnsavedDomainChanges" class="ospf-draft-badge">有未保存修改</small>
-          <small v-else class="ospf-saved-badge">已保存</small>
+          <small v-else-if="storedDraft" class="ospf-draft-badge">草稿已保存，尚未应用</small>
+          <small v-else-if="ospfDomainId" class="ospf-saved-badge">已保存</small>
+          <small v-else-if="ospfDomainsReady" class="ospf-draft-badge">新建域，尚未保存</small>
         </div>
         <div class="ospf-inspector-head-actions">
-          <button class="secondary-button compact-button" type="button" :disabled="!displayedConfigPreview" @click="openOspfPreview">全屏查看</button>
+          <button v-if="displayedConfigPreview" class="secondary-button compact-button" type="button" @click="openOspfPreview">全屏查看</button>
           <button v-if="inspectorTarget.kind !== 'domain'" class="icon-button" type="button" title="返回域摘要" aria-label="返回 OSPF 域摘要" @click="selectDomainInspector">×</button>
         </div>
       </div>
@@ -1691,37 +1549,36 @@ onBeforeUnmount(() => {
         <button type="button" :disabled="!topologyLinks.length" :class="{ active: inspectorTarget.kind === 'link' }" @click="(selectedLink ?? selectedNodeLinks[0] ?? topologyLinks[0]) && selectLink((selectedLink ?? selectedNodeLinks[0] ?? topologyLinks[0])!)">链路</button>
         <button type="button" :class="{ active: inspectorTarget.kind === 'area' }" @click="selectAreaInspector(configuredAreas[0] ?? '0.0.0.0')">Area</button>
       </nav>
-      <div v-if="selectedNode && inspectorTarget.kind === 'node'" class="ospf-inspector-runtime-summary" aria-label="当前节点运行态摘要">
-        <button type="button" class="runtime-summary-card" @click="openRuntimeDetails('neighbors')"><strong>{{ selectedRuntime.neighbors }}</strong><span>邻居</span></button>
-        <button type="button" class="runtime-summary-card" @click="openRuntimeDetails('routes')"><strong>{{ selectedRuntime.routes }}</strong><span>OSPF 路由</span></button>
-        <button type="button" class="runtime-summary-card" @click="openRuntimeDetails('areas')"><strong>{{ runtimeAreaCount }}</strong><span>实际 Area</span></button>
-      </div>
+      <section v-if="selectedNode && showNodePanel" v-show="inspectorTarget.kind === 'node'"
+        class="ospf-runtime ospf-inspector-runtime-summary" aria-label="当前节点运行态摘要">
+        <button type="button" class="runtime-summary-card" @click="openRuntimeDetails('neighbors')"><strong>{{ hasSelectedRuntime ? selectedRuntime.neighbors : "—" }}</strong><span>邻居</span></button>
+        <button type="button" class="runtime-summary-card" @click="openRuntimeDetails('routes')"><strong>{{ hasSelectedRuntime ? selectedRuntime.routes : "—" }}</strong><span>OSPF 路由</span></button>
+        <button type="button" class="runtime-summary-card" @click="openRuntimeDetails('areas')"><strong>{{ hasSelectedRuntime ? runtimeAreaCount : "—" }}</strong><span>实际 Area</span></button>
+        <p v-if="selectedRuntimeError" class="field-error ospf-runtime-error" role="alert">
+          {{ selectedRuntimeError }}
+          <button class="secondary-button compact-button" type="button" @click="refreshRuntime">重试</button>
+        </p>
+      </section>
       <div class="ospf-inspector-body">
       <section v-if="inspectorTarget.kind === 'domain' || inspectorTarget.kind === 'area'" class="ospf-domain-inspector">
         <div class="ospf-domain-health-strip"><strong>{{ domainMemberCount }} 个节点</strong><span>{{ topologyLinks.length }} 条链路 · {{ configuredAreas.length }} 个 Area</span></div>
         <div v-if="inspectorTarget.kind === 'domain'" class="ospf-setup-card">
-          <div class="ospf-setup-card-head">
-            <div><p class="eyebrow">配置向导</p><h4>{{ setupTitle }}</h4></div>
-            <span class="ospf-setup-progress" aria-label="配置进度">{{ setupCompletedSteps }}/4</span>
-          </div>
-          <p>{{ setupDescription }}</p>
           <ol class="ospf-setup-steps" aria-label="OSPF 配置步骤">
-            <li :class="{ done: setupNodeReady, active: setupCurrentStep === 'node' }">选择节点</li>
-            <li :class="{ done: setupLinkReady, active: setupCurrentStep === 'link' }">添加连接</li>
-            <li :class="{ done: setupAreaReady, active: setupCurrentStep === 'area' }">检查 Area</li>
-            <li :class="{ done: previewValidated, active: setupCurrentStep === 'preview' }">预检并应用</li>
+            <li v-for="(label, index) in ['建立链路', '预检', '确认应用']" :key="label"
+              :class="{ done: index + 1 < setup.step, active: index + 1 === setup.step }"
+              :aria-current="index + 1 === setup.step ? 'step' : undefined">{{ label }}</li>
           </ol>
-          <button class="primary-button" type="button" :disabled="ospfActionPending !== null" @click="startNextOspfStep">{{ setupActionLabel }}</button>
+          <h4>{{ setup.title }}</h4>
+          <p>{{ setup.detail }}</p>
+          <button class="primary-button" type="button" :disabled="ospfActionPending !== null || !ospfDomainsReady" @click="startNextOspfStep">{{ setup.action }}</button>
         </div>
-        <p v-if="!nodes.length" class="ospf-empty-state">当前库存没有可用节点。添加节点后即可从拓扑开始配置 OSPF。</p>
-        <p v-else-if="!topologyLinks.length" class="ospf-empty-state">还没有连接。点击拓扑上的“添加链路”，然后在画布中选择两个节点。</p>
         <div class="ospf-area-inspector">
           <div class="ospf-subheading"><div><h4>Area 管理</h4><small>Area 属于域级配置，链路只引用 Area。</small></div><button class="secondary-button compact-button" type="button" @click="addArea">＋ 添加 Area</button></div>
           <div v-for="area in configuredAreas" :key="`inspector-area-${area}`" class="ospf-area-card" :class="{ selected: selectedAreaId === area }" @click="selectAreaInspector(area)">
             <div class="ospf-subheading"><strong>Area {{ area }}</strong><span class="field-hint">{{ links.filter((link) => link.area === area).length }} 条链路</span><button v-if="area !== '0.0.0.0'" class="danger-button compact-button" type="button" @click.stop="removeArea(area)">删除</button></div>
             <div class="ospf-area-summary"><span>{{ ensureAreaOptions(area).stub ? 'Stub' : ensureAreaOptions(area).nssa ? 'NSSA' : 'Normal' }}</span><span>{{ new Set(links.filter((link) => link.area === area).flatMap((link) => [link.from, link.to])).size }} 个节点</span><span>{{ (ensureAreaOptions(area).networks ?? []).length }} Networks</span></div>
             <div v-if="selectedAreaId === area" class="ospf-area-compact-fields">
-              <label class="checkbox-inline"><input v-model="ensureAreaOptions(area).stub" type="checkbox" /> Stub</label><label class="checkbox-inline"><input v-model="ensureAreaOptions(area).nssa" type="checkbox" /> NSSA</label><label class="checkbox-inline"><input v-model="ensureAreaOptions(area).translator" type="checkbox" /> Translator</label><label class="field">Default Cost<input v-model.number="ensureAreaOptions(area).defaultCost" type="number" min="1" /></label>
+              <label class="checkbox-inline"><input v-model="ensureAreaOptions(area).stub" type="checkbox" /> Stub</label><label class="checkbox-inline"><input v-model="ensureAreaOptions(area).nssa" type="checkbox" /> NSSA</label><label class="checkbox-inline"><input v-model="ensureAreaOptions(area).translator" type="checkbox" /> Translator</label><label class="field">Default Cost<input v-model.number="ensureAreaOptions(area).defaultCost" type="number" inputmode="numeric" min="1" /></label>
               <label class="field area-wide">Networks<input :value="areaListText(area, 'networks')" placeholder="192.0.2.0/24，多个前缀用逗号分隔" @input="setAreaListText(area, 'networks', ($event.currentTarget as HTMLInputElement).value)" /></label>
             </div>
           </div>
@@ -1730,143 +1587,121 @@ onBeforeUnmount(() => {
             <div class="ospf-advanced-grid">
               <label class="checkbox-inline"><input v-model="ensureAreaOptions(selectedAreaId!).defaultNssa" type="checkbox" /> Default NSSA</label>
               <label class="field">Summary<select v-model="ensureAreaOptions(selectedAreaId!).summary"><option :value="null">默认</option><option :value="true">启用</option><option :value="false">禁用</option></select></label>
-              <label class="field">Default Cost2<input v-model.number="ensureAreaOptions(selectedAreaId!).defaultCost2" type="number" min="1" /></label>
-              <label class="field">Translator Stability<input v-model.number="ensureAreaOptions(selectedAreaId!).translatorStability" type="number" min="1" /></label>
+              <label class="field">Default Cost2<input v-model.number="ensureAreaOptions(selectedAreaId!).defaultCost2" type="number" inputmode="numeric" min="1" /></label>
+              <label class="field">Translator Stability<input v-model.number="ensureAreaOptions(selectedAreaId!).translatorStability" type="number" inputmode="numeric" min="1" /></label>
             </div>
-            <div class="ospf-area-entry-groups">
-              <div class="ospf-area-entry-group"><div class="ospf-subheading"><strong>External</strong><button class="secondary-button compact-button" type="button" @click="addAreaEntry(selectedAreaId!, 'external')">＋ 添加</button></div><div v-for="(item, index) in ensureAreaOptions(selectedAreaId!).external ?? []" :key="`inspector-external-${index}`" class="ospf-area-entry-row external-entry"><input v-model="item.prefix" placeholder="198.51.100.0/24" /><label class="checkbox-inline"><input v-model="item.hidden" type="checkbox" /> Hidden</label><input v-model.number="item.tag" type="number" min="0" max="4294967295" placeholder="Tag" /><button class="icon-button" type="button" title="删除" @click="removeAreaEntry(selectedAreaId!, 'external', index)">×</button></div></div>
-              <div class="ospf-area-entry-group"><div class="ospf-subheading"><strong>Stubnet</strong><button class="secondary-button compact-button" type="button" @click="addAreaEntry(selectedAreaId!, 'stubnets')">＋ 添加</button></div><div v-for="(item, index) in ensureAreaOptions(selectedAreaId!).stubnets ?? []" :key="`inspector-stubnet-${index}`" class="ospf-area-entry-row stubnet-entry"><input v-model="item.prefix" placeholder="203.0.113.0/24" /><label class="checkbox-inline"><input v-model="item.hidden" type="checkbox" /> Hidden</label><label class="checkbox-inline"><input v-model="item.summary" type="checkbox" /> Summary</label><input v-model.number="item.cost" type="number" min="1" max="16777215" placeholder="Cost" /><button class="icon-button" type="button" title="删除" @click="removeAreaEntry(selectedAreaId!, 'stubnets', index)">×</button></div></div>
-            </div>
-            <div class="ospf-virtual-links"><div class="ospf-subheading"><h4>Virtual Link</h4><button class="secondary-button compact-button" type="button" @click="addVirtualLink">＋ 添加</button></div><div v-for="(item, index) in virtualLinks" :key="`inspector-vlink-${index}`" class="ospf-virtual-link-row"><input v-model="item.id" placeholder="对端 Router ID" /><input v-model="item.area" placeholder="传输 Area" /><input v-model.number="item.hello" type="number" min="1" placeholder="Hello" /><input v-model.number="item.dead" type="number" min="1" placeholder="Dead" /><select v-model="item.authentication"><option value="none">无认证</option><option value="simple">Simple</option><option value="cryptographic">Cryptographic</option></select><input v-model="item.password" type="password" placeholder="Password" /><button class="icon-button" type="button" title="删除" @click="virtualLinks.splice(index, 1)">×</button></div></div>
+            <OspfAreaEntries :options="ensureAreaOptions(selectedAreaId!)" hide-networks
+              @add="addAreaEntry(selectedAreaId!, $event)" @remove="(key, index) => removeAreaEntry(selectedAreaId!, key, index)" />
+            <OspfVirtualLinks v-model="virtualLinks" @add="addVirtualLink" />
           </details>
           <p v-if="!configuredAreas.length" class="field-hint">尚未创建 Area。创建后可在此配置类型、前缀、默认 Cost 和 Virtual Link。</p>
         </div>
       </section>
       <div v-if="inspectorTarget.kind === 'link' && selectedLink" class="ospf-link-editor">
         <div class="ospf-link-endpoints">
-          <div>
-            <small>{{ nodes.find(node => node.id === selectedLink?.from)?.name }} · 接口</small>
+          <div v-for="side in (['from', 'to'] as const)" :key="side" class="field">
+            <label :for="'ospf-interface-' + side" :title="endpointNames[side]">{{ endpointNames[side] }} · 接口</label>
             <OspfInterfaceField
+              :id="'ospf-interface-' + side"
               :key="selectedLink.id"
-              v-model="selectedLink.localInterface"
-              :node-name="nodes.find(node => node.id === selectedLink?.from)?.name ?? selectedLink.from"
-              :choices="interfacesForNode(selectedLink.from)"
-              @source="selectedLink.localInterfaceSource = $event"
+              v-model="selectedLink[side === 'from' ? 'localInterface' : 'remoteInterface']"
+              :node-name="endpointNames[side]"
+              :choices="interfacesForNode(selectedLink[side])"
+              @source="selectedLink[side === 'from' ? 'localInterfaceSource' : 'remoteInterfaceSource'] = $event"
             />
-            <small class="field-hint">{{ selectedLink.localInterfaceSource === 'discovered' ? '已自动发现' : '手动指定或回退输入' }}</small>
-          </div>
-          <span>↔</span>
-          <div>
-            <small>{{ nodes.find(node => node.id === selectedLink?.to)?.name }} · 接口</small>
-            <OspfInterfaceField
-              :key="selectedLink.id"
-              v-model="selectedLink.remoteInterface"
-              :node-name="nodes.find(node => node.id === selectedLink?.to)?.name ?? selectedLink.to"
-              :choices="interfacesForNode(selectedLink.to)"
-              @source="selectedLink.remoteInterfaceSource = $event"
-            />
-            <small class="field-hint">{{ selectedLink.remoteInterfaceSource === 'discovered' ? '已自动发现' : '手动指定或回退输入' }}</small>
+            <small>{{ selectedLink[side === 'from' ? 'localInterfaceSource' : 'remoteInterfaceSource'] === 'discovered' ? '已自动发现' : '手动指定或回退输入' }}</small>
           </div>
         </div>
-        <div class="ospf-endpoint-mode" role="group" aria-label="正在编辑的 OSPF 端点">
-          <button type="button" class="secondary-button compact-button" :class="{ active: selectedLinkEndpoint === 'from' }" @click="selectedLinkEndpoint = 'from'">编辑本端参数</button>
-          <button type="button" class="secondary-button compact-button" :class="{ active: selectedLinkEndpoint === 'to' }" @click="selectedLinkEndpoint = 'to'">编辑对端参数</button>
-        </div>
-        <span class="field"
-          ><label>Area</label
-          ><input
-            v-model="selectedLink.area"
-            placeholder="0.0.0.0"
-            pattern="(?:0|[1-9][0-9]{0,2})\\.(?:0|[1-9][0-9]{0,2})\\.(?:0|[1-9][0-9]{0,2})\\.(?:0|[1-9][0-9]{0,2})" /></span
-        ><span class="field"
-          ><label>节点对 Cost</label
-          ><input
-            :value="linkCostInput(selectedLink)"
-            @input="
-              setLinkCost(
-                selectedLink,
-                Number(($event.currentTarget as HTMLInputElement).value),
-              )
-            "
-            type="number"
-            min="1"
-            max="65535" /></span
-        ><span class="field"
-          ><label>Hello</label
-          ><input
-            v-model.number="selectedLink.hello"
-            type="number"
-            min="1"
-            max="65535" /></span
-        ><span class="field"
-          ><label>Dead</label
-          ><input
-            v-model.number="selectedLink.dead"
-            type="number"
-            min="1"
-            max="65535" /></span
-        ><span class="field"
-          ><label>认证</label
-          ><select v-model="selectedLink.auth">
+        <h4 class="ospf-group-title">两端共享参数</h4>
+        <label class="field">
+          Area
+          <input v-model="selectedLink.area" placeholder="0.0.0.0" pattern="(?:0|[1-9][0-9]{0,2})(?:[.](?:0|[1-9][0-9]{0,2})){3}" />
+        </label>
+        <label class="field">
+          节点对 Cost
+          <input :value="linkCostInput(selectedLink)" type="number" inputmode="numeric" min="1" max="65535"
+            @input="setLinkCost(selectedLink, Number(($event.currentTarget as HTMLInputElement).value))" />
+        </label>
+        <label class="field">Hello<input v-model.number="selectedLink.hello" type="number" inputmode="numeric" min="1" max="65535" /></label>
+        <label class="field">Dead<input v-model.number="selectedLink.dead" type="number" inputmode="numeric" min="1" max="65535" /></label>
+        <label class="field">
+          认证
+          <select v-model="selectedLink.auth">
             <option value="none">无</option>
             <option value="simple">简单密码</option>
             <option value="md5">MD5</option>
             <option value="ipsec" disabled>IPsec（BIRD 不支持）</option>
-          </select></span>
-        ><p v-if="selectedLink.auth === 'ipsec'" class="field-hint ospf-ipsec-warning" role="alert">此链路保留了旧的 IPsec 认证配置。BIRD 不支持 OSPF IPsec，预检和保存会拒绝；请改用 Simple 或 MD5。</p
-        ><label class="checkbox-inline ospf-checkbox"
-          ><input
-            v-model="selectedLink.mode"
-            type="checkbox"
-            true-value="passive"
-            false-value="active"
-          /><span>Passive</span></label
-        ><details class="ospf-link-advanced">
+          </select>
+        </label>
+        <p v-if="selectedLink.auth === 'ipsec'" class="field-hint ospf-ipsec-warning" role="alert">
+          此链路保留了旧的 IPsec 认证配置。BIRD 不支持 OSPF IPsec，预检和保存会拒绝。请改用 Simple 或 MD5。
+        </p>
+        <label class="checkbox-inline ospf-checkbox">
+          <input v-model="selectedLink.mode" type="checkbox" true-value="passive" false-value="active" />
+          <span>Passive</span>
+        </label>
+        <details class="ospf-link-advanced">
           <summary>接口高级选项</summary>
+          <div class="ospf-endpoint-mode" role="group" aria-label="正在编辑的 OSPF 端点">
+            <button v-for="side in (['from', 'to'] as const)" :key="side" type="button"
+              :aria-pressed="selectedLinkEndpoint === side" :title="endpointNames[side]"
+              @click="selectedLinkEndpoint = side">
+              <b>{{ side === 'from' ? 'A' : 'B' }}</b><span>{{ endpointNames[side] }}</span>
+            </button>
+          </div>
+          <p class="field-hint">以下参数只修改所选端点，留空使用 BIRD 默认值。</p>
+          <h4 class="ospf-group-title">网络与邻居</h4>
           <div class="ospf-advanced-grid">
             <label class="field">网络类型<select v-model="selectedLinkOptions!.type"><option :value="undefined">自动</option><option value="broadcast">Broadcast</option><option value="ptp">Point-to-point</option><option value="nbma">NBMA</option><option value="ptmp">Point-to-multipoint</option></select></label>
-            <label class="field">Instance ID<input v-model.number="selectedLinkOptions!.instanceId" type="number" min="0" max="255" /></label>
-            <label class="field">Poll（秒）<input v-model.number="selectedLinkOptions!.poll" type="number" min="1" /></label>
-            <label class="field">Retransmit（秒）<input v-model.number="selectedLinkOptions!.retransmit" type="number" min="2" /></label>
-            <label class="field">Transmit Delay（秒）<input v-model.number="selectedLinkOptions!.transmitDelay" type="number" min="1" /></label>
-            <label class="field">Priority<input v-model.number="selectedLinkOptions!.priority" type="number" min="0" max="255" /></label>
-            <label class="field">Wait（秒）<input v-model.number="selectedLinkOptions!.wait" type="number" min="2" /></label>
-            <label class="field">Dead 计时方式<select v-model="selectedLinkOptions!.deadMode"><option value="count">倍数（默认）</option><option value="seconds">固定秒数</option></select></label>
-            <label class="field">接收缓冲<select v-model="selectedLinkOptions!.rxBuffer"><option :value="null">动态</option><option value="normal">Normal</option><option value="large">Large</option></select></label>
-            <label class="field">发送包长度<input v-model.number="selectedLinkOptions!.txLength" type="number" min="256" /></label>
-            <label class="field">ECMP 权重<input v-model.number="selectedLinkOptions!.ecmpWeight" type="number" min="1" max="256" /></label>
-            <label class="field">TTL 安全<select v-model="selectedLinkOptions!.ttlSecurity"><option value="off">关闭</option><option value="on">收发启用</option><option value="tx-only">仅发送</option></select></label>
-            <label class="field">TX Class<input v-model.number="selectedLinkOptions!.txClass" type="number" min="0" max="255" /></label>
-            <label class="field">TX DSCP<input v-model.number="selectedLinkOptions!.txDscp" type="number" min="0" max="63" /></label>
-            <label class="field">TX Priority<input v-model.number="selectedLinkOptions!.txPriority" type="number" min="0" max="7" /></label>
-            <label class="checkbox-inline"><input v-model="selectedLinkOptions!.linkLsaSuppression" type="checkbox" /> 抑制 Link-LSA（OSPFv3）</label>
-            <label class="checkbox-inline"><input v-model="selectedLinkOptions!.strictNonbroadcast" type="checkbox" /> Strict Nonbroadcast</label>
-            <label class="checkbox-inline"><input v-model="selectedLinkOptions!.realBroadcast" type="checkbox" /> 使用真实广播（OSPFv2）</label>
-            <label class="checkbox-inline"><input v-model="selectedLinkOptions!.ptpNetmask" type="checkbox" /> PTP Netmask（OSPFv2）</label>
-            <label class="checkbox-inline"><input v-model="selectedLinkOptions!.ptpAddress" type="checkbox" /> PTP Address（OSPFv2）</label>
-            <label class="checkbox-inline"><input v-model="selectedLinkOptions!.checkLink" type="checkbox" /> 检查物理链路</label>
-            <label class="checkbox-inline"><input v-model="selectedLinkOptions!.bfd" type="checkbox" /> 接口 BFD（覆盖节点设置）</label>
-            <label class="field">认证密码<input v-model="selectedLinkOptions!.password" type="password" autocomplete="new-password" /></label>
-            <label class="field">认证 Key ID<input v-model.number="ensurePasswordOptions(selectedLinkOptions!).id" type="number" min="0" /></label>
-            <label class="field">认证算法<select v-model="ensurePasswordOptions(selectedLinkOptions!).algorithm"><option :value="undefined">默认</option><option value="keyed-md5">Keyed MD5</option><option value="keyed-sha1">Keyed SHA1</option><option value="hmac-sha1">HMAC SHA1</option><option value="hmac-sha256">HMAC SHA256</option><option value="hmac-sha384">HMAC SHA384</option><option value="hmac-sha512">HMAC SHA512</option></select></label>
-            <details class="ospf-password-timing area-wide"><summary>认证密钥生效时间</summary><div class="ospf-advanced-grid"><label class="field">Generate From<input v-model="ensurePasswordOptions(selectedLinkOptions!).generateFrom" placeholder="YYYY-MM-DD HH:mm:ss" /></label><label class="field">Generate To<input v-model="ensurePasswordOptions(selectedLinkOptions!).generateTo" placeholder="YYYY-MM-DD HH:mm:ss" /></label><label class="field">Accept From<input v-model="ensurePasswordOptions(selectedLinkOptions!).acceptFrom" placeholder="YYYY-MM-DD HH:mm:ss" /></label><label class="field">Accept To<input v-model="ensurePasswordOptions(selectedLinkOptions!).acceptTo" placeholder="YYYY-MM-DD HH:mm:ss" /></label><label class="field">有效 From<input v-model="ensurePasswordOptions(selectedLinkOptions!).from" placeholder="YYYY-MM-DD HH:mm:ss" /></label><label class="field">有效 To<input v-model="ensurePasswordOptions(selectedLinkOptions!).to" placeholder="YYYY-MM-DD HH:mm:ss" /></label></div></details>
+            <label class="field">Instance ID<input v-model.number="selectedLinkOptions!.instanceId" type="number" inputmode="numeric" min="0" max="255" /></label>
+            <label class="field">Priority<input v-model.number="selectedLinkOptions!.priority" type="number" inputmode="numeric" min="0" max="255" /></label>
+            <label class="field">ECMP 权重<input v-model.number="selectedLinkOptions!.ecmpWeight" type="number" inputmode="numeric" min="1" max="256" /></label>
             <label class="field area-wide">NBMA/PtMP 邻居（逗号分隔，可加 eligible）<input :value="neighborText(selectedLink)" @input="setNeighborText(selectedLink, ($event.currentTarget as HTMLInputElement).value)" placeholder="192.0.2.2 eligible, 192.0.2.3" /></label>
           </div>
-        <p class="field-hint">未填写的项目使用 BIRD 默认值。NBMA/PtMP 邻居地址可在高级配置数据中配置。</p>
+          <details class="ospf-option-group">
+            <summary>计时器<small>Poll、Retransmit、Dead 计时方式</small></summary>
+            <div class="ospf-advanced-grid">
+              <label class="field">Poll（秒）<input v-model.number="selectedLinkOptions!.poll" type="number" inputmode="numeric" min="1" /></label>
+              <label class="field">Retransmit（秒）<input v-model.number="selectedLinkOptions!.retransmit" type="number" inputmode="numeric" min="2" /></label>
+              <label class="field">Transmit Delay（秒）<input v-model.number="selectedLinkOptions!.transmitDelay" type="number" inputmode="numeric" min="1" /></label>
+              <label class="field">Wait（秒）<input v-model.number="selectedLinkOptions!.wait" type="number" inputmode="numeric" min="2" /></label>
+              <label class="field">Dead 计时方式<select v-model="selectedLinkOptions!.deadMode"><option value="count">倍数（默认）</option><option value="seconds">固定秒数</option></select></label>
+            </div>
+          </details>
+          <details class="ospf-option-group">
+            <summary>报文与传输<small>缓冲、包长、TTL 与发送优先级</small></summary>
+            <div class="ospf-advanced-grid">
+              <label class="field">接收缓冲<select v-model="selectedLinkOptions!.rxBuffer"><option :value="null">动态</option><option value="normal">Normal</option><option value="large">Large</option></select></label>
+              <label class="field">发送包长度<input v-model.number="selectedLinkOptions!.txLength" type="number" inputmode="numeric" min="256" /></label>
+              <label class="field">TTL 安全<select v-model="selectedLinkOptions!.ttlSecurity"><option value="off">关闭</option><option value="on">收发启用</option><option value="tx-only">仅发送</option></select></label>
+              <label class="field">TX Class<input v-model.number="selectedLinkOptions!.txClass" type="number" inputmode="numeric" min="0" max="255" /></label>
+              <label class="field">TX DSCP<input v-model.number="selectedLinkOptions!.txDscp" type="number" inputmode="numeric" min="0" max="63" /></label>
+              <label class="field">TX Priority<input v-model.number="selectedLinkOptions!.txPriority" type="number" inputmode="numeric" min="0" max="7" /></label>
+            </div>
+          </details>
+          <details class="ospf-option-group">
+            <summary>链路选项<small>BFD、物理链路检查与广播</small></summary>
+            <div class="ospf-advanced-grid">
+              <label class="checkbox-inline"><input v-model="selectedLinkOptions!.linkLsaSuppression" type="checkbox" /> 抑制 Link-LSA（OSPFv3）</label>
+              <label class="checkbox-inline"><input v-model="selectedLinkOptions!.strictNonbroadcast" type="checkbox" /> Strict Nonbroadcast</label>
+              <label class="checkbox-inline"><input v-model="selectedLinkOptions!.realBroadcast" type="checkbox" /> 使用真实广播（OSPFv2）</label>
+              <label class="checkbox-inline"><input v-model="selectedLinkOptions!.ptpNetmask" type="checkbox" /> PTP Netmask（OSPFv2）</label>
+              <label class="checkbox-inline"><input v-model="selectedLinkOptions!.ptpAddress" type="checkbox" /> PTP Address（OSPFv2）</label>
+              <label class="checkbox-inline"><input v-model="selectedLinkOptions!.checkLink" type="checkbox" /> 检查物理链路</label>
+              <label class="checkbox-inline"><input v-model="selectedLinkOptions!.bfd" type="checkbox" /> 接口 BFD（覆盖节点设置）</label>
+            </div>
+          </details>
+          <h4 class="ospf-group-title">端点认证</h4>
+          <OspfPasswordFields v-model="selectedLinkOptions!.password" :options="ensurePasswordOptions(selectedLinkOptions!)" />
         </details>
-        <button class="danger-button compact-button" type="button" @click="removeSelectedLink">删除此链路</button>
-          <button
-          class="icon-button"
-          type="button"
-          title="关闭编辑"
-          @click="selectDomainInspector"
-        >
-          ×
-          </button>
+        <div class="ospf-link-actions">
+          <button class="text-danger-button" type="button" @click="removeSelectedLink">删除此链路</button>
+          <button class="secondary-button compact-button" type="button" title="关闭编辑" @click="selectDomainInspector">返回域配置</button>
         </div>
+      </div>
 
-    <div v-show="inspectorTarget.kind === 'domain' || inspectorTarget.kind === 'node'" class="ospf-layout" :inert="ospfActionPending !== null">
-      <aside v-show="inspectorTarget.kind === 'domain' || inspectorTarget.kind === 'node'" class="ospf-node-panel">
+    <div v-show="showNodePanel" class="ospf-layout" :inert="ospfActionPending !== null">
+      <aside class="ospf-node-panel">
         <div class="panel-head">
           <div>
             <h3>{{ inspectorTarget.kind === 'domain' ? '选择受管节点' : '切换节点' }}</h3>
@@ -1895,9 +1730,9 @@ onBeforeUnmount(() => {
             ><span class="ospf-node-stats"
               ><em :class="runtimeStateClass(node.v2)">v2 {{ node.v2 }}</em
               ><em :class="runtimeStateClass(node.v3)">v3 {{ node.v3 }}</em
-              ><small
-                >{{ node.neighbors }} 邻居 · {{ node.routes }} 路由</small
-              ></span
+              ><small v-if="runtimeLoadError || runtimeByNode[node.id]?.error">运行态获取失败</small>
+              <small v-else-if="runtimeByNode[node.id]">{{ node.neighbors }} 邻居 · {{ node.routes }} 路由</small>
+              <small v-else>暂无运行数据</small></span
             >
           </button>
         </div>
@@ -1905,7 +1740,6 @@ onBeforeUnmount(() => {
       <section v-show="inspectorTarget.kind === 'node'" class="ospf-editor">
         <div class="ospf-editor-head">
           <div>
-            <p class="eyebrow">节点配置</p>
             <h3>{{ selectedNode?.name }}</h3>
             <span>{{ selectedNode?.routerId }}</span>
           </div>
@@ -1919,8 +1753,8 @@ onBeforeUnmount(() => {
         </div>
         <div class="ospf-form-grid">
           <div class="field">
-            <label>协议版本（可多选）</label>
-            <div class="ospf-version-checks">
+            <span id="ospfVersionLabel" class="field-label">协议版本（可多选）</span>
+            <div class="ospf-version-checks" role="group" aria-labelledby="ospfVersionLabel">
               <label
                 ><input
                   type="checkbox"
@@ -1952,8 +1786,7 @@ onBeforeUnmount(() => {
           </div>
         </div>
         <p class="ospf-link-config-hint">
-          接口、Area、Cost
-          和邻接参数统一在线路上配置。点击拓扑中的线路即可编辑双方。
+          在拓扑中点选线路可修改两端接口、Area 和 Cost。
         </p>
         <div class="ospf-options">
           <label><input v-model="bfd" type="checkbox" /> BFD 快速检测</label
@@ -2008,12 +1841,12 @@ onBeforeUnmount(() => {
             <label class="checkbox-inline"><input v-model="protocolOptions.rfc5838" type="checkbox" /> RFC 5838 地址族扩展</label>
             <label class="checkbox-inline"><input v-model="protocolOptions.stubRouter" type="checkbox" /> Stub Router</label>
             <label class="checkbox-inline"><input v-model="protocolOptions.mergeExternal" type="checkbox" /> 合并外部路由</label>
-            <label class="field">Instance ID<input v-model.number="protocolOptions.instanceId" type="number" min="0" max="255" placeholder="默认" /></label>
-            <label class="field">Tick（秒）<input v-model.number="protocolOptions.tick" type="number" min="1" placeholder="1" /></label>
+            <label class="field">Instance ID<input v-model.number="protocolOptions.instanceId" type="number" inputmode="numeric" min="0" max="255" placeholder="默认" /></label>
+            <label class="field">Tick（秒）<input v-model.number="protocolOptions.tick" type="number" inputmode="numeric" min="1" placeholder="1" /></label>
             <label class="field">ECMP<select v-model="protocolOptions.ecmp"><option :value="null">默认</option><option :value="true">启用</option><option :value="false">禁用</option></select></label>
-            <label class="field">ECMP 最大下一跳<input v-model.number="protocolOptions.ecmpLimit" type="number" min="1" placeholder="16" /></label>
+            <label class="field">ECMP 最大下一跳<input v-model.number="protocolOptions.ecmpLimit" type="number" inputmode="numeric" min="1" placeholder="16" /></label>
             <label class="field">Graceful Restart<select v-model="protocolOptions.gracefulRestartMode"><option value="aware">仅辅助（默认）</option><option value="on">启用</option><option value="off">禁用</option></select></label>
-            <label class="field">重启等待（秒）<input v-model.number="protocolOptions.gracefulRestartTime" type="number" min="1" placeholder="120" /></label>
+            <label class="field">重启等待（秒）<input v-model.number="protocolOptions.gracefulRestartTime" type="number" inputmode="numeric" min="1" placeholder="120" /></label>
           </div>
           <div v-if="inspectorTarget.kind === 'node'" class="ospf-area-advanced">
             <div class="ospf-subheading"><h4>Area 管理</h4><button class="secondary-button compact-button" type="button" @click="addArea">＋ 添加 Area</button></div>
@@ -2024,77 +1857,22 @@ onBeforeUnmount(() => {
               <label class="checkbox-inline"><input v-model="ensureAreaOptions(area).translator" type="checkbox" /> Translator</label>
               <label class="checkbox-inline"><input v-model="ensureAreaOptions(area).defaultNssa" type="checkbox" /> Default NSSA</label>
               <label class="field">Summary<select v-model="ensureAreaOptions(area).summary"><option :value="null">默认</option><option :value="true">启用</option><option :value="false">禁用</option></select></label>
-              <label class="field">Default Cost<input v-model.number="ensureAreaOptions(area).defaultCost" type="number" min="1" /></label>
-              <label class="field">Default Cost2<input v-model.number="ensureAreaOptions(area).defaultCost2" type="number" min="1" /></label>
-              <label class="field">Translator Stability<input v-model.number="ensureAreaOptions(area).translatorStability" type="number" min="1" /></label>
-              <div class="ospf-area-entry-groups">
-                <div class="ospf-area-entry-group"><div class="ospf-subheading"><strong>Networks</strong><button class="secondary-button compact-button" type="button" @click="addAreaEntry(area, 'networks')">＋ 添加</button></div><div v-for="(item, index) in ensureAreaOptions(area).networks ?? []" :key="`network-${index}`" class="ospf-area-entry-row"><input v-model="item.prefix" placeholder="192.0.2.0/24" /><label class="checkbox-inline"><input v-model="item.hidden" type="checkbox" /> Hidden</label><button class="icon-button" type="button" title="删除" @click="removeAreaEntry(area, 'networks', index)">×</button></div></div>
-                <div class="ospf-area-entry-group"><div class="ospf-subheading"><strong>External</strong><button class="secondary-button compact-button" type="button" @click="addAreaEntry(area, 'external')">＋ 添加</button></div><div v-for="(item, index) in ensureAreaOptions(area).external ?? []" :key="`external-${index}`" class="ospf-area-entry-row external-entry"><input v-model="item.prefix" placeholder="198.51.100.0/24" /><label class="checkbox-inline"><input v-model="item.hidden" type="checkbox" /> Hidden</label><input v-model.number="item.tag" type="number" min="0" max="4294967295" placeholder="Tag" /><button class="icon-button" type="button" title="删除" @click="removeAreaEntry(area, 'external', index)">×</button></div></div>
-                <div class="ospf-area-entry-group"><div class="ospf-subheading"><strong>Stubnet</strong><button class="secondary-button compact-button" type="button" @click="addAreaEntry(area, 'stubnets')">＋ 添加</button></div><div v-for="(item, index) in ensureAreaOptions(area).stubnets ?? []" :key="`stubnet-${index}`" class="ospf-area-entry-row stubnet-entry"><input v-model="item.prefix" placeholder="203.0.113.0/24" /><label class="checkbox-inline"><input v-model="item.hidden" type="checkbox" /> Hidden</label><label class="checkbox-inline"><input v-model="item.summary" type="checkbox" /> Summary</label><input v-model.number="item.cost" type="number" min="1" max="16777215" placeholder="Cost" /><button class="icon-button" type="button" title="删除" @click="removeAreaEntry(area, 'stubnets', index)">×</button></div></div>
-              </div>
+              <label class="field">Default Cost<input v-model.number="ensureAreaOptions(area).defaultCost" type="number" inputmode="numeric" min="1" /></label>
+              <label class="field">Default Cost2<input v-model.number="ensureAreaOptions(area).defaultCost2" type="number" inputmode="numeric" min="1" /></label>
+              <label class="field">Translator Stability<input v-model.number="ensureAreaOptions(area).translatorStability" type="number" inputmode="numeric" min="1" /></label>
+              <OspfAreaEntries :options="ensureAreaOptions(area)"
+                @add="addAreaEntry(area, $event)" @remove="(key, index) => removeAreaEntry(area, key, index)" />
             </div>
           </div>
-          <div class="ospf-virtual-links">
-            <div class="ospf-subheading"><h4>Virtual Link</h4><button class="secondary-button compact-button" type="button" @click="addVirtualLink">＋ 添加</button></div>
-            <div v-for="(item, index) in virtualLinks" :key="index" class="ospf-virtual-link-row">
-              <input v-model="item.id" placeholder="对端 Router ID" />
-              <input v-model="item.area" placeholder="传输 Area" />
-              <input v-model.number="item.hello" type="number" min="1" placeholder="Hello" />
-              <input v-model.number="item.retransmit" type="number" min="1" placeholder="Retransmit" />
-              <input v-model.number="item.wait" type="number" min="1" placeholder="Wait" />
-              <input v-model.number="item.dead" type="number" min="1" placeholder="Dead" />
-              <input v-model.number="item.instanceId" type="number" min="0" max="255" placeholder="Instance ID" />
-              <select v-model="item.authentication"><option value="none">无认证</option><option value="simple">Simple</option><option value="cryptographic">Cryptographic</option></select>
-              <input v-model="item.password" type="password" placeholder="Password" />
-              <input v-model.number="ensureVirtualPasswordOptions(item).id" type="number" min="0" placeholder="Key ID" />
-              <select v-model="ensureVirtualPasswordOptions(item).algorithm"><option :value="undefined">默认算法</option><option value="keyed-md5">Keyed MD5</option><option value="hmac-sha256">HMAC SHA256</option><option value="hmac-sha512">HMAC SHA512</option></select>
-              <input v-model="ensureVirtualPasswordOptions(item).generateFrom" placeholder="Generate From" />
-              <input v-model="ensureVirtualPasswordOptions(item).generateTo" placeholder="Generate To" />
-              <input v-model="ensureVirtualPasswordOptions(item).acceptFrom" placeholder="Accept From" />
-              <input v-model="ensureVirtualPasswordOptions(item).acceptTo" placeholder="Accept To" />
-              <button class="icon-button" type="button" title="删除" @click="virtualLinks.splice(index, 1)">×</button>
-            </div>
-          </div>
+          <OspfVirtualLinks v-model="virtualLinks" @add="addVirtualLink" />
           <p class="field-hint">未填写的项目使用 BIRD 默认值。Networks、External 和 Stubnet 支持按 OSPFv2/v3 地址族填写 IPv4 或 IPv6 前缀。</p>
         </details>
       </section>
-      <aside class="ospf-runtime">
-        <div class="panel-head">
-          <div>
-            <p class="eyebrow">RUNTIME</p>
-            <h3>运行详情</h3>
-          </div>
-          <span class="runtime-refresh">刚刚更新</span>
-        </div>
-        <p v-if="runtimeLoadError" class="field-error ospf-runtime-error" role="alert">
-          {{ runtimeLoadError }}
-          <button class="secondary-button compact-button" type="button" @click="refreshRuntime">重试</button>
-        </p>
-        <div class="runtime-summary">
-          <button type="button" class="runtime-summary-card" @click="openRuntimeDetails('neighbors')">
-            <strong>{{ selectedRuntime.neighbors }}</strong
-            ><span>邻居</span>
-          </button>
-          <button type="button" class="runtime-summary-card" @click="openRuntimeDetails('routes')">
-            <strong>{{ selectedRuntime.routes }}</strong
-            ><span>OSPF 路由</span>
-          </button>
-          <button type="button" class="runtime-summary-card" @click="openRuntimeDetails('areas')"><strong>{{ runtimeAreaCount }}</strong><span>实际 Area</span></button>
-        </div>
-        <h4>邻居状态</h4>
-        <div class="neighbor-row">
-          <span><i :class="runtimeStateClass(selectedRuntime.v2) === 'up' ? 'up-dot' : 'warn-dot'" />OSPFv2</span><em>{{ selectedRuntime.v2 }}</em>
-        </div>
-        <div class="neighbor-row">
-          <span><i :class="runtimeStateClass(selectedRuntime.v3) === 'up' ? 'up-dot' : 'warn-dot'" />OSPFv3</span><em>{{ selectedRuntime.v3 }}</em>
-        </div>
-        <p v-if="selectedRuntime.error" class="field-error ospf-runtime-error">{{ selectedRuntime.error }}</p>
-        <div class="ospf-preview-heading"><h4>配置预览 <small>{{ previewValidated ? "· 已预检" : "· 服务端草稿" }}</small></h4><button class="secondary-button compact-button" type="button" :disabled="!displayedConfigPreview" @click="openOspfPreview">全屏查看</button></div>
-        <p v-if="previewError" class="field-error" role="alert">{{ previewError }} <button class="secondary-button compact-button" type="button" @click="scheduleDraftPreview">重试预览</button></p>
-        <p v-else-if="previewLoading" class="field-hint" role="status">正在生成配置预览…</p>
-        <p v-else-if="!displayedConfigPreview" class="field-hint">当前节点尚未加入此 OSPF 域。</p>
-        <pre v-if="displayedConfigPreview" class="ospf-preview">{{ displayedConfigPreview }}</pre>
-      </aside>
+      <p v-if="previewError" class="field-error" role="alert">
+        {{ previewError }}
+        <button class="secondary-button compact-button" type="button" @click="scheduleDraftPreview">重试预览</button>
+      </p>
+      <p v-else-if="previewLoading" class="field-hint" role="status">正在生成配置预览…</p>
     </div>
 
       </div>
@@ -2115,7 +1893,7 @@ onBeforeUnmount(() => {
       :route-details-unavailable="routeDetailsUnavailable"
       :areas="selectedAreaDetails"
       :protocols="selectedRuntime.protocols"
-      :error="selectedRuntime.error"
+      :error="selectedRuntimeError"
       @close="closeRuntimeDetails"
       @select-node="selectNode(selectedNode ?? nodes[0]!)"
     />

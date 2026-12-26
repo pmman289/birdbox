@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import FormHeader from "../shared/FormHeader.vue";
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from "vue";
 import type { AddressFamily, ChannelPolicy, PipeProtocol } from "@birdbox/contracts/inventory";
 import type { PipePreviewResponse } from "@birdbox/contracts/api";
@@ -119,10 +120,12 @@ onBeforeUnmount(() => { catalogGeneration++; invalidate(); window.removeEventLis
 const summary = (p: ChannelPolicy) => p.mode === "custom" ? "自定义 Filter" : p.mode === "combined" ? "Function 组合策略" : p.formAction === "all" ? "允许全部" : "禁止全部";
 </script>
 <template>
-  <dialog id="pipeDialog" ref="dialog" class="editor-dialog pipe-dialog protocol-editor" aria-labelledby="pipeTitle" @cancel.prevent="close">
-    <header class="dialog-head protocol-dialog-head"><span class="dialog-icon">⇄</span><div><p class="eyebrow">BIRD Pipe</p><h2 id="pipeTitle">{{ editingId ? '编辑 Pipe' : '添加 Pipe' }}</h2><p class="protocol-description">选择下发节点和两侧路由表，分别设置传递方向。</p></div><button type="button" class="secondary-button compact-command protocol-close" :disabled="pending" aria-label="关闭 Pipe 编辑器" @click="close">关闭</button></header>
+  <dialog id="pipeDialog" ref="dialog" class="editor-dialog form-dialog pipe-dialog protocol-editor" aria-labelledby="pipeTitle" @cancel.prevent="close">
+    <FormHeader title-id="pipeTitle" icon="transfer" :title="editingId ? '编辑 Pipe' : '添加 Pipe'" close-label="关闭 Pipe 编辑器" :busy="pending" @close="close">
+      选择下发节点和两侧路由表，分别设置传递方向。
+    </FormHeader>
     <form @submit.prevent="mutate()">
-      <div class="pipe-content">
+      <div class="form-body pipe-content">
         <InventoryConflict v-if="conflict" :conflict="conflict" @compare="review.compare" @accept="resolveConflict" />
         <fieldset :disabled="pending || !!conflict" class="pipe-fields">
           <section class="protocol-section" aria-labelledby="pipeBasicsTitle">
@@ -148,19 +151,15 @@ const summary = (p: ChannelPolicy) => p.mode === "custom" ? "自定义 Filter" :
         <p v-if="error" role="alert" class="protocol-notice protocol-error">{{ error }}</p>
         <section v-if="preview" id="pipePreview" class="protocol-preview"><h3>{{ preview.valid ? '预检通过' : '预检未通过' }}</h3><details v-for="item in preview.configs" :key="item.nodeId"><summary>{{ nodes.find(n => n.id === item.nodeId)?.name ?? item.nodeId }} · {{ item.validation.ok ? '通过' : '失败' }}</summary><pre>{{ item.validation.stdout }}{{ item.validation.stderr }}</pre><pre>{{ item.config }}</pre></details></section>
       </div>
-      <footer class="pipe-actions protocol-editor-actions"><button v-if="editingId" type="button" class="text-danger-button" :disabled="pending || !!conflict" @click="mutate(true)">删除 Pipe</button><span class="protocol-save-hint">{{ pending ? '正在下发配置，请稍候' : `将应用到 ${targetIds.length} 个节点` }}</span><button type="button" class="secondary-button" :disabled="pending" @click="close">取消</button><button type="button" class="secondary-button" :disabled="pending || previewPending || !!conflict" @click="inspect">{{ previewPending ? '预检中…' : '预检配置' }}</button><button class="primary-button" type="submit" :disabled="pending || previewPending || !!conflict">{{ pending ? '正在应用…' : '保存并应用' }}</button></footer>
+      <footer class="dialog-actions form-footer pipe-actions protocol-editor-actions"><button v-if="editingId" type="button" class="text-danger-button" :disabled="pending || !!conflict" @click="mutate(true)">删除 Pipe</button><span class="protocol-save-hint">{{ pending ? '正在下发配置，请稍候' : `将应用到 ${targetIds.length} 个节点` }}</span><button type="button" class="secondary-button" :disabled="pending" @click="close">取消</button><button type="button" class="secondary-button" :disabled="pending || previewPending || !!conflict" @click="inspect">{{ previewPending ? '预检中…' : '预检配置' }}</button><button class="primary-button" type="submit" :disabled="pending || previewPending || !!conflict">{{ pending ? '正在应用…' : '保存并应用' }}</button></footer>
     </form>
   </dialog>
 </template>
 <style scoped>
-.pipe-dialog { width: min(940px, calc(100vw - 32px)); max-width: calc(100vw - 24px); max-height: 92dvh; overflow: clip; padding: 0; box-sizing: border-box; }
-.pipe-dialog[open] { display: flex; flex-direction: column; }
-.pipe-dialog form { display: flex; flex-direction: column; flex: 1; min-height: 0; overflow: clip; padding: 0; }
-.pipe-content { flex: 1; overflow: auto; min-height: 0; padding: 20px 24px; overscroll-behavior: contain; background: var(--surface-soft); }
 .pipe-fields { border: 0; margin: 0; padding: 0; min-width: 0; display: grid; gap: 16px; }
 .pipe-node-list { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; margin-top: 10px; max-height: 220px; overflow: auto; }
 .pipe-node-option { min-height: 52px; padding: 10px; border: 1px solid var(--line); border-radius: 5px; background: var(--surface); }
-.pipe-node-option:has(input:checked) { border-color: var(--green); background: var(--green-soft); }
+.pipe-node-option:has(input:checked) { border-color: var(--accent); background: var(--accent-soft); }
 .pipe-node-option span { display: grid; gap: 4px; min-width: 0; }
 .pipe-node-option strong { font-size: 12px; overflow-wrap: anywhere; }
 .pipe-node-option small { color: var(--muted); font: 10px ui-monospace, monospace; overflow-wrap: anywhere; }
@@ -169,11 +168,8 @@ const summary = (p: ChannelPolicy) => p.mode === "custom" ? "自定义 Filter" :
 .pipe-tables h4 { margin: 0; font-size: 13px; }
 .pipe-tables p { margin: 0; }
 .pipe-policy { margin-top: 12px; }
-.pipe-actions { flex-shrink: 0; margin: 0; }
-.pipe-dialog .toggle-row { margin-top: 16px; }
 pre { max-width: 100%; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
 @media (max-width: 600px) {
-  .pipe-content { padding: 12px; }
   .pipe-tables, .pipe-dialog .dialog-grid, .pipe-node-list { grid-template-columns: minmax(0, 1fr); }
   .pipe-tables { gap: 10px; }
 }

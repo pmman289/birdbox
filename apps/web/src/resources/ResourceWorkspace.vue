@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { scrollBehavior } from "../shared/motion";
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from "vue";
 
 import type { ResourceEditKind, ResourceWorkspaceTarget } from "../shared/events";
@@ -24,34 +25,25 @@ import ResourceListFilters from "./ResourceListFilters.vue";
 import ResourceListPagination from "./ResourceListPagination.vue";
 import { activeResourceFilters, defaultResourceQuery, filterResourceItems, paginateResourceItems, resourceListItems, type ResourceListQuery } from "../shared/resource-list";
 
-interface ResourceTab {
-  id: ResourceWorkspaceTarget;
-  label: string;
-  eyebrow: string;
-  title: string;
-  addLabel: string;
-  columns: string[];
-  tableClass?: string;
-}
-
-const tabs: ResourceTab[] = [
-  { id: "nodes", label: "受管节点", eyebrow: "Managed nodes", title: "受管节点", addLabel: "添加节点", columns: ["节点", "管理方式", "Router ID", "监听端口", "连接状态", "操作"] },
-  { id: "peers", label: "eBGP 远端", eyebrow: "External definitions", title: "eBGP 远端", addLabel: "添加 Peer", columns: ["Peer", "所属节点", "邻居地址", "远端 ASN", "操作"] },
-  { id: "defines", label: "Defines", eyebrow: "BIRD declarations", title: "Defines", addLabel: "添加 Define", columns: ["Define", "类型", "可用范围", "顺序", "值", "状态", "引用", "操作"], tableClass: "ordered-resource-table" },
-  { id: "statics", label: "Static", eyebrow: "Node routes", title: "Static Protocols", addLabel: "添加 Static", columns: ["Static", "所属节点", "地址族", "标准路由", "Import / Export", "状态", "操作"], tableClass: "protocol-resource-table" },
-  { id: "directs", label: "Direct", eyebrow: "Connected routes", title: "Direct Protocols", addLabel: "添加 Direct", columns: ["Direct", "所属节点", "接口", "地址族", "状态", "操作"], tableClass: "protocol-resource-table" },
-  { id: "pipes", label: "Pipe", eyebrow: "Routing table exchange", title: "Pipe Protocols", addLabel: "添加 Pipe", columns: ["Pipe", "下发节点", "地址族", "路由表", "传递方向", "状态", "操作"], tableClass: "protocol-resource-table" },
-  { id: "kernels", label: "Kernel", eyebrow: "FIB export", title: "Kernel Protocols", addLabel: "添加 Kernel", columns: ["Kernel", "下发节点", "地址族", "策略", "状态", "操作"], tableClass: "protocol-resource-table" },
-  { id: "functions", label: "Functions", eyebrow: "BIRD functions", title: "Functions", addLabel: "添加 Function", columns: ["显示名称 / Function", "可用范围", "顺序", "状态", "引用", "操作"], tableClass: "ordered-resource-table" },
-  { id: "filters", label: "Filters", eyebrow: "BIRD filters", title: "Filters", addLabel: "添加 Filter", columns: ["显示名称 / Filter", "可用范围", "状态", "引用", "操作"] },
-  { id: "rpki", label: "RPKI", eyebrow: "ROA sources", title: "RPKI", addLabel: "添加 RPKI", columns: ["资源", "来源", "可用范围", "ROA Table", "状态", "操作"], tableClass: "protocol-resource-table" },
-  { id: "sourcePolicies", label: "源地址出口", eyebrow: "Source policy egress", title: "源地址出口映射", addLabel: "新增映射集", columns: ["映射集", "下发节点", "出口组", "源 CIDR", "状态", "操作"] },
-];
+import UiIcon from "../shared/UiIcon.vue";
+import { resourceTabs as tabs } from "./resource-tabs";
 
 const { dashboard, loading } = useDashboardStore();
 const activeTab = ref<ResourceWorkspaceTarget>("nodes");
 const active = computed(() => tabs.find((tab) => tab.id === activeTab.value) ?? tabs[0]!);
+const needsNode = computed(() => ["peers", "statics", "directs", "kernels", "pipes", "rpki", "sourcePolicies"].includes(activeTab.value));
 const nodesAvailable = computed(() => Boolean(dashboard.value?.inventory.nodes.length));
+const allTypes = ref(false);
+const verticalQuery = window.matchMedia("(min-width: 1120px)");
+const vertical = ref(verticalQuery.matches);
+function updateOrientation() {
+  vertical.value = verticalQuery.matches;
+  allTypes.value = false;
+}
+// Keep the table headings available on each row in the narrow layout.
+const columnLabels = computed(() => Object.fromEntries(
+  active.value.columns.map((label, i) => ["--column-" + (i + 1), JSON.stringify(label)]),
+));
 const movePending = ref(false);
 const tableWrap = ref<HTMLElement | null>(null);
 const selectedNodeIds = ref<string[]>([]);
@@ -106,7 +98,18 @@ function resetFilters(): void {
   Object.assign(query.value, defaultResourceQuery(), { pageSize: query.value.pageSize });
 }
 function changePage(value: number): void {
-  query.value.page = Math.min(page.value.pageCount, Math.max(1, value));
+  const next = Math.min(page.value.pageCount, Math.max(1, value));
+  if (query.value.page === next) return;
+  query.value.page = next;
+  revealPage();
+}
+function revealPage(): void {
+  void nextTick(() => {
+    const table = tableWrap.value;
+    if (table && table.getBoundingClientRect().top < 0) {
+      table.scrollIntoView({ block: "start", behavior: "instant" });
+    }
+  });
 }
 function togglePageAgents(): void {
   if (allPageAgentsSelected.value) selectedNodeIds.value = selectedNodeIds.value.filter(id => !pageAgentIds.value.includes(id));
@@ -139,16 +142,17 @@ function clearSelectedNodes(): void {
 }
 
 function selectTab(target: ResourceWorkspaceTarget, focus = false): void {
+  if (!focus) allTypes.value = false;
   activeTab.value = target;
   void nextTick(() => {
     const tab = document.querySelector<HTMLButtonElement>(`#resourceWorkspaceApp [data-resource-tab="${target}"]`);
-    tab?.scrollIntoView({ behavior: "smooth", block: "nearest", inline: "center" });
+    if (!vertical.value && !allTypes.value) {
+      const strip = tab?.parentElement;
+      if (tab && strip) strip.scrollTo({ left: tab.offsetLeft - (strip.clientWidth - tab.offsetWidth) / 2, behavior: scrollBehavior() });
+    }
+    if (tableWrap.value) tableWrap.value.scrollLeft = 0;
     if (focus) tab?.focus();
   });
-}
-
-function handleOpen(event: CustomEvent<{ target: ResourceWorkspaceTarget }>): void {
-  selectTab(event.detail.target);
 }
 
 function handleTabSelect(event: CustomEvent<{ target: ResourceWorkspaceTarget }>): void {
@@ -218,30 +222,81 @@ function moveTab(event: KeyboardEvent, index: number): void {
 }
 
 onMounted(() => {
-  window.addEventListener("birdbox:workspace-resource-open", handleOpen);
+  verticalQuery.addEventListener("change", updateOrientation);
   window.addEventListener("birdbox:resource-tab-select", handleTabSelect);
 });
 onBeforeUnmount(() => {
-  window.removeEventListener("birdbox:workspace-resource-open", handleOpen);
+  verticalQuery.removeEventListener("change", updateOrientation);
   window.removeEventListener("birdbox:resource-tab-select", handleTabSelect);
 });
 </script>
 
 <template>
-  <div class="resource-header"><div><p class="eyebrow">Inventory</p><h2>资源管理</h2><p class="resource-description">按节点、类型和状态查找资源，集中维护协议与策略配置。</p></div></div>
-  <nav class="resource-tabs" role="tablist" aria-label="资源类型">
-    <button v-for="(tab, index) in tabs" :id="tabDomId(tab.id)" :key="tab.id" class="resource-tab" :class="{ active: activeTab === tab.id }" type="button" role="tab" :aria-label="tab.label" :aria-selected="activeTab === tab.id" :aria-controls="`resource-${tab.id}`" :data-resource-tab="tab.id" :tabindex="activeTab === tab.id ? 0 : -1" @click="selectTab(tab.id)" @keydown="moveTab($event, index)">{{ tab.label }}<span class="resource-tab-count" aria-hidden="true">{{ resourceCounts[tab.id] }}</span></button>
-  </nav>
+  <div class="resource-directory">
+    <div class="resource-header">
+      <h2>资源管理</h2>
+      <button v-if="!vertical" type="button" class="type-switch" :aria-expanded="allTypes"
+        aria-controls="resourceTypes" @click="allTypes ? selectTab(activeTab) : allTypes = true">
+        <UiIcon :name="allTypes ? 'close' : 'grid'" :size="15" />{{ allTypes ? "收起分类" : "全部分类" }}
+      </button>
+    </div>
+    <nav id="resourceTypes" class="resource-tabs" :class="{ expanded: allTypes }" role="tablist" aria-label="资源类型"
+      :aria-orientation="vertical ? 'vertical' : 'horizontal'" @keydown.esc="allTypes && selectTab(activeTab)">
+      <button v-for="(tab, index) in tabs" :id="tabDomId(tab.id)" :key="tab.id" class="resource-tab"
+        :class="{ active: activeTab === tab.id }" type="button" role="tab" :aria-label="tab.label"
+        :aria-selected="activeTab === tab.id" :aria-controls="`resource-${tab.id}`" :data-resource-tab="tab.id"
+        :tabindex="activeTab === tab.id ? 0 : -1" @click="selectTab(tab.id)" @keydown="moveTab($event, index)">
+        <UiIcon :name="tab.icon" :size="16" />{{ tab.label }}<span class="resource-tab-count" aria-hidden="true">{{ resourceCounts[tab.id] }}</span>
+      </button>
+    </nav>
+  </div>
   <section :id="`resource-${active.id}`" class="resource-section resource-panel" role="tabpanel" :aria-labelledby="tabDomId(active.id)">
-    <div class="section-heading compact"><div><p class="eyebrow">{{ active.eyebrow }}</p><h3>{{ active.title }} <span class="protocol-count">{{ listItems.length }}</span></h3></div><div class="resource-heading-actions"><button class="secondary-button compact-command" type="button" :disabled="loading" @click="refresh">{{ loading ? '刷新中…' : '刷新列表' }}</button><button class="primary-button compact-command" type="button" :disabled="(loading && !dashboard) || ((active.id === 'peers' || active.id === 'statics' || active.id === 'directs' || active.id === 'kernels' || active.id === 'pipes' || active.id === 'rpki' || active.id === 'sourcePolicies') && !nodesAvailable)" @click="create(active.id)">+ {{ active.addLabel }}</button></div></div>
+    <div class="section-heading compact">
+      <h3 tabindex="-1">{{ active.title }} <span class="protocol-count">{{ listItems.length }}</span></h3>
+      <div class="resource-heading-actions">
+        <button class="secondary-button" type="button" title="刷新列表" aria-label="刷新列表" :disabled="loading" @click="refresh">
+          <UiIcon name="refresh" :size="16" /><span>{{ loading ? '刷新中…' : '刷新列表' }}</span>
+        </button>
+        <button class="primary-button" type="button" :aria-label="'+ ' + active.addLabel"
+          :disabled="(loading && !dashboard) || (needsNode && !nodesAvailable)" @click="create(active.id)">
+          <UiIcon name="plus" :size="16" />{{ active.addLabel }}
+        </button>
+      </div>
+    </div>
     <div class="resource-list-card">
       <ResourceListFilters v-model="queries[active.id]" :kind="active.id" :nodes="dashboard?.inventory.nodes ?? []" @reset="resetFilters" />
       <div class="resource-results-toolbar"><p role="status" aria-live="polite">{{ filterCount ? `筛选结果 ${filteredItems.length} 项 / 全部 ${listItems.length} 项` : `全部 ${listItems.length} 项` }}<span v-if="filterCount" class="resource-filter-count">{{ filterCount }} 个筛选条件</span></p><label for="resourceSort">排序<select id="resourceSort" v-model="query.sort"><option value="inventory">{{ ordered ? '声明顺序' : '默认顺序' }}</option><option value="name-asc">名称升序</option><option value="name-desc">名称降序</option></select></label></div>
       <p v-if="ordered" class="resource-order-hint">序号为真实声明顺序。{{ reorderDisabled && !movePending ? '清除筛选并选择“声明顺序”后，可使用上移、下移调整。' : '上移、下移会调整全局声明顺序，支持跨页移动。' }}</p>
-      <div v-if="active.id === 'nodes'" class="resource-selection-toolbar"><label class="resource-page-selection"><input type="checkbox" :checked="allPageAgentsSelected" :indeterminate="somePageAgentsSelected" :disabled="!pageAgentIds.length" @change="togglePageAgents">选择本页 Agent</label><button class="secondary-button compact-command" type="button" :disabled="!matchingAgentIds.length" @click="selectAllAgents">选择全部筛选结果（{{ matchingAgentIds.length }} 个 Agent）</button><span class="selection-count">已选 {{ selectedNodeIds.length }} 个<span v-if="selectedNodeIds.length"> · 跨页保留<span v-if="offPageSelectionCount">（{{ offPageSelectionCount }} 个不在本页）</span></span></span><button v-if="selectedNodeIds.length" class="secondary-button compact-command" type="button" @click="clearSelectedNodes">清除选择</button><button class="secondary-button compact-command" type="button" :disabled="!selectedNodeIds.length" @click="openBatchUpgrade">批量升级 Agent</button></div>
-      <p v-if="page.total" class="resource-table-hint">左右滑动查看更多字段，右侧可直接操作。</p>
-      <div ref="tableWrap" class="resource-table-wrap" :class="{ 'is-empty': !page.total }" :aria-busy="loading || movePending" tabindex="0" aria-label="可滚动的资源列表"><table :class="active.tableClass" :aria-label="`${active.label}资源列表`"><thead><tr><th v-for="column in active.columns" :key="column" scope="col">{{ column }}</th></tr></thead><tbody :id="rowsDomId(active.id)"><tr v-if="!page.total"><td :colspan="active.columns.length" class="resource-empty-cell"><div data-testid="resource-list-empty"><strong>{{ loading && !dashboard ? '正在加载资源…' : listItems.length ? '未找到匹配的资源' : emptyTitle }}</strong><p>{{ loading && !dashboard ? '请稍候，正在获取资源列表。' : listItems.length ? '尝试调整关键词或筛选条件。' : `点击“${active.addLabel}”开始配置。` }}</p><button v-if="listItems.length" class="secondary-button compact-command" type="button" @click="resetFilters">清除全部筛选</button></div></td></tr><ResourceTable v-else :kind="active.id" :resource-ids="visibleIds" :reorder-disabled="reorderDisabled" :selected-node-ids="selectedNodeIds" @toggle-node="toggleNode" @move="handleMove" /></tbody></table></div>
-      <ResourceListPagination :key="active.id" :page="page.page" :page-size="page.pageSize" :page-count="page.pageCount" :total="page.total" :start="page.start" :end="page.end" @page="changePage" @size="query.pageSize = $event" />
+      <div v-if="active.id === 'nodes' && agentNodeIds.length" class="resource-selection-toolbar"><label class="resource-page-selection"><input type="checkbox" :checked="allPageAgentsSelected" :indeterminate="somePageAgentsSelected" :disabled="!pageAgentIds.length" @change="togglePageAgents">选择本页 Agent</label><button class="secondary-button compact-command" type="button" :disabled="!matchingAgentIds.length" @click="selectAllAgents">选择全部筛选结果（{{ matchingAgentIds.length }} 个 Agent）</button><span class="selection-count">已选 {{ selectedNodeIds.length }} 个<span v-if="selectedNodeIds.length"> · 跨页保留<span v-if="offPageSelectionCount">（{{ offPageSelectionCount }} 个不在本页）</span></span></span><button v-if="selectedNodeIds.length" class="secondary-button compact-command" type="button" @click="clearSelectedNodes">清除选择</button><button class="secondary-button compact-command" type="button" :disabled="!selectedNodeIds.length" @click="openBatchUpgrade">批量升级 Agent</button></div>
+      <div ref="tableWrap" class="resource-table-wrap" :class="{ 'is-empty': !page.total }"
+        :aria-busy="loading || movePending" tabindex="0" aria-label="可滚动的资源列表">
+        <table :class="active.tableClass" :style="columnLabels" :aria-label="`${active.label}资源列表`">
+          <thead><tr><th v-for="column in active.columns" :key="column" scope="col">{{ column }}</th></tr></thead>
+          <tbody :id="rowsDomId(active.id)">
+            <tr v-if="!page.total">
+              <td :colspan="active.columns.length" class="resource-empty-cell">
+                <div data-testid="resource-list-empty">
+                  <UiIcon :name="listItems.length ? 'search' : active.icon" :size="26" />
+                  <strong>{{ loading && !dashboard ? '正在加载资源…' : listItems.length ? '未找到匹配的资源' : emptyTitle }}</strong>
+                  <p v-if="loading && !dashboard">请稍候，正在获取资源列表。</p>
+                  <template v-else-if="listItems.length">
+                    <p>尝试调整关键词或筛选条件。</p>
+                    <button class="secondary-button compact-command" type="button" @click="resetFilters">清除全部筛选</button>
+                  </template>
+                  <template v-else-if="needsNode && !nodesAvailable">
+                    <p>请先添加受管节点，再配置{{ active.label }}。</p>
+                    <button class="secondary-button" type="button" @click="selectTab('nodes')">前往受管节点</button>
+                  </template>
+                  <p v-else>点击“{{ active.addLabel }}”开始配置。</p>
+                </div>
+              </td>
+            </tr>
+            <ResourceTable v-else :kind="active.id" :resource-ids="visibleIds" :reorder-disabled="reorderDisabled"
+              :selected-node-ids="selectedNodeIds" @toggle-node="toggleNode" @move="handleMove" />
+          </tbody>
+        </table>
+      </div>
+      <ResourceListPagination :key="active.id" :page="page.page" :page-size="page.pageSize" :page-count="page.pageCount" :total="page.total" :start="page.start" :end="page.end" @page="changePage" @size="query.pageSize = $event; revealPage()" />
     </div>
   </section>
   <NodeEditorDialog />
@@ -259,6 +314,8 @@ onBeforeUnmount(() => {
   <PipeRuntimeDrawer />
   <BatchAgentUpgradeDialog />
 </template>
+
+<style src="./directory.css"></style>
 
 <style scoped>
 .resource-heading-actions { display: flex; align-items: center; justify-content: flex-end; flex-wrap: wrap; gap: 8px; }

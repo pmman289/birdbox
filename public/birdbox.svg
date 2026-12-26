@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 48">
+  <defs>
+    <linearGradient id="wing" x1="0" y1="0" x2=".9" y2=".8">
+      <stop stop-color="#62baff"/><stop offset="1" stop-color="#2354ea"/>
+    </linearGradient>
+  </defs>
+  <path fill="#2549cb" d="M2 17 29 23 18 30Z"/>
+  <path fill="url(#wing)" d="M7 3 31 17 27 30 18 25Z"/>
+  <path fill="#203fb1" d="m18 25 13-8-4 13Z"/>
+  <path fill="#3777ff" d="M2 43 33 14 40 14 47 19 39 19 27 32Z"/>
+  <path fill="#5ab8ff" d="m33 14 7 0 7 5-7-2Z"/>
+</svg>

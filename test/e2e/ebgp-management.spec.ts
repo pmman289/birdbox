@@ -31,7 +31,13 @@ test('eBGP reviewed apply → independent dual family → disable → remove →
  const h=await fixture(page);await local(page).fill('192.0.2.10');await preflight(page);expect(h.writes).toHaveLength(0);await apply(page);expect(h.writes[0]).toMatchObject({mode:'apply',previewId:'preview',candidateHash:'hash',inventoryRevision:1,localAddress:'192.0.2.10'});
  await page.locator('#sessionEditorApp .afi-tab').filter({hasText:'IPv6'}).click();await page.locator('[data-family=ipv6] .channel-enable-row .compact-toggle').click();await preflight(page);await apply(page);expect(h.writes.at(-1).channels.ipv4.enabled).toBe(true);expect(h.writes.at(-1).channels.ipv6.enabled).toBe(false);
  await page.locator('.session-enabled-row').click();await preflight(page);await apply(page);expect(h.writes.at(-1).enabled).toBe(false);
- page.once('dialog',d=>d.accept());await page.getByRole('button',{name:'移除当前会话',exact:true}).click();await expect(page.getByRole('button',{name:'移除当前会话',exact:true})).toHaveCount(0);await expect(page.getByTestId('session-draft-state')).toHaveText('已保存配置');
+ page.once('dialog',d=>d.accept());
+ const remove = page.getByRole('button', { name: '移除当前会话', exact: true });
+ await remove.click();
+ await expect(remove).toHaveCount(0);
+ expect(h.writes.at(-1)).toMatchObject({ method: 'DELETE' });
+ await expect(page.getByTestId('session-draft-state')).toHaveText('尚未配置');
+ await expect(page.getByRole('region', { name: 'eBGP 配置操作' })).toContainText('新建会话');
  await page.locator('#protocolName').fill('fresh_ebgp');await page.locator('#sessionEditorApp [data-field=localAsn] input').fill('64512');await local(page).fill('192.0.2.1');await preflight(page);await apply(page);expect(h.writes.at(-1).protocolName).toBe('fresh_ebgp');expect(h.errors).toEqual([]);
 });
 test('eBGP deployment failure retains content, conflict compares and rebases before a new reviewed apply',async({page})=>{

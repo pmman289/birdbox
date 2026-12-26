@@ -1,7 +1,8 @@
 import { chromium } from "@playwright/test";
 import fs from "node:fs/promises";
+import { fileURLToPath } from "node:url";
 
-const baseURL = process.env.BIRDBOX_SCREENSHOT_URL ?? "http://127.0.0.1:3000";
+const baseURL = process.env.BIRDBOX_SCREENSHOT_URL ?? "http://birdbox.localhost";
 const outputDir = new URL("../docs/images/", import.meta.url);
 await fs.mkdir(outputDir, { recursive: true });
 
@@ -36,7 +37,7 @@ const inventory = {
   directProtocols: [{ id: "direct-demo", label: "边缘直连接口", name: "direct_hk", nodeId: "demo-edge", interfaces: ["eth0", "wg0"], ipv4: true, ipv6: true, enabled: true }],
   kernelProtocols: [{ id: "kernel-demo", label: "全局 FIB 下发", name: "kernel_all", nodeIds: null, ipv4: true, ipv6: true, importPolicy: formPolicy("none"), exportPolicy: formPolicy("all"), table: null, scanTime: 20, persist: false, enabled: true }],
   sourcePolicies: [{ id: "source-demo", label: "业务源地址出口", enabled: true, nodeIds: ["demo-edge", "demo-tokyo"], groups: [{ id: "hk", egressAddress: "10.10.0.1", sources: ["198.51.100.10/32", "198.51.100.11/32"], kernelTable: 50000, ruleSlot: 0 }, { id: "tokyo", egressAddress: "10.10.0.20", sources: ["203.0.113.10/32"], kernelTable: 50001, ruleSlot: 1 }], rulePriorityBase: 10000, copyInternalRoutes: false, internalDefineIds: [] }],
-  sessions, ibgpDomains: [], ospfDomains: [], ospfLayout: {},
+  sessions, pipes: [], ibgpDomains: [], ospfDomains: [], ospfLayout: {},
 };
 
 const runtime = { nodeId: "demo-edge", reachable: true, bird2: true, version: "2.18", error: null, protocols: [
@@ -93,61 +94,121 @@ function makeIbgpResponse() {
   return { domains: [ibgpDomain], inventory: { ...inventory, ibgpDomains: [ibgpDomain], sessions: [...sessions, ...ibgpSessions], peers: [...peers, { id: "ibgp-peer-left", nodeId: "demo-edge", name: "iBGP 对端 Tokyo", address: "10.10.0.20", asn: 64512, port: 179, managedBy: { kind: "ibgp-domain", domainId: "ibgp-demo", adjacencyId: "adj-demo-1" } }, { id: "ibgp-peer-right", nodeId: "demo-tokyo", name: "iBGP 对端 Hong Kong", address: "10.10.0.10", asn: 64512, port: 179, managedBy: { kind: "ibgp-domain", domainId: "ibgp-demo", adjacencyId: "adj-demo-1" } }] } };
 }
 
+const ospfRuntime = {
+  domainId: ospfDomain.id,
+  nodes: nodes.map(node => {
+    const neighbors = nodes.filter(peer => peer.id !== node.id).map(peer => {
+      const link = ospfDomain.links.find(item =>
+        [item.fromNodeId, item.toNodeId].every(id => id === node.id || id === peer.id));
+      return {
+        version: "ospfv2", routerId: peer.routerId, priority: 1, state: "Full", deadTime: 32,
+        interface: node.id === link.fromNodeId ? link.localInterface : link.remoteInterface, address: peer.igpAddress,
+      };
+    });
+    const protocol = { state: "up", areasAvailable: true, areas: [{ area: "0.0.0.0", interfaces: 2, neighbors: 2, adjacentNeighbors: 2 }] };
+    return {
+      nodeId: node.id, name: node.name, runtime: {
+        v2: { state: "Full", neighbors: 2, routes: 2, protocol },
+        v3: { state: "Full", neighbors: 2, routes: 0, protocol },
+        neighbors, routesTruncated: false,
+        routes: neighbors.map(peer => ({ version: "ospfv2", prefix: peer.routerId + "/32", summary: "via " + peer.address })),
+      },
+    };
+  }),
+};
+
+// Only the browser sees the demo session. No login, deployment or runtime
+// request should ever reach an instance serving the frontend.
+const responses = new Map([
+  ["/api/auth/status", { configured: true, authenticated: true }],
+  ["/api/health", { recovery: "idle" }],
+  ["/api/dashboard", dashboard],
+  ["/api/sessions/editor-context", { inventoryRevision: inventory.version, session: sessions[0] }],
+  ["/api/sessions/preview", {
+    valid: true, inventoryRevision: inventory.version, previewId: "demo", candidateHash: "demo",
+    session: sessions[0], config: dashboard.config, sessionConfig: dashboard.config,
+    previousConfig: dashboard.config, diff: "", events: dashboard.events, validation: { ok: true },
+  }],
+  ["/api/ibgp-domains", makeIbgpResponse()],
+  ["/api/ospf", {
+    domains: [ospfDomain], drafts: {}, layout: ospfDomain.layout,
+    inventory: { ...inventory, ospfDomains: [ospfDomain], ospfLayout: ospfDomain.layout },
+  }],
+  ["/api/ospf/render", { configs: nodes.map(node => ({
+    nodeId: node.id, config: "protocol ospf v2 backbone {\n  router id " + node.routerId + ";\n}",
+  })) }],
+  ["/api/ospf/ospf-demo/runtime", ospfRuntime],
+]);
+for (const node of nodes) {
+  const protocols = ibgpSessions.filter(session => session.nodeId === node.id).map(session => ({
+    name: session.protocolName, configured: true, state: "Established", established: true,
+  }));
+  responses.set("/api/nodes/" + node.id + "/runtime", { nodeId: node.id, runtime: { ...runtime, nodeId: node.id, protocols } });
+  const interfaces = ospfDomain.links.flatMap(link => link.fromNodeId === node.id ? [link.localInterface] :
+    link.toNodeId === node.id ? [link.remoteInterface] : []);
+  responses.set("/api/nodes/" + node.id + "/interfaces", { interfaces });
+}
+
 const browser = await chromium.launch({ headless: true });
-const page = await browser.newPage({ viewport: { width: 1440, height: 1000 }, deviceScaleFactor: 1 });
-const pageErrors = [];
-page.on("pageerror", (error) => pageErrors.push(error.message));
-await page.route("**/api/dashboard**", (route) => route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(dashboard) }));
-await page.route("**/api/ibgp-domains", (route) => {
-  if (route.request().method() !== "GET") return route.continue();
-  return route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(makeIbgpResponse()) });
-});
-await page.route("**/api/ibgp-domains/preview", async (route) => {
-  const body = route.request().postDataJSON();
-  const domain = { ...body, id: body.id ?? "ibgp-preview" };
-  delete domain.sessionUpdates;
-  const submitted = Array.isArray(body.sessionUpdates) ? body.sessionUpdates : ibgpSessions;
-  const previewSessions = submitted.map((session) => ({ ...session, managedBy: { kind: "ibgp-domain", domainId: domain.id, adjacencyId: session.managedBy?.adjacencyId ?? "adj-demo-1" } }));
-  return route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ valid: true, domain, sessions: previewSessions, sides: previewSessions.map((session, index) => ({ side: index === 0 ? "left" : "right", nodeId: session.nodeId, nodeName: nodes.find((node) => node.id === session.nodeId)?.name ?? session.nodeId, session, config: `protocol bgp ${session.protocolName} {\n  local as 64512;\n  neighbor ${session.localAddress} as 64512;\n}`, validation: { ok: true, stdout: "", stderr: "", code: 0 } })) }) });
-});
-await page.route("**/api/nodes/*/runtime", (route) => route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ nodeId: route.request().url().split("/").at(-2), runtime: { nodeId: route.request().url().split("/").at(-2), reachable: true, bird2: true, version: "2.18", error: null, protocols: [] } }) }));
-await page.route("**/api/ospf", async (route) => {
-  const response = await route.fetch();
-  const payload = await response.json();
-  payload.domains = [ospfDomain];
-  payload.layout = ospfDomain.layout;
-  payload.inventory = { ...payload.inventory, ...inventory, ospfDomains: [ospfDomain], ospfLayout: ospfDomain.layout };
-  await route.fulfill({ response, json: payload });
-});
-await page.route("**/api/ospf/**", (route) => {
-  const pathname = new URL(route.request().url()).pathname;
-  if (!pathname.endsWith("/runtime")) return route.continue();
-  return route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ nodes: nodes.map((node) => ({ nodeId: node.id, name: node.name, runtime: { v2: { state: "Full", neighbors: 2, routes: 12 }, v3: { state: "Full", neighbors: 2, routes: 8 }, neighbors: [{ version: "ospfv2", routerId: "198.51.100.20", priority: 1, state: "Full", deadTime: 32, interface: "wg0", address: "10.10.0.20" }, { version: "ospfv2", routerId: "198.51.100.30", priority: 1, state: "Full", deadTime: 36, interface: "wg1", address: "10.10.0.30" }], routes: [{ version: "ospfv2", prefix: "198.51.100.20/32", summary: "via 10.10.0.20", details: "metric 20" }, { version: "ospfv2", prefix: "198.51.100.30/32", summary: "via 10.10.0.30", details: "metric 30" }], routesTruncated: false } })) }) });
-});
-await page.goto(`${baseURL}/`);
-await page.locator("#authPassword").fill("playwright-admin-password");
-await page.locator("#authSubmitButton").click();
-await page.locator("#appMain").waitFor({ state: "visible" });
-await page.screenshot({ path: new URL("ebgp-overview.png", outputDir).pathname, fullPage: true });
-await page.locator("#resourceWorkspaceTab").click();
-await page.waitForTimeout(500);
-await page.screenshot({ path: new URL("resource-management.png", outputDir).pathname, fullPage: true });
-await page.locator("#resourceDirectsTab").click();
-await page.waitForTimeout(500);
-await page.screenshot({ path: new URL("resource-direct-kernel.png", outputDir).pathname, fullPage: true });
-await page.locator("#ibgpWorkspaceTab").click();
-await page.locator("#ibgpWorkspace").waitFor({ state: "visible" });
-await page.waitForTimeout(1200);
-await page.screenshot({ path: new URL("ibgp-domain.png", outputDir).pathname, fullPage: true });
-await page.locator("#ospfWorkspaceTab").click();
-await page.locator("#ospfWorkspace").waitFor({ state: "visible" });
-await page.waitForTimeout(1200);
-await page.screenshot({ path: new URL("ospf-domain.png", outputDir).pathname, fullPage: true });
-await page.locator(".runtime-summary-card").first().click();
-await page.locator("#ospfRuntimeDialogTitle").waitFor({ state: "visible" });
-await page.waitForTimeout(300);
-console.log("OSPF runtime dialog:", (await page.locator(".ospf-runtime-dialog").innerText()).slice(0, 500));
-await page.locator(".ospf-runtime-dialog").screenshot({ path: new URL("ospf-runtime-details.png", outputDir).pathname });
-await browser.close();
-if (pageErrors.length) throw new Error(`页面运行时错误：${pageErrors.join("; ")}`);
-console.log("Screenshots written to", new URL("../docs/images/", import.meta.url).pathname);
+try {
+  const page = await browser.newPage({
+    viewport: { width: 1440, height: 1000 }, deviceScaleFactor: 1, colorScheme: "light",
+    serviceWorkers: "block", reducedMotion: "reduce", timezoneId: "Asia/Shanghai",
+  });
+  page.setDefaultTimeout(4500);
+  await page.clock.setFixedTime(new Date("2026-09-06T08:12:30Z"));
+  const errors = [];
+  const recordError = message => { errors.push(message); console.error(message); };
+  page.on("pageerror", error => recordError(error.message));
+  if (!process.env.BIRDBOX_SCREENSHOT_URL) {
+    const files = new Set(["index.html", "vendor/pinyin-pro.mjs", "styles.css", "birdbox.svg", "migrated/birdbox-demo.css", "migrated/app-root.js", "migrated/theme-init.js"]);
+    await page.route("**/*", route => {
+      const path = new URL(route.request().url()).pathname.slice(1) || "index.html";
+      if (!files.has(path)) {
+        recordError("缺少静态资源 " + path);
+        return route.abort();
+      }
+      return route.fulfill({ path: fileURLToPath(new URL("../public/" + path, import.meta.url)) });
+    });
+  }
+  await page.route("**/api/**", route => {
+    const path = new URL(route.request().url()).pathname;
+    if (!responses.has(path)) {
+      recordError("未模拟请求 " + path);
+      return route.abort();
+    }
+    return route.fulfill({ json: responses.get(path) });
+  });
+
+  const images = new Map();
+  async function capture(filename, target = page) {
+    images.set(filename, await target.screenshot({ animations: "disabled" }));
+  }
+  await page.goto(baseURL);
+  await page.locator("#sessionEditorApp").getByText("当前草稿已通过预检").waitFor();
+  await page.locator(".channel-summary").waitFor();
+  await capture("ebgp-overview.png");
+  await page.locator("#resourceWorkspaceTab").click();
+  await page.locator("#resource-nodes tbody tr").first().waitFor();
+  await capture("resource-management.png");
+  await page.locator("#resourceDirectsTab").click();
+  await page.locator("#resource-directs tbody tr").first().waitFor();
+  await capture("resource-direct-kernel.png");
+  await page.locator("#ibgpWorkspaceTab").click();
+  await page.locator(".ibgp-pair-workspace .status-established").first().waitFor();
+  await capture("ibgp-domain.png");
+  await page.locator("#ospfWorkspaceTab").click();
+  await page.getByRole("button", { name: "我已了解风险，继续" }).click();
+  await page.locator(".ospf-topology-node").filter({ hasText: "香港边缘节点" }).click();
+  await page.locator(".ospf-inspector-runtime-summary strong").first().filter({ hasText: /^2$/ }).waitFor();
+  await capture("ospf-domain.png");
+  await page.locator(".ospf-inspector-runtime-summary .runtime-summary-card").first().click();
+  await page.locator("#ospfRuntimeDialogTitle").waitFor();
+  await capture("ospf-runtime-details.png", page.locator(".ospf-runtime-dialog"));
+
+  if (errors.length) throw new Error(errors.join("\n"));
+  for (const [name, image] of images) await fs.writeFile(new URL(name, outputDir), image);
+  console.log("已生成", images.size, "张文档截图", fileURLToPath(outputDir));
+} finally {
+  await browser.close();
+}

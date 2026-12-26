@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref } from "vue";
+import { computed, useId, ref } from "vue";
 
 import type {
   AddressFamily,
@@ -13,6 +13,7 @@ import type {
 import type { ResourceWorkspaceTarget } from "../shared/events";
 import { resourceScopeShortLabel } from "../shared/resource-scope";
 
+const fieldId = useId();
 const props = withDefaults(defineProps<{
   family: AddressFamily;
   direction: "import" | "export";
@@ -201,8 +202,8 @@ function openResource(target: ResourceWorkspaceTarget): void {
       <small v-if="direction === 'export'">{{ disabled || policy.mode === "custom" ? "可视化配置已暂停" : "可视化配置生效" }}</small>
     </div>
     <div class="segmented-control" role="radiogroup" :aria-label="`${label} ${directionLabel}策略模式`">
-      <label><input type="radio" :name="`${family}-${direction}-mode`" value="combined" :checked="policy.mode !== 'custom'" :disabled="disabled" @change="setMode('combined')"><span>可视化</span></label>
-      <label><input type="radio" :name="`${family}-${direction}-mode`" value="custom" :checked="policy.mode === 'custom'" :disabled="disabled" @change="setMode('custom')"><span>自定义</span></label>
+      <label><input type="radio" :name="`${fieldId}-mode`" value="combined" :checked="policy.mode !== 'custom'" :disabled="disabled" @change="setMode('combined')"><span>可视化</span></label>
+      <label><input type="radio" :name="`${fieldId}-mode`" value="custom" :checked="policy.mode === 'custom'" :disabled="disabled" @change="setMode('custom')"><span>自定义</span></label>
     </div>
 
     <div v-if="policy.mode !== 'custom'" class="policy-mode-fields">
@@ -237,17 +238,16 @@ function openResource(target: ResourceWorkspaceTarget): void {
         </div>
       </div>
       <div class="policy-form-fields single-field">
-        <div class="field"><label>可视化策略动作</label>
-          <select :value="policy.formAction" :disabled="disabled" @change="setFormAction(($event.currentTarget as HTMLSelectElement).value)">
+        <div class="field"><label :for="fieldId + '-formAction'">可视化策略动作</label><select :id="fieldId + '-formAction'" :value="policy.formAction" :disabled="disabled" @change="setFormAction(($event.currentTarget as HTMLSelectElement).value)">
             <template v-if="direction === 'import'"><option value="all">导入所有</option><option value="none">不导入</option></template>
             <template v-else><option value="none">不导出</option><option value="all">导出所有</option><option v-if="allowExportCidr" value="cidr">导出指定 CIDR Define</option></template>
           </select>
         </div>
       </div>
       <div v-if="direction === 'export' && policy.formAction === 'cidr'" class="policy-form-fields">
-        <div class="field"><label>{{ label }} CIDR Define</label>
+        <div class="field"><label :for="fieldId + '-exportDefineId'">{{ label }} CIDR Define</label>
           <div class="select-actions prefix-select-actions">
-            <select :value="exportDefineId ?? ''" :disabled="disabled" required @change="emit('update:exportDefineId', ($event.currentTarget as HTMLSelectElement).value || null)">
+            <select :id="fieldId + '-exportDefineId'" :value="exportDefineId ?? ''" :disabled="disabled" required @change="emit('update:exportDefineId', ($event.currentTarget as HTMLSelectElement).value || null)">
               <option value="">不导出 CIDR</option>
               <option v-for="resource in defines" :key="resource.id" :value="resource.id">{{ resource.label }} · {{ resource.name }} · {{ resourceScopeShortLabel(resource) }}</option>
             </select>
@@ -259,18 +259,18 @@ function openResource(target: ResourceWorkspaceTarget): void {
 
     <div v-else class="policy-mode-fields">
       <div class="segmented-control" role="radiogroup" aria-label="Filter 来源">
-        <label><input type="radio" :name="`${family}-${direction}-filter-source`" :checked="policy.inlineFilterSource === null" :disabled="disabled" @change="useResourceFilter"><span>{{ resourceFilterLabel }}</span></label>
-        <label><input type="radio" :name="`${family}-${direction}-filter-source`" :checked="policy.inlineFilterSource !== null" :disabled="disabled" @change="useInlineFilter"><span>{{ inlineFilterLabel }}</span></label>
+        <label><input type="radio" :name="`${fieldId}-filter-source`" :checked="policy.inlineFilterSource === null" :disabled="disabled" @change="useResourceFilter"><span>{{ resourceFilterLabel }}</span></label>
+        <label><input type="radio" :name="`${fieldId}-filter-source`" :checked="policy.inlineFilterSource !== null" :disabled="disabled" @change="useInlineFilter"><span>{{ inlineFilterLabel }}</span></label>
       </div>
-      <div v-if="policy.inlineFilterSource === null" class="field-label-row"><label>完整 Filter</label><button class="compact-icon manage-hint" type="button" title="前往资源管理 Tab 管理 Filter" aria-label="前往资源管理 Tab 管理 Filter" @click="openResource('filters')">?</button></div>
-      <select v-if="policy.inlineFilterSource === null" :value="policy.filterId ?? ''" :disabled="disabled" required @change="setFilter(($event.currentTarget as HTMLSelectElement).value)">
+      <div v-if="policy.inlineFilterSource === null" class="field-label-row"><label :for="fieldId + '-filterId'">完整 Filter</label><button class="compact-icon manage-hint" type="button" title="前往资源管理 Tab 管理 Filter" aria-label="前往资源管理 Tab 管理 Filter" @click="openResource('filters')">?</button></div>
+      <select :id="fieldId + '-filterId'" v-if="policy.inlineFilterSource === null" :value="policy.filterId ?? ''" :disabled="disabled" required @change="setFilter(($event.currentTarget as HTMLSelectElement).value)">
         <option value="">选择 Filter</option>
         <option v-for="resource in filters" :key="resource.id" :value="resource.id">{{ resource.label ?? resource.name }} · {{ resource.name }} · {{ resourceScopeShortLabel(resource) }}</option>
       </select>
-      <div v-else class="field"><label>{{ inlineFilterSourceLabel }}</label>
+      <div v-else class="field"><label :for="fieldId + '-inlineFilter'">{{ inlineFilterSourceLabel }}</label>
         <div class="code-input inline-filter-code-input">
           <pre class="code-input-lines" aria-hidden="true">{{ inlineFilterLineNumbers }}</pre>
-          <textarea ref="inlineFilterEditor" :data-policy-editor="editorKey || undefined" :value="policy.inlineFilterSource" class="policy-source-editor" :disabled="disabled" spellcheck="false" autocomplete="off" autocapitalize="off" wrap="off" placeholder="if net ~ [ 192.0.2.0/24 ] then accept;" @input="setInlineFilterSource(($event.currentTarget as HTMLTextAreaElement).value); updateInlineFilterCursor()" @keydown="handleInlineFilterKeydown" @click="updateInlineFilterCursor" @keyup="updateInlineFilterCursor"></textarea>
+          <textarea :id="fieldId + '-inlineFilter'" ref="inlineFilterEditor" :data-policy-editor="editorKey || undefined" :value="policy.inlineFilterSource" class="policy-source-editor" :disabled="disabled" spellcheck="false" autocomplete="off" autocapitalize="off" wrap="off" placeholder="if net ~ [ 192.0.2.0/24 ] then accept;" @input="setInlineFilterSource(($event.currentTarget as HTMLTextAreaElement).value); updateInlineFilterCursor()" @keydown="handleInlineFilterKeydown" @click="updateInlineFilterCursor" @keyup="updateInlineFilterCursor"></textarea>
           <div class="code-input-status"><span>BIRD</span><span>Ln {{ inlineFilterLine }}, Col {{ inlineFilterColumn }}</span></div>
         </div>
         <small class="field-help">{{ inlineFilterHelp }}</small>

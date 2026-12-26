@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { indexPolicyReferences } from "@birdbox/contracts/define-references";
+import UiIcon from "../shared/UiIcon.vue";
 import { computed, toRef } from "vue";
 
 import type {
@@ -120,12 +121,16 @@ function sourcePolicySources(resource: SourcePolicyEgress): number {
   <template v-if="kind === 'nodes'">
     <tr v-if="!inventory?.nodes.length"><td colspan="6" class="empty-cell">尚无受管节点</td></tr>
     <tr v-for="node in visible(inventory?.nodes)" v-else :key="node.id" :data-resource-id="node.id">
-      <td><label class="resource-node-select"><input type="checkbox" :checked="props.selectedNodeIds?.includes(node.id) ?? false" :disabled="node.transport !== 'agent'" :aria-label="`选择节点 ${node.name} 批量升级 Agent`" :title="node.transport === 'agent' ? '选择此 Agent 节点' : '仅 Agent 节点支持批量升级'" @change="emit('toggle-node', node.id)"><strong>{{ node.name }}</strong></label><small :title="node.id">{{ node.id }}</small></td>
-      <td>{{ node.transport === "ssh" ? "SSH" : node.transport === "agent" ? "Agent" : "本机" }} · {{ node.transport === "agent" ? "节点主动连接" : (node.sshUser ? `${node.sshUser}@${node.sshHost}:${node.sshPort}` : (node.sshHost ?? "-")) }}</td>
+      <td><label v-if="node.transport === 'agent'" class="resource-node-select"><input type="checkbox" :checked="props.selectedNodeIds?.includes(node.id) ?? false" :aria-label="`选择节点 ${node.name} 批量升级 Agent`" title="选择此 Agent 节点" @change="emit('toggle-node', node.id)"><strong>{{ node.name }}</strong></label><strong v-else>{{ node.name }}</strong><small :title="node.id">{{ node.id }}</small></td>
+      <td>
+        <template v-if="node.transport === 'ssh'">SSH<small>{{ node.sshUser ? `${node.sshUser}@` : "" }}{{ node.sshHost }}:{{ node.sshPort }}</small></template>
+        <template v-else-if="node.transport === 'agent'">Agent<small>节点主动连接</small></template>
+        <template v-else>本机</template>
+      </td>
       <td><code>{{ node.routerId }}</code><small v-if="node.igpAddress">IGP {{ node.igpAddress }}</small></td>
       <td>{{ node.listenPort }}</td>
-      <td><span class="resource-state" :class="nodeConnectionStatus(nodeHealth.get(node.id)) === 'online' ? 'enabled' : nodeConnectionStatus(nodeHealth.get(node.id)) === 'offline' ? 'disabled' : ''" :title="nodeHealth.get(node.id)?.error ?? undefined">{{ connectionLabel(node.id) }}</span></td>
-      <td><button class="row-edit-button" type="button" title="编辑节点" :aria-label="`编辑节点 ${node.name}`" @click="edit('nodes', node.id)">✎</button></td>
+      <td><span class="resource-state" :class="nodeConnectionStatus(nodeHealth.get(node.id))" :title="nodeHealth.get(node.id)?.error ?? undefined">{{ connectionLabel(node.id) }}</span></td>
+      <td><button class="row-edit-button" type="button" title="编辑节点" :aria-label="`编辑节点 ${node.name}`" @click="edit('nodes', node.id)"><UiIcon name="edit" :size="16" /></button></td>
     </tr>
   </template>
 
@@ -134,9 +139,9 @@ function sourcePolicySources(resource: SourcePolicyEgress): number {
     <tr v-for="peer in externalPeers" v-else :key="peer.id" :data-resource-id="peer.id">
       <td><strong>{{ peer.name }}</strong><small :title="peer.id">{{ peer.id }}</small></td>
       <td>{{ nodeNames.get(peer.nodeId) ?? peer.nodeId }}</td>
-      <td><code>{{ peer.address }}:{{ peer.port }}</code></td>
+      <td><code>{{ peer.address.includes(":") ? `[${peer.address}]` : peer.address }}:{{ peer.port }}</code></td>
       <td>AS{{ peer.asn }}</td>
-      <td><button class="row-edit-button" type="button" title="编辑 Peer" :aria-label="`编辑 Peer ${peer.name}`" @click="edit('peers', peer.id)">✎</button></td>
+      <td><button class="row-edit-button" type="button" title="编辑 Peer" :aria-label="`编辑 Peer ${peer.name}`" @click="edit('peers', peer.id)"><UiIcon name="edit" :size="16" /></button></td>
     </tr>
   </template>
 
@@ -151,9 +156,9 @@ function sourcePolicySources(resource: SourcePolicyEgress): number {
       <td><span class="resource-state" :class="resource.enabled ? 'enabled' : 'disabled'">{{ status(resource, 'defines') }}</span></td>
       <td>{{ referenceCounts.get(resource.id) }}</td>
       <td><span class="resource-row-actions">
-        <button class="row-edit-button" type="button" title="上移 Define" :aria-label="`上移 Define ${resource.name}`" data-move-resource :disabled="reorderDisabled || defineOrder.get(resource.id) === 1" @click="emit('move', 'defines', resource.id, 'up')">↑</button>
-        <button class="row-edit-button" type="button" title="下移 Define" :aria-label="`下移 Define ${resource.name}`" data-move-resource :disabled="reorderDisabled || defineOrder.get(resource.id) === inventory?.defines.length" @click="emit('move', 'defines', resource.id, 'down')">↓</button>
-        <button class="row-edit-button" type="button" title="编辑 Define" :aria-label="`编辑 Define ${resource.name}`" @click="edit('defines', resource.id)">✎</button>
+        <button class="row-edit-button" type="button" title="上移 Define" :aria-label="`上移 Define ${resource.name}`" data-move-resource :disabled="reorderDisabled || defineOrder.get(resource.id) === 1" @click="emit('move', 'defines', resource.id, 'up')"><UiIcon name="arrowUp" :size="16" /></button>
+        <button class="row-edit-button" type="button" title="下移 Define" :aria-label="`下移 Define ${resource.name}`" data-move-resource :disabled="reorderDisabled || defineOrder.get(resource.id) === inventory?.defines.length" @click="emit('move', 'defines', resource.id, 'down')"><UiIcon name="arrowDown" :size="16" /></button>
+        <button class="row-edit-button" type="button" title="编辑 Define" :aria-label="`编辑 Define ${resource.name}`" @click="edit('defines', resource.id)"><UiIcon name="edit" :size="16" /></button>
       </span></td>
     </tr>
   </template>
@@ -167,7 +172,7 @@ function sourcePolicySources(resource: SourcePolicyEgress): number {
       <td><code>{{ staticSummary(resource) }}</code></td>
       <td><code>{{ resource.importPolicy?.mode === "custom" ? "Filter" : resource.importPolicy?.mode === "combined" ? "Function" : resource.importPolicy?.formAction ?? resource.import }} / {{ resource.export }}</code></td>
       <td><span class="resource-state" :class="resource.enabled ? 'enabled' : 'disabled'">{{ resource.enabled ? "已启用" : "已停用" }}</span></td>
-      <td><span class="resource-row-actions"><button class="secondary-button compact-command" type="button" title="查看 Static 运行态" :aria-label="`查看 Static ${resource.name} 运行态`" @click="openStaticRuntime(resource.id)">运行态</button><button class="row-edit-button" type="button" title="编辑 Static" :aria-label="`编辑 Static ${resource.name}`" @click="edit('statics', resource.id)">✎</button></span></td>
+      <td><span class="resource-row-actions"><button class="secondary-button compact-command" type="button" title="查看 Static 运行态" :aria-label="`查看 Static ${resource.name} 运行态`" @click="openStaticRuntime(resource.id)">运行态</button><button class="row-edit-button" type="button" title="编辑 Static" :aria-label="`编辑 Static ${resource.name}`" @click="edit('statics', resource.id)"><UiIcon name="edit" :size="16" /></button></span></td>
     </tr>
   </template>
 
@@ -179,7 +184,7 @@ function sourcePolicySources(resource: SourcePolicyEgress): number {
       <td><code>{{ resource.interfaces.length ? resource.interfaces.join(', ') : '*' }}</code></td>
       <td>{{ [resource.ipv4 ? 'IPv4' : '', resource.ipv6 ? 'IPv6' : ''].filter(Boolean).join(' / ') }}</td>
       <td><span class="resource-state" :class="resource.enabled ? 'enabled' : 'disabled'">{{ resource.enabled ? '已启用' : '已停用' }}</span></td>
-      <td><span class="resource-row-actions"><button class="secondary-button compact-command" type="button" :aria-label="`查看 Direct ${resource.name} 运行态`" @click="openSystemRuntime('directs', resource.id)">运行态</button><button class="row-edit-button" type="button" title="编辑 Direct" :aria-label="`编辑 Direct ${resource.name}`" @click="edit('directs', resource.id)">✎</button></span></td>
+      <td><span class="resource-row-actions"><button class="secondary-button compact-command" type="button" :aria-label="`查看 Direct ${resource.name} 运行态`" @click="openSystemRuntime('directs', resource.id)">运行态</button><button class="row-edit-button" type="button" title="编辑 Direct" :aria-label="`编辑 Direct ${resource.name}`" @click="edit('directs', resource.id)"><UiIcon name="edit" :size="16" /></button></span></td>
     </tr>
   </template>
 
@@ -192,7 +197,7 @@ function sourcePolicySources(resource: SourcePolicyEgress): number {
       <td><code>{{ resource.table.name }} ⇄ {{ resource.peerTable.name }}</code></td>
       <td><small>主表 → 对端：{{ pipePolicySummary(resource.exportPolicy) }}</small><small>对端 → 主表：{{ pipePolicySummary(resource.importPolicy) }}</small></td>
       <td><span class="resource-state" :class="resource.enabled ? 'enabled' : 'disabled'">{{ resource.enabled ? '配置已启用' : '配置已停用' }}</span></td>
-      <td><span class="resource-row-actions"><button class="secondary-button compact-command" type="button" :aria-label="`查看 Pipe ${resource.name} 运行态`" @click="openPipeRuntime(resource.id)">运行态</button><button class="row-edit-button" type="button" :aria-label="`编辑 Pipe ${resource.name}`" @click="edit('pipes', resource.id)">✎</button></span></td>
+      <td><span class="resource-row-actions"><button class="secondary-button compact-command" type="button" :aria-label="`查看 Pipe ${resource.name} 运行态`" @click="openPipeRuntime(resource.id)">运行态</button><button class="row-edit-button" type="button" :aria-label="`编辑 Pipe ${resource.name}`" @click="edit('pipes', resource.id)"><UiIcon name="edit" :size="16" /></button></span></td>
     </tr>
   </template>
 
@@ -204,7 +209,7 @@ function sourcePolicySources(resource: SourcePolicyEgress): number {
       <td>{{ [resource.ipv4 ? 'IPv4' : '', resource.ipv6 ? 'IPv6' : ''].filter(Boolean).join(' / ') }}</td>
       <td><small>Import：{{ resource.importPolicies ? [resource.ipv4 ? `v4 ${pipePolicySummary(resource.importPolicies.ipv4)}` : '', resource.ipv6 ? `v6 ${pipePolicySummary(resource.importPolicies.ipv6)}` : ''].filter(Boolean).join(' / ') : pipePolicySummary(resource.importPolicy) }}</small><small>Export：{{ kernelExportSummary(resource) }}</small><small>{{ [resource.ipv4 ? resource.tables?.ipv4.name ?? 'master4' : '', resource.ipv6 ? resource.tables?.ipv6.name ?? 'master6' : ''].filter(Boolean).join(' / ') }} → Linux {{ resource.table ?? 'main' }}</small></td>
       <td><span class="resource-state" :class="resource.enabled ? 'enabled' : 'disabled'">{{ resource.enabled ? '已启用' : '已停用' }}</span></td>
-      <td><span class="resource-row-actions"><button class="secondary-button compact-command" type="button" :aria-label="`查看 Kernel ${resource.name} 运行态`" @click="openSystemRuntime('kernels', resource.id)">运行态</button><button class="row-edit-button" type="button" title="编辑 Kernel" :aria-label="`编辑 Kernel ${resource.name}`" @click="edit('kernels', resource.id)">✎</button></span></td>
+      <td><span class="resource-row-actions"><button class="secondary-button compact-command" type="button" :aria-label="`查看 Kernel ${resource.name} 运行态`" @click="openSystemRuntime('kernels', resource.id)">运行态</button><button class="row-edit-button" type="button" title="编辑 Kernel" :aria-label="`编辑 Kernel ${resource.name}`" @click="edit('kernels', resource.id)"><UiIcon name="edit" :size="16" /></button></span></td>
     </tr>
   </template>
 
@@ -217,9 +222,9 @@ function sourcePolicySources(resource: SourcePolicyEgress): number {
       <td><span class="resource-state" :class="resource.enabled ? 'enabled' : 'disabled'">{{ status(resource, 'functions') }}</span></td>
       <td>{{ referenceCounts.get(resource.id) }}</td>
       <td><span class="resource-row-actions">
-        <button class="row-edit-button" type="button" title="上移 Function" :aria-label="`上移 Function ${resource.name}`" data-move-resource :disabled="reorderDisabled || functionOrder.get(resource.id) === 1" @click="emit('move', 'functions', resource.id, 'up')">↑</button>
-        <button class="row-edit-button" type="button" title="下移 Function" :aria-label="`下移 Function ${resource.name}`" data-move-resource :disabled="reorderDisabled || functionOrder.get(resource.id) === inventory?.functions.length" @click="emit('move', 'functions', resource.id, 'down')">↓</button>
-        <button class="row-edit-button" type="button" title="编辑 Function" :aria-label="`编辑 Function ${resource.name}`" @click="edit('functions', resource.id)">✎</button>
+        <button class="row-edit-button" type="button" title="上移 Function" :aria-label="`上移 Function ${resource.name}`" data-move-resource :disabled="reorderDisabled || functionOrder.get(resource.id) === 1" @click="emit('move', 'functions', resource.id, 'up')"><UiIcon name="arrowUp" :size="16" /></button>
+        <button class="row-edit-button" type="button" title="下移 Function" :aria-label="`下移 Function ${resource.name}`" data-move-resource :disabled="reorderDisabled || functionOrder.get(resource.id) === inventory?.functions.length" @click="emit('move', 'functions', resource.id, 'down')"><UiIcon name="arrowDown" :size="16" /></button>
+        <button class="row-edit-button" type="button" title="编辑 Function" :aria-label="`编辑 Function ${resource.name}`" @click="edit('functions', resource.id)"><UiIcon name="edit" :size="16" /></button>
       </span></td>
     </tr>
   </template>
@@ -231,7 +236,7 @@ function sourcePolicySources(resource: SourcePolicyEgress): number {
       <td :title="resourceScopeLabel(resource, nodeNames)">{{ resourceScopeCompactLabel(resource, nodeNames) }}</td>
       <td><span class="resource-state" :class="resource.enabled ? 'enabled' : 'disabled'">{{ status(resource, 'filters') }}</span></td>
       <td>{{ referenceCounts.get(resource.id) }}</td>
-      <td><button class="row-edit-button" type="button" title="编辑 Filter" :aria-label="`编辑 Filter ${resource.name}`" @click="edit('filters', resource.id)">✎</button></td>
+      <td><button class="row-edit-button" type="button" title="编辑 Filter" :aria-label="`编辑 Filter ${resource.name}`" @click="edit('filters', resource.id)"><UiIcon name="edit" :size="16" /></button></td>
     </tr>
   </template>
 
@@ -243,7 +248,7 @@ function sourcePolicySources(resource: SourcePolicyEgress): number {
       <td :title="resourceScopeLabel(resource, nodeNames)">{{ resourceScopeCompactLabel(resource, nodeNames) }}</td>
       <td><code>{{ [resource.roa4Table, resource.roa6Table].filter(Boolean).join(" / ") }}</code></td>
       <td><span class="resource-state" :class="resource.enabled ? 'enabled' : 'disabled'">{{ resource.enabled ? "已启用" : "已停用" }}</span></td>
-      <td><div class="resource-row-actions"><button class="row-edit-button" type="button" :aria-label="`查看 RPKI ${resource.name} 运行态`" @click="openRpkiRuntime(resource.id)">运行态</button><button class="row-edit-button" type="button" title="编辑 RPKI" :aria-label="`编辑 RPKI ${resource.name}`" @click="edit('rpki', resource.id)">✎</button></div></td>
+      <td><div class="resource-row-actions"><button class="secondary-button compact-command" type="button" :aria-label="`查看 RPKI ${resource.name} 运行态`" @click="openRpkiRuntime(resource.id)">运行态</button><button class="row-edit-button" type="button" title="编辑 RPKI" :aria-label="`编辑 RPKI ${resource.name}`" @click="edit('rpki', resource.id)"><UiIcon name="edit" :size="16" /></button></div></td>
     </tr>
   </template>
 
@@ -255,7 +260,7 @@ function sourcePolicySources(resource: SourcePolicyEgress): number {
       <td>{{ resource.groups.length }}</td>
       <td>{{ sourcePolicySources(resource) }}</td>
       <td><span class="resource-state" :class="resource.enabled ? 'enabled' : 'disabled'">{{ resource.enabled ? "配置已启用" : "配置已停用" }}</span></td>
-      <td><span class="resource-row-actions"><button class="secondary-button compact-command" type="button" :aria-label="`查看源地址出口映射 ${resource.label} 运行态`" @click="openSourceRuntime(resource.id)">运行态</button><button class="row-edit-button" type="button" title="编辑源地址出口映射" :aria-label="`编辑源地址出口映射 ${resource.label}`" @click="edit('sourcePolicies', resource.id)">✎</button></span></td>
+      <td><span class="resource-row-actions"><button class="secondary-button compact-command" type="button" :aria-label="`查看源地址出口映射 ${resource.label} 运行态`" @click="openSourceRuntime(resource.id)">运行态</button><button class="row-edit-button" type="button" title="编辑源地址出口映射" :aria-label="`编辑源地址出口映射 ${resource.label}`" @click="edit('sourcePolicies', resource.id)"><UiIcon name="edit" :size="16" /></button></span></td>
     </tr>
   </template>
 </template>

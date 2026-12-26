@@ -1,0 +1,155 @@
+/* Keep actions within reach while a long editor scrolls. */
+dialog.form-dialog {
+  --form-gutter: 24px;
+  --form-margin: 16px;
+  width: min(var(--form-width, 900px), 100vw - 2 * var(--form-margin));
+  max-width: none;
+  max-height: calc(100dvh - 2 * var(--form-margin));
+  padding: 0;
+  overflow: clip;
+}
+dialog.form-dialog[open], .form-dialog > form {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+}
+.form-dialog > form { margin: 0; padding: 0; }
+.form-dialog .form-header, .form-dialog .form-footer {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin: 0;
+  padding: 16px var(--form-gutter);
+  background: var(--surface);
+}
+.form-notice-slot { flex: none; min-width: 0; }
+.form-header { border-bottom: 1px solid var(--line); }
+.form-icon {
+  display: grid;
+  place-items: center;
+  flex: 0 0 38px;
+  height: 38px;
+  color: var(--accent);
+  background: var(--accent-soft);
+  border-radius: 10px;
+}
+.form-heading { min-width: 0; flex: 1; overflow-wrap: anywhere; }
+.form-heading h2 { margin: 0; font-size: 17px; line-height: 1.4; letter-spacing: -.015em; }
+.form-caption { margin-top: 3px; color: var(--muted); font-size: 12px; line-height: 1.5; }
+.form-close { flex-shrink: 0; }
+.form-dialog .form-body {
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 0;
+  padding: 20px var(--form-gutter);
+  overflow: auto;
+  overscroll-behavior: contain;
+  scroll-padding-block: 18px;
+  scrollbar-width: thin;
+}
+.form-dialog .form-footer {
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: 9px;
+  border-top: 1px solid var(--line);
+  padding-block: 13px;
+}
+.form-footer > :is(.text-danger-button, .node-retire-actions) { margin-right: auto; }
+.form-footer > button { min-width: 0; white-space: nowrap; }
+.form-footer > .text-danger-button { min-height: 36px; }
+.form-footer > .protocol-save-hint { flex: 1 1 145px; overflow-wrap: anywhere; }
+.form-footer button.protocol-save-hint { white-space: normal; }
+
+.form-dialog .dialog-grid {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  align-items: start;
+  gap: 15px 18px;
+}
+.form-body > .dialog-grid:first-child, .form-body > .dialog-grid:only-child { margin-top: 0; }
+.form-dialog .dialog-grid > * { min-width: 0; }
+.form-dialog .dialog-grid > .full-width { grid-column: 1 / -1; }
+.form-dialog :is(input, select, textarea) { min-width: 0; max-width: 100%; }
+.form-dialog .field > small, .field-hint {
+  display: block;
+  margin-top: 5px;
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 400;
+  line-height: 1.55;
+  overflow-wrap: anywhere;
+}
+.form-dialog .segmented-control label { margin: 0; }
+.form-dialog :is(input, select, textarea)[aria-invalid="true"] { border-color: var(--red); }
+
+.node-form-dialog, .account-settings-dialog { --form-width: 740px; }
+.peer-form-dialog, .session-apply-dialog, .batch-upgrade-dialog { --form-width: 640px; }
+.static-dialog, .source-policy-editor-dialog { --form-width: 1040px; }
+.pipe-dialog { --form-width: 940px; }
+.form-dialog.protocol-editor .form-body { background: var(--surface-soft); }
+.form-dialog .policy-scope-field {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(240px, 1fr);
+  align-items: center;
+  gap: 10px 18px;
+}
+.form-dialog .policy-scope-heading { align-items: center; justify-content: flex-start; }
+.form-dialog .policy-scope-heading .field-label { margin-bottom: 0; }
+.form-dialog .policy-scope-heading > span:last-child { font-size: 11px; font-weight: 500; }
+.form-dialog .policy-scope-selector { grid-column: 1 / -1; margin-top: 0; }
+.form-dialog .policy-scope-node:has(input:checked) { background: var(--accent-soft); border-color: var(--accent-border); }
+.form-dialog .policy-scope-node:focus-within { box-shadow: var(--focus-ring); }
+.form-dialog .protocol-section > .toggle-row { margin-top: 16px; }
+.form-dialog .address-family-options label { margin-bottom: 0; cursor: pointer; }
+.form-dialog .address-family-options label:has(input:checked) { color: var(--accent-dark); background: var(--accent-soft); border-color: var(--accent-border); }
+.form-dialog .toggle-row i { flex-shrink: 0; }
+.form-dialog .toggle-row input:focus-visible + i { box-shadow: var(--focus-ring); }
+.account-settings-dialog .account-session-section { margin-top: 0; padding-top: 0; border-top: 0; }
+.account-settings-dialog .account-session-list { max-height: min(33dvh, 320px); overflow: auto; scrollbar-width: thin; }
+.account-settings-dialog .account-session-time, .account-settings-dialog .account-session-client { font-size: 11px; line-height: 1.55; }
+.node-system-preset, .peer-numbers { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); align-items: center; gap: 18px; }
+.node-system-preset .field-label { margin: 0; }
+.node-system-preset .segmented-control { min-width: 0; }
+.node-form-dialog .node-path-settings { border-bottom: none; }
+.node-form-dialog .node-path-grid { margin-top: 0; padding-bottom: 2px; }
+.node-path-settings summary { gap: 7px; }
+.node-path-settings summary::-webkit-details-marker { display: none; }
+.node-path-settings summary .ui-icon { color: var(--muted); transition: transform var(--motion-fast) var(--ease); }
+.node-path-settings[open] summary .ui-icon { transform: rotate(90deg); }
+.node-path-settings summary small { margin-left: auto; font-size: 11px; font-weight: 500; color: var(--muted); }
+.node-path-settings[open] summary small { display: none; }
+.node-onboarding .dialog-note { margin-top: 6px; }
+.node-form-dialog .node-onboarding-actions { flex-wrap: wrap; }
+
+@media (max-width: 640px) {
+  dialog.form-dialog { --form-gutter: 15px; --form-margin: 6px; }
+  .form-dialog .form-header { padding-block: 12px; gap: 10px; }
+  .form-icon { flex-basis: 32px; height: 32px; border-radius: 8px; }
+  .form-heading h2 { font-size: 16px; }
+  .form-caption { font-size: 11px; }
+  .form-dialog .form-body { padding-block: 16px; }
+  .form-dialog .dialog-grid { grid-template-columns: minmax(0, 1fr); gap: 13px; }
+  .node-system-preset { grid-template-columns: auto minmax(0, 1fr); }
+  .peer-numbers { gap: 12px; }
+  .form-dialog .policy-scope-field { grid-template-columns: minmax(0, 1fr); gap: 6px; }
+  .form-dialog .policy-scope-heading { justify-content: space-between; }
+  .form-dialog .form-footer { gap: 6px 8px; padding-block: 10px max(10px, env(safe-area-inset-bottom)); }
+  .form-footer > .protocol-save-hint { flex-basis: 100%; order: -1; text-align: left; }
+  .form-footer:has(> .text-danger-button) > .protocol-save-hint { flex-basis: calc(100% - 116px); order: 0; text-align: right; }
+  .form-footer > button { padding-inline: 10px; min-height: 40px; font-size: 12px; }
+  .form-footer > .text-danger-button { padding-inline: 0; }
+  .form-footer .node-retire-actions { flex-basis: 100%; justify-content: space-between; }
+  .form-footer .node-retire-actions details { text-align: right; }
+}
+@media (max-height: 480px) {
+  dialog.form-dialog { --form-margin: 5px; }
+  .form-dialog .form-header, .form-dialog .form-footer { padding-block: 6px; }
+  .form-dialog .form-body { padding-block: 12px; }
+  .form-caption { display: none; }
+}
+/* With the keyboard open, give the entire dialog a scroll range. */
+@media (max-height: 320px) {
+  dialog.form-dialog[open] { display: block; overflow: auto; }
+  .form-dialog .form-body { overflow: visible; }
+}

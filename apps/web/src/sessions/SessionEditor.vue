@@ -1,4 +1,7 @@
 <script setup lang="ts">
+import FormHeader from "../shared/FormHeader.vue";
+import { scrollBehavior } from "../shared/motion";
+import UiIcon from "../shared/UiIcon.vue";
 import { computed, nextTick, onBeforeUnmount, ref, watch } from "vue";
 
 import type {
@@ -94,7 +97,7 @@ const workflowSteps = computed(() => [
 ]);
 function focusWorkflowStep(id: string): void {
   const target = form.value?.querySelector<HTMLElement>(`[data-workflow-section="${id}"]`);
-  target?.scrollIntoView({ behavior: "smooth", block: "start" });
+  target?.scrollIntoView({ behavior: scrollBehavior(), block: "start" });
   target?.focus({ preventScroll: true });
 }
 function comparisonSummary(value: BgpSession | typeof draft.value) {
@@ -173,7 +176,7 @@ async function presentError(message: string, focus = true): Promise<void> {
   await nextTick();
   const target = form.value?.querySelector<HTMLElement>(`[data-field="${errorField.value}"] input, [data-field="${errorField.value}"] select, [data-field="${errorField.value}"] textarea, [data-field="${errorField.value}"]`);
   revealField(target ?? null);
-  target?.scrollIntoView({ behavior: "smooth", block: "center" });
+  target?.scrollIntoView({ behavior: scrollBehavior(), block: "center" });
   target?.focus({ preventScroll: true });
 }
 
@@ -528,7 +531,12 @@ onBeforeUnmount(() => {
 
 <template>
   <section class="session-section" aria-labelledby="sessionTitle">
-    <div class="section-heading compact"><div><p class="eyebrow">会话</p><h2 id="sessionTitle">会话配置</h2></div><span v-if="draft" class="compatibility-badge" role="status" data-testid="session-draft-state">{{ dirty ? '有未应用修改' : '已保存配置' }}</span></div>
+    <div class="section-heading compact">
+      <h2 id="sessionTitle"><UiIcon name="edit" :size="19" />会话配置</h2>
+      <span v-if="draft" class="compatibility-badge" :class="{ saved: existingSession && !dirty }" role="status" data-testid="session-draft-state">
+        {{ dirty ? "有未应用修改" : existingSession ? "已保存配置" : "尚未配置" }}
+      </span>
+    </div>
     <div v-if="hasConflict" class="protocol-notice" role="alert">服务端配置已变化，本地草稿已保留。<button class="secondary-button" type="button" :disabled="contextPending || applyPending" @click="loadEditorContext(true)">加载最新版本并对比</button></div>
     <div v-else-if="draft && inventoryRevision === null && !contextPending" class="protocol-notice" role="alert">暂时无法读取编辑版本，草稿已保留。<button class="secondary-button" type="button" @click="loadEditorContext()">重试读取编辑版本</button></div>
     <section v-if="comparisonOpen" class="protocol-preview session-conflict-comparison" role="region" aria-label="eBGP 冲突对比"><h3>最新配置与本地草稿</h3><details><summary>服务端最新会话</summary><pre>{{ comparisonSummary(existingSession) }}</pre></details><details><summary>本地草稿</summary><pre>{{ comparisonSummary(draft) }}</pre></details><p>认证字段不在此处展示。保留草稿后需重新预检并确认应用。</p><div class="form-actions"><button class="secondary-button" type="button" @click="resolveConflict(false)">采用最新配置</button><button class="secondary-button" type="button" @click="resolveConflict(true)">保留草稿，重新预检</button></div></section>
@@ -541,13 +549,22 @@ onBeforeUnmount(() => {
     <form v-else-if="draft && peer" ref="form" novalidate :aria-busy="applyPending" :inert="applyPending" @submit.prevent="preview(false)">
       <ProtocolWorkflow label="eBGP 配置步骤" :steps="workflowSteps" @select="focusWorkflowStep" />
       <section class="protocol-config-section" data-workflow-section="basics" tabindex="-1" aria-label="eBGP 基础连接">
-      <div class="protocol-section-title"><span>1</span><div><h3>基础连接</h3><p>确认本机与远端，再设置本地连接参数。</p></div></div>
-      <div class="pair-summary"><div><span>本机</span><strong>{{ pairLocal }}</strong></div><i aria-hidden="true"></i><div><span>远端</span><strong>{{ pairRemote }}</strong></div></div>
-      <div class="field" data-field="protocolName" :class="{ 'field-invalid': errorField === 'protocolName' }"><label for="protocolName">BIRD 协议名称（自动，可编辑）</label><input id="protocolName" v-model.trim="draft.protocolName" required pattern="[A-Za-z_][A-Za-z0-9_]*" maxlength="64" autocomplete="off" :aria-invalid="errorField === 'protocolName'"></div>
-      <label class="toggle-row full-width session-enabled-row"><span><strong>启用会话</strong><small>关闭后不生成该会话的 BGP 配置</small></span><input v-model="draft.enabled" type="checkbox"><i aria-hidden="true"></i></label>
-      <div class="field" data-field="localAddress" :class="{ 'field-invalid': errorField === 'localAddress' }"><label for="session-localAddress">本地地址（可选）</label><OptionalTextInput id="session-localAddress" v-model="draft.localAddress" placeholder="自动选择" autocomplete="off" :aria-invalid="errorField === 'localAddress'" /></div>
-      <div class="field" data-field="localAsn" :class="{ 'field-invalid': errorField === 'localAsn' }"><label for="session-localAsn">本地 ASN</label><NullableNumberInput id="session-localAsn" v-model="draft.localAsn" min="1" max="4294967295" required :aria-invalid="errorField === 'localAsn'" /></div>
-      <div class="field" data-field="localPort" :class="{ 'field-invalid': errorField === 'localPort' }"><label for="session-localPort">本地端口</label><NullableNumberInput id="session-localPort" v-model="draft.localPort" min="1" max="65535" required :aria-invalid="errorField === 'localPort'" /></div>
+        <div class="protocol-section-title connection-heading">
+          <span>1</span>
+          <h3>基础连接</h3>
+          <label class="compact-toggle session-enabled-row" title="关闭后不生成该会话的 BGP 配置">
+            <span>启用会话</span>
+            <input v-model="draft.enabled" type="checkbox"><i aria-hidden="true"></i>
+          </label>
+        </div>
+        <p v-if="!draft.enabled" class="protocol-help">当前会话已停用，应用后不会生成此会话的 BGP 配置。</p>
+        <div class="pair-summary"><div><span>本机</span><strong :title="pairLocal">{{ pairLocal }}</strong></div><i aria-hidden="true"></i><div><span>远端</span><strong :title="pairRemote">{{ pairRemote }}</strong></div></div>
+        <div class="session-connection-fields">
+          <div class="field session-connection-field" data-field="protocolName" :class="{ 'field-invalid': errorField === 'protocolName' }"><label for="protocolName">BIRD 协议名称（自动，可编辑）</label><input id="protocolName" v-model.trim="draft.protocolName" required pattern="[A-Za-z_][A-Za-z0-9_]*" maxlength="64" autocomplete="off" :aria-invalid="errorField === 'protocolName'"></div>
+          <div class="field session-connection-field" data-field="localAddress" :class="{ 'field-invalid': errorField === 'localAddress' }"><label for="session-localAddress">本地地址（可选）</label><OptionalTextInput id="session-localAddress" v-model="draft.localAddress" placeholder="自动选择" autocomplete="off" :aria-invalid="errorField === 'localAddress'" /></div>
+          <div class="field" data-field="localAsn" :class="{ 'field-invalid': errorField === 'localAsn' }"><label for="session-localAsn">本地 ASN</label><NullableNumberInput id="session-localAsn" v-model="draft.localAsn" min="1" max="4294967295" required :aria-invalid="errorField === 'localAsn'" /></div>
+          <div class="field" data-field="localPort" :class="{ 'field-invalid': errorField === 'localPort' }"><label for="session-localPort">本地端口</label><NullableNumberInput id="session-localPort" v-model="draft.localPort" min="1" max="65535" required :aria-invalid="errorField === 'localPort'" /></div>
+        </div>
       </section>
 
       <div class="channel-editors protocol-config-section" data-field="channels" data-workflow-section="channels" tabindex="-1" :class="{ 'field-invalid': errorField === 'channels' }">
@@ -575,22 +592,32 @@ onBeforeUnmount(() => {
       <section class="protocol-config-section" data-workflow-section="review" tabindex="-1" aria-label="eBGP 变更确认">
       <div class="protocol-section-title"><span>3</span><div><h3>预检与应用</h3><p>影响节点：{{ node?.name }}。预检只检查配置，确认应用后才会部署。</p></div></div>
       <p class="auth-error session-form-error" role="alert" :hidden="!errorMessage">{{ errorMessage }}</p>
-      <p v-if="currentPreview" class="protocol-help" role="status">预检通过 · {{ dirty ? '尚未应用' : '与已保存配置一致' }}</p>
+      <p v-if="currentPreview" class="protocol-help" role="status">预检通过 · {{ dirty || !existingSession ? '尚未应用' : '与已保存配置一致' }}</p>
       <details v-if="currentPreview" class="session-change-summary"><summary>查看待应用配置差异</summary><pre>{{ currentPreview.diff || '配置无变化' }}</pre></details>
       </section>
-      <div class="protocol-action-bar" role="region" aria-label="eBGP 配置操作"><span class="protocol-action-state">{{ dirty ? '有待应用修改' : '与已保存配置一致' }} · {{ currentPreview ? '预检通过' : '应用前将预检' }}</span><div class="form-actions"><button class="secondary-button" type="submit" :disabled="previewPending || applyPending || contextPending || hasConflict || inventoryRevision === null">{{ previewPending ? "正在预检" : "预检配置" }}</button><button class="primary-button" type="button" :disabled="previewPending || applyPending || contextPending || hasConflict || inventoryRevision === null" @click="openApplyDialog">应用会话变更</button></div></div>
+      <div class="protocol-action-bar" role="region" aria-label="eBGP 配置操作">
+        <span class="protocol-action-state">{{ dirty ? '有待应用修改' : existingSession ? '与已保存配置一致' : '新建会话' }} · {{ currentPreview ? '预检通过' : '应用前将预检' }}</span>
+        <div class="form-actions">
+          <button class="secondary-button" type="submit" :disabled="previewPending || applyPending || contextPending || hasConflict || inventoryRevision === null">{{ previewPending ? "正在预检" : "预检配置" }}</button>
+          <button class="primary-button" type="button" :disabled="previewPending || applyPending || contextPending || hasConflict || inventoryRevision === null" @click="openApplyDialog">应用会话变更</button>
+        </div>
+      </div>
       <div class="form-actions protocol-maintenance-actions"><button class="secondary-button" type="button" :disabled="applyPending" @click="reloadSavedSession">重新加载已保存配置</button></div>
       <button v-if="existingSession" class="text-danger-button" type="button" :disabled="applyPending" @click="removeSession">移除当前会话</button>
     </form>
   </section>
 
-  <dialog ref="applyDialog" aria-labelledby="applyDialogTitle" @cancel.prevent="closeApplyDialog">
+  <dialog ref="applyDialog" class="editor-dialog form-dialog session-apply-dialog" aria-labelledby="applyDialogTitle" @cancel.prevent="closeApplyDialog">
     <form method="dialog" @submit.prevent="applySession">
-      <div class="dialog-head"><span class="dialog-icon">⇄</span><div><p class="eyebrow">节点部署</p><h2 id="applyDialogTitle">应用节点会话配置</h2></div></div>
-      <div class="dialog-route"><span>{{ pairLocal }}</span><i></i><span>{{ peer?.name ?? "远端" }} · AS{{ peer?.asn ?? "-" }}</span></div>
-      <p class="dialog-note">将合并此节点的全部已启用会话，重新预检后更新该节点。仅应用当前已预检草稿。</p>
-      <details v-if="currentPreview" class="session-apply-diff"><summary>查看配置差异</summary><pre>{{ currentPreview.diff || '配置无变化' }}</pre></details>
-      <div class="dialog-actions"><button class="secondary-button" type="button" @click="closeApplyDialog">取消</button><button class="primary-button" type="submit">确认应用</button></div>
+      <FormHeader title-id="applyDialogTitle" title="应用节点会话配置" icon="transfer" :busy="applyPending" @close="closeApplyDialog">
+        eBGP · 仅应用当前已预检草稿
+      </FormHeader>
+      <div class="form-body">
+        <div class="dialog-route"><span>{{ pairLocal }}</span><i></i><span>{{ peer?.name ?? "远端" }} · AS{{ peer?.asn ?? "-" }}</span></div>
+        <p class="dialog-note">将合并此节点的全部已启用会话，重新预检后更新该节点。</p>
+        <details v-if="currentPreview" class="session-apply-diff"><summary>查看配置差异</summary><pre>{{ currentPreview.diff || '配置无变化' }}</pre></details>
+      </div>
+      <div class="dialog-actions form-footer"><button class="secondary-button" type="button" @click="closeApplyDialog">取消</button><button class="primary-button" type="submit">确认应用</button></div>
     </form>
   </dialog>
   <PolicyActionDialog ref="policyActionDialog" :local-asn="draft?.localAsn ?? null" @saved="insertPolicyFunction" />

@@ -10,5 +10,5 @@ function update(event: Event): void {
 </script>
 
 <template>
-  <input v-bind="$attrs" type="number" :value="model ?? ''" @input="update">
+  <input inputmode="numeric" v-bind="$attrs" type="number" :value="model ?? ''" @input="update">
 </template>

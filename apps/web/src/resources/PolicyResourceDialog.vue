@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import FormHeader from "../shared/FormHeader.vue";
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from "vue";
 
 import type { PolicyResourceEditorContext, PolicyResourcePreviewResponse, ResourceMutationResponse } from "@birdbox/contracts/api";
@@ -241,7 +242,7 @@ function applyTemplate(event: Event) {
 
 const editing = computed(() => editingId.value !== null);
 const kindLabel = computed(() => collection.value === "functions" ? "Function" : collection.value === "filters" ? "Filter" : "Define");
-const icon = computed(() => collection.value === "functions" ? "ƒ" : collection.value === "filters" ? "F" : "D");
+const icon = computed(() => collection.value === "functions" ? "policy" : collection.value === "filters" ? "filter" : "layers");
 const isCidrDefine = computed(() => collection.value === "defines" && draft.type !== "expression");
 const isIrrDefine = computed(() => isCidrDefine.value && draft.entrySourceKind === "irr-as-set");
 const sourceLabel = computed(() => collection.value !== "defines" ? "源码" : draft.type === "cidr4" ? "IPv4 CIDR 条目" : draft.type === "cidr6" ? "IPv6 CIDR 条目" : "值 / 表达式");
@@ -670,104 +671,98 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <dialog id="policyResourceDialog" ref="dialog" class="editor-dialog policy-editor-dialog define-editor-dialog" aria-labelledby="policyResourceDialogTitle" @cancel.prevent="close">
+  <dialog id="policyResourceDialog" ref="dialog" class="editor-dialog form-dialog policy-editor-dialog define-editor-dialog" aria-labelledby="policyResourceDialogTitle" @cancel.prevent="close">
     <form id="policyResourceForm" ref="form" novalidate :aria-busy="pending" @submit.prevent="save">
-      <div class="dialog-head"><span id="policyResourceIcon" class="dialog-icon">{{ icon }}</span><div><p class="eyebrow">BIRD Policy</p><h2 id="policyResourceDialogTitle">{{ editing ? "编辑" : "添加" }} {{ kindLabel }}</h2><p class="define-heading-status">{{ draft.name || `新 ${kindLabel}` }} · {{ !editing ? '新建草稿' : dirty ? '未保存修改' : '已保存配置' }} · 影响 {{ affectedNodeIds.length }} 个节点</p></div></div>
-      <div class="policy-editor-content">
-      <section class="define-intro">
-        <p>{{ collection === "defines" ? "把可复用的前缀或常量定义一次，再供协议和策略引用。" : collection === "functions" ? "把重复的策略逻辑写成 Function，在协议或 Filter 中复用。" : "编写完整 Filter，分别绑定到协议的导入或导出方向。" }}编辑不会立即影响节点。</p>
-        <div class="define-status"><span>{{ !editing ? '新建草稿，尚未应用' : dirty ? '有未保存修改' : '与已保存配置一致' }}</span><span>影响 {{ affectedNodeIds.length }} 个节点</span><span>{{ references.length }} 个引用资源</span></div>
-        <p v-if="collection === 'defines'" class="protocol-help">{{ draft.type === 'expression' ? '表达式适合整数、布尔值和集合等 BIRD 常量。' : '前缀集适合路由匹配；带 +、- 或长度范围的条目不能直接生成 Static 路由。' }}</p>
-      </section>
-      <fieldset class="dialog-grid policy-editor-fields" :disabled="pending">
-        <MultiNodeScopeField id="policyResourceNodeScope" v-model="draft.nodeIds" :nodes="nodes" :invalid="scopeError" @change="scopeError = false" />
-        <div v-if="collection === 'defines'" id="policyResourceTypeField" class="field"><label for="policyResourceType">Define 类型</label><select id="policyResourceType" :value="draft.type" @change="changeType"><option value="cidr4">IPv4 CIDR 列表</option><option value="cidr6">IPv6 CIDR 列表</option><option value="expression">表达式</option></select><p class="protocol-help">不同类型分别保留输入，切换回来可继续编辑。</p></div>
-        <div v-if="isCidrDefine" class="field"><label for="policyResourceEntrySource">条目来源</label><select id="policyResourceEntrySource" :value="draft.entrySourceKind" @change="changeEntrySource"><option value="manual">手工填写</option><option value="irr-as-set">AS-SET 自动展开</option></select></div>
-        <div id="policyResourceLabelField" class="field"><label for="policyResourceLabel">显示名称 / 备注</label><input id="policyResourceLabel" v-model.trim="draft.label" maxlength="80" required placeholder="例如：上游导入优先级" @input="syncName"></div>
-        <div class="field full-width"><label for="policyResourceName">BIRD 名称（自动，可编辑）</label><input id="policyResourceName" v-model.trim="draft.name" pattern="[A-Za-z_][A-Za-z0-9_]*" required @input="nameEdited = true"></div>
-        <template v-if="isIrrDefine">
-          <div class="field"><label for="policyResourceAsSet">AS-SET</label><input id="policyResourceAsSet" v-model.trim="draft.asSet" required placeholder="AS219332:AS-PMMAN"></div>
-          <div class="field"><label for="policyResourceIrrServer">IRR Server</label><input id="policyResourceIrrServer" v-model.trim="draft.server" required placeholder="rr.ntt.net"></div>
-          <div class="field full-width"><label for="policyResourceIrrDatabases">IRR Databases（逗号分隔，留空使用服务器默认）</label><input id="policyResourceIrrDatabases" v-model.trim="draft.databases" placeholder="RIPE,ARIN,APNIC"></div>
-          <div class="field"><label for="policyResourceRefreshInterval">刷新间隔（秒）</label><input id="policyResourceRefreshInterval" v-model.number="draft.refreshIntervalSeconds" type="number" min="900" max="2592000" required></div>
-          <div class="field"><label for="policyResourcePrefixLimit">前缀上限</label><input id="policyResourcePrefixLimit" v-model.number="draft.prefixLimit" type="number" min="1" max="100000" required></div>
-          <label class="toggle-row full-width" for="policyResourceMoreSpecific"><span><strong>允许匹配更具体前缀</strong></span><input id="policyResourceMoreSpecific" v-model="draft.allowMoreSpecific" type="checkbox"><i aria-hidden="true"></i></label>
-          <p class="protocol-help full-width">测试展开仅查看当前输入的结果；立即同步使用已保存来源，先预检增删，再确认应用。普通保存会复用已保存快照。</p><div class="irr-actions full-width"><button class="secondary-button" type="button" :disabled="pending || resolving" @click="resolvePreview">{{ resolving ? "正在展开" : "测试展开" }}</button><button v-if="editing" class="secondary-button" type="button" :disabled="pending || resolving || previewPending || dirty || conflict || !contextReady" :title="dirty ? '请先预检并应用当前修改，再同步已保存配置' : '同步已保存的来源'" @click="syncNow">立即同步并应用</button><span>{{ draft.source ? `${draft.source.split('\n').filter(Boolean).length} 条前缀` : "尚无快照" }}</span></div>
-          <div v-if="draft.sync" class="irr-sync-status full-width" :class="String(draft.sync.status)"><strong>{{ draft.sync.status === 'error' ? '最近同步失败，节点继续使用旧快照' : '动态快照状态' }}</strong><span v-if="draft.sync.lastSuccessAt">最近成功：{{ new Date(String(draft.sync.lastSuccessAt)).toLocaleString() }}</span><span v-if="draft.sync.nextRefreshAt">下次刷新：{{ new Date(String(draft.sync.nextRefreshAt)).toLocaleString() }}</span><span v-if="draft.sync.error">{{ draft.sync.error }}</span></div>
-        </template>
-        <div id="policyResourceSourceField" class="field full-width">
-          <div v-if="isCidrDefine" class="define-prefix-toolbar">
-            <span>{{ prefixEntries.length }} 条 · {{ duplicatePrefixCount }} 条重复{{ !isIrrDefine ? ' · 手工最多 256 条' : '' }}</span>
-            <div><label v-if="!isIrrDefine" class="secondary-button define-import">导入文本<input type="file" accept=".txt,.csv,text/plain,text/csv" aria-label="导入前缀文本" @change="importPrefixes"></label><button v-if="!isIrrDefine" type="button" class="secondary-button" @click="deduplicatePrefixes">去重并整理</button><button type="button" class="secondary-button" :disabled="!prefixEntries.length" @click="exportPrefixes">导出前缀</button></div>
+      <FormHeader title-id="policyResourceDialogTitle" :icon="icon" :title="(editing ? '编辑 ' : '添加 ') + kindLabel" :busy="pending" @close="close">
+        <span class="define-heading-status">{{ !editing ? '新建草稿' : dirty ? '未保存修改' : '已保存配置' }} · 影响 {{ affectedNodeIds.length }} 个节点 · {{ references.length }} 个引用资源</span>
+      </FormHeader>
+      <div class="form-body policy-editor-content">
+        <fieldset class="dialog-grid policy-editor-fields" :disabled="pending">
+          <div id="policyResourceLabelField" class="field"><label for="policyResourceLabel">显示名称 / 备注</label><input id="policyResourceLabel" v-model.trim="draft.label" maxlength="80" required :placeholder="collection === 'defines' ? '例如 客户网段' : '例如 上游导入优先级'" @input="syncName"></div>
+          <div class="field"><label for="policyResourceName">BIRD 名称（自动，可编辑）</label><input id="policyResourceName" v-model.trim="draft.name" pattern="[A-Za-z_][A-Za-z0-9_]*" required @input="nameEdited = true"></div>
+          <MultiNodeScopeField id="policyResourceNodeScope" v-model="draft.nodeIds" :nodes="nodes" :invalid="scopeError" @change="scopeError = false" />
+          <div v-if="collection === 'defines'" class="define-source-selectors full-width">
+            <div id="policyResourceTypeField" class="field" :class="{ 'full-width': !isCidrDefine }"><label for="policyResourceType">Define 类型</label><select id="policyResourceType" :value="draft.type" @change="changeType"><option value="cidr4">IPv4 CIDR 列表</option><option value="cidr6">IPv6 CIDR 列表</option><option value="expression">表达式</option></select></div>
+            <div v-if="isCidrDefine" class="field"><label for="policyResourceEntrySource">条目来源</label><select id="policyResourceEntrySource" :value="draft.entrySourceKind" @change="changeEntrySource"><option value="manual">手工填写</option><option value="irr-as-set">AS-SET 自动展开</option></select></div>
           </div>
-          <label v-if="collection === 'defines' && draft.type === 'expression'" class="define-template">从模板开始<select aria-label="表达式模板" @change="applyTemplate"><option value="">选择模板（可选）</option><option value="150">整数 / Local Preference</option><option value="true">布尔值</option><option value="[64512, 64513]">ASN 集合</option><option value="[(64512, 100), (64512, 200)]">Community 集合</option></select></label>
-          <label id="policyResourceSourceLabel" for="policyResourceSource">{{ sourceLabel }}</label>
-          <p v-if="isCidrDefine && !isIrrDefine" class="protocol-help">每行一个前缀，也支持逗号分隔。示例：/24 精确匹配、/24+ 含更具体前缀、/24{24,28} 限制长度。</p>
-          <div v-if="!isIrrDefine" class="code-input">
-            <pre id="policySourceLines" class="code-input-lines" aria-hidden="true">{{ lineNumbers }}</pre>
-            <textarea id="policyResourceSource" ref="editor" v-model="draft.source" class="policy-source-editor" spellcheck="false" autocomplete="off" autocapitalize="off" wrap="off" :required="!isIrrDefine" :readonly="isIrrDefine" :placeholder="isIrrDefine ? '点击测试展开查看前缀快照' : sourcePlaceholder" @input="sourceEdited = true; updateCursor()" @keydown="handleEditorKeydown" @click="updateCursor" @keyup="updateCursor"></textarea>
-            <div class="code-input-status"><span>BIRD</span><span id="policySourcePosition">Ln {{ line }}, Col {{ column }}</span></div>
-          </div>
-          <div v-if="isIrrDefine" class="define-snapshot">
-            <strong>{{ expandedSnapshot ? '测试展开结果 · 尚未应用，以服务端预检为准' : prefixEntries.length ? '已保存前缀快照' : '尚未生成快照' }}</strong>
-            <input v-model="prefixSearch" type="search" placeholder="搜索快照前缀" aria-label="搜索快照前缀">
-            <p class="protocol-help">匹配 {{ matchingPrefixes.length }} 条，最多展示前 200 条。完整快照可导出。</p>
-            <pre tabindex="0">{{ matchingPrefixes.slice(0, 200).join('\n') || (prefixEntries.length ? '没有匹配的前缀，请调整搜索条件' : '尚无快照，点击测试展开查看当前来源') }}</pre>
-          </div>
-          <div v-if="!isCidrDefine" id="policySourceReferencePanel" class="code-references">
-            <div class="code-reference-toolbar"><div class="code-reference-heading"><strong>可用资源</strong><span id="policySourceReferenceCount">{{ search ? `${referenceShown} / ${referenceTotal} 项` : `${referenceTotal} 项` }}</span></div><input id="policySourceReferenceSearch" v-model.trim="search" type="search" autocomplete="off" aria-label="搜索可用策略资源" placeholder="搜索名称、标识符或类型"></div>
-            <div id="policySourceReferences" class="code-reference-groups" aria-live="polite">
-              <section v-for="group in referenceGroups" :key="group.kind" class="code-reference-group" :aria-label="`可用 ${group.label}`">
-                <div class="code-reference-group-heading"><span class="code-reference-kind" :class="group.kind" aria-hidden="true">{{ group.kind === "function" ? "ƒ" : "D" }}</span><strong>{{ group.label }}</strong><span>{{ group.resources.length }}</span></div>
-                <div class="code-reference-list"><button v-for="resource in group.resources" :key="resource.id" class="code-reference-button" type="button" :title="`插入 ${policySourceReferenceInsertion(resource, group.kind)}`" @click="insertReference(resource, group.kind)"><span class="code-reference-copy"><strong>{{ dashboard?.inventory[group.kind === "function" ? "functions" : "defines"].find((item) => item.id === resource.id)?.label ?? resource.name }}</strong><code>{{ referenceSymbol(resource, group.kind) }}</code></span><span class="code-reference-meta"><span>{{ referenceLabel(resource, group.kind) }}</span><span>{{ resourceScopeShortLabel(resource) }}</span></span></button></div>
-              </section>
-              <span v-if="!referenceGroups.length" class="code-reference-empty">{{ referenceTotal ? "没有匹配的资源" : "当前作用域没有可用资源" }}</span>
+          <p v-if="collection === 'defines'" class="protocol-help full-width define-type-hint">
+            {{ draft.type === 'expression' ? '表达式可填写整数、布尔值和集合等 BIRD 常量。' : '带 +、- 或长度范围的条目可用于匹配，无法直接生成 Static 路由。' }}切换类型会保留已有输入。
+          </p>
+          <template v-if="isIrrDefine">
+            <div class="field"><label for="policyResourceAsSet">AS-SET</label><input id="policyResourceAsSet" v-model.trim="draft.asSet" required placeholder="AS219332:AS-PMMAN"></div>
+            <div class="field"><label for="policyResourceIrrServer">IRR Server</label><input id="policyResourceIrrServer" v-model.trim="draft.server" required placeholder="rr.ntt.net"></div>
+            <div class="field full-width"><label for="policyResourceIrrDatabases">IRR Databases（逗号分隔，留空使用服务器默认）</label><input id="policyResourceIrrDatabases" v-model.trim="draft.databases" placeholder="RIPE,ARIN,APNIC"></div>
+            <div class="field"><label for="policyResourceRefreshInterval">刷新间隔（秒）</label><input id="policyResourceRefreshInterval" v-model.number="draft.refreshIntervalSeconds" type="number" min="900" max="2592000" required></div>
+            <div class="field"><label for="policyResourcePrefixLimit">前缀上限</label><input id="policyResourcePrefixLimit" v-model.number="draft.prefixLimit" type="number" min="1" max="100000" required></div>
+            <label class="toggle-row full-width" for="policyResourceMoreSpecific"><span><strong>允许匹配更具体前缀</strong></span><input id="policyResourceMoreSpecific" v-model="draft.allowMoreSpecific" type="checkbox"><i aria-hidden="true"></i></label>
+            <p class="protocol-help full-width">测试展开仅查看当前输入的结果；立即同步使用已保存来源，先预检增删，再确认应用。普通保存会复用已保存快照。</p><div class="irr-actions full-width"><button class="secondary-button" type="button" :disabled="pending || resolving" @click="resolvePreview">{{ resolving ? "正在展开" : "测试展开" }}</button><button v-if="editing" class="secondary-button" type="button" :disabled="pending || resolving || previewPending || dirty || conflict || !contextReady" :title="dirty ? '请先预检并应用当前修改，再同步已保存配置' : '同步已保存的来源'" @click="syncNow">立即同步并应用</button><span>{{ draft.source ? `${draft.source.split('\n').filter(Boolean).length} 条前缀` : "尚无快照" }}</span></div>
+            <div v-if="draft.sync" class="irr-sync-status full-width" :class="String(draft.sync.status)"><strong>{{ draft.sync.status === 'error' ? '最近同步失败，节点继续使用旧快照' : '动态快照状态' }}</strong><span v-if="draft.sync.lastSuccessAt">最近成功：{{ new Date(String(draft.sync.lastSuccessAt)).toLocaleString() }}</span><span v-if="draft.sync.nextRefreshAt">下次刷新：{{ new Date(String(draft.sync.nextRefreshAt)).toLocaleString() }}</span><span v-if="draft.sync.error">{{ draft.sync.error }}</span></div>
+          </template>
+          <div id="policyResourceSourceField" class="field full-width">
+            <div v-if="isCidrDefine" class="define-prefix-toolbar">
+              <span>{{ prefixEntries.length }} 条 · {{ duplicatePrefixCount }} 条重复{{ !isIrrDefine ? ' · 手工最多 256 条' : '' }}</span>
+              <div><label v-if="!isIrrDefine" class="secondary-button define-import">导入文本<input type="file" accept=".txt,.csv,text/plain,text/csv" aria-label="导入前缀文本" @change="importPrefixes"></label><button v-if="!isIrrDefine" type="button" class="secondary-button" @click="deduplicatePrefixes">去重并整理</button><button type="button" class="secondary-button" :disabled="!prefixEntries.length" @click="exportPrefixes">导出前缀</button></div>
+            </div>
+            <label v-if="collection === 'defines' && draft.type === 'expression'" class="define-template">从模板开始<select aria-label="表达式模板" @change="applyTemplate"><option value="">选择模板（可选）</option><option value="150">整数 / Local Preference</option><option value="true">布尔值</option><option value="[64512, 64513]">ASN 集合</option><option value="[(64512, 100), (64512, 200)]">Community 集合</option></select></label>
+            <label id="policyResourceSourceLabel" for="policyResourceSource">{{ sourceLabel }}</label>
+            <p v-if="isCidrDefine && !isIrrDefine" class="protocol-help">每行一个前缀，也支持逗号分隔。示例：/24 精确匹配、/24+ 含更具体前缀、/24{24,28} 限制长度。</p>
+            <div v-if="!isIrrDefine" class="code-input">
+              <pre id="policySourceLines" class="code-input-lines" aria-hidden="true">{{ lineNumbers }}</pre>
+              <textarea id="policyResourceSource" ref="editor" v-model="draft.source" class="policy-source-editor" spellcheck="false" autocomplete="off" autocapitalize="off" wrap="off" :required="!isIrrDefine" :readonly="isIrrDefine" :placeholder="isIrrDefine ? '点击测试展开查看前缀快照' : sourcePlaceholder" @input="sourceEdited = true; updateCursor()" @keydown="handleEditorKeydown" @click="updateCursor" @keyup="updateCursor"></textarea>
+              <div class="code-input-status"><span>BIRD</span><span id="policySourcePosition">Ln {{ line }}, Col {{ column }}</span></div>
+            </div>
+            <div v-if="isIrrDefine" class="define-snapshot">
+              <strong>{{ expandedSnapshot ? '测试展开结果 · 尚未应用，以服务端预检为准' : prefixEntries.length ? '已保存前缀快照' : '尚未生成快照' }}</strong>
+              <input v-model="prefixSearch" type="search" placeholder="搜索快照前缀" aria-label="搜索快照前缀">
+              <p class="protocol-help">匹配 {{ matchingPrefixes.length }} 条，最多展示前 200 条。完整快照可导出。</p>
+              <pre tabindex="0">{{ matchingPrefixes.slice(0, 200).join('\n') || (prefixEntries.length ? '没有匹配的前缀，请调整搜索条件' : '尚无快照，点击测试展开查看当前来源') }}</pre>
+            </div>
+            <div v-if="!isCidrDefine" id="policySourceReferencePanel" class="code-references">
+              <div class="code-reference-toolbar"><div class="code-reference-heading"><strong>可用资源</strong><span id="policySourceReferenceCount">{{ search ? `${referenceShown} / ${referenceTotal} 项` : `${referenceTotal} 项` }}</span></div><input id="policySourceReferenceSearch" v-model.trim="search" type="search" autocomplete="off" aria-label="搜索可用策略资源" placeholder="搜索名称、标识符或类型"></div>
+              <div id="policySourceReferences" class="code-reference-groups" aria-live="polite">
+                <section v-for="group in referenceGroups" :key="group.kind" class="code-reference-group" :aria-label="`可用 ${group.label}`">
+                  <div class="code-reference-group-heading"><span class="code-reference-kind" :class="group.kind" aria-hidden="true">{{ group.kind === "function" ? "ƒ" : "D" }}</span><strong>{{ group.label }}</strong><span>{{ group.resources.length }}</span></div>
+                  <div class="code-reference-list"><button v-for="resource in group.resources" :key="resource.id" class="code-reference-button" type="button" :title="`插入 ${policySourceReferenceInsertion(resource, group.kind)}`" @click="insertReference(resource, group.kind)"><span class="code-reference-copy"><strong>{{ dashboard?.inventory[group.kind === "function" ? "functions" : "defines"].find((item) => item.id === resource.id)?.label ?? resource.name }}</strong><code>{{ referenceSymbol(resource, group.kind) }}</code></span><span class="code-reference-meta"><span>{{ referenceLabel(resource, group.kind) }}</span><span>{{ resourceScopeShortLabel(resource) }}</span></span></button></div>
+                </section>
+                <span v-if="!referenceGroups.length" class="code-reference-empty">{{ referenceTotal ? "没有匹配的资源" : "当前作用域没有可用资源" }}</span>
+              </div>
             </div>
           </div>
+          <label class="toggle-row full-width" for="policyResourceEnabled"><span><strong>启用资源</strong></span><input id="policyResourceEnabled" v-model="draft.enabled" type="checkbox"><i aria-hidden="true"></i></label>
+        </fieldset>
+        <div class="policy-review-panels">
+          <details class="define-references protocol-disclosure"><summary>引用与影响 · {{ references.length }} 个资源 / {{ affectedNodeIds.length }} 个节点</summary>
+            <p class="protocol-help">{{ affectedNodeIds.map(id => nodeNames.get(id) ?? id).join('、') || '尚未选择节点' }}</p>
+            <ul v-if="references.length"><li v-for="item in references" :key="`${item.kind}:${item.id}`"><strong>{{ referenceTitle(item.kind) }} · {{ item.label }}</strong><button v-if="item.kind !== 'sessions' && item.kind !== 'ospf'" type="button" class="secondary-button" :disabled="pending" @click="openReference(item)">查看配置</button><span>{{ item.via.length ? `经 ${item.via.join(' → ')}` : '直接引用' }}</span><small>{{ item.nodeIds?.map(id => nodeNames.get(id) ?? id).join('、') ?? '所有节点' }}</small></li></ul>
+            <p v-else class="protocol-help">尚未被其它资源引用。创建后可在协议和策略中使用此 {{ kindLabel }}。</p>
+          </details>
+          <p v-if="editorError" role="alert" tabindex="-1" class="protocol-notice protocol-error">{{ editorError }}</p>
+          <div v-if="conflict || (!contextReady && !contextPending)" class="define-conflict-actions"><button type="button" class="secondary-button" :disabled="contextPending" @click="loadContext(conflict)">{{ contextPending ? '正在读取' : '加载最新版本并对比' }}</button></div>
+          <section v-if="comparison" class="define-comparison"><h3>版本对比 · 本地草稿仍保留</h3><p v-if="editing && !comparison.resource" class="protocol-help">此 {{ kindLabel }} 已在服务端删除。可保留本地内容，作为新 {{ kindLabel }} 重新预检并确认应用。</p><div><details><summary>打开时的配置</summary><pre>{{ snapshotSummary(initialResource) }}</pre></details><details open><summary>服务端最新配置</summary><pre>{{ comparison.resource ? snapshotSummary(comparison.resource) : editing ? `此 ${kindLabel} 已删除` : '尚未创建' }}</pre></details><details><summary>我的草稿</summary><pre>{{ localSummary() }}</pre></details></div><div class="define-conflict-actions"><button v-if="comparison.resource" type="button" class="secondary-button" @click="adoptRemote">采用最新配置</button><button type="button" class="secondary-button" @click="keepDraft">{{ editing && !comparison.resource ? `保留草稿并作为新 ${kindLabel} 预检` : '保留草稿并重新预检' }}</button></div></section>
+          <section v-if="definePreview" id="definePreview" class="protocol-preview" aria-live="polite">
+            <h3>{{ definePreview.valid ? '预检通过 · 请确认变更后应用' : '预检未通过 · 请修正后重试' }}</h3>
+            <p>影响 {{ definePreview.configs.length }} 个节点 · {{ definePreview.references.length }} 个引用资源<span v-if="'type' in definePreview.resource && definePreview.resource.type !== 'expression'"> · 新增 {{ definePreview.changes.addedCount }} / 移除 {{ definePreview.changes.removedCount }} 条前缀</span></p>
+            <details v-if="definePreview.changes.addedCount || definePreview.changes.removedCount"><summary>前缀增删明细（各最多 200 条）</summary><pre>{{ definePreview.changes.removed.map(entry => `- ${entry}`).concat(definePreview.changes.added.map(entry => `+ ${entry}`)).join('\n') }}</pre></details>
+            <details v-for="item in definePreview.configs" :key="item.nodeId" :open="!item.validation.ok"><summary>{{ nodeNames.get(item.nodeId) ?? item.nodeId }} · {{ item.validation.ok ? '通过' : '失败' }}</summary><pre v-if="!item.validation.ok" role="alert">{{ item.validation.stderr || item.validation.stdout }}</pre><pre>{{ item.diff }}</pre><details><summary>完整候选配置（含资源片段）</summary><pre>{{ item.config }}</pre></details></details>
+          </section>
         </div>
-        <label class="toggle-row full-width" for="policyResourceEnabled"><span><strong>启用资源</strong></span><input id="policyResourceEnabled" v-model="draft.enabled" type="checkbox"><i aria-hidden="true"></i></label>
-      </fieldset>
-      <div class="policy-review-panels">
-        <details class="define-references protocol-disclosure"><summary>引用与影响 · {{ references.length }} 个资源 / {{ affectedNodeIds.length }} 个节点</summary>
-          <p class="protocol-help">{{ affectedNodeIds.map(id => nodeNames.get(id) ?? id).join('、') || '尚未选择节点' }}</p>
-          <ul v-if="references.length"><li v-for="item in references" :key="`${item.kind}:${item.id}`"><strong>{{ referenceTitle(item.kind) }} · {{ item.label }}</strong><button v-if="item.kind !== 'sessions' && item.kind !== 'ospf'" type="button" class="secondary-button" :disabled="pending" @click="openReference(item)">查看配置</button><span>{{ item.via.length ? `经 ${item.via.join(' → ')}` : '直接引用' }}</span><small>{{ item.nodeIds?.map(id => nodeNames.get(id) ?? id).join('、') ?? '所有节点' }}</small></li></ul>
-          <p v-else class="protocol-help">尚未被其它资源引用。创建后可在协议和策略中使用此 {{ kindLabel }}。</p>
-        </details>
-        <p v-if="editorError" role="alert" tabindex="-1" class="protocol-notice protocol-error">{{ editorError }}</p>
-        <div v-if="conflict || (!contextReady && !contextPending)" class="define-conflict-actions"><button type="button" class="secondary-button" :disabled="contextPending" @click="loadContext(conflict)">{{ contextPending ? '正在读取' : '加载最新版本并对比' }}</button></div>
-        <section v-if="comparison" class="define-comparison"><h3>版本对比 · 本地草稿仍保留</h3><p v-if="editing && !comparison.resource" class="protocol-help">此 {{ kindLabel }} 已在服务端删除。可保留本地内容，作为新 {{ kindLabel }} 重新预检并确认应用。</p><div><details><summary>打开时的配置</summary><pre>{{ snapshotSummary(initialResource) }}</pre></details><details open><summary>服务端最新配置</summary><pre>{{ comparison.resource ? snapshotSummary(comparison.resource) : editing ? `此 ${kindLabel} 已删除` : '尚未创建' }}</pre></details><details><summary>我的草稿</summary><pre>{{ localSummary() }}</pre></details></div><div class="define-conflict-actions"><button v-if="comparison.resource" type="button" class="secondary-button" @click="adoptRemote">采用最新配置</button><button type="button" class="secondary-button" @click="keepDraft">{{ editing && !comparison.resource ? `保留草稿并作为新 ${kindLabel} 预检` : '保留草稿并重新预检' }}</button></div></section>
-        <section v-if="definePreview" id="definePreview" class="protocol-preview" aria-live="polite">
-          <h3>{{ definePreview.valid ? '预检通过 · 请确认变更后应用' : '预检未通过 · 请修正后重试' }}</h3>
-          <p>影响 {{ definePreview.configs.length }} 个节点 · {{ definePreview.references.length }} 个引用资源<span v-if="'type' in definePreview.resource && definePreview.resource.type !== 'expression'"> · 新增 {{ definePreview.changes.addedCount }} / 移除 {{ definePreview.changes.removedCount }} 条前缀</span></p>
-          <details v-if="definePreview.changes.addedCount || definePreview.changes.removedCount"><summary>前缀增删明细（各最多 200 条）</summary><pre>{{ definePreview.changes.removed.map(entry => `- ${entry}`).concat(definePreview.changes.added.map(entry => `+ ${entry}`)).join('\n') }}</pre></details>
-          <details v-for="item in definePreview.configs" :key="item.nodeId" :open="!item.validation.ok"><summary>{{ nodeNames.get(item.nodeId) ?? item.nodeId }} · {{ item.validation.ok ? '通过' : '失败' }}</summary><pre v-if="!item.validation.ok" role="alert">{{ item.validation.stderr || item.validation.stdout }}</pre><pre>{{ item.diff }}</pre><details><summary>完整候选配置（含资源片段）</summary><pre>{{ item.config }}</pre></details></details>
-        </section>
       </div>
-      </div>
-      <div class="dialog-actions split-actions define-actions"><button v-if="editing" id="deletePolicyResourceButton" class="text-danger-button" type="button" :disabled="pending || !contextReady || conflict" @click="remove">删除资源</button><button v-if="editorError && !pending && !previewPending && !contextPending" type="button" class="protocol-save-hint define-feedback-link" @click="revealFeedback">{{ reconciliationId ? '应用结果待确认 · 核对已保存配置' : conflict ? '版本冲突 · 查看处理方式' : '操作未完成 · 查看错误详情' }}</button><span v-else class="protocol-save-hint">{{ pending ? '正在预检并应用，请稍候' : previewPending ? '正在预检，可继续修改或取消' : contextPending ? '正在读取版本' : definePreview?.valid ? '当前草稿预检通过' : '先预检查看变更，再确认应用' }}</span><button class="secondary-button" type="button" data-close="policyResourceDialog" :disabled="pending" @click="close">取消</button><button v-if="definePreview?.valid" type="button" class="secondary-button" :disabled="pending || previewPending || !contextReady || conflict" @click="inspectDefine()">重新预检</button><button id="savePolicyResourceButton" class="primary-button" type="submit" :disabled="pending || previewPending || !contextReady || conflict">{{ pending ? '正在应用…' : previewPending ? '预检中…' : definePreview?.valid ? '确认应用' : '预检并查看变更' }}</button></div>
+      <div class="dialog-actions form-footer define-actions"><button v-if="editing" id="deletePolicyResourceButton" class="text-danger-button" type="button" :disabled="pending || !contextReady || conflict" @click="remove">删除资源</button><button v-if="editorError && !pending && !previewPending && !contextPending" type="button" class="protocol-save-hint define-feedback-link" @click="revealFeedback">{{ reconciliationId ? '应用结果待确认 · 核对已保存配置' : conflict ? '版本冲突 · 查看处理方式' : '操作未完成 · 查看错误详情' }}</button><span v-else class="protocol-save-hint">{{ pending ? '正在预检并应用，请稍候' : previewPending ? '正在预检，可继续修改或取消' : contextPending ? '正在读取版本' : definePreview?.valid ? '当前草稿预检通过' : '先预检查看变更，再确认应用' }}</span><button class="secondary-button" type="button" data-close="policyResourceDialog" :disabled="pending" @click="close">取消</button><button v-if="definePreview?.valid" type="button" class="secondary-button" :disabled="pending || previewPending || !contextReady || conflict" @click="inspectDefine()">重新预检</button><button id="savePolicyResourceButton" class="primary-button" type="submit" :disabled="pending || previewPending || !contextReady || conflict">{{ pending ? '正在应用…' : previewPending ? '预检中…' : definePreview?.valid ? '确认应用' : '预检并查看变更' }}</button></div>
     </form>
   </dialog>
 </template>
 
 <style scoped>
+.define-source-selectors { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 156px), 1fr)); gap: 12px 18px; }
+.define-type-hint { margin: -7px 0 0; }
 .policy-editor-fields { border: 0; padding: 0; margin: 0; min-width: 0; }
-.define-editor-dialog { padding: 0; max-width: calc(100vw - 24px); max-height: 92dvh; overflow: clip; }
-.define-editor-dialog[open] { display: flex; flex-direction: column; }
-.define-editor-dialog form { display: flex; flex: 1; flex-direction: column; min-height: 0; overflow: clip; width: 100%; padding: 0; }
-.define-editor-dialog .dialog-head { flex-shrink: 0; margin: 0; padding: 20px 24px; border-bottom: 1px solid var(--line); }
-.define-editor-dialog .policy-editor-content { flex: 1; min-height: 0; overflow-y: auto; overscroll-behavior: contain; padding: 20px 24px; }
-.define-editor-dialog .define-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; flex-shrink: 0; margin: 0; padding: 14px 24px; border-top: 1px solid var(--line); background: var(--surface); }
-.define-actions .protocol-save-hint { display: block; flex: 1; min-width: 130px; }
 .define-actions .define-feedback-link { border: 0; background: transparent; padding: 0; color: var(--red); text-align: left; text-decoration: underline; cursor: pointer; line-height: 1.6; }
-.define-heading-status { margin: 6px 0 0; color: var(--muted); font-size: 11px; line-height: 1.5; overflow-wrap: anywhere; }
-.define-intro { margin-bottom: 20px; padding: 14px; background: var(--surface-soft); border: 1px solid var(--line); border-radius: 6px; }
-.define-intro p { margin: 0 0 10px; line-height: 1.6; font-size: 12px; }
-.define-intro p:last-child { margin: 10px 0 0; }
-.define-status { display: flex; flex-wrap: wrap; gap: 8px 16px; font-size: 11px; color: var(--green-dark); }
 .define-prefix-toolbar { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 8px; margin-bottom: 12px; font-size: 11px; color: var(--muted); }
 .define-prefix-toolbar > div, .define-conflict-actions { display: flex; flex-wrap: wrap; gap: 8px; }
 .define-prefix-toolbar .secondary-button { font-size: 11px; min-height: 32px; padding: 6px 9px; }
-.define-import { position: relative; display: inline-flex; align-items: center; cursor: pointer; overflow: hidden; }
+.define-prefix-toolbar .define-import { position: relative; display: inline-flex; align-items: center; cursor: pointer; overflow: hidden; margin: 0; border-radius: var(--control-radius); }
+.define-import:focus-within { box-shadow: var(--focus-ring); }
+#policyResourceSourceField .protocol-help { margin-bottom: 8px; }
 .define-import input { position: absolute; inset: 0; width: 100%; height: 100%; opacity: 0; cursor: pointer; }
 .define-template { display: grid; gap: 8px; margin-bottom: 14px; }
 .define-snapshot { display: grid; gap: 10px; }
@@ -783,13 +778,6 @@ onBeforeUnmount(() => {
 .define-editor-dialog .protocol-preview details { margin-top: 12px; }
 .define-editor-dialog .protocol-preview summary { cursor: pointer; line-height: 1.6; }
 @media (max-width: 600px) {
-  .define-editor-dialog .dialog-head, .define-editor-dialog .policy-editor-content { padding: 14px; }
-  .define-editor-dialog .dialog-grid { grid-template-columns: minmax(0, 1fr); }
-  .define-editor-dialog .define-actions { padding: 10px 12px; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  .define-actions .protocol-save-hint { grid-column: 1 / -1; grid-row: 1; min-width: 0; }
-  .define-actions .primary-button, .define-actions #deletePolicyResourceButton { grid-column: 1 / -1; }
-  .define-actions #deletePolicyResourceButton { padding: 3px 0; justify-self: start; width: auto; }
-  .define-actions button { width: 100%; min-width: 0; white-space: normal; padding: 9px 6px; }
   .define-editor-dialog .irr-actions { display: flex; flex-wrap: wrap; gap: 8px; }
   .define-editor-dialog .code-reference-groups { grid-template-columns: minmax(0, 1fr); }
 }

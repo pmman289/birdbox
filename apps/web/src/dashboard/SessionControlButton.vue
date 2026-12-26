@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, ref } from "vue";
 
+import UiIcon from "../shared/UiIcon.vue";
 import { refreshDashboardRuntime, setSessionProtocolEnabled, useDashboardStore } from "./dashboard-store";
 import { isEbgpDashboardPeer } from "./peer-kind";
 import { api } from "../shared/api-client";
@@ -48,6 +49,6 @@ async function control(): Promise<void> {
 
 <template>
   <button class="protocol-control" :class="manuallyDisabled ? 'start' : 'stop'" type="button" :disabled="disabled" :aria-label="label" :title="manuallyDisabled ? '启动当前选中的 BGP 会话' : '只停止当前选中的 BGP 会话'" @click="control">
-    {{ pending ? (manuallyDisabled ? "正在启动" : "正在停止") : label }}
+    <UiIcon :name="manuallyDisabled ? 'start' : 'pause'" :size="15" />{{ pending ? (manuallyDisabled ? "正在启动" : "正在停止") : label }}
   </button>
 </template>

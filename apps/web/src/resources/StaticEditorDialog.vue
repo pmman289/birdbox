@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import FormHeader from "../shared/FormHeader.vue";
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from "vue";
 
 import type { ResourceDeleteResponse, ResourceMutationResponse, StaticMutationRequest, StaticPreviewResponse } from "@birdbox/contracts/api";
@@ -344,19 +345,21 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <dialog id="staticDialog" ref="dialog" class="editor-dialog static-editor-dialog static-dialog protocol-editor" aria-labelledby="staticDialogTitle" @cancel.prevent="close">
+  <dialog id="staticDialog" ref="dialog" class="editor-dialog form-dialog static-editor-dialog static-dialog protocol-editor" aria-labelledby="staticDialogTitle" @cancel.prevent="close">
     <form id="staticForm" ref="form" novalidate :aria-busy="pending" @submit.prevent="save">
-      <div class="dialog-head protocol-dialog-head"><span class="dialog-icon">S</span><div><p class="eyebrow">BIRD Static</p><h2 id="staticDialogTitle">{{ editing ? "编辑 Static 资源" : "添加 Static 资源" }}</h2><p class="protocol-description">选择节点与路由表，添加路由，预检后确认应用。</p></div><button type="button" class="secondary-button compact-command protocol-close" aria-label="关闭 Static 编辑器" :disabled="pending" @click="close">关闭</button></div>
-      <div class="static-content">
-      <InventoryConflict v-if="conflict" :conflict="conflict" @compare="review.compare" @accept="resolveConflict" />
-      <fieldset class="static-fields" :disabled="pending || !!conflict">
-        <section class="protocol-section" aria-labelledby="staticBasicsTitle">
-          <div class="protocol-section-title"><span>1</span><div><h3 id="staticBasicsTitle">基本信息</h3><p>此资源只应用到所选节点。</p></div></div>
-          <div class="dialog-grid">
-            <div class="field"><label for="staticLabel">显示名称</label><input id="staticLabel" v-model.trim="draft.label" maxlength="80" required @input="syncName"></div>
-            <div class="field"><label for="staticName">BIRD 名称（自动，可编辑）</label><input id="staticName" v-model.trim="draft.name" pattern="[A-Za-z_][A-Za-z0-9_]*" maxlength="64" required @input="nameEdited = true"></div>
-            <div class="field"><label for="staticNodeId">所属节点</label><select id="staticNodeId" v-model="draft.nodeId" required :disabled="editing"><option v-for="node in nodes" :key="node.id" :value="node.id">{{ node.name }}</option></select></div>
-            <div class="field"><label for="staticFamily">地址族</label><select id="staticFamily" v-model="draft.family" @change="changeFamily"><option value="ipv4">IPv4</option><option value="ipv6">IPv6</option></select></div>
+      <FormHeader title-id="staticDialogTitle" close-label="关闭 Static 编辑器" icon="routes" :title="editing ? '编辑 Static 资源' : '添加 Static 资源'" :busy="pending" @close="close">
+        选择节点与路由表，添加路由后预检变更。
+      </FormHeader>
+      <div class="form-body static-content">
+        <InventoryConflict v-if="conflict" :conflict="conflict" @compare="review.compare" @accept="resolveConflict" />
+        <fieldset class="static-fields" :disabled="pending || !!conflict">
+          <section class="protocol-section" aria-labelledby="staticBasicsTitle">
+            <div class="protocol-section-title"><span>1</span><div><h3 id="staticBasicsTitle">基本信息</h3><p>此资源只应用到所选节点。</p></div></div>
+            <div class="dialog-grid">
+              <div class="field"><label for="staticLabel">显示名称</label><input id="staticLabel" v-model.trim="draft.label" maxlength="80" required @input="syncName"></div>
+              <div class="field"><label for="staticName">BIRD 名称（自动，可编辑）</label><input id="staticName" v-model.trim="draft.name" pattern="[A-Za-z_][A-Za-z0-9_]*" maxlength="64" required @input="nameEdited = true"></div>
+              <div class="field"><label for="staticNodeId">所属节点</label><select id="staticNodeId" v-model="draft.nodeId" required :disabled="editing"><option v-for="node in nodes" :key="node.id" :value="node.id">{{ node.name }}</option></select></div>
+              <div class="field"><label for="staticFamily">地址族</label><select id="staticFamily" v-model="draft.family" @change="changeFamily"><option value="ipv4">IPv4</option><option value="ipv6">IPv6</option></select></div>
           </div>
           <label class="toggle-row" for="staticEnabled"><span><strong>启用资源</strong><small>{{ draft.enabled ? '应用后加载该协议' : '保留配置与管理表，停用协议' }}</small></span><input id="staticEnabled" v-model="draft.enabled" type="checkbox"><i aria-hidden="true"></i></label>
         </section>
@@ -383,26 +386,17 @@ onBeforeUnmount(() => {
       <p v-if="previewError" role="alert" class="protocol-notice">{{ previewError }}</p>
       <section v-if="serverPreview" id="staticServerPreview" class="protocol-preview"><h3>{{ serverPreview.valid ? '预检通过' : '预检未通过' }}</h3><p>受影响节点：{{ nodes.find(node => node.id === draft.nodeId)?.name }}。{{ draft.enabled ? '' : '当前为停用配置；已额外检查启用后的合法性。' }}</p><article v-for="item in serverPreview.configs" :key="item.nodeId"><pre>{{ item.validation.stdout }}{{ item.validation.stderr }}</pre><details open><summary>配置变更</summary><pre>{{ item.diff }}</pre></details><details><summary>服务端生成的完整配置</summary><pre>{{ item.config }}</pre></details></article></section>
       </fieldset></div>
-      <div class="dialog-actions protocol-editor-actions"><button v-if="editing" id="deleteStaticButton" class="text-danger-button" type="button" :disabled="pending || !!conflict" @click="remove">删除 Static</button><span class="protocol-save-hint">{{ pending ? '正在下发配置，请稍候' : serverPreview?.valid ? '预检通过 · 等待确认应用' : signature !== savedSignature ? '有未保存修改 · 请先预检' : editing ? '已保存 · 修改后需重新预检' : '新建资源 · 请先预检' }}</span><button class="secondary-button" type="button" data-close="staticDialog" :disabled="pending" @click.stop="close">取消</button><button v-if="serverPreview" class="secondary-button" type="button" :disabled="pending || previewPending || !!conflict" @click="inspect">{{ previewPending ? "预检中…" : "重新预检" }}</button><button id="saveStaticButton" class="primary-button" type="submit" :disabled="pending || previewPending || !!conflict">{{ pending ? "正在应用…" : previewPending ? "预检中…" : serverPreview?.valid ? "保存并应用" : "预检并查看变更" }}</button></div>
+      <div class="dialog-actions form-footer protocol-editor-actions"><button v-if="editing" id="deleteStaticButton" class="text-danger-button" type="button" :disabled="pending || !!conflict" @click="remove">删除 Static</button><span class="protocol-save-hint">{{ pending ? '正在下发配置，请稍候' : serverPreview?.valid ? '预检通过 · 等待确认应用' : signature !== savedSignature ? '有未保存修改 · 请先预检' : editing ? '已保存 · 修改后需重新预检' : '新建资源 · 请先预检' }}</span><button class="secondary-button" type="button" data-close="staticDialog" :disabled="pending" @click.stop="close">取消</button><button v-if="serverPreview" class="secondary-button" type="button" :disabled="pending || previewPending || !!conflict" @click="inspect">{{ previewPending ? "预检中…" : "重新预检" }}</button><button id="saveStaticButton" class="primary-button" type="submit" :disabled="pending || previewPending || !!conflict">{{ pending ? "正在应用…" : previewPending ? "预检中…" : serverPreview?.valid ? "保存并应用" : "预检并查看变更" }}</button></div>
     </form>
   </dialog>
 </template>
 
 <style scoped>
-.static-dialog { width: min(1040px, calc(100vw - 32px)); max-width: calc(100vw - 24px); max-height: 92dvh; overflow: clip; padding: 0; box-sizing: border-box; }
-.static-dialog[open] { display: flex; flex-direction: column; }
-.static-dialog form { display: flex; flex-direction: column; min-height: 0; height: min(92dvh, 920px); max-height: 92dvh; padding: 0; overflow: clip; }
-.static-dialog .dialog-head { flex-shrink: 0; }
-.static-content { flex: 1; min-width: 0; min-height: 0; overflow: auto; padding: 20px 24px; overscroll-behavior: contain; background: var(--surface-soft); }
 .static-fields { display: grid; gap: 16px; border: 0; min-width: 0; margin: 0; padding: 0; }
-.static-dialog .dialog-actions { flex-shrink: 0; margin: 0; }
 .static-source-field { margin: 16px 0; }
-.static-dialog .toggle-row { margin-top: 16px; }
 .static-dialog pre { max-width: 100%; white-space: pre-wrap; overflow-wrap: anywhere; overflow: auto; }
 .static-dialog :deep(.policy-block) { margin-top: 16px; }
 @media (max-width: 600px) {
-  .static-content { padding: 12px; }
-  .static-dialog .dialog-grid { grid-template-columns: minmax(0, 1fr); }
   .static-dialog .static-route-bulk { grid-template-columns: minmax(0, 1fr); }
 }
 </style>

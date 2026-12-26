@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import FormHeader from "../shared/FormHeader.vue";
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from "vue";
 
 import type { ResourceMutationResponse, RpkiEditorContext, RpkiPreviewResponse } from "@birdbox/contracts/api";
@@ -333,20 +334,22 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <dialog id="rpkiDialog" ref="dialog" class="editor-dialog protocol-editor rpki-editor-dialog" aria-labelledby="rpkiDialogTitle" @cancel.prevent="close">
-    <header class="dialog-head protocol-dialog-head"><span class="dialog-icon">R</span><div><p class="eyebrow">BIRD RPKI</p><h2 id="rpkiDialogTitle">{{ editing ? '编辑 RPKI 资源' : '添加 RPKI 资源' }}</h2><p class="protocol-description">提供 ROA 数据供 Filter 的 roa_check() 使用；添加来源本身不会过滤 BGP 路由。</p><small class="rpki-edit-state">{{ editing ? dirty ? '有未保存修改' : '已保存' : '尚未创建' }} · 影响 {{ affectedIds.length }} 个节点 · {{ draft.name }}</small></div><button type="button" class="secondary-button compact-command protocol-close" :disabled="pending" @click="close">关闭</button></header>
+  <dialog id="rpkiDialog" ref="dialog" class="editor-dialog form-dialog protocol-editor rpki-editor-dialog" aria-labelledby="rpkiDialogTitle" @cancel.prevent="close">
+    <FormHeader title-id="rpkiDialogTitle" icon="shield" :title="editing ? '编辑 RPKI 资源' : '添加 RPKI 资源'" close-label="关闭" :busy="pending" @close="close">
+      <span class="rpki-edit-state">{{ editing ? dirty ? '有未保存修改' : '已保存' : '尚未创建' }} · 影响 {{ affectedIds.length }} 个节点<template v-if="draft.name"> · {{ draft.name }}</template></span>
+    </FormHeader>
     <form id="rpkiForm" ref="form" novalidate :aria-busy="pending" @submit.prevent="save">
-      <div class="rpki-editor-content">
+      <div class="form-body rpki-editor-content">
         <p v-if="contextPending" role="status">正在加载最新编辑版本…</p>
         <p v-if="editorError" class="protocol-notice protocol-error" role="alert">{{ editorError }}</p>
         <section v-if="conflict || (revision === null && !contextPending)" class="protocol-notice" aria-label="RPKI 库存冲突对比"><h3>草稿已保留</h3><button type="button" class="secondary-button" :disabled="contextPending || pending" @click="loadContext(true)">加载最新版本并对比</button><template v-if="comparison"><details><summary>打开时的配置</summary><pre>{{ credentialSafeSummary(initial) }}</pre></details><details open><summary>服务端最新配置</summary><pre>{{ comparison.resource ? credentialSafeSummary(comparison.resource) : '资源已被删除' }}</pre></details><details><summary>本地草稿</summary><pre>{{ credentialSafeSummary(payload()) }}</pre></details><button v-if="comparison.resource" class="secondary-button" type="button" @click="resolveConflict(false)">使用最新配置</button><button class="secondary-button" type="button" @click="resolveConflict(true)">{{ comparison.resource ? '保留草稿，重新预检' : '保留草稿，作为新资源预检' }}</button></template></section>
         <fieldset class="rpki-fields" :disabled="pending || contextPending || revision === null || conflict">
-          <section class="protocol-section"><div class="protocol-section-title"><span>1</span><div><h3>来源与下发节点</h3><p>RPKI-RTR 自动获取验证缓存；本地文件适合已维护 ROA 文件的节点。</p></div></div><div class="dialog-grid">
+          <section class="protocol-section"><div class="protocol-section-title"><span>1</span><div><h3>来源与下发节点</h3><p>从 RPKI-RTR 或本地文件加载 ROA，供 Filter 的 roa_check() 使用。仅添加来源不会过滤 BGP 路由。</p></div></div><div class="dialog-grid">
             <div class="field"><label for="rpkiLabel">显示名称</label><input id="rpkiLabel" v-model.trim="draft.label" maxlength="80" required @input="syncNames"></div>
             <div class="field"><label for="rpkiName">BIRD 名称（自动，可编辑）</label><input id="rpkiName" v-model.trim="draft.name" pattern="[A-Za-z_][A-Za-z0-9_]*" :maxlength="isServer ? 64 : 60" required @input="nameEdited = true"></div>
             <MultiNodeScopeField id="rpkiNodeScope" v-model="draft.nodeIds" :nodes="nodes" :invalid="scopeError" @change="scopeError = false" />
-            <div class="field full-width"><label for="rpkiSourceType">来源类型</label><select id="rpkiSourceType" v-model="draft.sourceType"><option value="server">RPKI-RTR 服务器</option><option value="file">本地 ROA 文件</option></select></div>
-            <div class="full-width"><span class="field-label">接收的 ROA 地址族</span><div class="address-family-options" role="group" aria-label="RPKI 地址族"><label><input v-model="ipv4" type="checkbox" aria-label="启用 IPv4 ROA"><span>IPv4</span></label><label><input v-model="ipv6" type="checkbox" aria-label="启用 IPv6 ROA"><span>IPv6</span></label></div><p class="protocol-help">未勾选的地址族不会声明 ROA Table。切换不会丢失已填写的表名或文件路径。</p></div>
+            <div class="field"><label for="rpkiSourceType">来源类型</label><select id="rpkiSourceType" v-model="draft.sourceType"><option value="server">RPKI-RTR 服务器</option><option value="file">本地 ROA 文件</option></select></div>
+            <div class="field"><span class="field-label">接收的 ROA 地址族</span><div class="address-family-options" role="group" aria-label="RPKI 地址族"><label><input v-model="ipv4" type="checkbox" aria-label="启用 IPv4 ROA"><span>IPv4</span></label><label><input v-model="ipv6" type="checkbox" aria-label="启用 IPv6 ROA"><span>IPv6</span></label></div><p class="protocol-help">未勾选的地址族不会声明 ROA Table。切换不会丢失已填写的表名或文件路径。</p></div>
             <div v-if="ipv4" class="field"><label for="rpkiRoa4Table">IPv4 ROA Table（自动，可编辑）</label><OptionalTextInput id="rpkiRoa4Table" v-model="draft.roa4Table" required pattern="[A-Za-z_][A-Za-z0-9_]*" @input="roa4Edited = true" /></div>
             <div v-if="ipv6" class="field"><label for="rpkiRoa6Table">IPv6 ROA Table（自动，可编辑）</label><OptionalTextInput id="rpkiRoa6Table" v-model="draft.roa6Table" required pattern="[A-Za-z_][A-Za-z0-9_]*" @input="roa6Edited = true" /></div>
           </div><label class="toggle-row" for="rpkiEnabled"><span><strong>启用资源</strong><small>确认应用后{{ draft.enabled ? '加载来源' : '停用来源' }}；被策略引用时需先处理依赖。</small></span><input id="rpkiEnabled" v-model="draft.enabled" type="checkbox"><i aria-hidden="true"></i></label></section>
@@ -369,19 +372,12 @@ onBeforeUnmount(() => {
         <details v-if="references.length" class="protocol-disclosure"><summary>引用此来源的资源 · {{ references.length }} 项</summary><p v-for="item in references" :key="`${item.kind}:${item.id}`" class="protocol-help">{{ item.kind }} · {{ item.label }} · {{ item.symbols.join('、') }}</p></details>
         <section v-if="preview" id="rpkiPreview" class="protocol-preview" aria-live="polite"><h3>{{ preview.valid ? '预检通过 · 确认后应用' : '预检未通过 · 修正后重试' }}</h3><p>影响 {{ preview.configs.length }} 个节点 · {{ preview.references.length }} 个直接引用资源</p><article v-for="item in preview.configs" :key="item.nodeId"><h4>{{ nodes.find(n => n.id === item.nodeId)?.name ?? item.nodeId }} · {{ item.validation.ok ? '通过' : '失败' }}</h4><p v-if="!item.validation.ok" class="protocol-error" role="alert">{{ item.validation.stderr || item.validation.stdout }}</p><details open><summary>配置差异</summary><pre>{{ item.diff }}</pre></details><details><summary>完整候选配置</summary><pre>{{ item.config }}</pre></details></article></section>
       </div>
-      <footer class="dialog-actions protocol-editor-actions"><button v-if="editing" id="deleteRPKIButton" class="text-danger-button" type="button" :disabled="pending || contextPending || conflict || revision === null" @click="remove">删除 RPKI</button><span class="protocol-save-hint">{{ pending ? '正在预检并应用，请等待结果' : previewPending ? '正在预检，可继续修改或取消' : preview?.valid ? '确认后才下发远端配置' : '先查看差异，再确认应用' }}</span><button class="secondary-button" type="button" data-close="rpkiDialog" :disabled="pending" @click="close">取消</button><button v-if="preview?.valid" class="secondary-button" type="button" :disabled="pending || previewPending" @click="inspect">重新预检</button><button id="saveRpkiButton" class="primary-button" type="submit" :disabled="pending || previewPending || contextPending || revision === null || conflict">{{ pending ? '正在应用…' : previewPending ? '预检中…' : preview?.valid ? '确认应用' : '预检并查看变更' }}</button></footer>
+      <footer class="dialog-actions form-footer protocol-editor-actions"><button v-if="editing" id="deleteRPKIButton" class="text-danger-button" type="button" :disabled="pending || contextPending || conflict || revision === null" @click="remove">删除 RPKI</button><span class="protocol-save-hint">{{ pending ? '正在预检并应用，请等待结果' : previewPending ? '正在预检，可继续修改或取消' : preview?.valid ? '确认后才下发远端配置' : '先查看差异，再确认应用' }}</span><button class="secondary-button" type="button" data-close="rpkiDialog" :disabled="pending" @click="close">取消</button><button v-if="preview?.valid" class="secondary-button" type="button" :disabled="pending || previewPending" @click="inspect">重新预检</button><button id="saveRpkiButton" class="primary-button" type="submit" :disabled="pending || previewPending || contextPending || revision === null || conflict">{{ pending ? '正在应用…' : previewPending ? '预检中…' : preview?.valid ? '确认应用' : '预检并查看变更' }}</button></footer>
     </form>
   </dialog>
 </template>
 <style scoped>
-.rpki-editor-dialog { width: min(920px, calc(100vw - 32px)); max-height: calc(100dvh - 32px); overflow: clip; padding: 0; }
-.rpki-editor-dialog[open], .rpki-editor-dialog form { display: flex; flex-direction: column; min-height: 0; }
-.rpki-editor-dialog form { flex: 1; overflow: clip; padding: 0; }
-.rpki-editor-content { min-height: 0; overflow-y: auto; overscroll-behavior: contain; padding: 20px 24px; }
 .rpki-fields { display: grid; gap: 18px; margin: 0; padding: 0; border: 0; min-width: 0; }
-.rpki-edit-state { display: block; margin-top: 8px; color: var(--muted); font-size: 11px; overflow-wrap: anywhere; }
 .rpki-editor-content pre { white-space: pre-wrap; overflow-wrap: anywhere; overflow: auto; max-height: 360px; font-size: 11px; }
 .rpki-editor-content > details, .rpki-editor-content > section { margin-top: 18px; }
-.rpki-editor-content .dialog-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-@media (max-width: 600px) { .rpki-editor-dialog { width: calc(100vw - 16px); max-height: calc(100dvh - 16px); } .rpki-editor-content { padding: 14px; } .rpki-editor-content .dialog-grid { grid-template-columns: minmax(0, 1fr); } }
 </style>

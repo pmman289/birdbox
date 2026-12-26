@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import FormHeader from "../shared/FormHeader.vue";
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from "vue";
 import type { AddressFamily, ChannelPolicy, DirectProtocol, KernelExportPolicy, KernelProtocol, PipeTableReference } from "@birdbox/contracts/inventory";
 import type { SystemProtocolEditorContext, SystemProtocolKind, SystemProtocolPreviewResponse } from "@birdbox/contracts/api";
@@ -202,18 +203,20 @@ onBeforeUnmount(() => { contextGeneration++; invalidate(); stopInterfaces(); win
 </script>
 
 <template>
-  <dialog id="systemProtocolDialog" ref="dialog" class="editor-dialog protocol-editor system-protocol-dialog" :aria-labelledby="`${kind}DialogTitle`" @cancel.prevent="close">
-    <header class="dialog-head protocol-dialog-head"><span class="dialog-icon">{{ title[0] }}</span><div><p class="eyebrow">BIRD {{ title }}</p><h2 :id="`${kind}DialogTitle`">{{ editing ? '编辑' : '添加' }} {{ title }}</h2><p class="protocol-description">{{ kind === 'directs' ? '把选定接口的直连网段导入 BIRD 路由表。先选节点和接口，再预检应用。' : '在 BIRD 与 Linux 路由表之间同步路由。先选节点，再确认两个方向的策略。' }}</p><small class="system-edit-state">{{ editing ? dirty ? '有未保存修改' : '已保存' : '尚未创建' }} · 影响 {{ affectedIds.length }} 个节点 · {{ draft.name }}</small></div><button type="button" class="secondary-button compact-command protocol-close" :disabled="pending" @click="close">关闭</button></header>
+  <dialog id="systemProtocolDialog" ref="dialog" class="editor-dialog form-dialog protocol-editor system-protocol-dialog" :aria-labelledby="`${kind}DialogTitle`" @cancel.prevent="close">
+    <FormHeader :title-id="kind + 'DialogTitle'" :icon="kind === 'directs' ? 'direct' : 'layers'" :title="(editing ? '编辑 ' : '添加 ') + title" close-label="关闭" :busy="pending" @close="close">
+      <span class="system-edit-state">{{ editing ? dirty ? '有未保存修改' : '已保存' : '尚未创建' }} · 影响 {{ affectedIds.length }} 个节点<template v-if="draft.name"> · {{ draft.name }}</template></span>
+    </FormHeader>
     <form ref="form" @submit.prevent="save">
-      <div class="system-protocol-content">
+      <div class="form-body system-protocol-content">
         <p v-if="contextLoading" role="status">正在加载最新编辑版本…</p>
         <p v-if="error" class="protocol-notice protocol-error" role="alert">{{ error }}</p>
         <section v-if="conflict" class="protocol-notice system-conflict" aria-label="库存冲突对比"><h3>草稿已保留</h3><p>先比较最新配置，再决定使用哪一份。</p><button class="secondary-button" type="button" :disabled="contextLoading" @click="compareLatest">加载最新版本并对比</button><template v-if="comparison"><details><summary>打开时的配置</summary><pre>{{ JSON.stringify(initialResource, null, 2) }}</pre></details><details><summary>服务端最新配置</summary><pre>{{ comparison.resource ? JSON.stringify(comparison.resource, null, 2) : '资源已被删除' }}</pre></details><details open><summary>本地草稿</summary><pre>{{ JSON.stringify(body(), null, 2) }}</pre></details><button type="button" class="secondary-button" @click="resolveConflict(false)">使用最新配置</button><button type="button" class="secondary-button" @click="resolveConflict(true)">{{ comparison.resource ? '保留草稿，重新预检' : '保留草稿，作为新资源预检' }}</button></template></section>
         <fieldset class="system-protocol-fields" :disabled="pending || contextLoading || conflict || revision === null">
-          <section class="protocol-section"><div class="protocol-section-title"><span>1</span><div><h3>基本信息与节点</h3><p>选择本次配置要应用的位置。</p></div></div>
+          <section class="protocol-section"><div class="protocol-section-title"><span>1</span><div><h3>基本信息与节点</h3><p>{{ kind === 'directs' ? '将所选接口的直连网段导入 BIRD 路由表。' : '在 BIRD 与 Linux 路由表之间同步路由。' }}</p></div></div>
             <div class="dialog-grid"><label class="protocol-form-field" for="systemProtocolLabel">显示名称<input id="systemProtocolLabel" v-model.trim="draft.label" required placeholder="例如：边缘节点直连网段"></label><label class="protocol-form-field" for="systemProtocolName">协议名称<input id="systemProtocolName" v-model.trim="draft.name" required pattern="[A-Za-z_][A-Za-z0-9_]*"><small class="field-help">BIRD 配置中的唯一名称</small></label>
             <label v-if="kind === 'directs'" class="protocol-form-field full-width" for="directNode">所属节点<select id="directNode" v-model="draft.nodeId" @change="selectDirectNode"><option value="" disabled>请选择节点</option><option v-for="node in nodes" :key="node.id" :value="node.id">{{ node.name }} · {{ node.routerId }}</option></select></label>
-            <template v-else><label class="protocol-form-field full-width" for="kernelScope">下发节点范围<select id="kernelScope" v-model="draft.kernelGlobal"><option :value="false">指定节点</option><option :value="true">所有节点（含后续新增）</option></select></label><div v-if="!draft.kernelGlobal" class="policy-scope-selector full-width"><div class="policy-scope-toolbar"><input v-model="kernelNodeSearch" type="search" placeholder="搜索节点" aria-label="搜索 Kernel 下发节点"><span><button class="compact-command" type="button" @click="draft.nodeIds = nodes.map(n => n.id)">全选</button><button class="compact-command" type="button" @click="draft.nodeIds = []">清空</button></span></div><div class="policy-scope-node-list"><label v-for="node in visibleKernelNodes" :key="node.id" class="policy-scope-node"><input type="checkbox" :checked="draft.nodeIds.includes(node.id)" @change="toggleNode(node.id)"><span><strong>{{ node.name }}</strong><code>{{ node.routerId }}</code></span></label><p v-if="!visibleKernelNodes.length">没有匹配的节点</p></div><p v-if="!draft.nodeIds.length" class="field-error">请至少选择一个节点</p></div></template>
+            <template v-else><label class="protocol-form-field full-width" for="kernelScope">下发节点范围<select id="kernelScope" v-model="draft.kernelGlobal"><option :value="false">指定节点</option><option :value="true">所有节点（含后续新增）</option></select></label><div v-if="!draft.kernelGlobal" class="policy-scope-selector full-width"><div class="policy-scope-toolbar"><input v-model="kernelNodeSearch" type="search" placeholder="搜索节点" aria-label="搜索 Kernel 下发节点"><span><button class="secondary-button compact-command" type="button" @click="draft.nodeIds = nodes.map(n => n.id)">全选</button><button class="secondary-button compact-command" type="button" @click="draft.nodeIds = []">清空</button></span></div><div class="policy-scope-node-list"><label v-for="node in visibleKernelNodes" :key="node.id" class="policy-scope-node"><input type="checkbox" :checked="draft.nodeIds.includes(node.id)" @change="toggleNode(node.id)"><span><strong>{{ node.name }}</strong><code>{{ node.routerId }}</code></span></label><p v-if="!visibleKernelNodes.length">没有匹配的节点</p></div><p v-if="!draft.nodeIds.length" class="field-error">请至少选择一个节点</p></div></template>
             <div class="field full-width"><span class="field-label">地址族</span><div class="address-family-options" role="group" :aria-label="`${title} 地址族`"><label><input v-model="draft.ipv4" type="checkbox"><span>IPv4</span></label><label><input v-model="draft.ipv6" type="checkbox"><span>IPv6</span></label></div></div></div>
             <label class="toggle-row" for="systemProtocolEnabled"><span><strong>启用资源</strong><small>{{ draft.enabled ? '确认应用后加载协议' : '保留配置，确认应用后停用协议' }}</small></span><input id="systemProtocolEnabled" v-model="draft.enabled" type="checkbox"><i aria-hidden="true"></i></label>
           </section>
@@ -241,26 +244,20 @@ onBeforeUnmount(() => { contextGeneration++; invalidate(); stopInterfaces(); win
         </fieldset>
         <section v-if="preview" id="systemProtocolPreview" class="protocol-preview" aria-label="服务端预检结果"><h3>{{ preview.valid ? '预检通过，可以确认应用' : '预检未通过，请修正后重试' }}</h3><p>受影响节点 {{ preview.configs.length }} 个。这里只检查候选配置，不修改库存或活动配置。</p><article v-for="item in preview.configs" :key="item.nodeId"><h4>{{ nameForNode(item.nodeId) }} · {{ item.validation.ok ? '通过' : '失败' }}</h4><p v-if="!item.validation.ok" class="protocol-error">{{ item.validation.stderr || item.validation.stdout }}</p><details open><summary>配置差异</summary><pre>{{ item.diff }}</pre></details><details><summary>完整服务端配置</summary><pre>{{ item.config }}</pre></details></article></section>
       </div>
-      <footer class="dialog-actions protocol-editor-actions"><button v-if="editing" class="text-danger-button" type="button" :disabled="pending || contextLoading || conflict || revision === null" @click="remove">删除资源</button><span class="protocol-save-hint">{{ pending ? '正在预检并应用，请等待结果' : preview?.valid ? '确认后才下发远端配置' : '先查看差异，再确认应用' }}</span><button class="secondary-button" type="button" :disabled="pending" @click="close">取消</button><button v-if="preview?.valid" class="secondary-button" type="button" :disabled="pending || previewPending" @click="inspect">重新预检</button><button class="primary-button" type="submit" :disabled="pending || previewPending || contextLoading || conflict || revision === null">{{ pending ? '正在应用' : previewPending ? '正在预检…' : preview?.valid ? '确认应用' : '预检并查看变更' }}</button></footer>
+      <footer class="dialog-actions form-footer protocol-editor-actions"><button v-if="editing" class="text-danger-button" type="button" :disabled="pending || contextLoading || conflict || revision === null" @click="remove">删除资源</button><span class="protocol-save-hint">{{ pending ? '正在预检并应用，请等待结果' : preview?.valid ? '确认后才下发远端配置' : '先查看差异，再确认应用' }}</span><button class="secondary-button" type="button" :disabled="pending" @click="close">取消</button><button v-if="preview?.valid" class="secondary-button" type="button" :disabled="pending || previewPending" @click="inspect">重新预检</button><button class="primary-button" type="submit" :disabled="pending || previewPending || contextLoading || conflict || revision === null">{{ pending ? '正在应用' : previewPending ? '正在预检…' : preview?.valid ? '确认应用' : '预检并查看变更' }}</button></footer>
     </form>
   </dialog>
 </template>
 <style scoped>
-.system-protocol-dialog { width: min(920px, calc(100vw - 32px)); max-height: calc(100dvh - 32px); padding: 0; overflow: clip; }
-.system-protocol-dialog[open] { display: flex; flex-direction: column; }
-.system-protocol-dialog form { display: flex; flex-direction: column; flex: 1; min-height: 0; overflow: clip; }
-.system-protocol-content { display: grid; gap: 16px; min-height: 0; padding: 20px 24px; overflow: auto; overscroll-behavior: contain; }
+.system-protocol-content { display: grid; align-content: start; gap: 16px; }
 .system-protocol-fields { display: grid; gap: 16px; min-width: 0; margin: 0; padding: 0; border: 0; }
-.system-edit-state { display: block; margin-top: 6px; color: var(--muted); overflow-wrap: anywhere; }
-.toggle-row input:focus-visible + i { outline: 2px solid var(--green); outline-offset: 3px; }
+.toggle-row input:focus-visible + i { outline: 2px solid var(--accent); outline-offset: 3px; }
 .system-interface-actions { margin: 16px 0 10px; }
 .system-policy { margin-top: 14px; }
 .system-kernel-table { margin-top: 16px; padding-bottom: 10px; border-bottom: 1px solid var(--line); }
 .system-kernel-table h4 { margin: 0; font-size: 13px; }
 .protocol-preview article { border-top: 1px solid var(--line); padding-top: 8px; margin-top: 14px; min-width: 0; }
 pre { white-space: pre-wrap; overflow-wrap: anywhere; max-width: 100%; max-height: 360px; overflow: auto; font-size: 11px; }
-.protocol-editor-actions { flex-shrink: 0; margin: 0; }
 .system-conflict { display: grid; gap: 10px; min-width: 0; }
 .system-conflict h3 { margin: 0; }
-@media (max-width: 600px) { .system-protocol-dialog { width: calc(100vw - 16px); max-height: calc(100dvh - 16px); } .system-protocol-content { padding: 12px; } .dialog-grid { grid-template-columns: minmax(0, 1fr); } }
 </style>
