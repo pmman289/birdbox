@@ -1,23 +1,41 @@
 import type { DashboardResponse, NodeMutationRequest, PeerMutationRequest } from "@birdbox/contracts/api";
-import type { Inventory, Peer } from "@birdbox/contracts/inventory";
+import type { Inventory, ManagedNode, Peer } from "@birdbox/contracts/inventory";
 
-export interface AgentCreation {
+export interface AgentTarget {
   id: string;
   submitted: NodeMutationRequest;
   revision: number | null;
+  operation: "create" | "promote";
+}
+
+/** Mirror the controller's migration of a legacy SSH instance: its running
+ * generated file becomes the main config, with a prepared sibling Include. */
+export function promotionTarget(previous: ManagedNode, revision: number): AgentTarget {
+  const legacy = previous.deploymentMode === "legacy";
+  return {
+    id: previous.id, revision, operation: "promote",
+    submitted: {
+      ...previous, transport: "agent", deploymentMode: "include",
+      sshHost: null, sshPort: null, sshUser: null, sshIdentity: "default",
+      mainConfigPath: legacy ? previous.generatedConfigPath : previous.mainConfigPath,
+      generatedConfigPath: legacy ? previous.generatedConfigPath + ".agent.conf" : previous.generatedConfigPath,
+    },
+  };
 }
 
 /** A link, label or router ID does not identify a newly installed Agent.
  * Compare the reserved ID and the fields the operator actually reviewed.
  * The server normalizes the SSH identity of an Agent, so omit SSH fields. */
-export function checkAgentCreation(attempt: AgentCreation, snapshot: DashboardResponse) {
+export function checkAgentTarget(attempt: AgentTarget, snapshot: Pick<DashboardResponse, "inventory" | "inventoryRevision">) {
   const { id, submitted, revision } = attempt;
   if (!id || snapshot.inventoryRevision == null || !Number.isSafeInteger(snapshot.inventoryRevision)
-    || snapshot.inventoryRevision <= (revision ?? -1)) {
+    || snapshot.inventoryRevision < (revision ?? 0)) {
     return "unconfirmed";
   }
   const matches = snapshot.inventory.nodes.filter(item => item.id === id);
   const saved = matches[0];
+  if (attempt.operation === "promote" && matches.length === 1 && saved?.transport === "ssh") return "ssh";
+  if (snapshot.inventoryRevision === revision) return "unconfirmed";
   if (!saved) return "missing";
   if (matches.length !== 1 || saved.transport !== "agent" || submitted.transport !== "agent"
     || saved.deploymentMode !== "include" || submitted.deploymentMode !== "include"

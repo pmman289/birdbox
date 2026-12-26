@@ -8,12 +8,14 @@ import type {
   NodeMutationResponse,
   NodeSetupScriptResponse,
   NodeTestResponse,
+  ResourceDeleteResponse,
 } from "@birdbox/contracts/api";
 import type { ManagedNode, RpkiSource } from "@birdbox/contracts/inventory";
 import { resourceExplicitlyScopesNode } from "@birdbox/contracts/resource-scope";
 import { setupCommand } from "@birdbox/contracts/setup-command";
 
 import { adoptDashboardSnapshot, loadDashboard, readDashboardSnapshot, useDashboardStore } from "../dashboard/dashboard-store";
+import { usePostReadback } from "../app/use-mutations";
 import { api, ApiError } from "../shared/api-client";
 import { copyText } from "../shared/copy-text";
 import { deploymentSummary } from "../shared/deployment";
@@ -23,7 +25,7 @@ import InventoryConflict from "./InventoryConflict.vue";
 import AgentCredentialReset from "./AgentCredentialReset.vue";
 import { useInventoryReview } from "./use-inventory-review";
 import { useAgentUpgrade } from "./use-agent-upgrade";
-import { checkAgentCreation, type AgentCreation } from "./node-editor-review";
+import { checkAgentTarget, promotionTarget, type AgentTarget } from "./node-editor-review";
 
 interface NodeDraft extends NodeMutationRequest {}
 type NodeSystemPreset = "linux" | "openwrt";
@@ -62,14 +64,17 @@ const directSetupCommand = computed(() => {
   return setup.value.setupScriptUrl ? setupCommand(setup.value.setupScriptUrl) : setup.value.script;
 });
 const onboardingAgentId = ref<string | null>(null);
-const unconfirmedCreation = shallowRef<AgentCreation | null>(null);
-const creationStatus = ref("");
+const agentReview = shallowRef<(AgentTarget & { cleanupPending: boolean }) | null>(null);
+const confirmedRevision = ref<number | null>(null);
+const reviewStatus = ref("");
 const unconfirmedRemoval = ref(false);
+const removalWarning = ref<HTMLElement>();
 const {
   agentStatus, agentUpgradeStatus, reading, upgrading, waiting, resetAgentView, loadAgentStatus, upgradeAgent,
 } = useAgentUpgrade(pending);
 const cleanupNode = ref<ManagedNode | null>(null);
-const cleanupForced = ref(false);
+type CleanupStatus = "manual" | "cleared" | "pending";
+const cleanupStatus = ref<CleanupStatus>("pending");
 const systemPreset = ref<NodeSystemPreset>("linux");
 const { dashboard, loadGeneration } = useDashboardStore();
 const review = useInventoryReview(inventory => inventory.nodes);
@@ -99,7 +104,16 @@ const isAgent = computed(() => draft.transport === "agent");
 const legacy = computed(() => draft.deploymentMode === "legacy");
 const canReinstall = computed(() => !legacy.value && (isAgent.value || (isSsh.value && draft.sshIdentity === "managed")));
 const opened = ref(false);
-const saveDisabled = computed(() => pending.value || !!conflict.value || !!unconfirmedCreation.value || (!editing.value && !verified.value));
+let reviewedPost: string | null = null;
+usePostReadback((path, committed) => opened.value && reviewedPost === path && (path !== "/api/nodes" || !committed));
+const confirmedAgent = computed(() => {
+  const target = agentReview.value;
+  const current = dashboard.value;
+  if (!target || !current || confirmedRevision.value === null || confirmedRevision.value !== current.inventoryRevision
+    || checkAgentTarget(target, current) !== "confirmed") return null;
+  return current.inventory.nodes.find(node => node.id === target.id) ?? null;
+});
+const saveDisabled = computed(() => pending.value || !!conflict.value || !!agentReview.value || (!editing.value && !verified.value));
 const globalRpkiResources = computed(() => (
   dashboard.value?.inventory.rpki.filter((resource) => resource.enabled && resource.nodeIds === null) ?? []
 ));
@@ -122,7 +136,7 @@ const fieldMappings = [
 
 function resetDraft(node: ManagedNode | null): void {
   review.begin(node);
-  unconfirmedCreation.value = null;
+  agentReview.value = null;
   unconfirmedRemoval.value = false;
   editingId.value = node?.id ?? null;
   systemPreset.value = node?.mainConfigPath === "/etc/bird.conf" ? "openwrt" : "linux";
@@ -202,7 +216,7 @@ function open(node: ManagedNode | null): void {
 
 function closeEditor(): void {
   opened.value = false;
-  unconfirmedCreation.value = null;
+  agentReview.value = null;
   unconfirmedRemoval.value = false;
   conflict.value = null;
   resetAgentView();
@@ -265,7 +279,7 @@ function resolveConflict(useSaved: boolean): void {
 
 async function generateScript(kind: "setup" | "upgrade" | "reinstall" | "rotate"): Promise<void> {
   const nodeId = editingId.value;
-  if (!form.value || pending.value || unconfirmedCreation.value || unconfirmedRemoval.value
+  if (!form.value || pending.value || agentReview.value || unconfirmedRemoval.value
     || (kind === "setup" ? !validateForm(form.value) : !nodeId)) return;
   let body: string | undefined;
   if (kind === "setup") body = JSON.stringify(onboardingPayload());
@@ -327,20 +341,41 @@ async function generateScript(kind: "setup" | "upgrade" | "reinstall" | "rotate"
 
 async function promoteToAgent(): Promise<void> {
   const nodeId = editingId.value;
-  if (!nodeId) return;
+  if (!nodeId || pending.value || conflict.value || agentReview.value || unconfirmedRemoval.value) return;
+  const snapshot = dashboard.value;
+  const saved = snapshot?.inventory.nodes.find(node => node.id === nodeId);
+  if (!saved || saved.transport !== "ssh" || review.revision.value == null || snapshot?.inventoryRevision !== review.revision.value) {
+    review.recordConflict(new ApiError("节点库存已变化，请重新核对", { code: "STATE_CONFLICT" }));
+    return;
+  }
+  // Promotion always uses the controller's saved paths, never an unsaved draft.
+  const target = promotionTarget(saved, review.revision.value);
   pending.value = true;
+  reviewedPost = `/api/nodes/${encodeURIComponent(nodeId)}/promote-agent`;
   try {
-    const result = await api<NodeMutationResponse>(`/api/nodes/${encodeURIComponent(nodeId)}/promote-agent`, { method: "POST" });
+    const result = await api<NodeMutationResponse>(reviewedPost, { method: "POST" });
+    if (result.node.transport !== "agent" || checkAgentTarget(target, {
+      inventoryRevision: result.inventoryRevision ?? null, inventory: result.inventory,
+    }) !== "confirmed") {
+      await reviewAgentResult(target);
+      return;
+    }
     await refreshAfterWrite("节点已切换为 Agent 管理", result.node.id);
   } catch (error) {
-    if (error instanceof ApiError && error.committed) closeEditor();
+    if (error instanceof ApiError && (error.committed || error.unknownOutcome)) {
+      await reviewAgentResult(target, error.committed);
+      return;
+    }
+    review.recordConflict(error);
     dispatchToast(error instanceof Error ? error.message : "切换 Agent 失败", "error");
+  } finally {
+    reviewedPost = null;
+    pending.value = false;
   }
-  finally { pending.value = false; }
 }
 
 async function testConnection(): Promise<void> {
-  if (pending.value || unconfirmedCreation.value || unconfirmedRemoval.value || !form.value || !validateForm(form.value)) return;
+  if (pending.value || agentReview.value || unconfirmedRemoval.value || !form.value || !validateForm(form.value)) return;
   pending.value = true;
   clearVerification();
   onboardingStatus.value = isAgent.value ? "正在检查 Agent 注册与 BIRD" : "正在检查 SSH、Include 与 BIRD";
@@ -390,34 +425,51 @@ async function copyDirectSetupCommand(): Promise<void> {
   }
 }
 
-async function checkCreation(): Promise<void> {
-  const attempt = unconfirmedCreation.value;
+function reviewAgentResult(target: AgentTarget, cleanupPending = false): Promise<void> {
+  // A lost write may already have consumed the ticket or changed the
+  // transport. Never reuse the old test or installer to settle that question.
+  clearVerification();
+  setup.value = null;
+  agentReview.value = { ...target, cleanupPending };
+  void nextTick(() => dialog.value?.querySelector(".form-body")?.scrollTo({ top: 0 }));
+  return verifyAgent();
+}
+
+async function verifyAgent(): Promise<void> {
+  const attempt = agentReview.value;
   if (!attempt || !opened.value) return;
   const generation = loadGeneration.value;
   const current = dashboard.value;
   pending.value = true;
-  creationStatus.value = "正在读取最新库存…";
+  confirmedRevision.value = null;
+  reviewStatus.value = "正在读取最新库存…";
   try {
     const snapshot = await readDashboardSnapshot(current?.node?.id ?? null, current?.selectedPeer?.id ?? null);
-    if (unconfirmedCreation.value !== attempt || !opened.value) return;
-    const state = checkAgentCreation(attempt, snapshot);
+    if (agentReview.value !== attempt || !opened.value) return;
+    const state = checkAgentTarget(attempt, snapshot);
     if (state === "confirmed" && adoptDashboardSnapshot(snapshot, generation)) {
+      if (attempt.operation === "promote") {
+        confirmedRevision.value = snapshot.inventoryRevision;
+        reviewStatus.value = "已在最新库存中确认该节点由 Agent 管理。";
+        return;
+      }
       closeEditor();
       dispatchToast(`节点已添加，已在库存中核对 Agent ${attempt.id}。请检查在线状态和下发结果。`, "success");
       return;
     }
-    creationStatus.value = state === "different" ? "库存中相同 ID 的节点类型或配置与提交内容不一致。"
+    reviewStatus.value = state === "ssh" ? "最新库存仍显示 SSH 管理，切换结果尚未确认。"
+      : state === "different" ? "库存中相同 ID 的节点类型或配置与提交内容不一致。"
       : state === "missing" ? "最新库存中尚未找到这个节点。"
       : "暂时无法确认库存版本，请稍后核对。";
   } catch {
-    if (unconfirmedCreation.value === attempt) creationStatus.value = "无法读取最新库存，请检查连接后重新核对。";
+    if (agentReview.value === attempt) reviewStatus.value = "无法读取最新库存，请检查连接后重新核对。";
   } finally {
     pending.value = false;
   }
 }
 
 async function save(): Promise<void> {
-  if (conflict.value || pending.value || unconfirmedCreation.value || !form.value || !validateForm(form.value)) return;
+  if (conflict.value || pending.value || agentReview.value || !form.value || !validateForm(form.value)) return;
   expireVerification();
   if (!editing.value && (!verified.value || !onboardingAgentId.value || !onboardingPreviewId.value)) {
     dispatchToast("请先完成节点连接测试", "error");
@@ -427,6 +479,7 @@ async function save(): Promise<void> {
   const id = editingId.value;
   const submitted = onboardingPayload();
   const agentId = onboardingAgentId.value;
+  reviewedPost = id ? null : "/api/nodes";
   try {
     const result = await api<NodeMutationResponse>(id ? `/api/nodes/${encodeURIComponent(id)}` : "/api/nodes", {
       method: id ? "PUT" : "POST",
@@ -441,13 +494,7 @@ async function save(): Promise<void> {
     await refreshAfterWrite(message, result.node.id);
   } catch (error) {
     if (!id && agentId && error instanceof ApiError && error.unknownOutcome) {
-      // Saving consumes the connection test on commit. Never offer that
-      // ticket, the old script or another create while its result is unclear.
-      clearVerification();
-      setup.value = null;
-      unconfirmedCreation.value = { id: agentId, submitted, revision: review.revision.value };
-      void nextTick(() => dialog.value?.querySelector(".form-body")?.scrollTo({ top: 0 }));
-      await checkCreation();
+      await reviewAgentResult({ operation: "create", id: agentId, submitted, revision: review.revision.value });
       return;
     }
     if (error instanceof ApiError && error.committed) {
@@ -463,13 +510,14 @@ async function save(): Promise<void> {
     }
     presentFormError(form.value, error, fieldMappings);
   } finally {
+    reviewedPost = null;
     pending.value = false;
   }
 }
 
-function showCleanup(node: ManagedNode, forced: boolean): void {
+function showCleanup(node: ManagedNode, status: CleanupStatus): void {
   cleanupNode.value = node;
-  cleanupForced.value = forced;
+  cleanupStatus.value = status;
   cleanupDialog.value?.showModal();
 }
 
@@ -480,7 +528,7 @@ function nodeTarget(node: ManagedNode): string {
 }
 
 async function retire(force: boolean): Promise<void> {
-  if (pending.value || conflict.value) return;
+  if (pending.value || conflict.value || agentReview.value) return;
   const node = dashboard.value?.inventory.nodes.find((item) => item.id === editingId.value);
   if (!node || pending.value) return;
   if (!force) {
@@ -509,22 +557,25 @@ async function retire(force: boolean): Promise<void> {
   }
   pending.value = true;
   try {
-    await api(`/api/nodes/${encodeURIComponent(node.id)}${force ? "?force=true" : ""}`, {
+    const result = await api<ResourceDeleteResponse & { cleanupRequired: boolean }>(`/api/nodes/${encodeURIComponent(node.id)}${force ? "?force=true" : ""}`, {
       method: "DELETE", body: JSON.stringify({ inventoryRevision: review.revision.value ?? undefined }),
     });
-    showCleanup(node, force);
-    await refreshAfterWrite(force ? "节点已强制删除" : "节点已删除");
+    showCleanup(node, result.cleanupRequired ? "manual" : "cleared");
+    await refreshAfterWrite(result.cleanupRequired ? "节点已强制删除" : "节点已删除");
   } catch (error) {
     if (error instanceof ApiError && error.committed) {
       closeEditor();
-      showCleanup(node, force);
+      // A committed error reports inventory persistence but omits the
+      // cleanupRequired receipt. Never infer remote cleanup from the URL.
+      showCleanup(node, "pending");
     } else {
       review.recordConflict(error);
       if (error instanceof ApiError && error.unknownOutcome) {
         unconfirmedRemoval.value = true;
         setup.value = null;
         clearVerification();
-        dispatchToast("节点删除结果未确认，请先核对最新库存和操作审计。", "error");
+        await nextTick();
+        removalWarning.value?.focus();
         return;
       }
     }
@@ -550,7 +601,7 @@ onMounted(() => {
 });
 onBeforeUnmount(() => {
   opened.value = false;
-  unconfirmedCreation.value = null;
+  agentReview.value = null;
   clearVerification();
   window.removeEventListener("birdbox:resource-create", handleCreate);
   window.removeEventListener("birdbox:resource-edit", handleEdit);
@@ -561,19 +612,38 @@ onBeforeUnmount(() => {
   <dialog id="nodeDialog" ref="dialog" class="editor-dialog form-dialog node-form-dialog" aria-labelledby="nodeDialogTitle" @cancel.prevent="close">
     <form id="nodeForm" ref="form" novalidate :aria-busy="pending" @submit.prevent="save" @input="changed">
       <FormHeader title-id="nodeDialogTitle" icon="server" :title="editing ? '编辑受管节点' : '添加受管节点'" :busy="pending" @close="close">
-        <template v-if="isAgent">Agent 主动连接主控，无需公网 SSH 地址</template>
+        <template v-if="agentReview?.operation === 'promote'">按提交前的节点 ID 和已保存路径核对管理方式</template>
+        <template v-else-if="isAgent">Agent 主动连接主控，无需公网 SSH 地址</template>
         <template v-else-if="isSsh">通过 SSH 管理节点的 BIRD 配置</template>
         <template v-else>管理本机的 BIRD 配置</template>
       </FormHeader>
       <div class="form-body">
-        <section v-if="unconfirmedCreation" class="node-onboarding" aria-label="节点添加结果待核对" aria-live="polite">
-          <div class="node-onboarding-head"><strong>节点添加结果待核对</strong></div>
-          <p>Agent {{ unconfirmedCreation.id }} · {{ unconfirmedCreation.submitted.name }}</p>
-          <p role="status">{{ creationStatus }}</p>
-          <p>请先核对节点列表和操作审计。保留当前 Agent，避免重复添加或重装。</p>
-          <button class="secondary-button" type="button" :disabled="pending" @click="checkCreation">重新核对添加结果</button>
+        <section v-if="agentReview?.operation === 'promote'" class="node-onboarding promotion-review"
+          aria-label="核对 Agent 切换结果" aria-live="polite">
+          <div class="node-onboarding-head"><strong>核对 Agent 切换结果</strong></div>
+          <p>{{ agentReview.submitted.name }}（{{ agentReview.id }}）</p>
+          <dl>
+            <dt>主配置</dt><dd>{{ agentReview.submitted.mainConfigPath }}</dd>
+            <dt>生成配置</dt><dd>{{ agentReview.submitted.generatedConfigPath }}</dd>
+            <dt>Socket</dt><dd>{{ agentReview.submitted.socketPath }}</dd>
+          </dl>
+          <p v-if="agentReview.cleanupPending" role="alert">切换已提交，控制器正在重试收尾。请等待恢复完成，勿重复切换。</p>
+          <p role="status"><strong>{{ reviewStatus }}</strong></p>
+          <p v-if="confirmedAgent">请检查 Agent 在线状态、邻居和路由。确认管理链路稳定后再处理原 SSH 授权。</p>
+          <p v-else>请保留 SSH 授权和已安装的 Agent，暂停下发、切换和重装。核对操作审计与恢复状态后，再读取最新库存。</p>
+          <div class="node-onboarding-actions">
+            <button class="secondary-button" type="button" :disabled="pending" @click="verifyAgent">重新核对切换结果</button>
+            <button v-if="confirmedAgent" class="primary-button" type="button" @click="open(confirmedAgent)">查看 Agent 节点</button>
+          </div>
         </section>
-        <div class="dialog-grid" :inert="pending || !!unconfirmedCreation || unconfirmedRemoval">
+        <section v-else-if="agentReview" class="node-onboarding" aria-label="节点添加结果待核对" aria-live="polite">
+          <div class="node-onboarding-head"><strong>节点添加结果待核对</strong></div>
+          <p>Agent {{ agentReview.id }} · {{ agentReview.submitted.name }}</p>
+          <p role="status">{{ reviewStatus }}</p>
+          <p>请先核对节点列表和操作审计。保留当前 Agent，避免重复添加或重装。</p>
+          <button class="secondary-button" type="button" :disabled="pending" @click="verifyAgent">重新核对添加结果</button>
+        </section>
+        <div v-show="agentReview?.operation !== 'promote'" class="dialog-grid" :inert="pending || !!agentReview || unconfirmedRemoval">
           <div class="field"><label for="nodeEditorName">节点名称</label><input id="nodeEditorName" v-model.trim="draft.name" maxlength="80" required></div>
           <div class="field"><label for="nodeEditorRouterId">Router ID</label><input id="nodeEditorRouterId" v-model.trim="draft.routerId" placeholder="例如 10.0.0.1" required></div>
           <div class="field"><label for="nodeEditorIgpAddress">IGP 地址（BGP 建邻）</label><input id="nodeEditorIgpAddress" v-model.trim="draft.igpAddress" aria-describedby="nodeIgpHint" placeholder="IPv4 或 IPv6，可选"><small id="nodeIgpHint">新建 iBGP / eBGP 时自动填入，留空可手动选择。</small></div>
@@ -611,7 +681,7 @@ onBeforeUnmount(() => {
             <p>新节点接入时会自动下发这些 BIRD 映射和系统 ip rule。若映射仍包含旧 SSH 节点，请先升级该节点为 Agent，旧节点不会被自动执行规则。</p>
             <ul><li v-for="resource in globalSourcePolicies" :key="resource.id"><strong>{{ resource.label }}</strong><div><span>规模</span><code>{{ resource.groups.length }} 个出口组 · {{ resource.groups.reduce((count, group) => count + group.sources.length, 0) }} 条源 CIDR</code></div><p class="node-rpki-action"><span>处理</span>不适用于该节点时，请先把映射集作用域改为指定节点。</p></li></ul>
           </section>
-          <section v-if="!unconfirmedCreation && (!editing || isAgent || isSsh)" id="nodeOnboardingPanel" class="node-onboarding full-width">
+          <section v-if="!agentReview && (!editing || isAgent || isSsh)" id="nodeOnboardingPanel" class="node-onboarding full-width">
             <div class="node-onboarding-head"><strong>{{ editing && canReinstall ? "重新安装" : "节点接入" }}</strong><span :class="onboardingState" role="status">{{ onboardingStatus }}</span></div>
             <p v-if="!editing" class="dialog-note">在目标节点以 root 执行接入脚本，等待 Agent 注册后测试连接。BIRD 和候选配置检查通过后，请在 5 分钟内保存节点，届时将下发适用的全局配置和系统规则。</p>
             <template v-else-if="canReinstall">
@@ -636,7 +706,7 @@ onBeforeUnmount(() => {
             <AgentCredentialReset v-if="opened && editingId && isAgent && canReinstall" :key="editingId" :node-id="editingId"
               :disabled="pending || !!conflict || review.revision.value == null" @reset="generateScript('rotate')" />
           </section>
-          <section v-if="editing && isSsh" id="nodeAgentUpgradePanel" class="node-onboarding full-width">
+          <section v-if="!agentReview && editing && isSsh" id="nodeAgentUpgradePanel" class="node-onboarding full-width">
             <div class="node-onboarding-head"><strong>升级为 Agent 管理</strong><span :class="onboardingState">{{ onboardingStatus }}</span></div>
             <p v-if="legacy" class="dialog-note">升级前先按节点运维指南备份并拆分运行中的主配置。将受管协议放入同路径的 .agent.conf 片段，核对主配置中的 Include、device 协议和控制套接字。迁移期间请暂停 SSH 下发。</p>
             <p class="dialog-note">在目标节点执行升级脚本，确认 Agent 已连接后再切换。控制器会检查 BIRD 2 实例并重新下发配置。</p>
@@ -650,30 +720,38 @@ onBeforeUnmount(() => {
             <p v-if="agentUpgradeStatus" class="dialog-note" role="status" aria-live="polite">{{ agentUpgradeStatus }}</p>
           </section>
         </div>
-        <p v-if="unconfirmedRemoval" role="alert" class="protocol-notice">节点删除结果未确认。请先核对最新库存和操作审计，保留节点上的服务、授权和配置。</p>
+        <p v-if="unconfirmedRemoval" ref="removalWarning" tabindex="-1" role="alert" class="protocol-notice">节点删除结果未确认。请先核对最新库存和操作审计，保留节点上的服务、授权和配置。</p>
         <InventoryConflict v-if="conflict" direct-edit :conflict="conflict" @compare="review.compare" @accept="resolveConflict" />
       </div>
       <div class="dialog-actions form-footer">
-        <div v-if="editing" id="nodeRetireActions" class="node-retire-actions">
+        <div v-if="editing && !agentReview" id="nodeRetireActions" class="node-retire-actions">
           <button id="deleteNodeButton" class="text-danger-button" type="button" :disabled="pending || !!conflict" @click="retire(false)">删除节点</button>
           <details><summary>节点无法连接时删除</summary><button id="forceDeleteNodeButton" class="text-danger-button" type="button" :disabled="pending || !!conflict" @click="retire(true)">强制删除</button></details>
         </div>
-        <span v-else-if="unconfirmedCreation" class="protocol-save-hint">添加结果待核对</span>
+        <span v-else-if="agentReview?.operation === 'promote'" class="protocol-save-hint">核对仅查询库存</span>
+        <span v-else-if="agentReview" class="protocol-save-hint">添加结果待核对</span>
         <span v-else class="protocol-save-hint">{{ verified ? (onboardingPreviewId ? '连接测试已通过，请在 5 分钟内保存' : '连接测试已通过') : '通过连接测试后即可保存' }}</span>
-        <button class="secondary-button" type="button" data-close="nodeDialog" :disabled="pending" @click="close">取消</button>
-        <button id="saveNodeButton" class="primary-button" type="submit" :disabled="saveDisabled">{{ pending ? (editing ? "正在更新节点" : "正在添加节点") : "保存节点" }}</button>
+        <button class="secondary-button" type="button" data-close="nodeDialog" :disabled="pending" @click="close">{{ agentReview ? "关闭" : "取消" }}</button>
+        <button v-if="agentReview?.operation !== 'promote'" id="saveNodeButton" class="primary-button" type="submit" :disabled="saveDisabled">{{ pending ? (editing ? "正在更新节点" : "正在添加节点") : "保存节点" }}</button>
       </div>
     </form>
   </dialog>
 
   <dialog id="nodeCleanupDialog" ref="cleanupDialog" aria-labelledby="nodeCleanupDialogTitle">
     <form method="dialog">
-      <div class="dialog-head"><span class="dialog-icon managed">!</span><div><p class="eyebrow">需要人工清理</p><h2 id="nodeCleanupDialogTitle">{{ cleanupForced ? "节点已强制删除" : "节点已删除，仍需人工清理" }}</h2></div></div>
+      <div class="dialog-head"><span class="dialog-icon managed">!</span><div>
+        <p class="eyebrow">{{ cleanupStatus === "pending" ? "控制器正在重试收尾" : "需要人工清理" }}</p>
+        <h2 id="nodeCleanupDialogTitle">{{ cleanupStatus === "pending" ? "删除已提交，远端清理待核对" : cleanupStatus === "manual" ? "节点已强制删除" : "节点已删除，仍需人工清理" }}</h2>
+      </div></div>
       <p v-if="cleanupNode" id="nodeCleanupTarget" class="dialog-note">
         {{ nodeTarget(cleanupNode) }} · 主配置 {{ cleanupNode.mainConfigPath }} · 生成配置 {{ cleanupNode.generatedConfigPath }} · Socket {{ cleanupNode.socketPath }}
       </p>
+      <p v-if="cleanupStatus === 'pending'" class="dialog-note" role="alert">
+        回执未确认受管配置是否已清空。先保留服务和授权，等待恢复完成。核对最新库存、操作审计和实际路由后，再按下列清单处理残留。
+      </p>
       <ul v-if="cleanupNode" class="cleanup-list">
-        <li v-if="cleanupForced">强制删除只更新库存。请核对相关节点的邻接配置和系统路由规则。</li>
+        <li v-if="cleanupStatus === 'manual'">强制删除只更新库存，未清空节点配置。请核对相关节点的邻接配置和系统路由规则。</li>
+        <li v-else-if="cleanupStatus === 'cleared'">已确认清空受管配置。请继续核对主机上的接入设置。</li>
         <li v-if="cleanupNode.transport === 'agent'">停用该节点的 birdbox-agent 服务，清理它的环境文件和注册凭据。</li>
         <li v-if="cleanupNode.deploymentMode === 'include'">从主配置移除对应 include 行，执行 BIRD configure check，确认无误后重载并清理生成配置。</li>
         <li v-if="cleanupNode.transport === 'ssh'">核对 authorized_keys，移除仅供本控制器使用的公钥。</li>
@@ -684,3 +762,19 @@ onBeforeUnmount(() => {
     </form>
   </dialog>
 </template>
+
+<style scoped>
+.promotion-review { overflow-wrap: anywhere; line-height: 1.6; }
+.promotion-review dl {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  gap: 6px 14px;
+  padding: 12px;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+}
+.promotion-review dt { color: var(--muted); }
+.promotion-review dd { margin: 0; font-family: monospace; }
+.promotion-review [role="alert"] { font-weight: 600; }
+</style>

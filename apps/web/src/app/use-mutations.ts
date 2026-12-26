@@ -1,8 +1,21 @@
-import { computed, onBeforeUnmount, onMounted, reactive, useTemplateRef } from "vue";
+import { computed, inject, onBeforeUnmount, onMounted, provide, reactive, useTemplateRef, type InjectionKey } from "vue";
 import type { MutationStartEventDetail } from "../shared/events";
 import type { MutationWaitPresentation } from "../shared/interaction-state";
 
+type PostReadback = (path: string, committed: boolean) => boolean;
+const readbacks: InjectionKey<Set<PostReadback>> = Symbol("post-readbacks");
+
+/** Only an editor currently submitting this request should replace the
+ * shell's usual refresh with a target-specific inventory check. */
+export function usePostReadback(ownsRequest: PostReadback): void {
+  const owners = inject(readbacks, null);
+  owners?.add(ownsRequest);
+  onBeforeUnmount(() => owners?.delete(ownsRequest));
+}
+
 export function useMutations(reconcile: (committed: boolean) => Promise<void>) {
+  const owners = new Set<PostReadback>();
+  provide(readbacks, owners);
   const dialog = useTemplateRef<HTMLDialogElement>("mutationDialog");
   const pending = reactive(new Map<number, MutationWaitPresentation>());
   const current = computed(() => [...pending.values()].at(-1) ?? null);
@@ -21,12 +34,10 @@ export function useMutations(reconcile: (committed: boolean) => Promise<void>) {
   function schedule(event: CustomEvent<{ path: string; method: string }>): void {
     // SessionEditor reconciles an apply against its exact draft and revision.
     if (event.detail.path === "/api/sessions/apply") return;
-    // NodeEditor owns the read-back for a lost first Agent save. A concurrent
-    // dashboard reload would invalidate the snapshot it is checking.
-    if (event.type === "birdbox:unknown-mutation-outcome"
-      && event.detail.path === "/api/nodes" && event.detail.method === "POST") return;
+    const committed = event.type === "birdbox:deployment-committed";
+    if (event.detail.method === "POST" && [...owners].some(owns => owns(event.detail.path, committed))) return;
     window.clearTimeout(timer);
-    timer = window.setTimeout(() => void reconcile(event.type === "birdbox:deployment-committed"), 0);
+    timer = window.setTimeout(() => void reconcile(committed), 0);
   }
 
   onMounted(() => {

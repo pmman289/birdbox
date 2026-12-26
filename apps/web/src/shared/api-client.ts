@@ -154,7 +154,8 @@ export async function api<Response>(path: string, options: ApiRequestOptions = {
   const deployment = kind === "deployment" || rotatedNode !== null;
   const accountWrite = kind !== "read" && pathname.startsWith("/api/auth/");
   const layoutWrite = method === "PATCH" && pathname.endsWith("/layout");
-  const needsReceipt = deployment || accountWrite;
+  const taskConfirmation = method === "POST" && pathname.startsWith("/api/source-policy-tasks/");
+  const needsReceipt = deployment || accountWrite || taskConfirmation;
   const accountWarning = "暂时无法确认账号变更结果，请核对登录状态和会话后再操作。";
   const controller = new AbortController();
   const signals = [controller.signal, sessionController.signal];
@@ -187,14 +188,14 @@ export async function api<Response>(path: string, options: ApiRequestOptions = {
     let data: unknown;
     try {
       data = JSON.parse(responseText);
-      if ((needsReceipt || layoutWrite) && response.ok && !hasWriteReceipt(pathname, method, data, rotatedNode, fetchOptions.body)) {
+      if ((needsReceipt || layoutWrite) && response.ok && !hasWriteReceipt(path, method, data, rotatedNode, fetchOptions.body)) {
         throw new Error("Missing write receipt");
       }
     } catch {
       const unknownOutcome = (needsReceipt && (response.ok || response.status >= 500)) || (layoutWrite && response.ok);
       if (response.status === 401) dispatchAuthRequired();
       if (unknownOutcome && deployment) dispatchUnknownMutationOutcome(pathname, method);
-      throw new ApiError(unknownOutcome
+      throw new ApiError(taskConfirmation && unknownOutcome ? "无法确认任务是否已登记，请刷新任务清单核对。" : unknownOutcome
         ? accountWrite ? accountWarning : layoutWrite ? "无法确认布局保存结果，请刷新拓扑核对。"
           : "服务器返回了无效响应，变更可能已经生效，正在自动刷新状态确认结果"
         : `服务器返回了无效响应 (${response.status})`, {
@@ -207,15 +208,20 @@ export async function api<Response>(path: string, options: ApiRequestOptions = {
       const message = errorReason(errorBody, response.status);
       if (response.status === 401 && code === "AUTH_REQUIRED") dispatchAuthRequired();
       // A gateway can synthesize a JSON error even after the controller has
-      // committed. Controller failures carry a code, events or a node report.
+      // committed. A proxy code or ok:false is not a controller receipt.
+      // Older controllers can send a report, events, or an explicit busy state.
       const gateway = [502, 503, 504].includes(response.status) || response.status >= 520;
+      const controllerError = (auditFailed && !!correlation) || Array.isArray(errorBody.events)
+        || (typeof errorBody.deployment === "object" && errorBody.deployment !== null
+          && "applied" in errorBody.deployment && typeof errorBody.deployment.applied === "boolean")
+        || code === "TASK_BUSY" || code === "DEPLOYMENT_CLEANUP_PENDING" || code === "DEPLOYMENT_RECOVERY_PENDING";
       const unknownOutcome = code === "COMMIT_OUTCOME_UNKNOWN" || code === "AUTH_COMMIT_OUTCOME_UNKNOWN"
-        || (needsReceipt && gateway && !code && errorBody.ok !== false && !errorBody.deployment && !Array.isArray(errorBody.events));
+        || (needsReceipt && gateway && !controllerError);
       if (unknownOutcome && deployment) dispatchUnknownMutationOutcome(pathname, method);
       if (code === "DEPLOYMENT_CLEANUP_PENDING") {
         window.dispatchEvent(new CustomEvent("birdbox:deployment-committed", { detail: { path: pathname, method } }));
       }
-      throw new ApiError(accountWrite && unknownOutcome && !code ? accountWarning : message, {
+      throw new ApiError(accountWrite && unknownOutcome ? accountWarning : message, {
         status: response.status, code, data, unknownOutcome, requestId: correlation,
       });
     }

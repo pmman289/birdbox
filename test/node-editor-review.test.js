@@ -1,24 +1,24 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { checkAgentCreation, peerDeploymentImpact } from "../apps/web/src/resources/node-editor-review.ts";
+import { checkAgentTarget, peerDeploymentImpact, promotionTarget } from "../apps/web/src/resources/node-editor-review.ts";
 
 const submitted = {
   id: "agent_one", name: "Edge", transport: "agent", sshIdentity: "managed", routerId: "192.0.2.1",
   igpAddress: null, listenPort: 179, deploymentMode: "include", mainConfigPath: "/etc/bird/bird.conf",
   generatedConfigPath: "/var/lib/birdbox/generated.conf", socketPath: "/run/bird/bird.ctl",
 };
-const attempt = { id: submitted.id, submitted, revision: 11 };
+const attempt = { id: submitted.id, submitted, revision: 11, operation: "create" };
 const saved = { ...submitted, kind: "managed-node", sshIdentity: "default" };
 const snapshot = (nodes, inventoryRevision = 12) => ({ inventory: { nodes }, inventoryRevision });
 
 test("lost Agent create is confirmed only by the reserved ID in a newer inventory", () => {
-  assert.equal(checkAgentCreation(attempt, snapshot([saved])), "confirmed");
+  assert.equal(checkAgentTarget(attempt, snapshot([saved])), "confirmed");
   for (const revision of [11, 10, null, NaN, 11.5, "12"]) {
-    assert.equal(checkAgentCreation(attempt, snapshot([saved], revision)), "unconfirmed");
+    assert.equal(checkAgentTarget(attempt, snapshot([saved], revision)), "unconfirmed");
   }
-  assert.equal(checkAgentCreation(attempt, snapshot([{ ...saved, id: "other" }])), "missing");
-  assert.equal(checkAgentCreation(attempt, snapshot([])), "missing");
-  assert.equal(checkAgentCreation(attempt, snapshot([saved, saved])), "different");
+  assert.equal(checkAgentTarget(attempt, snapshot([{ ...saved, id: "other" }])), "missing");
+  assert.equal(checkAgentTarget(attempt, snapshot([])), "missing");
+  assert.equal(checkAgentTarget(attempt, snapshot([saved, saved])), "different");
 });
 
 test("a matching ID on the wrong transport or with changed connection fields cannot confirm the Agent", () => {
@@ -27,8 +27,31 @@ test("a matching ID on the wrong transport or with changed connection fields can
     { listenPort: 180 }, { routerId: "192.0.2.2" }, { igpAddress: "2001:db8::1" },
     { mainConfigPath: "/other.conf" }, { generatedConfigPath: "/other.conf" }, { socketPath: "/other.ctl" },
   ]) {
-    assert.equal(checkAgentCreation(attempt, snapshot([{ ...saved, ...change }])), "different", JSON.stringify(change));
+    assert.equal(checkAgentTarget(attempt, snapshot([{ ...saved, ...change }])), "different", JSON.stringify(change));
   }
+});
+
+test("promotion requires a matching Agent in a newer inventory and distinguishes an unchanged SSH node", () => {
+  const ssh = { ...saved, transport: "ssh", sshUser: "operator", sshIdentity: "managed" };
+  const target = promotionTarget(ssh, 11);
+  assert.equal(checkAgentTarget(target, snapshot([ssh], 11)), "ssh");
+  assert.equal(checkAgentTarget(target, snapshot([saved], 11)), "unconfirmed");
+  assert.equal(checkAgentTarget(target, snapshot([ssh], 10)), "unconfirmed");
+  assert.equal(checkAgentTarget(target, snapshot([{ ...saved, id: "other" }])), "missing");
+  assert.equal(checkAgentTarget(target, snapshot([{ ...saved, generatedConfigPath: "/wrong.conf" }])), "different");
+  assert.equal(checkAgentTarget(target, snapshot([saved, ssh])), "different");
+  assert.equal(checkAgentTarget(target, snapshot([saved])), "confirmed");
+  assert.equal(ssh.transport, "ssh");
+});
+
+test("legacy promotion tracks the old running file, prepared Include and original socket", () => {
+  const legacy = { ...saved, transport: "ssh", deploymentMode: "legacy", generatedConfigPath: "/runtime/bird.conf" };
+  const target = promotionTarget(legacy, 11);
+  const migrated = { ...saved, mainConfigPath: "/runtime/bird.conf", generatedConfigPath: "/runtime/bird.conf.agent.conf" };
+  assert.equal(checkAgentTarget(target, snapshot([migrated])), "confirmed");
+  assert.equal(checkAgentTarget(target, snapshot([{ ...migrated, mainConfigPath: legacy.mainConfigPath }])), "different");
+  assert.equal(checkAgentTarget(target, snapshot([{ ...migrated, socketPath: "/run/new.ctl" }])), "different");
+  assert.equal(checkAgentTarget(target, snapshot([saved])), "different");
 });
 
 const peer = { id: "neighbor", nodeId: saved.id, name: "External", address: "192.0.2.22", asn: 64522, port: 179 };

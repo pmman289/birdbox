@@ -254,6 +254,8 @@ test("committed inventory with cleanup pending refreshes as a known outcome", as
 test("gateway JSON without a controller result cannot confirm a failed write", async t => {
   const messages = [
     Response.json({ error: "upstream timeout" }, { status: 504 }),
+    Response.json({ error: "timeout", ok: false, code: "UPSTREAM_TIMEOUT" }, { status: 504 }),
+    Response.json({ error: "timeout", ok: false }, { status: 502 }),
     Response.json({ error: "connection reset" }, { status: 520 }),
     Response.json({ error: "failed", deployment: { applied: false } }, { status: 502 }),
     Response.json({ error: "recovering", events: [] }, { status: 503 }),
@@ -261,11 +263,11 @@ test("gateway JSON without a controller result cannot confirm a failed write", a
   ];
   const browser = installBrowserFakes(async () => messages.shift());
   t.after(() => browser.restore());
-  for (const unknown of [true, true, false, false, false]) {
+  for (const unknown of [true, true, true, true, false, false, false]) {
     await assert.rejects(api("/api/ospf", { method: "POST", body: "{}" }),
       e => e instanceof ApiError && e.unknownOutcome === unknown);
   }
-  assert.equal(browser.events.filter(e => e.type === "birdbox:unknown-mutation-outcome").length, 2);
+  assert.equal(browser.events.filter(e => e.type === "birdbox:unknown-mutation-outcome").length, 4);
 });
 
 test("domain reconciliation only reads, retries an unchanged revision, and stops on expiry or other writes", async t => {
@@ -392,20 +394,25 @@ test("2xx alone never confirms a write to a node, protocol, draft, layout or sel
   t.after(() => browser.restore());
   const revision = { inventoryRevision: 7 };
   const node = { id: "r1" };
-  const deployment = { nodeIds: ["r1"], applied: true };
+  const deployment = { nodeIds: ["r1"], nodes: [{ id: "r1", name: "Edge" }], sessions: [], applied: true };
   const removed = { ...revision, deployment, cleanupRequired: false, inventory: { nodes: [] } };
+  const forced = { ...removed, cleanupRequired: true, deployment: { ...deployment, applied: false } };
+  const saved = { ...revision, deployment, resource: { id: "a" }, inventory: { staticProtocols: [{ id: "a" }] } };
+  const confirmation = { ...revision, confirmed: true, taskId: "task_1" };
   const draft = { ...revision, domain: { id: "domain" }, draft: true };
   const session = { id: "s1", nodeId: "r1", peerId: "p1" };
   const cases = [
     ["/api/nodes/r1", "DELETE", {}, removed, [
-      { ...removed, inventory: { nodes: [node] } }, { ...removed, cleanupRequired: undefined },
+      forced, { ...removed, inventory: { nodes: [node] } }, { ...removed, cleanupRequired: undefined },
       { ...removed, inventoryRevision: "7" }, { ...removed, deployment: { ...deployment, nodeIds: ["r2"] } },
     ]],
+    ["/api/nodes/r1?force=true", "DELETE", {}, forced, [removed, { ...forced, cleanupRequired: false }]],
+    ["/api/nodes/r1?force=false", "DELETE", {}, removed, [forced]],
     ["/api/nodes/r1", "PUT", node, { ...revision, node, inventory: { nodes: [node] }, deployment },
       [{ ...revision, node: { id: "r2" } }]],
-    ["/api/peers/p1", "DELETE", {}, { ...revision, inventory: { peers: [] } },
+    ["/api/peers/p1", "DELETE", {}, { ...revision, deployment, inventory: { peers: [] } },
       [{ ...revision, inventory: { peers: [{ id: "p1" }] } }]],
-    ["/api/nodes/r1/peers", "POST", { candidateId: "p1" }, { ...revision, peer: { id: "p1", nodeId: "r1" } },
+    ["/api/nodes/r1/peers", "POST", { candidateId: "p1" }, { ...revision, deployment, peer: { id: "p1", nodeId: "r1" }, inventory: { peers: [{ id: "p1" }] } },
       [{ ...revision, peer: { id: "p2", nodeId: "r1" } }, { ...revision, peer: { id: "p1", nodeId: "r3" } }]],
     ["/api/ospf/domain", "PUT", { mode: "draft" }, draft, [{ ...draft, draft: false }, { ...draft, domain: { id: "other" } }]],
     ["/api/ospf/domain", "PUT", { mode: "apply" }, { ...revision, domain: { id: "domain" }, deployment }, [draft]],
@@ -416,10 +423,17 @@ test("2xx alone never confirms a write to a node, protocol, draft, layout or sel
       [{ ...revision, applied: true, session: { ...session, peerId: "p2" } }]],
     ["/api/sessions/s1/control", "POST", { action: "disable" }, { sessionId: "s1", action: "disable", enabled: false, result: { ok: true } },
       [{ sessionId: "s1", action: "enable", enabled: true, result: { ok: true } }]],
-    ["/api/statics/a", "PUT", { id: "a" }, { ...revision, resource: { id: "a" } }, [
+    ["/api/statics/a", "PUT", { id: "a", inventoryRevision: 6 }, saved, [
+      { ...revision, resource: { id: "a" } }, { ...saved, deployment: undefined }, { ...saved, inventory: undefined },
+      { ...saved, inventoryRevision: 6 }, { ...saved, deployment: { applied: true } },
+      { ...saved, deployment: { ...deployment, nodes: [] } }, { ...saved, deployment: { ...deployment, sessions: null } },
+      { ...saved, deployment: { ...deployment, nodes: [{ id: "another", name: "router" }] } },
+      { ...saved, deployment: { ...deployment, sessions: [{}] } }, { ...saved, resource: { id: "other" } },
       { ...revision, resource: { id: "b" } }, { ...revision, resource: { id: "a" }, inventory: { staticProtocols: [] } },
     ]],
-    ["/api/pipes/one", "DELETE", {}, { ...revision, inventory: { pipeProtocols: [] } },
+    ["/api/source-policy-tasks/task_1/confirm", "POST", { ...revision, taskRevision: 2 }, confirmation,
+      [{ ...confirmation, confirmed: false }, { ...confirmation, taskId: "task_2" }, { ...confirmation, inventoryRevision: 8 }]],
+    ["/api/pipes/one", "DELETE", {}, { ...revision, deployment, inventory: { pipeProtocols: [] } },
       [{ ...revision, inventory: { pipeProtocols: [{ id: "one" }] } }]],
     ["/api/agent/nodes/r1/upgrade", "POST", {}, { ok: true, stdout: "", stderr: "" }, [{ ok: false }]],
     ["/api/agent/upgrades/batch", "POST", { nodes: [{ nodeId: "r1" }] },

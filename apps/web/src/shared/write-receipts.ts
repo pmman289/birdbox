@@ -52,12 +52,26 @@ function upgradeReceipt(path: string, data: Fields, request: Fields): boolean {
     && ["pending", "running", "success", "failed", "skipped"].includes(String(item.status)));
 }
 
-function deletionReceipt(kind: string, id: string, items: unknown, data: Fields): boolean {
+/** All resource writes return the committed inventory together with a
+ * deployment report, including writes that changed no router files. */
+function deploymentReport(value: unknown): boolean {
+  if (!object(value) || typeof value.applied !== "boolean") return false;
+  const { nodes, nodeIds, sessions } = value;
+  if (!Array.isArray(nodeIds) || !nodeIds.every(text) || !Array.isArray(nodes)
+      || nodes.length !== nodeIds.length || !Array.isArray(sessions)) return false;
+  const targets = new Set(nodeIds);
+  if (targets.size !== nodeIds.length
+      || !sessions.every(session => object(session) && text(session.id) && text(session.nodeId) && targets.has(session.nodeId)
+        && text(session.protocolName))) return false;
+  return nodes.every(node => object(node) && text(node.id) && text(node.name) && targets.delete(node.id));
+}
+
+function deletionReceipt(kind: string, id: string, items: unknown, data: Fields, force: boolean): boolean {
   if (!Array.isArray(items) || !items.every(item => object(item) && text(item.id) && item.id !== id)) return false;
   if (kind !== "nodes") return true;
   // Only this receipt can authorize instructions to dismantle a local Agent.
   const { deployment, cleanupRequired } = data;
-  return typeof cleanupRequired === "boolean" && object(deployment) && deployment.applied === !cleanupRequired
+  return cleanupRequired === force && object(deployment) && deployment.applied === !cleanupRequired
     && Array.isArray(deployment.nodeIds) && deployment.nodeIds.length === 1 && deployment.nodeIds[0] === id;
 }
 
@@ -71,9 +85,10 @@ function sessionReceipt(data: Fields, request: Fields): boolean {
 /** A 2xx from an intermediary may describe a different request or contain only
  * { ok: true }. Check the operation and the target before discarding any draft. */
 export function hasWriteReceipt(
-  path: string, method: string, data: unknown, rotatedNode: string | null, body?: BodyInit | null,
+  url: string, method: string, data: unknown, rotatedNode: string | null, body?: BodyInit | null,
 ): boolean {
   if (!object(data) || data.ok === false) return false;
+  const [path = "", query = ""] = url.split("#", 1)[0]!.split("?", 2);
   if (path.startsWith("/api/auth/")) return accountReceipt(path, data);
   if (rotatedNode !== null) {
     return text(data.script) && text(data.nodeId) && data.nodeId === rotatedNode && typeof data.includeLine === "string";
@@ -87,8 +102,12 @@ export function hasWriteReceipt(
       && object(data.result) && data.result.ok === true;
   }
   const { inventoryRevision: revision } = data;
-  if (typeof revision !== "number" || !Number.isSafeInteger(revision) || revision < 0
+  if (typeof revision !== "number" || !Number.isSafeInteger(revision) || revision < 1
       || (typeof request.inventoryRevision === "number" && revision < request.inventoryRevision)) return false;
+  if (kind === "source-policy-tasks") {
+    return method === "POST" && operation === "confirm" && text(id) && data.confirmed === true
+      && data.taskId === id && revision === request.inventoryRevision;
+  }
   if (kind === "sessions" && method === "POST") return sessionReceipt(data, request);
   if (method === "PATCH") {
     return path === "/api/ospf/layout" ? object(data.layout) : matchesId(data.domain, id);
@@ -97,16 +116,20 @@ export function hasWriteReceipt(
   const collection = collections.get(newPeer ? "peers" : kind);
   if (!collection) return false;
   const items = object(data.inventory) ? data.inventory[collection] : null;
-  if (method === "DELETE") return !!id && deletionReceipt(kind, id, items, data);
+  const domain = kind === "ospf" || kind === "ibgp-domains";
+  const resourceWrite = !domain && kind !== "sessions";
+  if (resourceWrite && (!Array.isArray(items) || !deploymentReport(data.deployment))) return false;
+  if (resourceWrite && !operation && revision === request.inventoryRevision) return false;
+  if (kind === "source-policies" && (!Array.isArray(data.manualPlans) || !Array.isArray(data.manualTasks))) return false;
+  if (method === "DELETE") return !!id && deletionReceipt(kind, id, items, data, new URLSearchParams(query).get("force") === "true");
   if (kind === "ospf" && request.mode === "draft") {
     return data.draft === true && matchesId(data.domain, id || request.id);
   }
   if (data.draft === true) return false;
-  const domain = kind === "ospf" || kind === "ibgp-domains";
   const value = newPeer || kind === "peers" ? data.peer : kind === "nodes" ? data.node : domain ? data.domain : data.resource;
   const expected = newPeer ? request.candidateId : id || request.id;
   if (!matchesId(value, expected)) return false;
   if (newPeer && value.nodeId !== id) return false;
-  if (kind === "nodes" && !newPeer && !Array.isArray(items)) return false;
+  if (kind === "nodes" && operation === "promote-agent" && value.transport !== "agent") return false;
   return data.inventory === undefined || (Array.isArray(items) && items.some(item => matchesId(item, value.id)));
 }
