@@ -145,6 +145,26 @@ test('source policy runtime discards route responses for a previously selected g
   await expect(page.locator('#sourcePolicyRuntimeDialog')).not.toContainText('STALE_ROUTE'); expect(h.writes).toHaveLength(0); expect(h.errors).toEqual([]);
  } finally { release(); }
 });
+test('explicit source policy preflight supersedes a pending background plan without writing', async ({ page }) => {
+ const h = await fixture(page); await edit(page);
+ let release!: () => void;
+ const held = new Promise<void>(resolve => { release = resolve; });
+ let checks = 0;
+ await page.route('**/api/source-policies/preview', async route => {
+  if (route.request().postDataJSON().mode === 'plan') await held;
+  else checks++;
+  await route.fallback();
+ });
+ try {
+  const plan = page.waitForRequest(r => r.url().endsWith('/api/source-policies/preview') && r.postDataJSON()?.mode === 'plan');
+  await page.locator('#sourcePolicySource0_0').fill('198.18.109.0/24');
+  await plan;
+  await page.getByRole('button', { name: '预检并查看变更', exact: true }).click();
+  await expect(page.locator('#sourcePolicyPreflight')).toContainText('预检通过');
+  expect(checks).toBe(1);
+  expect(h.writes).toHaveLength(0);
+ } finally { release(); }
+});
 test('source policy isolates failed nodes and discards obsolete preflight when the source CIDRs change', async ({ page }) => {
  const h = await fixture(page); await edit(page); h.failPreflight();
  await page.getByRole('button', { name: '预检并查看变更', exact: true }).click();

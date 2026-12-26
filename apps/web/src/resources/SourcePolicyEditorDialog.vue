@@ -56,7 +56,11 @@ const importOpen = ref(false);
 const plans = shallowRef<ReturnType<typeof planSummary>[]>([]);
 const confirmedPlans = shallowRef(new Map<string, SourcePolicyManualPlan>());
 const selectedPlanIndex = ref(0);
-const previewPending = ref(false);
+// A background plan is advisory. An explicit review supersedes it without
+// disabling the submit button between pointerdown and click.
+const previewPhase = ref<"plan" | "request" | null>(null);
+const previewPending = computed(() => previewPhase.value !== null);
+const submitBlocked = computed(() => pending.value || previewPhase.value === "request" || !contextReady.value || !!conflict.value);
 const previewError = ref("");
 const reviewed = shallowRef<SourcePolicyPreviewResponse | null>(null);
 const inventoryRevision = ref<number | null>(null), contextReady = ref(false), contextPending = ref(false);
@@ -188,7 +192,7 @@ async function readSavedPlan(copy?: { plan: SourcePolicyManualPlan; field: PlanF
   confirmedPlans.value = new Map();
   const controller = new AbortController();
   previewController = controller;
-  previewPending.value = true;
+  previewPhase.value = "request";
   previewError.value = "";
   try {
     const tasks = await api<SourcePolicyTaskList>("/api/source-policy-tasks", { signal: controller.signal });
@@ -237,7 +241,7 @@ async function readSavedPlan(copy?: { plan: SourcePolicyManualPlan; field: PlanF
       dispatchToast(previewError.value, "error");
     }
   } finally {
-    if (request === previewGeneration) { previewPending.value = false; previewController = null; }
+    if (request === previewGeneration) { previewPhase.value = null; previewController = null; }
   }
 }
 
@@ -264,7 +268,7 @@ function invalidatePreview(): void {
   previewController = null;
   if (previewTimer !== null) window.clearTimeout(previewTimer);
   previewTimer = null;
-  previewPending.value = false;
+  previewPhase.value = null;
   reviewed.value = null;
   submitted.value = false;
   plans.value = [];
@@ -431,10 +435,10 @@ async function refreshPreview(preflight = false): Promise<void> {
   if (!dialog.value?.open || deleted.value || !previewReady()) {
     plans.value = [];
     previewError.value = preflight ? "请填写映射名称、出口地址和至少一条源 CIDR。" : "";
-    previewPending.value = false;
+    previewPhase.value = null;
     return;
   }
-  previewPending.value = true;
+  previewPhase.value = preflight ? "request" : "plan";
   previewError.value = "";
   const controller = new AbortController();
   previewController = controller;
@@ -478,7 +482,7 @@ async function refreshPreview(preflight = false): Promise<void> {
     }
   } finally {
     if (generation === previewGeneration) {
-      previewPending.value = false;
+      previewPhase.value = null;
       previewController = null;
     }
   }
@@ -497,7 +501,7 @@ watch(draft, () => {
 }, { deep: true, flush: "sync" });
 
 async function save(): Promise<void> {
-  if (pending.value || previewPending.value || deleted.value || !contextReady.value || conflict.value) return;
+  if (submitBlocked.value || deleted.value) return;
   if (!reviewed.value?.valid) { await refreshPreview(true); return; }
   const targets = affectedScope();
   const manualNodes = [...targets.values()].filter(mode => mode !== "agent").length;
@@ -687,7 +691,7 @@ onBeforeUnmount(() => {
           </section>
         </template>
       </div>
-      <div v-if="!deleted" class="dialog-actions form-footer"><button v-if="editing" class="text-danger-button" type="button" :disabled="pending || !contextReady || conflict" @click="remove">删除映射集</button><span class="protocol-save-hint">{{ pending ? '正在预检并应用' : contextPending ? '正在读取版本' : conflict ? '库存已变化，请在上方对比恢复草稿' : previewPending ? '正在生成预览' : reviewed?.valid ? '当前草稿预检通过' : '先预检查看变更，再确认应用' }}</span><button class="secondary-button" type="button" :disabled="pending" @click="close">关闭</button><button v-if="reviewed?.valid" class="secondary-button" type="button" :disabled="pending || previewPending || conflict" @click="refreshPreview(true)">重新预检</button><button class="primary-button" type="submit" :disabled="pending || previewPending || !contextReady || conflict">{{ pending ? '正在应用…' : previewPending ? '预览中…' : reviewed?.valid ? '确认应用' : '预检并查看变更' }}</button></div>
+      <div v-if="!deleted" class="dialog-actions form-footer"><button v-if="editing" class="text-danger-button" type="button" :disabled="pending || !contextReady || conflict" @click="remove">删除映射集</button><span class="protocol-save-hint">{{ pending ? '正在预检并应用' : contextPending ? '正在读取版本' : conflict ? '库存已变化，请在上方对比恢复草稿' : previewPending ? '正在生成预览' : reviewed?.valid ? '当前草稿预检通过' : '先预检查看变更，再确认应用' }}</span><button class="secondary-button" type="button" :disabled="pending" @click="close">关闭</button><button v-if="reviewed?.valid" class="secondary-button" type="button" :disabled="pending || previewPending || conflict" @click="refreshPreview(true)">重新预检</button><button class="primary-button" type="submit" :disabled="submitBlocked">{{ pending ? '正在应用…' : previewPhase === 'request' ? '预览中…' : reviewed?.valid ? '确认应用' : '预检并查看变更' }}</button></div>
       <div v-else class="dialog-actions form-footer"><button class="primary-button" type="button" @click="close">完成</button></div>
     </form>
   </dialog>
