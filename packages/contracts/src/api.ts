@@ -472,6 +472,7 @@ export interface SourcePolicyRuntimeResponse {
 }
 
 export interface NodeMutationResponse {
+  inventoryRevision?: number | null;
   node: ManagedNode;
   agentToken?: string;
   inventory: Inventory;
@@ -555,6 +556,7 @@ export interface NodeTestResponse {
 }
 
 export interface PeerMutationResponse {
+  inventoryRevision?: number | null;
   peer: Peer;
   inventory: Inventory;
   deployment?: DeploymentReport;
@@ -562,6 +564,7 @@ export interface PeerMutationResponse {
 }
 
 export interface ResourceDeleteResponse {
+  inventoryRevision?: number | null;
   inventory: Inventory;
   deployment: DeploymentReport;
   events: ChangeEvent[];

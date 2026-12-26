@@ -150,13 +150,17 @@ export class NodeOnboardingService {
     });
   }
 
+  #receipt(inventory: Inventory) {
+    return { inventory, inventoryRevision: this.#options.store.revisionOf(inventory), events: this.#options.getEvents() };
+  }
+
   async promoteToAgent(nodeId: string) {
     const { store, agentBroker, deploymentService, withDeploymentLock } = this.#options;
     if (!agentBroker) fail(503, "Agent 通信服务尚未初始化");
     return withDeploymentLock(async () => {
       const current = await store.read();
       const previous = findNode(current, nodeId);
-      if (previous.transport === "agent") return { status: 200, payload: { node: previous, inventory: current, deployment: { applied: false, nodeIds: [], nodes: [], sessions: [] }, events: this.#options.getEvents() } };
+      if (previous.transport === "agent") return { status: 200, payload: { node: previous, ...this.#receipt(current), deployment: { applied: false, nodeIds: [], nodes: [], sessions: [] } } };
       if (previous.transport !== "ssh") fail(409, "只有 SSH 节点可以切换到 Agent");
       const candidate = agentUpgradeTarget(previous);
       this.#checkUpgradePaths(current, previous, candidate);
@@ -175,7 +179,7 @@ export class NodeOnboardingService {
       );
       this.#options.addEvent("success", `受管节点 ${candidate.name} 已切换为 Agent`, nodeId);
       logger.info("节点已切换为 Agent", { nodeId });
-      return { status: 200, payload: { node: candidate, inventory: state, deployment, events: this.#options.getEvents() } };
+      return { status: 200, payload: { node: candidate, ...this.#receipt(state), deployment } };
     });
   }
 
@@ -242,7 +246,7 @@ export class NodeOnboardingService {
         () => this.#agentPreviews.deleteWhere(review => review.node.id === node.id),
       );
       this.#options.addEvent("success", `已添加 Agent 受管节点 ${node.name}`, node.id);
-      return { status: 201, payload: { node, inventory: state, deployment, events: this.#options.getEvents() } };
+      return { status: 201, payload: { node, ...this.#receipt(state), deployment } };
     });
   }
 
@@ -263,7 +267,7 @@ export class NodeOnboardingService {
         }));
       this.#options.addEvent("success", `已添加 Agent 受管节点 ${node.name}，等待 Agent 注册`, node.id);
       logger.info("Agent 受管节点已添加", { nodeId: node.id });
-      return { status: 201, payload: { node, agentToken, inventory: state, deployment: { applied: false, nodeIds: [], nodes: [], sessions: [] }, events: this.#options.getEvents() } };
+      return { status: 201, payload: { node, agentToken, ...this.#receipt(state), deployment: { applied: false, nodeIds: [], nodes: [], sessions: [] } } };
     }
     // Connectivity checks have no inventory side effects. The deployment will
     // render and validate again under its own node lock before switching.
@@ -277,7 +281,7 @@ export class NodeOnboardingService {
     logger.info("受管节点已添加", { nodeId: node.id, transport: node.transport });
     return {
       status: 201,
-      payload: { node, inventory: state, deployment, events: this.#options.getEvents() },
+      payload: { node, ...this.#receipt(state), deployment },
     };
   }
 

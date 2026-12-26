@@ -14,6 +14,18 @@ interface ApiErrorBody {
   code?: unknown;
   deployment?: unknown;
   events?: unknown;
+  validation?: { ok?: unknown; stderr?: unknown; stdout?: unknown };
+}
+
+function errorReason(body: ApiErrorBody, status: number): string {
+  const message = typeof body.error === "string" ? body.error.trim() : "";
+  if (status === 422 && body.validation?.ok === false) {
+    const diagnostic = [body.validation.stderr, body.validation.stdout].find(
+      (text): text is string => typeof text === "string" && text.trim().length > 0,
+    )?.trim();
+    if (diagnostic) return message && !message.includes(diagnostic) ? message + " · " + diagnostic : diagnostic;
+  }
+  return message || (body.ok === false && typeof body.stderr === "string" && body.stderr) || `请求失败 (${status})`;
 }
 
 export interface ApiRequestOptions extends RequestInit {
@@ -140,6 +152,7 @@ export async function api<Response>(path: string, options: ApiRequestOptions = {
   const rotatedNode = rotatesCredential(pathname, fetchOptions.body);
   const deployment = kind === "deployment" || rotatedNode !== null;
   const accountWrite = kind !== "read" && pathname.startsWith("/api/auth/");
+  const layoutWrite = method === "PATCH" && pathname.endsWith("/layout");
   const needsReceipt = deployment || accountWrite;
   const accountWarning = "暂时无法确认账号变更结果，请核对登录状态和会话后再操作。";
   const controller = new AbortController();
@@ -172,15 +185,16 @@ export async function api<Response>(path: string, options: ApiRequestOptions = {
     let data: unknown;
     try {
       data = JSON.parse(responseText);
-      if (needsReceipt && response.ok && !hasWriteReceipt(pathname, method, data, rotatedNode)) {
+      if ((needsReceipt || layoutWrite) && response.ok && !hasWriteReceipt(pathname, method, data, rotatedNode, fetchOptions.body)) {
         throw new Error("Missing write receipt");
       }
     } catch {
-      const unknownOutcome = needsReceipt && (response.ok || response.status >= 500);
+      const unknownOutcome = (needsReceipt && (response.ok || response.status >= 500)) || (layoutWrite && response.ok);
       if (response.status === 401) dispatchAuthRequired();
       if (unknownOutcome && deployment) dispatchUnknownMutationOutcome(pathname, method);
       throw new ApiError(unknownOutcome
-        ? accountWrite ? accountWarning : "服务器返回了无效响应，变更可能已经生效，正在自动刷新状态确认结果"
+        ? accountWrite ? accountWarning : layoutWrite ? "无法确认布局保存结果，请刷新拓扑核对。"
+          : "服务器返回了无效响应，变更可能已经生效，正在自动刷新状态确认结果"
         : `服务器返回了无效响应 (${response.status})`, {
         status: response.status, requestId: correlation, code: "INVALID_RESPONSE", unknownOutcome,
       });
@@ -188,9 +202,7 @@ export async function api<Response>(path: string, options: ApiRequestOptions = {
     if (!response.ok) {
       const errorBody: ApiErrorBody = data && typeof data === "object" && !Array.isArray(data) ? data as ApiErrorBody : {};
       const code = typeof errorBody.code === "string" ? errorBody.code : null;
-      const message = typeof errorBody.error === "string" ? errorBody.error
-        : errorBody.ok === false && typeof errorBody.stderr === "string" && errorBody.stderr ? errorBody.stderr
-        : `请求失败 (${response.status})`;
+      const message = errorReason(errorBody, response.status);
       if (response.status === 401 && code === "AUTH_REQUIRED") dispatchAuthRequired();
       // A gateway can synthesize a JSON error even after the controller has
       // committed. Controller failures carry a code, events or a node report.

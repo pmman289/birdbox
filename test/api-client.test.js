@@ -385,3 +385,65 @@ test("only explicit authentication status can end a console session", async t =>
   value = { configured: true, authenticated: false };
   assert.deepEqual(await readAuthStatus(), value);
 });
+
+test("2xx alone never confirms a write to a node, protocol, draft, layout or selected resource", async t => {
+  let receipt;
+  const browser = installBrowserFakes(async () => Response.json(receipt));
+  t.after(() => browser.restore());
+  const revision = { inventoryRevision: 7 };
+  const node = { id: "r1" };
+  const deployment = { nodeIds: ["r1"], applied: true };
+  const removed = { ...revision, deployment, cleanupRequired: false, inventory: { nodes: [] } };
+  const draft = { ...revision, domain: { id: "domain" }, draft: true };
+  const session = { id: "s1", nodeId: "r1", peerId: "p1" };
+  const cases = [
+    ["/api/nodes/r1", "DELETE", {}, removed, [
+      { ...removed, inventory: { nodes: [node] } }, { ...removed, cleanupRequired: undefined },
+      { ...removed, inventoryRevision: "7" }, { ...removed, deployment: { ...deployment, nodeIds: ["r2"] } },
+    ]],
+    ["/api/nodes/r1", "PUT", node, { ...revision, node, inventory: { nodes: [node] }, deployment },
+      [{ ...revision, node: { id: "r2" } }]],
+    ["/api/peers/p1", "DELETE", {}, { ...revision, inventory: { peers: [] } },
+      [{ ...revision, inventory: { peers: [{ id: "p1" }] } }]],
+    ["/api/nodes/r1/peers", "POST", { candidateId: "p1" }, { ...revision, peer: { id: "p1", nodeId: "r1" } },
+      [{ ...revision, peer: { id: "p2", nodeId: "r1" } }, { ...revision, peer: { id: "p1", nodeId: "r3" } }]],
+    ["/api/ospf/domain", "PUT", { mode: "draft" }, draft, [{ ...draft, draft: false }, { ...draft, domain: { id: "other" } }]],
+    ["/api/ospf/domain", "PUT", { mode: "apply" }, { ...revision, domain: { id: "domain" }, deployment }, [draft]],
+    ["/api/ospf/layout", "PATCH", {}, { ...revision, layout: {} }, [{ layout: "invalid" }]],
+    ["/api/ibgp-domains/domain/layout", "PATCH", {}, { ...revision, domain: { id: "domain" } },
+      [{ ...revision, domain: { id: "another" } }]],
+    ["/api/sessions/apply", "POST", session, { ...revision, applied: true, session },
+      [{ ...revision, applied: true, session: { ...session, peerId: "p2" } }]],
+    ["/api/sessions/s1/control", "POST", { action: "disable" }, { sessionId: "s1", action: "disable", enabled: false, result: { ok: true } },
+      [{ sessionId: "s1", action: "enable", enabled: true, result: { ok: true } }]],
+    ["/api/statics/a", "PUT", { id: "a" }, { ...revision, resource: { id: "a" } }, [
+      { ...revision, resource: { id: "b" } }, { ...revision, resource: { id: "a" }, inventory: { staticProtocols: [] } },
+    ]],
+    ["/api/pipes/one", "DELETE", {}, { ...revision, inventory: { pipeProtocols: [] } },
+      [{ ...revision, inventory: { pipeProtocols: [{ id: "one" }] } }]],
+    ["/api/agent/nodes/r1/upgrade", "POST", {}, { ok: true, stdout: "", stderr: "" }, [{ ok: false }]],
+    ["/api/agent/upgrades/batch", "POST", { nodes: [{ nodeId: "r1" }] },
+      { job: { id: "j", status: "running", items: [{ nodeId: "r1", status: "running" }] } },
+      [{ job: { id: "j", status: "running", items: [{ nodeId: "r2", status: "running" }] } }]],
+  ];
+  for (const [path, method, body, valid, invalid] of cases) {
+    const options = { method, body: JSON.stringify(body) };
+    for (receipt of [{ ok: true }, { message: "success" }, ...invalid]) {
+      await assert.rejects(api(path, options), e => e instanceof ApiError && e.code === "INVALID_RESPONSE"
+        && e.unknownOutcome, method + " " + path + " accepted " + JSON.stringify(receipt));
+    }
+    receipt = valid;
+    assert.deepEqual(await api(path, options), valid);
+  }
+});
+
+test("eBGP preflight diagnostics returned as HTTP 422 explain the failed check", async t => {
+  const browser = installBrowserFakes(async () => Response.json({
+    valid: false, validation: { ok: false, stderr: "line 42: invalid BGP parameter", stdout: "parser output" },
+  }, { status: 422 }));
+  t.after(() => browser.restore());
+  for (const path of ["/api/sessions/preview", "/api/sessions/apply"]) {
+    await assert.rejects(api(path, { method: "POST", body: "{}" }), e =>
+      e instanceof ApiError && e.status === 422 && !e.unknownOutcome && e.message.includes("line 42"));
+  }
+});
