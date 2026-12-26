@@ -6,7 +6,7 @@ import type { AddressFamily, ChannelPolicy, DirectProtocol, KernelExportPolicy, 
 import type { SystemProtocolEditorContext, SystemProtocolKind, SystemProtocolPreviewResponse } from "@birdbox/contracts/api";
 import { useDashboardStore, loadDashboard } from "../dashboard/dashboard-store";
 import { api } from "../shared/api-client";
-import { useEditorRecovery } from "./editor-recovery";
+import { assertReviewedResource, describeSavedScope, useEditorRecovery } from "./editor-recovery";
 import { dispatchToast } from "../shared/events";
 import { uniqueBirdName } from "../shared/resource-names";
 import NullableNumberInput from "../shared/NullableNumberInput.vue";
@@ -32,7 +32,8 @@ const defaultPolicy = (direction: "import" | "export"): ChannelPolicy => ({ mode
 const defaultExport = (): KernelExportPolicy => ({ mode: "visual", policy: defaultPolicy("export"), prefSrc: null });
 const draft = reactive({ label: "", name: "", nodeId: "", nodeIds: [] as string[], kernelGlobal: false, interfaceText: "", ipv4: true, ipv6: true, importPolicies: { ipv4: defaultPolicy("import"), ipv6: defaultPolicy("import") }, tables: { ipv4: { name: "master4", source: "existing" } as PipeTableReference, ipv6: { name: "master6", source: "existing" } as PipeTableReference }, exportPolicies: { ipv4: defaultExport(), ipv6: defaultExport() }, table: null as number | null, scanTime: 60 as number | null, persist: false, enabled: true, checkLink: false, learn: false, gracefulRestart: false, metric: null as number | null, mergePaths: null as number | null });
 const editing = computed(() => editingId.value !== null), title = computed(() => kind.value === "directs" ? "Direct" : "Kernel");
-const nodes = computed(() => dashboard.value?.inventory.nodes ?? []);
+const scopeNodes = ref<SystemProtocolEditorContext["scopeNodes"] | null>(null);
+const nodes = computed(() => scopeNodes.value ?? dashboard.value?.inventory.nodes ?? []);
 const targetIds = computed(() => kind.value === "directs" ? [draft.nodeId].filter(Boolean) : draft.kernelGlobal ? nodes.value.map(n => n.id) : draft.nodeIds);
 const savedIds = computed(() => {
   const saved = initialResource.value;
@@ -98,6 +99,7 @@ function canDiscard() { return !pending.value && (!dialog.value?.open || !dirty.
 function close() { if (!canDiscard()) return; contextGeneration++; contextLoading.value = false; invalidate(); stopInterfaces(); clearTables(); dialog.value?.close(); }
 async function open(nextKind: SystemProtocolKind, resource: DirectProtocol | KernelProtocol | null) {
   if (!canDiscard()) return;
+  scopeNodes.value = null;
   invalidate(); stopInterfaces(); kind.value = nextKind; reset(resource);
   error.value = ""; recovery.clear(); revision.value = null; clearTables(); interfaceError.value = ""; interfaceOptions.value = []; interfaceSearch.value = ""; kernelNodeSearch.value = "";
   dialog.value?.querySelectorAll("details[open]").forEach(el => el.removeAttribute("open"));
@@ -107,6 +109,7 @@ async function open(nextKind: SystemProtocolKind, resource: DirectProtocol | Ker
     const result = await recovery.read();
     if (request !== contextGeneration || !dialog.value?.open) return;
     revision.value = result.inventoryRevision;
+    scopeNodes.value = result.scopeNodes;
     if (resource && !result.resource) { recovery.compare(result); error.value = "资源已被删除，请比较后决定是否用本地草稿重新创建"; return; }
     reset(result.resource);
     if (nextKind === "kernels") void loadTables();
@@ -169,6 +172,8 @@ async function inspect() {
   try {
     const result = await api<SystemProtocolPreviewResponse>(`/api/${kind.value}/preview`, { method: "POST", body: JSON.stringify({ ...body(), ...(editingId.value ? { id: editingId.value } : {}), inventoryRevision: revision.value }), signal, timeoutMs: 120_000, mutationWait: false });
     if (request !== generation || signal.aborted) return;
+    const scope = kind.value === "directs" ? draft.nodeId : draft.kernelGlobal ? null : draft.nodeIds;
+    assertReviewedResource(result, editingId.value, revision.value, affectedIds.value, scope);
     preview.value = result;
     await nextTick(); const content = dialog.value?.querySelector<HTMLElement>(".system-protocol-content"), panel = dialog.value?.querySelector<HTMLElement>("#systemProtocolPreview");
     if (content && panel) content.scrollTop += panel.getBoundingClientRect().top - content.getBoundingClientRect().top;
@@ -182,7 +187,7 @@ async function save() {
   const p = preview.value;
   pending.value = true; error.value = "";
   try {
-    await api(editingId.value ? `/api/${kind.value}/${encodeURIComponent(editingId.value)}` : `/api/${kind.value}`, { method: editingId.value ? "PUT" : "POST", body: JSON.stringify({ ...body(), mode: "apply", previewId: p.previewId, candidateHash: p.candidateHash, inventoryRevision: p.inventoryRevision }) });
+    await api(editingId.value ? `/api/${kind.value}/${encodeURIComponent(editingId.value)}` : `/api/${kind.value}`, { method: editingId.value ? "PUT" : "POST", body: JSON.stringify({ ...body(), id: p.resource.id, mode: "apply", previewId: p.previewId, candidateHash: p.candidateHash, inventoryRevision: p.inventoryRevision }) });
     baseline.value = signature.value; invalidate(); stopInterfaces();
     try { await loadDashboard(dashboard.value?.node?.id ?? null, dashboard.value?.selectedPeer?.id ?? null); } catch { dispatchToast("操作已成功，请刷新列表", "error"); }
     clearTables(); dialog.value?.close(); dispatchToast("协议资源已保存并应用", "success");
@@ -191,7 +196,7 @@ async function save() {
 }
 async function remove() {
   if (pending.value || contextLoading.value || conflict.value || revision.value === null || !editingId.value) return;
-  if (!window.confirm(`确认删除 ${title.value}「${initialResource.value?.label}」并清理 ${savedIds.value.map(nameForNode).join("、")} 上已保存的协议？${dirty.value ? "未保存的编辑也将丢弃。" : ""}`)) return;
+  if (!window.confirm(`确认删除 ${title.value}「${initialResource.value?.label}」并清理 ${describeSavedScope(nodes.value, savedIds.value)} 上已保存的协议？${dirty.value ? "未保存的编辑也将丢弃。" : ""}`)) return;
   invalidate(); pending.value = true; error.value = "";
   try {
     await api(`/api/${kind.value}/${encodeURIComponent(editingId.value)}`, { method: "DELETE", body: JSON.stringify({ inventoryRevision: revision.value }) });
@@ -203,7 +208,7 @@ async function remove() {
 async function compareLatest() {
   const request = ++contextGeneration; contextLoading.value = true;
   try {
-    const result = await recovery.read();
+    const result = await recovery.read(undefined, revision.value);
     if (request === contextGeneration && dialog.value?.open) recovery.compare(result);
   }
   catch (e) { if (request === contextGeneration) showError(e); } finally { if (request === contextGeneration) contextLoading.value = false; }
@@ -211,6 +216,7 @@ async function compareLatest() {
 function resolveConflict(keep: boolean) {
   const latest = comparison.value; if (!latest) return;
   revision.value = latest.inventoryRevision;
+  scopeNodes.value = latest.scopeNodes;
   if (!keep && latest.resource) {
     reset(latest.resource);
     if (kind.value === "directs") void loadInterfaces(draft.nodeId);

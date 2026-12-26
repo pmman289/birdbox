@@ -1,3 +1,4 @@
+import { scopeNodes, deploymentReport } from "./review-fixtures";
 import { test, expect, type Page } from '@playwright/test';
 test.afterEach(async ({ page }) => { await page.unrouteAll({ behavior: 'ignoreErrors' }); await page.request.post('/api/auth/logout'); });
 async function fixture(page: Page, kind: 'directs' | 'kernels') {
@@ -10,7 +11,7 @@ async function fixture(page: Page, kind: 'directs' | 'kernels') {
  page.on('pageerror', e => errors.push(e.message));
  page.on('request', request => { const pathname = new URL(request.url()).pathname; if (pathname === '/api/filters' || pathname.startsWith('/api/filters/')) filterWrites.push(request.method()); });
  await page.route('**/api/dashboard**', async route => { const response = await route.fetch(); const data = await response.json(); data.inventory[collection] = resources; await route.fulfill({ response, json: data }); });
- await page.route(`**/api/${kind}/editor-context*`, route => { const id = new URL(route.request().url()).searchParams.get('id'); return route.fulfill({ json: { inventoryRevision: revision, resource: resources.find(r => r.id === id) ?? null } }); });
+ await page.route(`**/api/${kind}/editor-context*`, route => { const id = new URL(route.request().url()).searchParams.get('id'); return route.fulfill({ json: { scopeNodes, inventoryRevision: revision, resource: resources.find(r => r.id === id) ?? null } }); });
  await page.route('**/api/nodes/*/interfaces', route => route.fulfill({ status: 503, json: { error: '节点接口目录离线' } }));
  await page.route(`**/api/${kind}/preview`, async route => {
   const b = route.request().postDataJSON(); previews.push(b); if (hold) await barrier;
@@ -21,8 +22,8 @@ async function fixture(page: Page, kind: 'directs' | 'kernels') {
   if (['/preview', '/editor-context'].some(p => new URL(route.request().url()).pathname.endsWith(p))) return route.fallback();
   const method = route.request().method(), b = route.request().postDataJSON(); writes.push({ method, ...b });
   if (fail) { const code = fail; fail = ''; if (code === 'STATE_CONFLICT') { revision++; resources[0].label = '服务器上的新名称'; } return route.fulfill({ status: 409, json: { code, error: code === 'STATE_CONFLICT' ? '库存已变化，草稿保留' : '部署失败，已回滚' } }); }
-  resources = method === 'DELETE' ? [] : [{ ...b, id: method === 'POST' ? 'system_new' : 'system_demo' }]; revision++;
-  await route.fulfill({ json: { resource: resources[0], inventoryRevision: revision, inventory: { [collection]: resources }, deployment: { applied: true } } });
+  resources = method === 'DELETE' ? [] : [{ ...b, id: b.id }]; revision++;
+  await route.fulfill({ json: { resource: resources[0], inventoryRevision: revision, inventory: { [collection]: resources }, deployment: deploymentReport() } });
  });
  await page.route(`**/api/${kind}/*/runtime`, route => route.fulfill({ json: { resourceId: 'system_demo', nodes: [{ nodeId: 'local', lastCheckedAt: new Date().toISOString(), protocols: [{ name: `demo_${kind}`, family: 'dual', state: 'up', imported: 3, exported: 7, error: null, raw: 'Real raw fixture' }] }, { nodeId: 'edge', lastCheckedAt: new Date().toISOString(), protocols: [{ name: `demo_${kind}`, family: 'dual', state: 'error', imported: null, exported: null, error: '节点超时', raw: '' }] }] } }));
  await page.route(`**/api/${kind}/*/routes*`, route => route.fulfill({ json: { resourceId: 'system_demo', nodeId: 'local', table: new URL(route.request().url()).searchParams.get('family') === 'ipv6' ? 'master6' : 'master4', routes: [{ prefix: '198.51.100.0/24', summary: 'via 192.0.2.2', details: 'BGP.local_pref: 150' }], truncated: true } }));
@@ -41,10 +42,10 @@ for (const kind of ['directs', 'kernels'] as const) {
   await page.locator('#systemProtocolLabel').fill('验收路由'); await page.locator('#systemProtocolName').fill('acceptance_routes'); await inspect(page);
   expect(h.writes).toHaveLength(0); await expect(page.locator('#systemProtocolPreview')).toContainText('SERVER_GENERATED_DIFF');
   await page.getByRole('button', { name: '确认应用', exact: true }).click(); await expect(page.locator('#systemProtocolDialog')).not.toBeVisible();
-  expect(h.writes[0]).toMatchObject({ mode: 'apply', previewId: 'preflight', inventoryRevision: 1 });
+  expect(h.writes[0]).toMatchObject({ id: 'system_new', mode: 'apply', previewId: 'preflight', inventoryRevision: 1 });
   await page.getByRole('button', { name: `编辑 ${h.title} acceptance_routes`, exact: true }).click(); await expect(page.locator('#systemProtocolLabel')).toHaveValue('验收路由');
   await page.locator('label[for=systemProtocolEnabled]').click(); await expect(page.locator('#systemProtocolEnabled')).not.toBeChecked(); await inspect(page); await page.getByRole('button', { name: '确认应用', exact: true }).click(); await expect(page.locator('#systemProtocolDialog')).not.toBeVisible();
-  expect(h.writes[1].enabled).toBe(false);
+  expect(h.writes[1]).toMatchObject({ id: 'system_new', enabled: false });
   await page.getByRole('button', { name: `编辑 ${h.title} acceptance_routes`, exact: true }).click(); await expect(page.locator('#systemProtocolDialog')).toBeVisible(); await expect(page.locator('#systemProtocolDialog .primary-button')).toBeEnabled(); await page.getByRole('button', { name: '删除资源', exact: true }).click(); await expect(page.locator('#systemProtocolDialog')).not.toBeVisible(); expect(h.writes.at(-1).method).toBe('DELETE'); expect(h.errors).toEqual([]);
  });
  test(`${kind}: unsaved/Escape protection, stale preview discarded and deploy error keeps draft`, async ({ page }) => {
@@ -108,4 +109,24 @@ test('Kernel exposes independent inline Filter quick editors for all families an
   },
  });
  expect(h.filterWrites).toEqual([]); expect(h.errors).toEqual([]);
+});
+
+test("global Kernel deletion names nodes added since the dashboard load and ignores unsaved narrowing", async ({ page }) => {
+  const h = await fixture(page, "kernels");
+  await page.route("**/api/kernels/editor-context*", route => route.fulfill({ json: {
+    inventoryRevision: 2,
+    scopeNodes: [...scopeNodes, { id: "new_pop", name: "New POP", transport: "agent" }],
+    resource: { id: "system_demo", name: "demo_kernels", label: "业务路由", nodeIds: null, ipv4: true, ipv6: true, enabled: true },
+  } }));
+  await edit(page, "Kernel", "kernels");
+  await expect(page.locator("#kernelScope")).toHaveValue("true");
+  await page.locator("#kernelScope").selectOption("false");
+  let message = "";
+  page.once("dialog", d => { message = d.message(); return d.dismiss(); });
+  await page.getByRole("button", { name: "删除资源", exact: true }).click();
+  expect(message).toContain("3 个节点");
+  expect(message).toContain("New POP（new_pop）");
+  expect(message).toContain("E2E Router");
+  await expect(page.locator("#systemProtocolDialog")).toBeVisible();
+  expect(h.writes).toEqual([]);
 });

@@ -12,10 +12,11 @@ const policy = {
   id: "customer", label: "Customer", name: "CUSTOMER", nodeIds: ["edge"], enabled: true,
   type: "cidr4", entries: ["192.0.2.0/24"], entrySource: { kind: "manual" },
 };
-const context = (resource = policy, inventoryRevision = 11) => ({ inventoryRevision, resource, references: [] });
+const scopeNodes = [{ id: "edge", name: "Edge", transport: "local" }];
+const context = (resource = policy, inventoryRevision = 11) => ({ inventoryRevision, resource, references: [], scopeNodes });
 const candidate = (patch = {}) => ({
   ...context(), valid: true, previewId: "review", candidateHash: "candidate", ...patch,
-  configs: patch.configs ?? [{ nodeId: "edge", validation: { ok: true } }],
+  configs: patch.configs ?? [{ nodeId: "edge", config: "candidate", diff: "+ candidate", validation: { ok: true } }],
 });
 
 function fixture(t) {
@@ -96,6 +97,47 @@ test("closed and superseded policy contexts cannot install a stale baseline or o
   assert.equal(review.ready(), false);
 });
 
+for (const kind of ["defines", "functions", "filters"]) {
+  test(`${kind} keeps its reserved target through invalid or older comparisons`, async t => {
+    const { draft, review, reads, changes, writes } = fixture(t);
+    review.begin(kind, null);
+    const load = review.loadContext();
+    reads.at(-1).resolve(context(null));
+    await load;
+    draft.label = "保留此草稿";
+    review.reconciliationId.value = policy.id;
+    review.conflict.value = true;
+    const compare = async value => {
+      const read = review.loadContext(true);
+      assert.equal(reads.at(-1).path, `/api/${kind}/editor-context?id=customer`);
+      reads.at(-1).resolve(value);
+      await read;
+      review.keepDraft();
+    };
+    for (const value of [
+      null, {}, { ...context(), resource: undefined }, context({ ...policy, id: "wrong" }),
+      context(policy, 10), context(policy, "12"), context(null, 0), context(null, 1.5),
+      { ...context(), scopeNodes: undefined }, { ...context(), scopeNodes: [...scopeNodes, ...scopeNodes] },
+      { ...context(), references: [{}] }, { ...context(), references: null },
+    ]) {
+      await compare(value);
+      assert.equal(review.editingId.value, null);
+      assert.equal(review.reconciliationId.value, policy.id);
+      assert.equal(review.inventoryRevision.value, 11);
+      assert.equal(review.comparison.value, null);
+      assert.ok(review.editorError.value);
+      assert.equal(review.ready(), false);
+      await changes.submit("apply");
+      assert.equal(draft.label, "保留此草稿");
+    }
+    assert.deepEqual(writes, []);
+    await compare(context(null, 12));
+    assert.equal(review.ready(), true);
+    assert.equal(review.inventoryRevision.value, 12);
+    assert.equal(review.reconciliationId.value, null);
+  });
+}
+
 test("policy previews must match the live signature, version, candidate and successful node checks", async t => {
   const { draft, review, changes, previews, writes, errors, open, inspect } = fixture(t);
   await open();
@@ -107,14 +149,17 @@ test("policy previews must match the live signature, version, candidate and succ
   assert.equal(review.preview.value, null);
   for (const patch of [
     { candidateHash: "" }, { previewId: "" }, { resource: { ...policy, id: "other" } },
-    { inventoryRevision: 12 }, { configs: [] }, { configs: [{ nodeId: "edge", validation: { ok: false } }] },
+    { resource: { ...policy, nodeIds: null } }, { resource: { ...policy, nodeIds: [] } },
+    { inventoryRevision: 12 }, { configs: [] }, { configs: [{ ...candidate().configs[0], validation: { ok: false } }] },
+    { configs: [{ ...candidate().configs[0], nodeId: "different" }] }, { configs: Array(2).fill(candidate().configs[0]) },
+    { configs: [{ nodeId: "edge", validation: { ok: true } }] }, { valid: "true" }, { previewId: "   " },
   ]) {
     await inspect(candidate(patch));
     assert.match(review.editorError.value, /预检凭据/);
     await changes.submit("apply");
     assert.equal(review.preview.value, null);
   }
-  assert.equal(errors.length, 6);
+  assert.equal(errors.length, 13);
   await inspect(candidate({ valid: false, previewId: "" }));
   assert.equal(review.preview.value.valid, false);
   await changes.submit("apply");

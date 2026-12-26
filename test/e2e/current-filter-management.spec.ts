@@ -1,3 +1,4 @@
+import { deploymentReport } from "./review-fixtures";
 import { expect, test, type Page } from "@playwright/test";
 
 test.afterEach(async ({ page }) => {
@@ -72,7 +73,7 @@ test("属性动作只在确认预检凭据后插入原会话草稿，编辑后�
     const body = route.request().postDataJSON();
     writes.push(body);
     const { inventoryRevision, previewId, candidateHash, mode, ...resource } = body;
-    await route.fulfill({ json: { resource, inventoryRevision: inventoryRevision + 1 } });
+    await route.fulfill({ json: { resource, inventoryRevision: inventoryRevision + 1, inventory: { functions: [resource] }, deployment: deploymentReport() } });
   });
   await page.route("**/api/sessions/preview", async route => {
     const session = route.request().postDataJSON();

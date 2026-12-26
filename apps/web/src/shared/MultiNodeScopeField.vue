@@ -5,7 +5,7 @@ import type { ManagedNode } from "@birdbox/contracts/inventory";
 
 const props = withDefaults(defineProps<{
   id: string;
-  nodes: ManagedNode[];
+  nodes: readonly Pick<ManagedNode, "id" | "name">[];
   invalid?: boolean;
 }>(), { invalid: false });
 const emit = defineEmits<{ change: [] }>();

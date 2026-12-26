@@ -1,3 +1,4 @@
+import { deploymentReport, scopeNodes } from "./review-fixtures";
 import { expect, test, type Page } from "@playwright/test";
 test.afterEach(async ({ page }) => { await page.unrouteAll({ behavior: 'ignoreErrors' }); await page.request.post('/api/auth/logout'); });
 import type { PipeProtocol } from "../../packages/contracts/src/inventory";
@@ -13,10 +14,25 @@ async function fixture(page: Page) {
   await page.route(/\/api\/pipes(?:[/?].*)?$/, async route => {
     const url = new URL(route.request().url()), method = route.request().method();
     if (url.pathname.endsWith("/tables")) return route.fulfill({ json: { tables: ["local", "edge"].flatMap(nodeId => [{ nodeId, name: "master4", family: "ipv4" }, { nodeId, name: "master6", family: "ipv6" }]) } });
-    if (url.pathname.endsWith("/preview")) { const body = route.request().postDataJSON(); return route.fulfill({ json: { valid: true, previewId: "reviewed-pipe", candidateHash: "reviewed-hash", inventoryRevision: revision, resource: { ...body, id: body.id ?? "saved_pipe" }, configs: [{ nodeId: "local", config: `protocol pipe ${body.name} { table ${body.table.name}; peer table ${body.peerTable.name}; }`, validation: { ok: true, stdout: "Syntax OK", stderr: "" } }] } }); }
+    if (url.pathname.endsWith("/preview")) {
+      const body = route.request().postDataJSON();
+      const all = scopeNodes.map(node => node.id);
+      const old = pipes.find(item => item.id === body.id);
+      const targets = body.nodeIds ?? all;
+      const affected = new Set<string>([...(old ? old.nodeIds ?? all : []), ...targets]);
+      return route.fulfill({ json: {
+        valid: true, previewId: "reviewed-pipe", candidateHash: "reviewed-hash", inventoryRevision: revision,
+        resource: { ...body, id: body.id ?? "saved_pipe" },
+        configs: [...affected].map(nodeId => ({
+          nodeId, config: `protocol pipe ${body.name} { table ${body.table.name}; peer table ${body.peerTable.name}; }`,
+          diff: `${targets.includes(nodeId) ? "+" : "-"} protocol pipe ${body.name}`,
+          validation: { ok: true, stdout: "Syntax OK", stderr: "" },
+        })),
+      } });
+    }
     if (url.pathname.endsWith("/runtime")) return route.fulfill({ json: { resourceId: "saved_pipe", lastCheckedAt: new Date().toISOString(), nodes: [{ nodeId: "local", ok: true, state: "up", primary: { table: "master4", imported: 0, exported: 1 }, peer: { table: "peer4", imported: null, exported: null }, raw: "Pipe up" }, { nodeId: "edge", ok: false, state: "error", error: "Agent offline", primary: { imported: null, exported: null }, peer: {} }] } });
     if (url.pathname.endsWith("/routes")) return route.fulfill({ json: { resourceId: "saved_pipe", nodeId: url.searchParams.get("nodeId"), side: url.searchParams.get("side"), family: "ipv4", table: url.searchParams.get("side") === "peer" ? "peer4" : "master4", routes: [{ prefix: "198.51.100.0/24", summary: "blackhole [original_static 00:00] * (200)", details: "Type: static univ\nBGP.local_pref: 177" }], truncated: true, limit: 200 } });
-    if (method === "DELETE") { pipes = []; writes.push({ method, body: route.request().postDataJSON() }); revision++; return route.fulfill({ json: { inventoryRevision: revision, inventory: { pipeProtocols: [] } } }); }
+    if (method === "DELETE") { pipes = []; writes.push({ method, body: route.request().postDataJSON() }); revision++; return route.fulfill({ json: { inventoryRevision: revision, inventory: { pipeProtocols: [] }, deployment: deploymentReport() } }); }
     const body = route.request().postDataJSON(); writes.push({ method, body });
     if (fail) return route.fulfill({ status: 422, json: { error: "节点预检失败，未应用" } });
     revision++;
@@ -24,7 +40,7 @@ async function fixture(page: Page) {
     for (const key of ["previewId", "candidateHash", "inventoryRevision", "mode"]) delete saved[key];
     pipes = [saved];
     if (lost) { lost = false; return route.abort("connectionreset"); }
-    return route.fulfill({ json: { inventoryRevision: revision, resource: pipes[0], inventory: { pipeProtocols: pipes } } });
+    return route.fulfill({ json: { inventoryRevision: revision, resource: pipes[0], inventory: { pipeProtocols: pipes }, deployment: deploymentReport(pipes[0]?.nodeIds ?? ["local", "edge"]) } });
   });
   await authenticate(page); await page.locator("#resourceWorkspaceTab").click(); await page.locator("#resourcePipesTab").click();
   return { writes, setFail(value: boolean) { fail = value; }, loseNext() { lost = true; } };
@@ -40,8 +56,14 @@ test("Pipe CRUD, independent direction policies, preflight failure retains draft
   const exports = dialog.locator(".pipe-policy").nth(0); await exports.locator("summary").click(); await exports.locator(".policy-form-fields select").selectOption("none");
   await dialog.getByRole("button", { name: "预检配置", exact: true }).click(); await expect(page.locator("#pipePreview")).toContainText("预检通过");
   await page.locator("#pipeName").fill("test_pipe"); await expect(page.locator("#pipePreview")).toHaveCount(0);
+  await expect(dialog.getByRole("button", { name: "保存并应用" })).toBeDisabled();
+  await page.locator("#pipeName").press("Enter");
+  await expect(page.locator("#pipePreview")).toContainText("+ protocol pipe test_pipe");
+  expect(h.writes).toHaveLength(0);
   h.setFail(true); await dialog.getByRole("button", { name: "保存并应用", exact: true }).click(); await expect(dialog.getByRole("alert")).toContainText("节点预检失败"); await expect(page.locator("#pipeLabel")).toHaveValue("测试传递");
-  h.setFail(false); await dialog.getByRole("button", { name: "保存并应用", exact: true }).click(); await expect(dialog).not.toBeVisible();
+  h.setFail(false);
+  await dialog.getByRole("button", { name: "预检配置", exact: true }).click();
+  await dialog.getByRole("button", { name: "保存并应用", exact: true }).click(); await expect(dialog).not.toBeVisible();
   expect(h.writes.at(-1)?.body).toMatchObject({ mode: "apply", previewId: "reviewed-pipe", candidateHash: "reviewed-hash", inventoryRevision: 7 });
   expect(h.writes.at(-1)?.body.exportPolicy.formAction).toBe("none"); expect(h.writes.at(-1)?.body.importPolicy.formAction).toBe("all");
   await page.getByRole("button", { name: "查看 Pipe test_pipe 运行态" }).click();
@@ -79,6 +101,7 @@ test("Pipe route errors and stale data stay isolated when switching nodes and ta
   await page.getByRole("button", { name: "+ 添加 Pipe", exact: true }).click();
   await page.locator("#pipeLabel").fill("路由隔离"); await page.locator("#pipePeerTable").fill("peer4");
   await page.locator("#pipeScope").selectOption({ label: "所有节点（含后续新增）" });
+  await page.locator("#pipeDialog").getByRole("button", { name: "预检配置" }).click();
   await page.locator("#pipeDialog").getByRole("button", { name: "保存并应用", exact: true }).click(); await expect(page.locator("#pipeDialog")).not.toBeVisible();
   let release!: () => void; const barrier = new Promise<void>(resolve => release = resolve);
   await page.route("**/api/pipes/*/routes?**", async route => {
@@ -108,6 +131,7 @@ test("Pipe reconciles a lost create acknowledgement by ID before the next edit",
   await page.locator("#pipePeerTable").fill("peer4");
   h.loseNext();
   const save = dialog.getByRole("button", { name: "保存并应用", exact: true });
+  await dialog.getByRole("button", { name: "预检配置" }).click();
   await save.click();
   const compare = dialog.getByRole("region", { name: "库存冲突对比" });
   await expect(compare).toBeVisible();
@@ -118,6 +142,7 @@ test("Pipe reconciles a lost create acknowledgement by ID before the next edit",
   await expect(dialog.locator("#pipePreview")).toContainText("预检通过");
   await expect(page.locator("#pipeLabel")).toHaveValue("已保存的草稿");
   await page.locator("#pipeLabel").fill("新修改");
+  await dialog.getByRole("button", { name: "预检配置" }).click();
   await save.click();
   await expect(dialog).not.toBeVisible();
   expect(h.writes.map(item => item.method)).toEqual(["POST", "PUT"]);
@@ -130,6 +155,7 @@ test("Pipe runtime retries preserve status, local route filters never requery an
   const editor = page.locator("#pipeDialog");
   await page.locator("#pipeLabel").fill("业务表");
   await page.locator("#pipePeerTable").fill("branch4");
+  await editor.getByRole("button", { name: "预检配置" }).click();
   await editor.getByRole("button", { name: "保存并应用", exact: true }).click();
   await expect(editor).not.toBeVisible();
   let queries = 0;

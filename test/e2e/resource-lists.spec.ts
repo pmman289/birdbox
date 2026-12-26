@@ -1,3 +1,4 @@
+import { deploymentReport } from "./review-fixtures";
 import { expect, test, type Page } from '@playwright/test';
 test.afterEach(async ({ page }) => { await page.unrouteAll({ behavior: 'ignoreErrors' }); await page.request.post('/api/auth/logout'); });
 
@@ -36,17 +37,17 @@ async function fixture(page: Page, staticCount = 47, withReferences = false) {
   if (body.inventoryRevision !== revision) return route.fulfill({ status: 409, json: { code: 'STATE_CONFLICT', error: '库存已变化' } });
   revision++;
   const index = defines.findIndex(d => d.id === id), target = index + (body.direction === 'down' ? 1 : -1); [defines[index], defines[target]] = [defines[target]!, defines[index]!];
-  await route.fulfill({ json: { resource: defines[target], inventoryRevision: revision, inventory: { defines } } });
+  await route.fulfill({ json: { resource: defines[target], inventoryRevision: revision, inventory: { defines }, deployment: deploymentReport() } });
  });
  await page.route(/\/api\/statics(?:[/?].*)?$/, async route => {
   const url = new URL(route.request().url()), method = route.request().method();
-  if (url.pathname.endsWith('/preview')) { const body = route.request().postDataJSON(); return route.fulfill({ json: { valid: true, previewId: 'list-preview', inventoryRevision: 1, resource: { ...body, id: body.id ?? 'new_static' }, configs: [{ nodeId: 'local', config: `protocol static ${body.name} { ipv4; }`, diff: '+ route', validation: { ok: true, stdout: 'Syntax OK', stderr: '' } }] } }); }
+  if (url.pathname.endsWith('/preview')) { const body = route.request().postDataJSON(); return route.fulfill({ json: { valid: true, previewId: 'list-preview', candidateHash: 'reviewed-static', inventoryRevision: revision, resource: { ...body, id: body.id ?? 'new_static' }, configs: [{ nodeId: body.nodeId, config: `protocol static ${body.name} { ipv4; }`, diff: '+ route', validation: { ok: true, stdout: 'Syntax OK', stderr: '' } }] } }); }
   const id = url.pathname.split('/').at(-1);
-  if (method === 'DELETE') { statics.splice(statics.findIndex(s => s.id === id), 1); return route.fulfill({ json: { inventoryRevision: ++revision, inventory: { staticProtocols: statics } } }); }
+  if (method === 'DELETE') { statics.splice(statics.findIndex(s => s.id === id), 1); return route.fulfill({ json: { inventoryRevision: ++revision, inventory: { staticProtocols: statics }, deployment: deploymentReport() } }); }
   const body = route.request().postDataJSON(); writes.push(body);
   if (method === 'PUT') { const index = statics.findIndex(s => s.id === id); statics[index] = { ...statics[index], ...body }; }
   else statics.push({ ...body, id: 'new_static' });
-  await route.fulfill({ json: { inventoryRevision: ++revision, inventory: { staticProtocols: statics }, resource: method === 'PUT' ? statics.find(s => s.id === id) : statics.at(-1), deployment: { applied: true, nodeIds: ['local'] } } });
+  await route.fulfill({ json: { inventoryRevision: ++revision, inventory: { staticProtocols: statics }, resource: method === 'PUT' ? statics.find(s => s.id === id) : statics.at(-1), deployment: deploymentReport() } });
  });
  await page.goto('/'); const title = page.locator('#authTitle'); await expect(title).toHaveText(/^(设置管理密码|登录 Birdbox)$/);
  await page.locator('#authPassword').fill('playwright-admin-password'); if (await title.textContent() === '设置管理密码') await page.locator('#authConfirmation').fill('playwright-admin-password'); await page.locator('#authSubmitButton').click(); await expect(page.locator('#appMain')).toBeVisible(); await page.locator('#resourceWorkspaceTab').click();

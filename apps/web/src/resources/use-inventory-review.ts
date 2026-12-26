@@ -64,5 +64,5 @@ export function useInventoryReview<T extends InventoryResource>(resources: (inve
     if (!useSaved || !original) keep(original?.id ?? null);
   }
 
-  return { revision, conflict, begin, recordConflict, compare, accept };
+  return { revision, conflict, begin, recordConflict, compare, accept, saved: () => original };
 }

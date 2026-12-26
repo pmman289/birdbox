@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { ref } from "vue";
 import { indexTables, commonTables } from "../apps/web/src/resources/table-catalog.ts";
 import { planSummary, verifiedPlans } from "../apps/web/src/resources/source-policy-plans.ts";
-import { useEditorRecovery } from "../apps/web/src/resources/editor-recovery.ts";
+import { assertEditorContext, assertReviewedResource, useEditorRecovery } from "../apps/web/src/resources/editor-recovery.ts";
 import { ApiError } from "../apps/web/src/shared/api-client.ts";
 
 test("table intersections keep insertion order, deduplicate nodes and separate address families", () => {
@@ -45,11 +45,37 @@ test("draft summaries discard executable content and receipts must identify one 
   assert.equal(summary.rules, 1);
   assert.equal(summary.birdConfig, "fragment");
   assert.doesNotMatch(JSON.stringify(summary), /command/);
-  assert.equal(verifiedPlans([plan], "new", "save").get("a"), plan);
-  assert.equal(verifiedPlans([plan], "old", "save"), null);
-  assert.equal(verifiedPlans([plan], "new", "delete"), null);
-  assert.equal(verifiedPlans([plan], "new", "reconcile"), null);
-  assert.equal(verifiedPlans([plan, plan], "new", "save"), null);
+  const targets = new Map([["a", "local"]]);
+  assert.equal(verifiedPlans([plan], "new", "create", targets).get("a"), plan);
+  assert.equal(verifiedPlans([plan], "old", "create", targets), null);
+  assert.equal(verifiedPlans([plan], "new", "delete", targets), null);
+  assert.equal(verifiedPlans([plan], "new", "reconcile", targets), null);
+  assert.equal(verifiedPlans([plan, plan], "new", "create", targets), null);
+});
+
+test("the selected scope and the union of affected nodes are independent checks", () => {
+  const scopeNodes = ["a", "b"].map(id => ({ id, name: id, transport: "agent" }));
+  const configs = scopeNodes.map(({ id: nodeId }) => ({ nodeId, config: "", diff: "removed", validation: { ok: true } }));
+  const check = (resource, desired, checks = configs) => assertReviewedResource({
+    inventoryRevision: 7, resource: { ...resource, id: "r" }, configs: checks,
+    valid: true, previewId: "review", candidateHash: "hash",
+  }, "r", 7, ["a", "b"], desired);
+  assert.doesNotThrow(() => check({ nodeIds: ["b"] }, ["b"]));
+  assert.doesNotThrow(() => check({ nodeIds: ["b", "a"] }, ["a", "b"]));
+  assert.doesNotThrow(() => check({ nodeIds: null }, null));
+  assert.doesNotThrow(() => check({ nodeId: "b" }, "b"));
+  assert.throws(() => check({ nodeIds: ["a"] }, ["b"]));
+  assert.throws(() => check({ nodeId: "a" }, "b"));
+  assert.throws(() => check({ nodeIds: ["b"] }, ["b"], configs.slice(1)));
+  assert.throws(() => check({ nodeIds: ["a", "b"] }, null));
+  assert.throws(() => check({ nodeIds: null }, ["a", "b"]));
+  const context = scope => assertEditorContext({ inventoryRevision: 7, resource: { ...scope, id: "r" }, scopeNodes }, "r", 7);
+  for (const scope of [{}, { nodeIds: [] }, { nodeIds: ["b", "b"] }, { nodeId: "retired" }, { nodeIds: ["a", "unknown"] }]) {
+    assert.throws(() => context(scope));
+  }
+  for (const scope of [{ nodeIds: ["a"] }, { nodeIds: ["a", "b"] }, { nodeId: "b" }, { nodeIds: null }]) {
+    assert.doesNotThrow(() => context(scope));
+  }
 });
 
 test("only indeterminate, committed and conflicting writes block subsequent submissions", () => {

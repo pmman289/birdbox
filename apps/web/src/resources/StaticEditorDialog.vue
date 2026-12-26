@@ -20,6 +20,7 @@ import { clearFormValidation, presentFormError, validateForm } from "../shared/f
 import { uniqueBirdName } from "../shared/resource-names";
 import { resourceScopeShortLabel } from "../shared/resource-scope";
 import InventoryConflict from "./InventoryConflict.vue";
+import { assertReviewedResource } from "./editor-recovery";
 import { useInventoryReview } from "./use-inventory-review";
 import StaticRoutesEditor from "./StaticRoutesEditor.vue";
 import PolicyEditor from "../sessions/PolicyEditor.vue";
@@ -214,6 +215,8 @@ async function inspect(): Promise<boolean> {
   try {
     const result = await api<StaticPreviewResponse>("/api/statics/preview", { method: "POST", body: JSON.stringify({ ...payload(), inventoryRevision: revision.value, ...(editingId.value ? { id: editingId.value } : {}) }), signal, timeoutMs: 120_000, mutationWait: false });
     if (request !== previewGeneration || signal.aborted) return false;
+    const saved = review.saved();
+    assertReviewedResource(result, editingId.value, revision.value, saved ? [saved.nodeId, draft.nodeId] : [draft.nodeId], draft.nodeId);
     serverPreview.value = result; await nextTick();
     const content = dialog.value?.querySelector<HTMLElement>(".static-content"), panel = dialog.value?.querySelector<HTMLElement>("#staticServerPreview");
     if (content && panel) content.scrollTop += panel.getBoundingClientRect().top - content.getBoundingClientRect().top; return result.valid;

@@ -11,7 +11,7 @@ import NullableNumberInput from "../shared/NullableNumberInput.vue";
 import OptionalTextInput from "../shared/OptionalTextInput.vue";
 import { credentialSafeSummary, SECRET_PLACEHOLDER } from "@birdbox/contracts/credential-fields";
 import { api } from "../shared/api-client";
-import { useEditorRecovery } from "./editor-recovery";
+import { assertReviewedResource, describeSavedScope, useEditorRecovery } from "./editor-recovery";
 import { deploymentSummary } from "../shared/deployment";
 import { dispatchToast } from "../shared/events";
 import { clearFormValidation, presentFormError, validateForm } from "../shared/form-validation";
@@ -89,7 +89,8 @@ const draft = reactive<RpkiDraft>({
 
 const editing = computed(() => editingId.value !== null);
 const inventory = computed(() => dashboard.value?.inventory ?? null);
-const nodes = computed(() => inventory.value?.nodes ?? []);
+const scopeNodes = ref<RpkiEditorContext["scopeNodes"] | null>(null);
+const nodes = computed(() => scopeNodes.value ?? inventory.value?.nodes ?? []);
 const isServer = computed(() => draft.sourceType === "server");
 const isSsh = computed(() => isServer.value && draft.transport === "ssh");
 const usesMd5 = computed(() => isServer.value && !isSsh.value && draft.authentication === "md5");
@@ -129,6 +130,7 @@ function changeTransport(): void {
 function open(resource: RpkiSource | null, replace = false): void {
   if (pending.value || (!replace && !canSwitch())) return;
   invalidate(); contextGeneration++;
+  scopeNodes.value = null;
   contextPending.value = false; revision.value = null; recovery.clear(); editorError.value = "";
   initial.value = resource ? JSON.parse(JSON.stringify(resource)) as RpkiSource : null;
   editingId.value = resource?.id ?? null;
@@ -241,8 +243,10 @@ function canSwitch() { return !pending.value && !(dialog.value?.open && dirty.va
 async function loadContext(compare = false) {
   const request = ++contextGeneration; contextPending.value = true; editorError.value = "";
   try {
-    const result = await recovery.read();
+    const result = await recovery.read(undefined, revision.value);
     if (request !== contextGeneration || !dialog.value?.open) return;
+    if (!Array.isArray(result.references)) throw new Error("引用信息不完整，请重新读取。");
+    scopeNodes.value = result.scopeNodes;
     references.value = result.references;
     if (compare || JSON.stringify(result.resource) !== JSON.stringify(initial.value)) { recovery.compare(result); editorError.value = "服务端配置已变化，请对比后继续。本地内容已保留。"; }
     else revision.value = result.inventoryRevision;
@@ -277,6 +281,8 @@ async function inspect() {
   try {
     const result = await api<RpkiPreviewResponse>("/api/rpki/preview", { method: "POST", body: JSON.stringify({ ...payload(), ...(editingId.value ? { id: editingId.value } : {}), inventoryRevision: revision.value }), signal, mutationWait: false, timeoutMs: 120_000 });
     if (request !== previewGeneration || signal.aborted) return;
+    assertReviewedResource(result, editingId.value, revision.value, affectedIds.value, draft.nodeIds);
+    if (!Array.isArray(result.references)) throw new Error("引用信息不完整，请重新预检。");
     preview.value = result;
     await nextTick(); dialog.value?.querySelector("#rpkiPreview")?.scrollIntoView({ block: "start" });
   } catch (error) { if (request === previewGeneration && !signal.aborted) showError(error); }
@@ -309,7 +315,7 @@ async function save(): Promise<void> {
 }
 async function remove(): Promise<void> {
   if (pending.value || contextPending.value || !editingId.value || !initial.value || revision.value === null || conflict.value) return;
-  if (!window.confirm(`删除 RPKI ${initial.value.name}？将从关联节点移除此来源，未保存修改会被放弃。`)) return;
+  if (!window.confirm(`删除 RPKI ${initial.value.name}？将从已保存范围的 ${describeSavedScope(nodes.value, initial.value.nodeIds)} 移除此来源。未保存修改会被放弃。`)) return;
   invalidate(); pending.value = true;
   try {
     await api(`/api/rpki/${encodeURIComponent(editingId.value)}`, { method: "DELETE", body: JSON.stringify({ inventoryRevision: revision.value }) });

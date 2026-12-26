@@ -3,6 +3,7 @@ import type { PolicyResource, PolicyResourceEditorContext, PolicyResourcePreview
 import type { PolicyCollection } from "@birdbox/contracts/inventory";
 
 import { api, ApiError } from "../shared/api-client";
+import { assertEditorContext, assertReviewedResource } from "./editor-recovery";
 import { cloneReactive } from "../shared/clone-reactive";
 import { draftFromResource, policyBody, signatureOfDraft, type Draft } from "./policy-draft";
 
@@ -13,10 +14,11 @@ interface ReviewOptions {
   preview?: (path: string, body: string, signal: AbortSignal) => Promise<PolicyResourcePreviewResponse>;
 }
 
-function validCandidate(result: PolicyResourcePreviewResponse, id: string | null, revision: number | null) {
-  if (result.inventoryRevision !== revision || !result.previewId || !result.candidateHash || !result.resource.id) return false;
-  if (id && result.resource.id !== id) return false;
-  return result.configs.length > 0 && result.configs.every(item => item.validation.ok);
+function assertReferences(items: PolicyResourceEditorContext["references"]) {
+  if (!Array.isArray(items) || items.some(item => !item?.id || !item.kind || !item.label
+      || !(item.nodeIds === null || Array.isArray(item.nodeIds)) || !Array.isArray(item.via))) {
+    throw new Error("引用信息不完整，请重新读取。");
+  }
 }
 
 /** One open editor owns its draft, comparison baseline and preview ticket.
@@ -32,6 +34,7 @@ export function usePolicyReview(options: ReviewOptions) {
   const reconciliationId = ref<string | null>(null);
   const inventoryRevision = ref<number | null>(null);
   const comparison = shallowRef<PolicyResourceEditorContext | null>(null);
+  const scopeNodes = shallowRef<PolicyResourceEditorContext["scopeNodes"] | null>(null);
   const contextReferences = shallowRef<PolicyResourceEditorContext["references"] | null>(null);
   const contextReady = ref(false);
   const contextPending = ref(false);
@@ -67,6 +70,7 @@ export function usePolicyReview(options: ReviewOptions) {
     conflict.value = false;
     reconciliationId.value = null;
     editorError.value = "";
+    scopeNodes.value = null;
     contextReferences.value = null;
     inventoryRevision.value = null;
     invalidate();
@@ -89,6 +93,7 @@ export function usePolicyReview(options: ReviewOptions) {
     const controller = new AbortController();
     contextRequest = controller;
     contextPending.value = true;
+    contextReady.value = false;
     editorError.value = "";
     comparison.value = null;
     invalidate();
@@ -97,7 +102,10 @@ export function usePolicyReview(options: ReviewOptions) {
       const path = "/api/" + collection.value + "/editor-context" + (id ? "?id=" + encodeURIComponent(id) : "");
       const result = await readContext(path, controller.signal);
       if (controller.signal.aborted) return;
+      assertEditorContext(result, id, inventoryRevision.value);
+      assertReferences(result.references);
       contextReferences.value = result.references;
+      scopeNodes.value = result.scopeNodes;
       if (compare || JSON.stringify(result.resource) !== JSON.stringify(initialResource.value)) {
         comparison.value = result;
         conflict.value = true;
@@ -158,9 +166,11 @@ export function usePolicyReview(options: ReviewOptions) {
       };
       const result = await requestPreview("/api/" + collection.value + "/preview", JSON.stringify(body), controller.signal);
       if (controller.signal.aborted || !ready()) return;
-      if (result.valid && !validCandidate(result, id, revision)) {
-        throw new Error("缺少当前版本的完整预检凭据或节点检查结果，请重新预检。");
-      }
+      const allIds = scopeNodes.value?.map(node => node.id) ?? [];
+      const saved = initialResource.value;
+      const affected = [...(saved ? saved.nodeIds ?? allIds : []), ...(draft.nodeIds ?? allIds)];
+      assertReviewedResource(result, id, revision, affected, draft.nodeIds);
+      assertReferences(result.references);
       preview.value = result;
       return result;
     } catch (cause) {
@@ -180,7 +190,7 @@ export function usePolicyReview(options: ReviewOptions) {
   onScopeDispose(end);
   return {
     collection, editingId, initialResource, editorError, conflict, reconciliationId, inventoryRevision, comparison,
-    contextReferences, contextReady, contextPending, previewPending, preview, dirty, signature, ready,
+    scopeNodes, contextReferences, contextReady, contextPending, previewPending, preview, dirty, signature, ready,
     begin, end, loadContext, keepDraft, inspect, invalidate, signal: () => lifetime?.signal,
   };
 }

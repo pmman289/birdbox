@@ -9,6 +9,7 @@ import { loadDashboard, useDashboardStore } from "../dashboard/dashboard-store";
 import { api } from "../shared/api-client";
 import { dispatchToast, type ResourceEditKind } from "../shared/events";
 import InventoryConflict from "./InventoryConflict.vue";
+import { assertReviewedResource } from "./editor-recovery";
 import { useInventoryReview } from "./use-inventory-review";
 import PolicyEditor from "../sessions/PolicyEditor.vue";
 const { dashboard } = useDashboardStore();
@@ -83,6 +84,7 @@ async function inspect() {
     validate(); previewPending.value = true;
     const result = await api<PipePreviewResponse>("/api/pipes/preview", { method: "POST", body: JSON.stringify({ ...body(), inventoryRevision: revision.value, ...(editingId.value ? { id: editingId.value } : {}) }), signal, timeoutMs: 120_000, mutationWait: false });
     if (request === generation && !signal.aborted) {
+      assertReviewedResource(result, editingId.value, revision.value, impact.value, scopeAll.value ? null : draft.nodeIds);
       preview.value = result; await nextTick();
       const content = dialog.value?.querySelector<HTMLElement>(".pipe-content"), panel = dialog.value?.querySelector<HTMLElement>("#pipePreview");
       if (content && panel) content.scrollTop += panel.getBoundingClientRect().top - content.getBoundingClientRect().top;
@@ -99,7 +101,6 @@ async function mutate(remove = false) {
   if (pending.value || previewPending.value || conflict.value) return;
   try { if (!remove) validate(); } catch (e) { error.value = (e as Error).message; return; }
   if (remove && !window.confirm(`删除此 Pipe 并应用到已保存范围内的 ${savedIds.value.length} 个节点？最后一个管理引用删除后，相关表声明也会移除。`)) return;
-  if (!remove && !preview.value?.valid) await inspect();
   const reviewed = preview.value;
   if (!remove && !reviewed?.valid) return;
   const payload = remove || !reviewed
@@ -133,7 +134,7 @@ const summary = (p: ChannelPolicy) => p.mode === "custom" ? "自定义 Filter" :
     <FormHeader title-id="pipeTitle" icon="transfer" :title="editingId ? '编辑 Pipe' : '添加 Pipe'" close-label="关闭 Pipe 编辑器" :busy="pending" @close="close">
       选择下发节点和两侧路由表，分别设置传递方向。
     </FormHeader>
-    <form @submit.prevent="mutate()">
+    <form @submit.prevent="inspect">
       <div class="form-body pipe-content">
         <InventoryConflict v-if="conflict" :conflict="conflict" @compare="review.compare" @accept="resolveConflict" />
         <fieldset :disabled="pending || !!conflict" class="pipe-fields">
@@ -159,9 +160,34 @@ const summary = (p: ChannelPolicy) => p.mode === "custom" ? "自定义 Filter" :
           </section>
         </fieldset>
         <p v-if="error" role="alert" class="protocol-notice protocol-error">{{ error }}</p>
-        <section v-if="preview" id="pipePreview" class="protocol-preview"><h3>{{ preview.valid ? '预检通过' : '预检未通过' }}</h3><details v-for="item in preview.configs" :key="item.nodeId"><summary>{{ nodes.find(n => n.id === item.nodeId)?.name ?? item.nodeId }} · {{ item.validation.ok ? '通过' : '失败' }}</summary><pre>{{ item.validation.stdout }}{{ item.validation.stderr }}</pre><pre>{{ item.config }}</pre></details></section>
+        <section v-if="preview" id="pipePreview" class="protocol-preview" aria-live="polite">
+          <h3>{{ preview.valid ? '预检通过 · 请核对变更后保存' : '预检未通过 · 请修正后重试' }}</h3>
+          <article v-for="item in preview.configs" :key="item.nodeId">
+            <h4>
+              {{ nodes.find(node => node.id === item.nodeId)?.name ?? item.nodeId }} ·
+              {{ !targetIds.includes(item.nodeId) ? '移除原配置' : savedIds.includes(item.nodeId) ? '更新' : '新增' }} ·
+              {{ item.validation.ok ? '通过' : '失败' }}
+            </h4>
+            <p v-if="!item.validation.ok" role="alert" class="protocol-error">{{ item.validation.stderr || item.validation.stdout }}</p>
+            <details open><summary>配置差异</summary><pre>{{ item.diff || '该节点配置未变化' }}</pre></details>
+            <details><summary>完整候选配置</summary><pre>{{ item.config }}</pre></details>
+            <details v-if="item.validation.stdout || item.validation.stderr">
+              <summary>预检输出</summary><pre>{{ item.validation.stdout }}{{ item.validation.stderr }}</pre>
+            </details>
+          </article>
+        </section>
       </div>
-      <footer class="dialog-actions form-footer pipe-actions protocol-editor-actions"><button v-if="editingId" type="button" class="text-danger-button" :disabled="pending || !!conflict" @click="mutate(true)">删除 Pipe</button><span class="protocol-save-hint">{{ pending ? '正在下发配置，请稍候' : `将应用到 ${impact.length} 个节点` }}</span><button type="button" class="secondary-button" :disabled="pending" @click="close">取消</button><button type="button" class="secondary-button" :disabled="pending || previewPending || !!conflict" @click="inspect">{{ previewPending ? '预检中…' : '预检配置' }}</button><button class="primary-button" type="submit" :disabled="pending || previewPending || !!conflict">{{ pending ? '正在应用…' : '保存并应用' }}</button></footer>
+      <footer class="dialog-actions form-footer pipe-actions protocol-editor-actions">
+        <button v-if="editingId" type="button" class="text-danger-button" :disabled="pending || !!conflict" @click="mutate(true)">删除 Pipe</button>
+        <span class="protocol-save-hint">
+          {{ pending ? '正在下发配置，请稍候' : `影响 ${impact.length} 个节点 · ${preview?.valid ? '请核对配置差异' : '请先预检'}` }}
+        </span>
+        <button type="button" class="secondary-button" :disabled="pending" @click="close">取消</button>
+        <button type="submit" :class="preview?.valid ? 'secondary-button' : 'primary-button'"
+          :disabled="pending || previewPending || !!conflict">{{ previewPending ? '预检中…' : preview?.valid ? '重新预检' : '预检配置' }}</button>
+        <button type="button" class="primary-button" :disabled="!preview?.valid || pending || previewPending || !!conflict"
+          @click="mutate()">{{ pending ? '正在应用…' : '保存并应用' }}</button>
+      </footer>
     </form>
   </dialog>
 </template>

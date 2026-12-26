@@ -7,6 +7,7 @@ import type { PolicyCollection } from "@birdbox/contracts/inventory";
 
 import PolicyReferencePicker from "./PolicyReferencePicker.vue";
 import PolicyReviewPanels from "./PolicyReviewPanels.vue";
+import { describeSavedScope } from "./editor-recovery";
 import { usePolicyReview } from "./use-policy-review";
 import { usePolicyChanges } from "./use-policy-changes";
 import { useIrrPreview } from "./use-irr-preview";
@@ -159,7 +160,7 @@ const sourcePlaceholder = computed(() => collection.value === "functions"
         ? "2001:db8::/32+\n2001:db8:100::/48"
         : "150");
 const lineNumbers = computed(() => Array.from({ length: Math.max(1, draft.source.split("\n").length) }, (_, index) => index + 1).join("\n"));
-const nodes = computed(() => dashboard.value?.inventory.nodes ?? []);
+const nodes = computed(() => review.scopeNodes.value ?? dashboard.value?.inventory.nodes ?? []);
 const nodeNames = computed(() => new Map(nodes.value.map((node) => [node.id, node.name])));
 
 const fieldMappings = [
@@ -350,12 +351,12 @@ async function syncNow(): Promise<void> {
 async function remove(): Promise<void> {
   const resource = initialResource.value;
   if (!resource || !review.ready() || pending.value || previewPending.value) return;
-  if (references.value.length) {
+  if (contextReferences.value?.length) {
     editorError.value = `此 ${kindLabel.value} 仍被引用，请先在下方引用与影响中查看并解除引用后再删除。`;
     dialog.value?.querySelector<HTMLDetailsElement>(".define-references")?.setAttribute("open", "");
     return;
   }
-  const impact = collection.value === "defines" ? `将影响 ${affectedNodeIds.value.length} 个节点，未保存修改会被放弃。` : "";
+  const impact = `将影响已保存范围的 ${describeSavedScope(nodes.value, resource.nodeIds)}。未保存修改会被放弃。`;
   if (!window.confirm(`删除 ${kindLabel.value} ${resource.name}？${impact}`)) return;
   await submit("remove");
 }
