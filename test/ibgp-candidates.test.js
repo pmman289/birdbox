@@ -164,3 +164,15 @@ test("iBGP link-local peer scope belongs to the local host even with different i
   const result = await h.request("POST", "/api/ibgp-domains", accepted(plan));
   assert.equal(result.statusCode, 201, result.body);
 });
+
+test("iBGP neighbor scopes use the dialing endpoint throughout fe80::/10", async () => {
+  const { ibgpNeighborAddress } = await import("../packages/contracts/src/ibgp-address.js");
+  for (const base of ["fe80::1", "FE9A::1", "febf::1"]) {
+    assert.equal(ibgpNeighborAddress(base + "%remote", "fe80::2%local", "fallback"), base + "%local");
+    assert.equal(ibgpNeighborAddress(base + "%remote", "fe80::2", "eth0.3"), base + "%eth0.3");
+    assert.equal(ibgpNeighborAddress(base + "%remote", "fe80::2"), base);
+  }
+  for (const address of ["fe7f::1", "fec0::1", "2001:db8::1", "192.0.2.3"]) {
+    assert.equal(ibgpNeighborAddress(address, "fe80::2%local", "fallback"), address);
+  }
+});
