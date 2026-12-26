@@ -1,5 +1,5 @@
-import type { AuditEntry, AuditPage } from "@birdbox/contracts/audit";
-import { parseAuditPageQuery } from "../../../../packages/contracts/src/audit.js";
+import type { AuditAction, AuditEntry, AuditPage, AuditResult } from "@birdbox/contracts/audit";
+import { auditSemantics, parseAuditPageQuery } from "../../../../packages/contracts/src/audit.js";
 
 export type AuditFilters = {
   search: string;
@@ -7,6 +7,33 @@ export type AuditFilters = {
   outcome: AuditEntry["outcome"] | "";
 };
 export const actorNames = { admin: "管理员", anonymous: "未认证", system: "系统" } as const;
+
+const actionLabels: Record<AuditAction, string> = {
+  setup_script: "生成节点准备脚本", rotate_credential: "轮换 Agent 凭据并生成脚本",
+  save_ospf_draft: "保存 OSPF 草稿", apply_ospf: "应用 OSPF 配置",
+  source_policy_plan: "预览源地址出口计划", force_delete_node: "强制删除节点", resync_node: "重新同步节点",
+  enable_session: "启动 BGP 会话", disable_session: "停止 BGP 会话",
+};
+
+interface Presentation {
+  label: string;
+  tone: "error" | "warning" | "success" | "accepted";
+  guidance?: string;
+}
+const results: Record<AuditResult | AuditEntry["outcome"], Presentation> = {
+  success: { label: "成功", tone: "success" },
+  error: { label: "失败", tone: "error" },
+  preflight_failed: { label: "预检未通过", tone: "error", guidance: "候选配置未通过检查。请查看预检详情，修正后重新预检。" },
+  cleanup_pending: { label: "已提交待清理", tone: "warning", guidance: "库存已提交，控制器正在重试收尾。请核对恢复状态，避免重复提交。" },
+  commit_unknown: { label: "提交结果未知", tone: "warning", guidance: "控制器未能确认提交结果。请先核对最新配置、凭据或登录状态，避免重复提交。" },
+  rolled_back: { label: "失败已回滚", tone: "error", guidance: "本次变更失败，控制器已完成回滚。请核对节点状态后重新预检。" },
+  rollback_pending: { label: "回滚未完成", tone: "warning", guidance: "部分节点仍需恢复。请先检查恢复进度和节点状态。" },
+  accepted: { label: "已受理", tone: "accepted", guidance: "控制器已接收升级任务。请在批量升级进度中查看各节点结果。" },
+};
+
+export function resultPresentation(event: Pick<AuditEntry, "result" | "outcome">): Presentation {
+  return results[event.result ?? event.outcome];
+}
 
 const operations = new Map([
   ["/api/auth/setup", "初始化管理账户"], ["/api/auth/login", "登录"], ["/api/auth/logout", "退出登录"],
@@ -22,7 +49,8 @@ const resources = new Map([
   ["source-policies", "源地址策略"], ["rpki", "RPKI"],
 ]);
 
-export function operationLabel({ method, path }: Pick<AuditEntry, "method" | "path">): string {
+export function operationLabel({ method, path, action: intent }: Pick<AuditEntry, "method" | "path" | "action">): string {
+  if (intent) return actionLabels[intent];
   const action = operations.get(path);
   if (action) return action;
   if (path.startsWith("/api/auth/sessions/")) return "注销登录会话";
@@ -61,7 +89,9 @@ export function auditPath(filters: AuditFilters, before?: string): string {
 function validEntry(value: unknown): value is AuditEntry {
   if (!value || typeof value !== "object") return false;
   const row = value as Partial<AuditEntry>;
+  const semantics = auditSemantics(row);
   return typeof row.id === "string" && Boolean(parseAuditPageQuery({ before: row.id }))
+    && row.action === semantics.action && row.result === semantics.result
     && typeof row.actor === "string" && Object.hasOwn(actorNames, row.actor)
     && typeof row.occurredAt === "string" && Number.isFinite(Date.parse(row.occurredAt))
     && typeof row.requestId === "string" && typeof row.path === "string" && typeof row.method === "string"

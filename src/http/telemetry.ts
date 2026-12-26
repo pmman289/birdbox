@@ -1,7 +1,9 @@
 import { timingSafeEqual } from "node:crypto";
 import type { FastifyInstance, FastifyRequest } from "fastify";
+import { AUDIT_OUTCOME_HEADER, type AuditAction, type AuditResult } from "../../packages/contracts/src/audit.js";
 import type { AgentBroker } from "../agent-broker.js";
 import type { StateDatabase } from "../database.js";
+import { optionalRecord } from "../errors.js";
 import { AuditWriter, MetricsRegistry } from "../observability.js";
 import { requestPath } from "./request-policy.js";
 import { wasAuthenticated } from "./request-session.js";
@@ -21,6 +23,49 @@ function isOperatorAction(request: FastifyRequest): boolean {
   if (!path.startsWith("/api/agent/")) return true;
   const route = request.routeOptions.url;
   return route === "/api/agent/upgrades/batch" || route === "/api/agent/nodes/:nodeId/upgrade";
+}
+
+/** Only project known choices on routes where the URL alone is ambiguous. */
+function auditAction(request: FastifyRequest): AuditAction | undefined {
+  // Failed JSON parsing can leave no body. Don't infer a default write mode.
+  if (request.method !== "DELETE" && (!request.body || typeof request.body !== "object" || Array.isArray(request.body))) return;
+  const body = optionalRecord(request.body);
+  switch (request.routeOptions.url) {
+    case "/api/nodes/setup-script":
+      return body.rotateCredential === true && (body.transport === "agent" || body.transport === undefined)
+        ? "rotate_credential" : "setup_script";
+    case "/api/ospf":
+    case "/api/ospf/:domainId":
+      if (request.method === "POST" || request.method === "PUT") return body.mode === "draft" ? "save_ospf_draft" : "apply_ospf";
+      break;
+    case "/api/source-policies/preview":
+      if (body.mode === "plan") return "source_policy_plan";
+      break;
+    case "/api/nodes/:nodeId":
+      if (request.method === "DELETE" && optionalRecord(request.query).force === "true") return "force_delete_node";
+      if (request.method === "PUT" && body.resync === true) return "resync_node";
+      break;
+    case "/api/sessions/:sessionId/control": {
+      const action = typeof body.action === "string" ? body.action.trim().toLowerCase() : "";
+      if (action === "enable" || action === "disable") return action === "enable" ? "enable_session" : "disable_session";
+    }
+  }
+}
+
+/** Inspect only the controller's typed envelope. Agent results can contain
+ * their own code fields and must not impersonate a controller commit. */
+function auditResult(route: string | undefined, status: number, payload: unknown): AuditResult | undefined {
+  if (route === "/api/agent/upgrades/batch" && status === 202) return "accepted";
+  if (!route || route.startsWith("/api/agent/")) return;
+  const response = optionalRecord(payload);
+  if (response.valid === false && (route.endsWith("/preview") || route === "/api/sessions/apply")) return "preflight_failed";
+  if (status < 400) return;
+  if (response.code === "DEPLOYMENT_CLEANUP_PENDING") return "cleanup_pending";
+  if (response.code === "COMMIT_OUTCOME_UNKNOWN" || response.code === "AUTH_COMMIT_OUTCOME_UNKNOWN") return "commit_unknown";
+  const rollback = optionalRecord(optionalRecord(response.deployment).rollback);
+  if (rollback.attempted === true && typeof rollback.succeeded === "boolean") {
+    return rollback.succeeded ? "rolled_back" : "rollback_pending";
+  }
 }
 
 function operationalMetrics(options: TelemetryOptions, audit: AuditWriter): string {
@@ -60,20 +105,37 @@ export function installTelemetry(app: FastifyInstance, options: TelemetryOptions
   const production = options.production ?? process.env.NODE_ENV === "production";
   const expected = token ? Buffer.from("Bearer " + token) : null;
   const recorded = new WeakSet<FastifyRequest>();
+  const results = new WeakMap<FastifyRequest, AuditResult>();
 
   app.addHook("onClose", () => audit.flush());
+  // A preview can span several megabytes. Retain only an enum before
+  // serialization and use the final HTTP status in onSend, including errors.
+  app.addHook("preSerialization", async (request, reply, payload) => {
+    if (isOperatorAction(request)) {
+      const result = auditResult(request.routeOptions.url, reply.statusCode, payload);
+      if (result) results.set(request, result);
+      else results.delete(request);
+    }
+    return payload;
+  });
   // Record at serialization, not socket completion. A committed write still
   // needs a receipt when the client disconnects before reading the response.
   app.addHook("onSend", async (request, reply, payload) => {
     if (!isOperatorAction(request) || recorded.has(request)) return payload;
     recorded.add(request);
+    const result = results.get(request);
+    const outcome = reply.statusCode >= 400 || result === "preflight_failed" ? "error" : "success";
+    const authenticated = wasAuthenticated(request);
+    reply.header(AUDIT_OUTCOME_HEADER, outcome);
     audit.record({
       requestId: request.id,
-      actor: wasAuthenticated(request) ? "admin" : "anonymous",
+      actor: authenticated ? "admin" : "anonymous",
       method: request.method,
       path: requestPath(request),
       status: reply.statusCode,
-      outcome: reply.statusCode >= 400 ? "error" : "success",
+      outcome,
+      action: authenticated ? auditAction(request) : undefined,
+      result,
       remoteAddress: request.ip ?? request.socket.remoteAddress ?? null,
       userAgent: request.headers["user-agent"] || null,
       detail: reply.statusCode >= 400 ? "HTTP " + reply.statusCode : null,

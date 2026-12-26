@@ -1,4 +1,4 @@
-import type { AuditEntry, AuditPage, AuditPageQuery } from "../packages/contracts/src/audit.js";
+import { auditSemantics, type AuditEntry, type AuditPage, type AuditPageQuery } from "../packages/contracts/src/audit.js";
 import { codedError } from "./errors.js";
 import {
   AUDIT_RETENTION, auditLimit, auditPage, checkedAuditQuery, replacements, revisionNumber, stateConflict, stateKey,
@@ -81,7 +81,8 @@ export class MemoryDatabase implements StateDatabase {
 
   async appendAuditEvent(event: AuditEventRecord): Promise<void> {
     const id = this.#nextAuditId++;
-    this.#audit[(id - 1) % AUDIT_RETENTION] = { ...structuredClone(event), id };
+    const { action, result, ...fields } = event;
+    this.#audit[(id - 1) % AUDIT_RETENTION] = { ...structuredClone(fields), ...auditSemantics({ action, result }), id };
   }
 
   async listAuditEvents(limit = 100): Promise<AuditEventRecord[]> {

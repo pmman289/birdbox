@@ -1,3 +1,4 @@
+import { auditSemantics } from "../packages/contracts/src/audit.js";
 import type { AuditEventRecord, StateDatabase } from "./database.js";
 import { errorContext, logger } from "./logger.js";
 import { redactDiagnostic, redactPath } from "./secret-redaction.js";
@@ -94,6 +95,7 @@ export class AuditWriter {
       path: safeText(input.path, 255) ?? "/",
       status: Number.isSafeInteger(input.status) ? input.status : 500,
       outcome: input.outcome,
+      ...auditSemantics(input),
       remoteAddress: safeText(input.remoteAddress, 128),
       userAgent: safeText(input.userAgent, 512),
       detail: safeText(input.detail, MAX_AUDIT_TEXT),

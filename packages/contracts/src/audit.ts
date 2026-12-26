@@ -1,5 +1,34 @@
+/** A failed preflight still carries its node diagnostics in a 2xx response. */
+export const AUDIT_OUTCOME_HEADER = "x-birdbox-audit-outcome";
+
+// Only operations sharing a method and path need a separate discriminator.
+const actions = [
+  "setup_script", "rotate_credential", "save_ospf_draft", "apply_ospf",
+  "source_policy_plan", "force_delete_node", "resync_node", "enable_session", "disable_session",
+] as const;
+const results = [
+  "preflight_failed", "cleanup_pending", "commit_unknown", "rolled_back", "rollback_pending", "accepted",
+] as const;
+export type AuditAction = typeof actions[number];
+export type AuditResult = typeof results[number];
+
+/** Legacy entries have neither field. Never project arbitrary text or keys from a payload. */
+export interface AuditSemantics {
+  action?: AuditAction;
+  result?: AuditResult;
+}
+
+export function auditSemantics(value: unknown): AuditSemantics {
+  if (!value || typeof value !== "object") return {};
+  const { action, result } = value as AuditSemantics;
+  return {
+    ...(action && actions.includes(action) ? { action } : {}),
+    ...(result && results.includes(result) ? { result } : {}),
+  };
+}
+
 /** Stable ordering by the database key, including multiple events in the same millisecond. */
-export interface AuditEntry {
+export interface AuditEntry extends AuditSemantics {
   /** Decimal text preserves the full unsigned BIGINT range in the browser. */
   id: string;
   occurredAt: string;
@@ -8,6 +37,7 @@ export interface AuditEntry {
   method: string;
   path: string;
   status: number;
+  /** Coarse filter. Errors include rejected preflights and writes requiring verification. */
   outcome: "success" | "error";
   remoteAddress: string | null;
   userAgent: string | null;

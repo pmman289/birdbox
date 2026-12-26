@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { auditPath, operationLabel, readPage } from "../apps/web/src/audit/audit-model.ts";
+import { auditPath, operationLabel, readPage, resultPresentation } from "../apps/web/src/audit/audit-model.ts";
 import { findDestinations, jumpItems } from "../apps/web/src/app/navigation.ts";
 
 test("audit search encodes literals, retains unsigned SQL cursors and shares server constraints", () => {
@@ -29,9 +29,34 @@ test("audit pages reject repeated cursors, malformed events and silently rounded
   for (const invalid of [
     null, { events: [] }, { ...page, nextBefore: row.id }, { ...page, events: [second, row] },
     { ...page, events: [row, row] }, { ...page, events: [{ ...row, id: Number(row.id) }] },
-    ...[{ status: "OK" }, { occurredAt: "NaN" }, { actor: "constructor" }, { outcome: "?" }, { path: {} }].map(patch =>
+    ...[{ status: "OK" }, { occurredAt: "NaN" }, { actor: "constructor" }, { outcome: "?" }, { path: {} },
+      { action: "constructor" }, { result: "untrusted-label" }].map(patch =>
       ({ events: [{ ...row, ...patch }], nextBefore: null })),
   ]) assert.throws(() => readPage(invalid));
+});
+
+test("audit shows action intent and operational guidance separately from the HTTP status", () => {
+  for (const [action, path, label] of [
+    ["setup_script", "nodes/setup-script", "生成节点准备脚本"],
+    ["rotate_credential", "nodes/setup-script", "轮换 Agent 凭据并生成脚本"],
+    ["save_ospf_draft", "ospf", "保存 OSPF 草稿"], ["apply_ospf", "ospf", "应用 OSPF 配置"],
+    ["source_policy_plan", "source-policies/preview", "预览源地址出口计划"],
+    ["enable_session", "sessions/a/control", "启动 BGP 会话"],
+    ["disable_session", "sessions/a/control", "停止 BGP 会话"],
+  ]) assert.equal(operationLabel({ method: "POST", path: "/api/" + path, action }), label);
+  for (const [result, label, tone] of [
+    ["preflight_failed", "预检未通过", "error"], ["cleanup_pending", "已提交待清理", "warning"],
+    ["commit_unknown", "提交结果未知", "warning"], ["rolled_back", "失败已回滚", "error"],
+    ["rollback_pending", "回滚未完成", "warning"], ["accepted", "已受理", "accepted"],
+  ]) {
+    const display = resultPresentation({ result, outcome: result === "accepted" ? "success" : "error" });
+    assert.equal(display.label, label);
+    assert.equal(display.tone, tone);
+    assert.ok(display.guidance);
+    if (result === "cleanup_pending" || result === "commit_unknown") assert.match(display.guidance, /避免重复提交/);
+  }
+  assert.equal(resultPresentation({ outcome: "success" }).label, "成功");
+  assert.equal(resultPresentation({ outcome: "error" }).label, "失败");
 });
 
 test("representative audit labels distinguish preflight, activation, layout and removal", () => {

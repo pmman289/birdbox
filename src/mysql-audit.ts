@@ -1,5 +1,5 @@
 import type { ResultSetHeader, RowDataPacket } from "mysql2/promise";
-import type { AuditEntry, AuditPage, AuditPageQuery } from "../packages/contracts/src/audit.js";
+import { auditSemantics, type AuditEntry, type AuditPage, type AuditPageQuery } from "../packages/contracts/src/audit.js";
 import { logger } from "./logger.js";
 import type { MySqlExecutor } from "./mysql-session.js";
 import { AUDIT_RETENTION, auditLimit, auditPage, checkedAuditQuery, type AuditEventRecord } from "./state-contract.js";
@@ -18,21 +18,27 @@ interface AuditRow extends RowDataPacket {
   detail: string | null;
 }
 
-function entry(row: AuditRow): AuditEntry {
-  let detail: string | null = null;
-  if (row.detail !== null) {
-    const parsed = typeof row.detail === "string" ? JSON.parse(row.detail) : row.detail;
-    detail = String(parsed && typeof parsed === "object" && "message" in parsed ? parsed.message ?? "" : parsed ?? "");
+/** The v2 JSON column also accepts historical scalars and {message} rows. */
+function readDetail(raw: unknown): Pick<AuditEntry, "detail" | "action" | "result"> {
+  const value: unknown = typeof raw === "string" ? JSON.parse(raw) : raw;
+  if (value && typeof value === "object") {
+    const message = "message" in value ? value.message : null;
+    return { detail: message == null ? null : String(message), ...auditSemantics(value) };
   }
+  return { detail: value == null ? null : String(value) };
+}
+
+function entry(row: AuditRow): AuditEntry {
   return {
     id: String(row.id), occurredAt: new Date(row.occurred_at).toISOString(),
     requestId: row.request_id, actor: row.actor, method: row.method, path: row.path,
     status: row.status, outcome: row.outcome, remoteAddress: row.remote_address,
-    userAgent: row.user_agent, detail,
+    userAgent: row.user_agent, ...readDetail(row.detail),
   };
 }
 
 export async function appendAuditEvent(connection: MySqlExecutor, event: AuditEventRecord): Promise<void> {
+  const meta = auditSemantics(event);
   const [result] = await connection.execute<ResultSetHeader>(
     `INSERT INTO birdbox_audit_events
       (occurred_at, request_id, actor, method, path, status, outcome, remote_address, user_agent, detail)
@@ -40,7 +46,7 @@ export async function appendAuditEvent(connection: MySqlExecutor, event: AuditEv
     [
       new Date(event.occurredAt), event.requestId, event.actor, event.method, event.path, event.status,
       event.outcome, event.remoteAddress, event.userAgent,
-      event.detail === null ? null : JSON.stringify({ message: event.detail }),
+      event.detail === null && !meta.action && !meta.result ? null : JSON.stringify({ message: event.detail, ...meta }),
     ],
   );
   // Base the sweep on the durable sequence so restarts don't reset retention.

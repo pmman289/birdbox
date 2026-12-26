@@ -15,7 +15,7 @@ export function useAuditLog(active: () => boolean) {
   let current: AbortController | undefined;
   const dirty = computed(() => applied.value !== JSON.stringify(filters));
 
-  async function fetchPage(cursors: string[]): Promise<void> {
+  async function fetchPage(cursors: string[]): Promise<boolean> {
     current?.abort();
     const controller = new AbortController();
     current = controller;
@@ -25,13 +25,15 @@ export function useAuditLog(active: () => boolean) {
     const key = JSON.stringify(filters);
     try {
       const body = await api<unknown>(auditPath(filters, before), { signal: controller.signal });
-      if (controller.signal.aborted) return;
+      if (controller.signal.aborted) return false;
       const result = readPage(body, before);
       page.value = result;
       history.value = cursors;
       applied.value = key;
+      return true;
     } catch (reason) {
       if (!controller.signal.aborted) error.value = reason instanceof Error ? reason.message : "读取审计记录失败";
+      return false;
     } finally {
       if (current === controller) {
         current = undefined;
@@ -45,12 +47,12 @@ export function useAuditLog(active: () => boolean) {
     Object.assign(filters, empty);
     search();
   }
-  function previous(): void {
-    if (!dirty.value && history.value.length) void fetchPage(history.value.slice(0, -1));
+  function previous() {
+    if (!pending.value && !dirty.value && history.value.length) return fetchPage(history.value.slice(0, -1));
   }
-  function next(): void {
+  function next() {
     const cursor = page.value?.nextBefore;
-    if (!dirty.value && cursor) void fetchPage([...history.value, cursor]);
+    if (!pending.value && !dirty.value && cursor) return fetchPage([...history.value, cursor]);
   }
   watch(active, visible => {
     if (!visible) current?.abort();

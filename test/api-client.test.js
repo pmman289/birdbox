@@ -447,3 +447,17 @@ test("eBGP preflight diagnostics returned as HTTP 422 explain the failed check",
       e instanceof ApiError && e.status === 422 && !e.unknownOutcome && e.message.includes("line 42"));
   }
 });
+
+test("a failed business preflight remains readable and links to the matching audit event even on HTTP 200", async t => {
+  const id = "300fb726-cacc-4484-a0d4-d02aa77c6776";
+  const body = { valid: false, configs: [{ nodeId: "first", validation: { ok: false } }] };
+  const browser = installBrowserFakes(async () => Response.json(body, {
+    headers: { "x-request-id": id, "x-birdbox-audit-outcome": "error" },
+  }));
+  t.after(browser.restore);
+  const options = { method: "POST", body: "{}", mutationWait: false };
+  assert.deepEqual(await api("/api/ospf/preview", options), body);
+  await api("/api/ospf/render", options);
+  await api("/api/dashboard");
+  assert.deepEqual(browser.events.map(event => [event.type, event.detail]), [["birdbox:operation-failed", { id }]]);
+});

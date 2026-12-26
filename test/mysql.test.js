@@ -314,6 +314,20 @@ test("MySQL audit keyset pagination is literal and precise above Number.MAX_SAFE
     assert.deepEqual(second.events.map(item => item.id), ["9007199254740993"]);
     assert.equal(second.nextBefore, null);
     assert.deepEqual(await listAuditPage(connection, { ...query, before: "9007199254740993" }), { events: [], nextBefore: null });
+    const rejected = {
+      occurredAt: "2026-12-25T00:00:00.000Z", requestId: "rejected", actor: "admin", method: "POST",
+      path: "/api/ospf/preview", status: 200, outcome: "error", result: "preflight_failed",
+      remoteAddress: null, userAgent: null, detail: null,
+    };
+    const committed = { ...rejected, path: "/api/ospf", action: "apply_ospf", result: "cleanup_pending",
+      requestId: "committed", status: 503, detail: "HTTP 503" };
+    await appendAuditEvent(connection, rejected);
+    await appendAuditEvent(connection, committed);
+    const failed = await listAuditPage(connection, { outcome: "error", limit: 25 });
+    assert.deepEqual(failed.events, [
+      { ...committed, id: "9007199254740999" }, { ...rejected, id: "9007199254740998" },
+    ]);
+    assert.equal(failed.nextBefore, null);
   } finally {
     connection.destroy(); // Releases only this session's temporary table.
   }

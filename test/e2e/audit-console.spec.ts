@@ -89,12 +89,20 @@ test("审计游标翻页不重复，短暂中断后可恢复", async ({ page }) 
   await more.click();
   const cursor = new URL((await next).url()).searchParams.get("before")!;
   await expect(page.locator(".audit-pagination")).toContainText("第 2 页");
+  const status = page.locator(".audit-pagination [role=status]");
+  await expect(status).toHaveAttribute("aria-live", "polite");
+  await expect(status).toHaveAttribute("aria-atomic", "true");
+  await expect(status).toContainText(/第 2 页 · 本页 \d+ 条/);
+  await expect(grid.locator(".audit-row").first()).toBeFocused();
+  await expect(grid.locator(".audit-row").first()).toBeInViewport({ ratio: 0.95 });
   const ids = await page.request.get("/api/audit/page?search=/api/defines/preview&before=" + cursor);
   const rest = await ids.json();
   expect(rest.events.length).toBeGreaterThanOrEqual(1);
   expect(rest.events.every((row: { id: string }) => BigInt(row.id) < BigInt(cursor))).toBe(true);
   await page.getByRole("button", { name: "上一页" }).click();
   await expect(page.locator(".audit-pagination")).toContainText("第 1 页");
+  await expect(grid.locator(".audit-row").first()).toBeFocused();
+  await expect(grid.locator(".audit-row").first()).toBeInViewport({ ratio: 0.95 });
   await page.route("**/api/audit/page?**", route => route.abort("connectionreset"), { times: 1 });
   await page.getByRole("button", { name: "刷新记录" }).click();
   await expect(page.locator(".audit-log [role=alert]")).toContainText("保留上一次");
@@ -102,4 +110,50 @@ test("审计游标翻页不重复，短暂中断后可恢复", async ({ page }) 
   await page.getByRole("button", { name: "重试查询" }).click();
   await expect(page.locator(".audit-log [role=alert]")).toHaveCount(0);
   await expect(page.locator(".audit-pagination")).toContainText("第 1 页");
+});
+
+test("iBGP 预检返回 200 仍可按异常请求编号查看，待清理与未知结果有独立提示", async ({ page }) => {
+  await signIn(page);
+  const requestId = "290981c8-7a8b-48bd-a726-6f399862c617";
+  await page.route("**/api/ibgp-domains/preview", route => route.fulfill({
+    status: 200, headers: { "x-request-id": requestId, "x-birdbox-audit-outcome": "error" },
+    json: {
+      valid: false, domain: route.request().postDataJSON(), sessions: [], sides: [], affectedNodeIds: ["edge"],
+      configs: [{ nodeId: "edge", nodeName: "Edge", validation: { ok: false, stderr: "候选配置校验失败" } }],
+    },
+  }));
+  const row = {
+    id: "3", requestId, actor: "admin", occurredAt: "2026-12-26T00:00:00.000Z", path: "/api/ibgp-domains/preview",
+    method: "POST", status: 200, outcome: "error", result: "preflight_failed",
+    userAgent: null, remoteAddress: null, detail: null,
+  };
+  const rows = [
+    row, { ...row, id: "2", requestId: "commit", path: "/api/ospf", status: 503, action: "apply_ospf", result: "cleanup_pending" },
+    { ...row, id: "1", requestId: "unknown", path: "/api/nodes/setup-script", status: 503, action: "rotate_credential", result: "commit_unknown" },
+  ];
+  await page.route("**/api/audit/page?**", route => {
+    const query = new URL(route.request().url()).searchParams;
+    const events = !query.has("search") ? rows : query.get("search") === requestId && query.get("outcome") === "error" ? [row] : [];
+    return route.fulfill({ json: { events, nextBefore: null } });
+  });
+  await page.locator("#ibgpWorkspaceTab").click();
+  await page.getByRole("button", { name: "新建域", exact: true }).click();
+  await page.getByRole("button", { name: /^保存域/ }).last().click();
+  const review = page.getByRole("dialog", { name: "保存前预检" });
+  await expect(review).toContainText("预检失败");
+  await review.getByRole("button", { name: "取消", exact: true }).click();
+  await page.locator("#auditWorkspaceTab").click();
+  const results = page.locator(".audit-row");
+  await expect(results).toHaveCount(3);
+  await expect(results.nth(1)).toContainText("已提交待清理 · 503");
+  await expect(results.nth(2)).toContainText("提交结果未知 · 503");
+  await results.nth(1).click();
+  await expect(page.getByRole("dialog", { name: "应用 OSPF 配置" })).toContainText("避免重复提交");
+  await page.keyboard.press("Escape");
+  await expect(page.locator(".audit-lookup")).toContainText(requestId);
+  await page.locator(".audit-lookup").click();
+  await expect(results).toHaveCount(1);
+  await expect(results).toContainText("预检未通过 · 200");
+  await results.click();
+  await expect(page.getByRole("dialog", { name: "预检 iBGP 域" })).toContainText(requestId);
 });

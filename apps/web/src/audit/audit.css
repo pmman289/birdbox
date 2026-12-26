@@ -4,7 +4,7 @@
 .audit-title p { margin: 5px 0 0; font-size: 13px; color: var(--muted); }
 .audit-title button { flex-shrink: 0; }
 .audit-surface { background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius); overflow: clip; }
-.audit-filters { display: grid; grid-template-columns: minmax(180px, 1fr) minmax(120px, .36fr) minmax(110px, .34fr) auto auto; gap: 10px; padding: 16px 20px; }
+.audit-filters { display: grid; grid-template-columns: minmax(180px, 1fr) minmax(120px, .36fr) minmax(136px, .34fr) auto auto; gap: 10px; padding: 16px 20px; }
 .audit-query { position: relative; }
 .audit-query svg { position: absolute; top: 11px; left: 12px; color: var(--muted); }
 .audit-query input { padding-left: 36px; }
@@ -13,8 +13,9 @@
 .audit-lookup:hover { text-decoration: underline; }
 .audit-log .dashboard-alert { margin: 0 16px 16px; }
 .audit-results ul { margin: 0; padding: 0; list-style: none; }
+.audit-results, .audit-row { scroll-margin-block-start: 14px; }
 .audit-columns, .audit-row {
-  display: grid; grid-template-columns: 150px minmax(0, 1fr) minmax(142px, 24%) 90px 16px; gap: 20px;
+  display: grid; grid-template-columns: 150px minmax(0, 1fr) minmax(142px, 24%) 144px 16px; gap: 20px;
   padding: 12px 20px; width: 100%; align-items: center; text-align: left; color: var(--muted);
   border: 0; border-top: 1px solid var(--line); font-size: 13px; background: var(--surface);
 }
@@ -28,6 +29,8 @@
 .audit-result { display: inline-flex; align-items: center; gap: 6px; font-weight: 550; font-size: 13px; }
 .audit-result.success { color: var(--positive); }
 .audit-result.error { color: var(--red); }
+.audit-result.warning { color: var(--amber); }
+.audit-result.accepted { color: var(--accent); }
 .audit-result i { width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
 .audit-pagination { padding: 14px 20px; border-top: 1px solid var(--line); font-size: 13px; gap: 8px; }
 .audit-pagination span { margin-right: auto; color: var(--muted); }
@@ -46,7 +49,7 @@ dialog.audit-dialog { width: min(570px, calc(100vw - 32px)); padding: clamp(16px
   .audit-filters { grid-template-columns: 1fr 1fr auto auto; gap: 8px; padding: 12px; }
   .audit-query { grid-column: 1 / -1; }
   .audit-columns { display: none; }
-  .audit-row { grid-template-columns: 1fr auto; gap: 6px; padding: 14px; }
+  .audit-row { grid-template-columns: minmax(0, 1fr) auto; gap: 6px; padding: 14px; }
   .audit-row > .ui-icon { display: none; }
   .audit-row time { font-size: 12px; }
   .audit-action { grid-row: 2; grid-column: 1 / -1; }
@@ -58,7 +61,7 @@ dialog.audit-dialog { width: min(570px, calc(100vw - 32px)); padding: clamp(16px
   .audit-pagination { padding: 12px; }
 }
 @media (max-width: 500px) {
-  .audit-filters { grid-template-columns: 1fr 1fr; }
+  .audit-filters { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .audit-title { align-items: start; }
   .audit-title h2 { font-size: 19px; }
   .audit-pagination { font-size: 12px; }

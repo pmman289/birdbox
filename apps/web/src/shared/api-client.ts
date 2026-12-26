@@ -1,3 +1,4 @@
+import { AUDIT_OUTCOME_HEADER } from "../../../../packages/contracts/src/audit.js";
 import { dispatchAuthRequired } from "./events";
 import { hasWriteReceipt, rotatesCredential } from "./write-receipts";
 import type { MutationWaitPresentation } from "./interaction-state";
@@ -179,7 +180,8 @@ export async function api<Response>(path: string, options: ApiRequestOptions = {
     signal.throwIfAborted();
     const id = response.headers?.get("x-request-id");
     const correlation = id && /^[0-9a-f-]{36}$/i.test(id) ? id : null;
-    if (correlation && !response.ok && kind !== "read" && pathname !== "/api/ospf/render") {
+    const auditFailed = response.headers?.get(AUDIT_OUTCOME_HEADER) === "error";
+    if (correlation && (!response.ok || auditFailed) && kind !== "read" && pathname !== "/api/ospf/render") {
       window.dispatchEvent(new CustomEvent("birdbox:operation-failed", { detail: { id: correlation } }));
     }
     let data: unknown;

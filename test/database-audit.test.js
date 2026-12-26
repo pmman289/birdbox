@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { MemoryDatabase, MySqlDatabase } from "../src/database.js";
+import { appendAuditEvent, listAuditEvents, listAuditPage } from "../src/mysql-audit.js";
 
 function event(id, changes = {}) {
   return {
@@ -83,4 +84,40 @@ test("MySQL audit keeps large identifiers exact and treats LIKE metacharacters a
   assert.deepEqual(page.events.map(item => item.id), ["18446744073709551614", "18446744073709551613"]);
   assert.equal(page.nextBefore, "18446744073709551613");
   assert.equal(page.events[0].detail, "denied");
+});
+
+test("audit metadata round-trips with old messages, null detail and no arbitrary action or result strings", async () => {
+  const memory = new MemoryDatabase();
+  const rows = [];
+  const connection = {
+    async execute(sql, values) {
+      if (sql.startsWith("INSERT")) {
+        const [occurred_at, request_id, actor, method, path, status, outcome, remote_address, user_agent, detail] = values;
+        rows.push({ id: String(rows.length + 1), occurred_at, request_id, actor, method, path, status, outcome, remote_address, user_agent, detail });
+        return [{ insertId: rows.length }];
+      }
+      return [rows.toReversed()];
+    },
+  };
+  for (const changes of [
+    {}, { detail: "legacy" }, { path: "/api/nodes/setup-script", action: "rotate_credential" },
+    { path: "/api/ospf", status: 503, outcome: "error", result: "commit_unknown", action: "save_ospf_draft", detail: "HTTP 503" },
+    { action: "untrusted-raw-label", result: "constructor" },
+  ]) {
+    const input = event(rows.length, changes);
+    await appendAuditEvent(connection, input);
+    await memory.appendAuditEvent(input);
+  }
+  assert.deepEqual(rows.map(row => row.detail && JSON.parse(row.detail)), [
+    null, { message: "legacy" }, { message: null, action: "rotate_credential" },
+    { message: "HTTP 503", action: "save_ospf_draft", result: "commit_unknown" }, null,
+  ]);
+  assert.deepEqual(await listAuditEvents(connection, 100), await memory.listAuditEvents());
+  assert.deepEqual(await listAuditPage(connection, { limit: 25 }), await memory.listAuditPage({ limit: 25 }));
+  rows.push({ ...rows[0], id: "6", detail: JSON.stringify("legacy scalar") },
+    { ...rows[0], id: "7", detail: { message: "legacy object", result: "untrusted-raw-label" } });
+  const [object, scalar] = await listAuditEvents(connection, 100);
+  assert.equal(object.detail, "legacy object");
+  assert.equal(object.result, undefined);
+  assert.equal(scalar.detail, "legacy scalar");
 });

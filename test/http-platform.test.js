@@ -3,7 +3,7 @@ import path from "node:path";
 import test from "node:test";
 import { setImmediate } from "node:timers/promises";
 
-import { parseAuditPageQuery } from "../packages/contracts/src/audit.js";
+import { AUDIT_OUTCOME_HEADER, parseAuditPageQuery } from "../packages/contracts/src/audit.js";
 import { MemoryDatabase } from "../src/database.js";
 import { createHttpApplication } from "../src/http/application.js";
 import { AttemptWindow } from "../src/http/auth-attempts.js";
@@ -71,6 +71,133 @@ test("the audit API serves a protected keyset page, redacts diagnostics and iden
   assert.equal((await get("/api/audit/events?limit=1e1")).statusCode, 400);
 });
 
+test("audit classifies a rejected 2xx preflight by request ID without altering its response", async t => {
+  const preview = async body => ({ status: 200, payload: {
+    valid: body.pass === true, previewId: "private-preview-id",
+    configs: [{ config: "unpublished-draft", validation: { stderr: "private-node-diagnostic" } }],
+  } });
+  const { app, database, headers, get } = await fixture(t, {
+    mutationService: { previewIbgpDomain: preview, previewOspfDomain: preview, previewStatic: preview },
+  });
+  for (const kind of ["ibgp-domains", "ospf", "statics"]) {
+    for (const pass of [false, true]) {
+      const response = await app.inject({ method: "POST", url: "/api/" + kind + "/preview", headers,
+        payload: { pass, action: "rotate_credential", code: "COMMIT_OUTCOME_UNKNOWN", token: "private-input" } });
+      assert.equal(response.statusCode, 200);
+      assert.equal(response.json().valid, pass);
+      assert.equal(response.json().configs[0].validation.stderr, "private-node-diagnostic");
+      const outcome = pass ? "success" : "error";
+      assert.equal(response.headers[AUDIT_OUTCOME_HEADER], outcome);
+      await setImmediate();
+      const requestId = response.headers["x-request-id"];
+      const query = "/api/audit/page?outcome=" + outcome + "&search=" + requestId;
+      const { events } = (await get(query)).json();
+      assert.equal(events.length, 1);
+      assert.equal(events[0].status, 200);
+      assert.equal(events[0].requestId, requestId);
+      assert.equal(events[0].result, pass ? undefined : "preflight_failed");
+      assert.equal(events[0].action, undefined);
+    }
+  }
+  const records = await database.listAuditEvents();
+  assert.equal(records.length, 6);
+  assert.doesNotMatch(JSON.stringify(records), /private-|unpublished|rotate_credential|COMMIT_OUTCOME_UNKNOWN/);
+  assert.equal((await get("/api/audit/page")).headers[AUDIT_OUTCOME_HEADER], undefined);
+});
+
+test("audit distinguishes committed, unknown, rolled-back and ordinary failures without diagnostic text", async t => {
+  const codes = [
+    ["DEPLOYMENT_CLEANUP_PENDING", "cleanup_pending", { applied: true }],
+    ["COMMIT_OUTCOME_UNKNOWN", "commit_unknown"],
+    ["AUTH_COMMIT_OUTCOME_UNKNOWN", "commit_unknown"],
+    ["NODE_UNAVAILABLE", "rolled_back", { rollback: { attempted: true, succeeded: true } }],
+    ["NODE_UNAVAILABLE", "rollback_pending", { rollback: { attempted: true, succeeded: false } }],
+    ["CUSTOM_CODE_UNFIT_FOR_AUDIT", undefined],
+  ];
+  let index = 0;
+  const failed = async () => {
+    const [code, , deployment] = codes[index++];
+    throw Object.assign(new Error("private-failure-contents"), { status: 503, code, deployment });
+  };
+  t.mock.method(console, "error", () => {});
+  const { app, database, headers } = await fixture(t, {
+    mutationService: { createOspfDomain: failed },
+    authStore: { isAuthenticated: async () => true, changePassword: failed },
+  });
+  for (const [code, result] of codes) {
+    const url = code.startsWith("AUTH_") ? "/api/auth/password" : "/api/ospf";
+    const response = await app.inject({ method: "POST", url, headers, payload: { password: "private-input" } });
+    assert.equal(response.statusCode, 503);
+    assert.equal(response.json().code, code);
+    assert.equal(response.headers[AUDIT_OUTCOME_HEADER], "error");
+    await setImmediate();
+    const [record] = await database.listAuditEvents(1);
+    assert.equal(record.requestId, response.headers["x-request-id"]);
+    assert.equal(record.outcome, "error");
+    assert.equal(record.result, result);
+    assert.equal(record.detail, "HTTP 503");
+  }
+  assert.doesNotMatch(JSON.stringify(await database.listAuditEvents()), /private-|CUSTOM_CODE_UNFIT_FOR_AUDIT/);
+});
+
+test("audit stores only allowlisted action flags on overloaded endpoints, never the body or query", async t => {
+  const saved = async () => ({ status: 200, payload: { ok: true, script: "private-output", action: "ignored" } });
+  const { app, database, headers } = await fixture(t, {
+    mutationService: {
+      createNodeSetupScript: saved, createOspfDomain: saved, updateOspfDomain: saved,
+      previewSourcePolicy: saved, updateNode: saved, deleteNode: saved,
+    },
+    agentBroker: { currentRegistration: () => null, startBatchUpgrade: () => ({}) },
+  });
+  for (const [method, path, payload, action] of [
+    ["POST", "nodes/setup-script", {}, "setup_script"],
+    ["POST", "nodes/setup-script", { rotateCredential: true }, "rotate_credential"],
+    ["POST", "nodes/setup-script", { rotateCredential: "true" }, "setup_script"],
+    ["POST", "nodes/setup-script", { transport: "ssh", rotateCredential: true }, "setup_script"],
+    ["POST", "ospf", { mode: "draft" }, "save_ospf_draft"],
+    ["PUT", "ospf/core", { mode: "draft" }, "save_ospf_draft"],
+    ["POST", "ospf", {}, "apply_ospf"],
+    ["PUT", "ospf/core", { mode: "apply" }, "apply_ospf"],
+    ["POST", "source-policies/preview", { mode: "plan" }, "source_policy_plan"],
+    ["PUT", "nodes/core", { resync: true }, "resync_node"],
+    ["DELETE", "nodes/core?force=true&token=private-query", {}, "force_delete_node"],
+    ["DELETE", "nodes/core", { force: true }, undefined],
+  ]) {
+    const response = await app.inject({ method, url: "/api/" + path, headers,
+      payload: { ...payload, result: "preflight_failed", action: "private-action", password: "private-input" } });
+    assert.equal(response.statusCode, 200);
+    await setImmediate();
+    const [record] = await database.listAuditEvents(1);
+    assert.equal(record.action, action, path);
+    assert.equal(record.result, undefined);
+    assert.equal(record.outcome, "success");
+  }
+  const job = await app.inject({ method: "POST", url: "/api/agent/upgrades/batch", headers,
+    payload: { nodes: [{ nodeId: "core" }] } });
+  assert.equal(job.statusCode, 202);
+  await setImmediate();
+  const records = await database.listAuditEvents();
+  assert.equal(records[0].result, "accepted");
+  assert.doesNotMatch(JSON.stringify(records), /private-|\?|preflight_failed/);
+});
+
+test("a request rejected before authentication does not claim an action or retain the proposed inputs", async t => {
+  const { app, database } = await fixture(t);
+  const response = await app.inject({
+    method: "POST", url: "/api/ospf?token=private-query", payload: { mode: "draft", password: "private-input" },
+  });
+  assert.equal(response.statusCode, 401);
+  assert.equal(response.headers[AUDIT_OUTCOME_HEADER], "error");
+  await setImmediate();
+  const [record] = await database.listAuditEvents();
+  assert.equal(record.actor, "anonymous");
+  assert.equal(record.status, 401);
+  assert.equal(record.action, undefined);
+  assert.equal(record.result, undefined);
+  assert.equal(record.path, "/api/ospf");
+  assert.doesNotMatch(JSON.stringify(record), /private-/);
+});
+
 test("readiness distinguishes recovery, storage failures and graceful shutdown from agent liveness", async t => {
   let recovery = "idle", stopping = false, online = true;
   const { get } = await fixture(t, {
@@ -95,7 +222,7 @@ test("a session control checks the latest revision and protocol identity inside 
   let locked = false;
   let afterLock = session;
   let checks = 0, acquisitions = 0;
-  const { app, headers } = await fixture(t, {
+  const { app, headers, database } = await fixture(t, {
     store: {
       read: async () => ({ revision: locked ? 15 : 14, sessions: [locked ? afterLock : session], nodes: [] }),
       revisionOf(state) {
@@ -127,6 +254,9 @@ test("a session control checks the latest revision and protocol identity inside 
   const disabled = await control({ action: "enable" });
   assert.equal(disabled.statusCode, 409);
   assert.match(disabled.json().error, /配置已停用/);
+  await setImmediate();
+  const latest = await database.listAuditEvents(2);
+  assert.deepEqual(latest.map(item => [item.action, item.outcome]), [["enable_session", "error"], ["disable_session", "error"]]);
 });
 
 test("JSON parsing, query validation and origin checks precede application actions", async t => {

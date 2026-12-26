@@ -1,16 +1,18 @@
 <script setup lang="ts">
-import { nextTick, ref, shallowRef } from "vue";
+import { computed, nextTick, ref, shallowRef } from "vue";
 import type { AuditEntry } from "@birdbox/contracts/audit";
 import { copyText } from "../shared/copy-text";
 import { dispatchToast } from "../shared/events";
 import UiIcon from "../shared/UiIcon.vue";
-import { actorNames, operationLabel } from "./audit-model";
+import { actorNames, operationLabel, resultPresentation } from "./audit-model";
 import { useAuditLog } from "./use-audit-log";
 
 const props = defineProps<{ active: boolean; failedRequest?: string }>();
 const { filters, pending, dirty, page, error, history, search, reset, next, previous } = useAuditLog(() => props.active);
 const selected = shallowRef<AuditEntry>();
+const selectedResult = computed(() => selected.value && resultPresentation(selected.value));
 const dialog = ref<HTMLDialogElement>();
+const results = ref<HTMLElement>();
 const time = new Intl.DateTimeFormat("zh-CN", {
   year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false,
 });
@@ -23,6 +25,14 @@ function lookup(): void {
   if (!props.failedRequest) return;
   Object.assign(filters, { actor: "", outcome: "error", search: props.failedRequest });
   search();
+}
+async function turnPage(load: typeof next): Promise<void> {
+  if (!await load()) return;
+  await nextTick();
+  if (!props.active || !results.value || pending.value || dirty.value || selected.value) return;
+  const target = results.value.querySelector<HTMLButtonElement>(".audit-row") ?? results.value;
+  target.focus({ preventScroll: true });
+  target.scrollIntoView({ block: "start", inline: "nearest", behavior: "instant" });
 }
 async function copy(id: string): Promise<void> {
   try {
@@ -53,19 +63,19 @@ async function copy(id: string): Promise<void> {
           <option v-for="(name, actor) in actorNames" :key="actor" :value="actor">{{ name }}</option>
         </select>
         <select v-model="filters.outcome" aria-label="处理结果">
-          <option value="">全部结果</option><option value="success">成功</option><option value="error">失败</option>
+          <option value="">全部结果</option><option value="success">成功或已受理</option><option value="error">失败或待核对</option>
         </select>
         <button class="primary-button" type="submit">查询</button>
         <button class="secondary-button" type="button" @click="reset">重置</button>
       </form>
       <button v-if="failedRequest" class="audit-lookup" type="button" @click="lookup">
-        <UiIcon name="search" :size="16" />查看最近一次失败操作 <code>{{ failedRequest }}</code>
+        <UiIcon name="search" :size="16" />查看最近一次失败或待核对的操作 <code>{{ failedRequest }}</code>
       </button>
       <div v-if="error" class="dashboard-alert" role="alert">
         <span>{{ error }}{{ page ? '。当前保留上一次查询结果。' : '' }}</span>
         <button type="button" class="secondary-button" @click="search">重试查询</button>
       </div>
-      <div v-if="page" class="audit-results" :aria-busy="pending">
+      <div v-if="page" ref="results" class="audit-results" :aria-busy="pending" role="region" aria-label="查询结果" tabindex="-1">
         <div v-if="page.events.length" class="audit-columns" aria-hidden="true">
           <span>时间</span><span>操作与接口</span><span>操作者与来源</span><span>处理结果</span><span></span>
         </div>
@@ -77,8 +87,8 @@ async function copy(id: string): Promise<void> {
                 <code>{{ event.method }} {{ event.path }}</code>
               </span>
               <span class="audit-actor">{{ actorNames[event.actor] }}<code>{{ event.remoteAddress || '无来源地址' }}</code></span>
-              <span :class="['audit-result', event.outcome]">
-                <i aria-hidden="true"></i>{{ event.outcome === 'success' ? '成功' : '失败' }} · {{ event.status }}
+              <span :class="['audit-result', resultPresentation(event).tone]">
+                <i aria-hidden="true"></i>{{ resultPresentation(event).label }} · {{ event.status }}
               </span>
               <UiIcon name="next" :size="16" />
             </button>
@@ -90,19 +100,20 @@ async function copy(id: string): Promise<void> {
         </div>
       </div>
       <footer class="audit-pagination">
-        <span role="status">{{ pending ? '正在查询…' : dirty && page ? '筛选条件已更改，请查询' : page ? '第 ' + (history.length + 1) + ' 页 · 本页 ' + page.events.length + ' 条' : '' }}</span>
-        <button type="button" class="secondary-button" :disabled="pending || dirty || !history.length" @click="previous">上一页</button>
-        <button type="button" class="secondary-button" :disabled="pending || dirty || !page?.nextBefore" @click="next">下一页</button>
+        <span role="status" aria-live="polite" aria-atomic="true">{{ pending ? '正在查询…' : dirty && page ? '筛选条件已更改，请查询' : page ? '第 ' + (history.length + 1) + ' 页 · 本页 ' + page.events.length + ' 条' : '' }}</span>
+        <button type="button" class="secondary-button" :disabled="pending || dirty || !history.length" @click="turnPage(previous)">上一页</button>
+        <button type="button" class="secondary-button" :disabled="pending || dirty || !page?.nextBefore" @click="turnPage(next)">下一页</button>
       </footer>
     </div>
     <dialog ref="dialog" class="editor-dialog audit-dialog" aria-labelledby="auditHeading" @close="selected = undefined">
-      <template v-if="selected">
+      <template v-if="selected && selectedResult">
         <header><h2 id="auditHeading">{{ operationLabel(selected) }}</h2>
           <button class="icon-button" type="button" aria-label="关闭操作详情" autofocus @click="dialog?.close()"><UiIcon name="close" /></button>
         </header>
         <div class="form-notice-slot"></div>
         <dl>
-          <dt>处理结果</dt><dd :class="['audit-result', selected.outcome]">{{ selected.outcome === 'success' ? '成功' : '失败' }} · HTTP {{ selected.status }}</dd>
+          <dt>处理结果</dt><dd :class="['audit-result', selectedResult.tone]">{{ selectedResult.label }} · HTTP {{ selected.status }}</dd>
+          <template v-if="selectedResult.guidance"><dt>处理建议</dt><dd>{{ selectedResult.guidance }}</dd></template>
           <dt>发生时间</dt><dd><time :datetime="selected.occurredAt">{{ time.format(new Date(selected.occurredAt)) }} · {{ time.resolvedOptions().timeZone }}</time></dd>
           <dt>操作者</dt><dd>{{ actorNames[selected.actor] }}</dd>
           <dt>来源地址</dt><dd><code>{{ selected.remoteAddress || '—' }}</code></dd>
