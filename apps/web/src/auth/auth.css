@@ -87,3 +87,14 @@ button.auth-submit .ui-icon { margin: 0; transition: transform .18s var(--ease);
   .auth-content { padding-block: 14px; }
   .auth-panel form { gap: 14px; }
 }
+@media (max-height: 440px) {
+  .auth-top { padding-block: 4px; }
+  .auth-content { padding-block: 4px 10px; }
+  .auth-heading { margin-bottom: 12px; }
+  .auth-heading h1 { font-size: 22px; }
+  .auth-heading p { margin-top: 3px; }
+  .auth-panel form { gap: 9px; }
+  .auth-panel .field { gap: 4px; }
+  button.auth-submit { margin-top: 3px; }
+  .auth-version { padding-block: 4px; }
+}

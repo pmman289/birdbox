@@ -1,4 +1,5 @@
 import { expect, test } from "@playwright/test";
+import { signIn } from "./session";
 test.afterEach(async ({ page }) => { await page.unrouteAll({ behavior: 'ignoreErrors' }); await page.request.post('/api/auth/logout'); });
 
 test("Vue 认证壳完成认证、退出和重新登录", async ({ page }, testInfo) => {
@@ -102,4 +103,41 @@ test("Vue 认证壳完成认证、退出和重新登录", async ({ page }, testI
   await expect(page.locator("#sessionEditorApp #protocolName")).toHaveValue("e2e_peer");
   await expect(localAddress).not.toHaveValue("192.0.2.10");
   expect(pageErrors).toEqual([]);
+});
+
+test("账户列表加载失败会隐藏空状态，注销后复查失败则锁定旧记录直到重读", async ({ page }) => {
+  await signIn(page);
+  const current = { id: "current", address: "127.0.0.1", userAgent: "此浏览器", createdAt: 1, expiresAt: Date.now() + 60_000, current: true };
+  let reads = 0;
+  let writes = 0;
+  await page.route("**/api/auth/sessions", async route => {
+    reads++;
+    if (reads === 1 || reads === 3) return route.abort("connectionreset");
+    const other = { ...current, id: "former", userAgent: "已注销的另一台设备", current: false };
+    return route.fulfill({ json: { sessions: reads === 2 ? [current, other] : [current] } });
+  });
+  await page.route("**/api/auth/sessions/former", route => {
+    expect(route.request().method()).toBe("DELETE");
+    writes++;
+    return route.fulfill({ json: { ok: true, current: false } });
+  });
+  await page.locator("#accountButton").click();
+  const panel = page.locator(".account-session-section");
+  const reload = panel.getByRole("button", { name: "重新加载" });
+  await expect(panel).toContainText("加载失败");
+  await expect(panel).not.toContainText("没有有效登录会话");
+  await reload.click();
+  const revoke = panel.getByRole("button", { name: "注销", exact: true });
+  await expect(revoke).toBeEnabled();
+  page.once("dialog", dialog => dialog.accept());
+  await revoke.click();
+  await expect(panel).toContainText("列表可能已过期");
+  await expect(panel).toContainText("上次读取的记录");
+  await expect(revoke).toBeDisabled();
+  await expect(panel.getByRole("button", { name: "注销其他会话" })).toBeDisabled();
+  await expect(panel.getByRole("button", { name: "退出此会话" })).toBeDisabled();
+  await reload.click();
+  await expect(revoke).toHaveCount(0);
+  await expect(panel.getByRole("button", { name: "退出此会话" })).toBeEnabled();
+  expect(writes).toBe(1);
 });

@@ -99,6 +99,7 @@ onBeforeUnmount(() => {
             :aria-expanded="expanded" :title="health.text" aria-controls="globalStateTooltip"
             :aria-label="health.text + '，查看节点状态详情'" @click="expanded = !expanded">
             <i aria-hidden="true"></i><span>{{ health.text }}</span><UiIcon name="down" :size="13" />
+            <UiIcon v-if="health.status === 'warning' || health.status === 'error'" class="health-alert-icon" name="warning" :size="18" />
           </button>
           <div v-show="expanded" id="globalStateTooltip" class="global-state-tooltip" role="region"
             aria-label="节点状态详情" tabindex="0">

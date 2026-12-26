@@ -1,4 +1,5 @@
 #resourceWorkspace { container: directory / inline-size; }
+.resource-list-card { container: results / inline-size; }
 #resourceWorkspaceApp {
   display: grid;
   grid-template-columns: 176px minmax(0, 1fr);
@@ -89,7 +90,6 @@
   .resource-section .resource-selection-toolbar { gap: 7px; }
   .resource-section .resource-selection-toolbar button { padding-inline: 8px; }
   .resource-section .resource-order-hint { margin-inline: 12px; }
-  .resource-section .resource-table-wrap { scroll-padding-top: 12px; }
   .resource-section > .section-heading.compact { flex-flow: row wrap; align-items: center; gap: 10px; margin-bottom: 12px; }
   .resource-section h3 { font-size: 16px; gap: 6px; }
   .resource-heading-actions { margin-left: auto; }
@@ -101,6 +101,11 @@
   .resource-results-toolbar { gap: 8px; }
   .resource-results-toolbar > p { width: auto; }
   .resource-results-toolbar select { width: 102px; }
+}
+/* The pinned actions overlap the status column below the protocol table's
+   minimum width. Use the actual space remaining after the sidebar. */
+@container results (width < 920px) {
+  .resource-section .resource-table-wrap { scroll-padding-top: 12px; }
   .resource-list-card .resource-table-wrap:not(.is-empty) { max-height: none; overflow: visible; }
   .resource-table-wrap:not(.is-empty) table, .resource-table-wrap:not(.is-empty) tbody { display: block; width: 100%; min-width: 0; }
   .resource-table-wrap thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }

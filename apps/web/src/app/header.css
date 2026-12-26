@@ -51,6 +51,7 @@
 .global-state.error { --signal: var(--red); }
 .global-state .ui-icon { color: var(--muted); transition: transform var(--motion-base); }
 .global-state[aria-expanded=true] .ui-icon { transform: rotate(180deg); }
+.global-state .health-alert-icon { display: none; }
 .global-state-tooltip {
   position: absolute; top: calc(100% + 4px); right: var(--page-gutter); z-index: 3;
   width: min(392px, calc(100vw - 2 * var(--page-gutter))); padding: 16px 18px 6px;
@@ -115,6 +116,9 @@
 @media (max-width: 700px) {
   .global-state span, .global-state > .ui-icon, .workspace-tab .ui-icon { display: none; }
   .global-state { width: 36px; }
+  .global-state:is(.warning, .error) i { display: none; }
+  .global-state:is(.warning, .error) .health-alert-icon { display: block; color: var(--amber); transform: none; flex: none; }
+  .global-state.error .health-alert-icon { color: var(--red); }
   .console-rail .brand-block { margin-right: 4px; gap: 5px; }
   .console-rail .brand-block h1 { font-size: 19px; }
   .operator, .header-actions { gap: 0; }

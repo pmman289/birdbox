@@ -33,12 +33,17 @@ test("登录、五个工作区和运行详情在当前屏宽内可访问", async
   }
   await page.goto("/");
   await expect(page.locator("#authTitle")).toHaveText("登录 Birdbox");
+  await expect(page.locator("#authSubmitButton")).toBeInViewport({ ratio: 1 });
   await capture("sign-in");
   await page.locator("#authPassword").fill("demo-admin-password");
   await page.locator("#authSubmitButton").click();
   await expect(page.locator("#appMain")).toBeVisible();
   await expect(page.locator(".protocol-row").first()).toBeVisible();
   await expect(page.getByTestId("session-draft-state")).toHaveText("已保存配置");
+  const health = page.locator("#globalState");
+  if ((page.viewportSize()?.width ?? 0) <= 700 && await health.evaluate(node => node.matches(".warning,.error"))) {
+    await expect(health.locator(".health-alert-icon path")).toBeVisible();
+  }
   // A broad :first-child rule once hid the path inside the settings SVG
   // while leaving its clickable button and even the SVG itself in place.
   for (const selector of ["#accountButton svg:last-child path", "#logoutButton svg path", "#refreshButton svg path"]) {
@@ -52,6 +57,21 @@ test("登录、五个工作区和运行详情在当前屏宽内可访问", async
   await page.locator("#resourceDirectsTab").click();
   await expect(page.locator("#resource-directs tbody tr").first()).toBeVisible();
   await capture("resource-direct-kernel");
+  const status = page.locator("#resource-directs .resource-state").first();
+  await expect(status).toBeVisible();
+  const readable = await status.evaluate(node => {
+    // Only scroll the page vertically. Scrolling the table horizontally would
+    // mask the overlap between the status and the pinned actions column.
+    const y = scrollY;
+    const box = node.getBoundingClientRect();
+    window.scrollTo({ top: y + box.top - innerHeight / 2, behavior: "instant" });
+    const rect = node.getBoundingClientRect();
+    const visible = rect.left >= 0 && rect.right <= innerWidth
+      && node.contains(document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2));
+    window.scrollTo({ top: y, behavior: "instant" });
+    return visible;
+  });
+  expect.soft(readable, "状态应完整显示且不能被固定操作列遮挡").toBe(true);
   await page.locator("#ibgpWorkspaceTab").click();
   await expect(page.locator(".ibgp-canvas .ibgp-node").first()).toBeVisible();
   await expect(page.locator("#ibgpName")).not.toHaveValue("");
