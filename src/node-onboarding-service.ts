@@ -34,7 +34,10 @@ async function onCommitted<T>(change: () => Promise<T>, invalidate: () => void):
   try {
     result = await change();
   } catch (error) {
-    if ((error as PublicError | null)?.deployment?.applied) invalidate();
+    // Losing both the commit reply and its readback leaves deletion or
+    // promotion possible. An operator can issue a new ticket after recovery.
+    const failure = error as PublicError | null;
+    if (failure?.deployment?.applied || failure?.code === "COMMIT_OUTCOME_UNKNOWN") invalidate();
     throw error;
   }
   invalidate();
@@ -197,14 +200,17 @@ export class NodeOnboardingService {
     const { store, deploymentService, agentBroker, withDeploymentLock } = this.#options;
     return withDeploymentLock(async () => {
       const current = await store.read();
-      const preview = typeof previewId === "string" ? this.#agentPreviews.get(previewId) : undefined;
-      if (!preview || !isDeepStrictEqual(node, preview.node) || preview.revision !== store.revisionOf(current)
-          || !preview.isCurrent() || !agentBroker?.status(node.id)?.connected) {
-        fail(409, "连接测试已过期，或节点、Agent 注册、库存已变化，请重新测试连接", "ONBOARDING_PREVIEW_STALE");
-      }
+      const assertReady = () => {
+        const preview = typeof previewId === "string" ? this.#agentPreviews.get(previewId) : undefined;
+        if (!preview || !isDeepStrictEqual(node, preview.node) || preview.revision !== store.revisionOf(current)
+            || !preview.isCurrent() || !agentBroker?.status(node.id)?.connected) {
+          fail(409, "连接测试已过期，或节点、Agent 注册、库存已变化，请重新测试连接", "ONBOARDING_PREVIEW_STALE");
+        }
+      };
+      assertReady();
       const candidate = validateInventory({ ...current, nodes: [...current.nodes, node] });
       const { state, deployment } = await onCommitted(
-        () => deploymentService.applyPrepared(current, candidate, [node.id], { onlyChanges: true }),
+        () => deploymentService.applyPrepared(current, candidate, [node.id], { onlyChanges: true, assertReady }),
         () => this.#agentPreviews.deleteWhere(review => review.node.id === node.id),
       );
       this.#options.addEvent("success", `已添加 Agent 受管节点 ${node.name}`, node.id);

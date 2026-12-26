@@ -36,6 +36,8 @@ export interface DeploymentHooks {
   onlyChanges?: boolean;
   /** Reinstalling a node must also restore unchanged managed Linux rules. */
   resync?: boolean;
+  /** Recheck short-lived approval after acquiring every affected node. */
+  assertReady?(): void;
   checkNode?(node: ManagedNode): Promise<void>;
   /** Related UI state to consume only if the inventory is committed. */
   prepareState?(): Promise<StateReplacement | undefined>;
@@ -232,7 +234,12 @@ export class DeploymentService {
       plan.beforeRevision = revision;
     }
     const related = await hooks.prepareState?.();
-    return this.runWithNodeLocks(planLockKeys(plan), async () => {
+    // A newly onboarded Agent can inherit no remote changes at all. Keep
+    // ownership of its credential until the inventory CAS has completed,
+    // without fabricating a remote target or an unnecessary recovery log.
+    const addedIds = removedNodeIds(after, before);
+    return this.runWithNodeLocks([...planLockKeys(plan), ...addedIds], async () => {
+      hooks.assertReady?.();
       const report: DeploymentReport = {
         applied: false,
         transactionId: plan.id,
