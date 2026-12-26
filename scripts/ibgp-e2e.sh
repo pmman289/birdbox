@@ -65,11 +65,11 @@ test -f "$TEST_DIRECTORY/bfd-ready"
 for ((attempt=0; attempt<100; attempt++)); do
   docker exec "$TEST_NODE" birdc -s /run/bird/bird.ctl show bfd sessions > "$TEST_DIRECTORY/bfd-primary.txt"
   docker exec "$PEER_NODE" birdc -s /run/bird/bird.ctl show bfd sessions > "$TEST_DIRECTORY/bfd-peer.txt"
-  if rg -w Up "$TEST_DIRECTORY/bfd-primary.txt" && rg -w Up "$TEST_DIRECTORY/bfd-peer.txt"; then break; fi
+  if grep -qw Up "$TEST_DIRECTORY/bfd-primary.txt" && grep -qw Up "$TEST_DIRECTORY/bfd-peer.txt"; then break; fi
   sleep .2
 done
-rg -w Up "$TEST_DIRECTORY/bfd-primary.txt"
-rg -w Up "$TEST_DIRECTORY/bfd-peer.txt"
+grep -w Up "$TEST_DIRECTORY/bfd-primary.txt"
+grep -w Up "$TEST_DIRECTORY/bfd-peer.txt"
 touch "$TEST_DIRECTORY/bfd-verified"
 wait "$VERIFICATION_PID"
 docker exec "$TEST_NODE" sh -c 'bird --version; bird -p -c /etc/bird/bird.conf'

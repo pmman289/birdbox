@@ -72,12 +72,12 @@ install_script first-command.sh
 verify create
 check_config
 verify reinstall
-verify credentials
+verify credentials first
 previous_pid=$(docker exec "$TEST_NODE" systemctl show birdbox-agent --property=MainPID --value)
 install_script reinstall.sh
 current_pid=$(docker exec "$TEST_NODE" systemctl show birdbox-agent --property=MainPID --value)
 test "$previous_pid" != "$current_pid"
-verify credentials
+verify credentials reinstall
 verify apply
 check_config
 echo 'PASS: repeated install restarts the Agent and keeps a single valid BIRD include'
@@ -86,7 +86,7 @@ echo 'PASS: repeated install restarts the Agent and keeps a single valid BIRD in
 docker rm -f "$TEST_NODE" >/dev/null
 create_node
 install_script reinstall-command.sh
-verify credentials
+verify credentials reinstall
 verify apply
 check_config
 echo "PASS: clean-host migration and restored routes (Debian 12, $(docker exec "$TEST_NODE" uname -m), BIRD ${BIRD_VERSION:-2.17.5}, real systemd)"

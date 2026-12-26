@@ -74,7 +74,8 @@ test -S "$ROOT/run/bird.ctl"
 cat > "$ROOT/fakebin/bgpq4" <<'SCRIPT'
 #!/bin/sh
 set -eu
-state="${BIRDBOX_IRR_E2E_STATE:?}"
+# bgpq4 receives only PATH and LC_ALL from the controller.
+state="$(dirname "$0")/../bgpq-count"
 count=0
 [ ! -r "$state" ] || count=$(cat "$state")
 count=$((count + 1))
@@ -117,7 +118,7 @@ BIRDBOX_DATA_DIR="$ROOT/data" BIRDBOX_NODES_FILE="$ROOT/nodes.json" BIRDBOX_SSH_
 BIRDBOX_HOST=127.0.0.1 BIRDBOX_PORT="$PORT" \
 BIRDBOX_RUNTIME_DIR="$ROOT/runtime" BIRDBOX_SOCKET_PATH="$ROOT/run/bird.ctl" BIRDBOX_PID_PATH="$ROOT/run/bird.pid" \
 BIRDBOX_IRR_MIN_REFRESH_INTERVAL_SECONDS=1 BIRDBOX_IRR_SCHEDULER_INTERVAL_MS=250 \
-BIRDBOX_IRR_E2E_STATE="$ROOT/bgpq-count" BIRDBOX_SETUP_TOKEN="$RUN_ID" \
+BIRDBOX_SETUP_TOKEN="$RUN_ID" \
 ./node_modules/.bin/tsx src/server.ts > "$ROOT/server.log" 2>&1 &
 SERVER_PID=$!
 
