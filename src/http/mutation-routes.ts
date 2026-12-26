@@ -52,10 +52,10 @@ export const mutationRoutes: FastifyPluginAsync<MutationRoutesOptions> = async (
 
     admin.post("/api/nodes/setup-script", (req, reply) => respond(reply, service.createNodeSetupScript(jsonBody(req))));
     admin.post<NodeTarget>("/api/nodes/:nodeId/reinstall-script", (req, reply) =>
-      respond(reply, service.createNodeReinstallScript(validId(req.params.nodeId))),
+      respond(reply, service.createNodeReinstallScript(validId(req.params.nodeId), jsonBody(req))),
     );
     admin.post<NodeTarget>("/api/nodes/:nodeId/agent-upgrade-script", (req, reply) =>
-      respond(reply, service.createNodeAgentUpgradeScript(validId(req.params.nodeId))),
+      respond(reply, service.createNodeAgentUpgradeScript(validId(req.params.nodeId), jsonBody(req))),
     );
     admin.post<NodeTarget>("/api/nodes/:nodeId/promote-agent", (req, reply) =>
       respond(reply, service.promoteNodeToAgent(validId(req.params.nodeId), jsonBody(req))),

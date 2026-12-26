@@ -7,9 +7,9 @@ export interface MutationResult {
 
 export interface MutationService {
   createNodeSetupScript(body: Record<string, unknown>): Promise<MutationResult>;
-  createNodeReinstallScript(nodeId: string): Promise<MutationResult>;
+  createNodeReinstallScript(nodeId: string, body?: Record<string, unknown>): Promise<MutationResult>;
   getNodeSetupScript(deliveryToken: string): Promise<string>;
-  createNodeAgentUpgradeScript(nodeId: string): Promise<MutationResult>;
+  createNodeAgentUpgradeScript(nodeId: string, body?: Record<string, unknown>): Promise<MutationResult>;
   promoteNodeToAgent(nodeId: string, body?: Record<string, unknown>): Promise<MutationResult>;
   testNode(body: Record<string, unknown>, signal?: AbortSignal): Promise<MutationResult>;
   createNode(body: Record<string, unknown>): Promise<MutationResult>;

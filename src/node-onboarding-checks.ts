@@ -2,6 +2,7 @@ import type { NodeOnboardingRpkiRequirement, NodeRuntime } from "../packages/con
 import type { Inventory, ManagedNode } from "../packages/contracts/src/inventory.js";
 import { checkIncludeNodeAccess, inspectNode, normalizeNode } from "./bird.js";
 import { activeConfigPath, normalizeAbsolutePath, RUNTIME } from "./bird-normalize-common.js";
+import { incompatibleBirdDaemon } from "./bird-runtime-inspection.js";
 import { validateManagedPaths } from "./bird-include.js";
 import { fail, record } from "./errors.js";
 import { redactDiagnostic } from "./secret-redaction.js";
@@ -127,6 +128,7 @@ export async function inspectOnboardingNode(node: ManagedSshNode | ManagedAgentN
 async function checkOnboardingAccess(node: ManagedNode, signal?: AbortSignal): Promise<void> {
   const access = await checkIncludeNodeAccess(node, signal);
   signal?.throwIfAborted();
+  if (access.ok && incompatibleBirdDaemon(access.stdout)) fail(422, "目标 Socket 未连接到受支持的 BIRD 2 实例");
   if (!access.ok) {
     const detail = redactDiagnostic(access.stderr || access.stdout || "节点接入条件检查失败");
     if (node.transport === "ssh" && /\/bin\/sh:\s*Permission denied/i.test(detail)) {

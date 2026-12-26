@@ -69,7 +69,7 @@ for (const transport of ["agent", "ssh"]) {
     await page.route("**/api/agent/status", (route) => route.fulfill({ json: { agents: [] } }));
     await page.route("**/api/nodes/edge/reinstall-script", (route) => {
       generations += 1;
-      expect(route.request().postData()).toBeNull();
+      expect(route.request().postDataJSON()).toEqual({ inventoryRevision: expect.any(Number) });
       if (generations === 1) return route.fulfill({ status: 503, json: { error: "脚本服务暂不可用" } });
       return route.fulfill({ json: {
         nodeId: "edge", script: "#!/bin/sh\n# reinstall edge with saved paths", includeLine: 'include "/etc/birdbox/generated.conf";',

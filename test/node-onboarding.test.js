@@ -210,6 +210,13 @@ test("an online Agent alone cannot certify a broken BIRD control socket, version
   await assert.rejects(h.service.test(node), /BIRD 2/);
   assert.equal(h.calls.some(call => call.method === "bird.stage"), false);
   h.outputs.set(node.id + ":bird.inspect", "BIRD version 2.17.5\n---BIRDBOX---\n");
+  h.outputs.set(node.id + ":bird.access", "BIRD 3.1 ready.\n");
+  await assert.rejects(h.service.test(node), /BIRD 2/);
+  h.outputs.set(node.id + ":bird.access", "BIRD 2.17.5 ready.\n");
+  h.outputs.set(node.id + ":bird.inspect", "BIRD version 2.17.5\n---BIRDBOX---\n0001 BIRD 3.1 ready.\n");
+  await assert.rejects(h.service.test(node), /BIRD 2/);
+  assert.equal(h.calls.some(call => call.method === "bird.stage"), false);
+  h.outputs.set(node.id + ":bird.inspect", "BIRD version 2.17.5\n---BIRDBOX---\n0001 BIRD 2.17.5 ready.\n");
   h.failures.set(node.id + ":bird.stage", "missing active include");
   await assert.rejects(h.service.test(node), /missing active include/);
   assert.equal((await h.store.read()).nodes.length, 2);
@@ -696,6 +703,8 @@ async function agentOnboarding(t, credentials = new MemoryDatabase()) {
     getEvents: () => [], addEvent: () => {},
   });
   nodeOnboarding.promoteToAgent = service.promoteToAgent.bind(service);
+  nodeOnboarding.createReinstallScript = service.createReinstallScript.bind(service);
+  nodeOnboarding.createAgentUpgradeScript = service.createAgentUpgradeScript.bind(service);
   return { ...h, service, broker };
 }
 
@@ -764,6 +773,13 @@ test("an SSH promotion refuses a stale operator review before any remote action,
   assert.equal(current.nodes[0].transport, "ssh");
   assert.equal(current.nodes[0].sshHost, "after.example");
   outputs.set("one:bird.inspect", "BIRD version 2.17.5\n---BIRDBOX---\n");
+  for (const suffix of ["agent-upgrade-script", "reinstall-script"]) {
+    const stale = await request("POST", "/api/nodes/one/" + suffix, { inventoryRevision });
+    assert.equal(stale.statusCode, 409);
+    assert.equal(stale.json().code, "STATE_CONFLICT");
+    assert.equal(broker.authenticate("one", token), true);
+    assert.ok(broker.currentRegistration("one"));
+  }
   const changed = await request("POST", "/api/nodes/one/promote-agent", { inventoryRevision: store.revisionOf(current) });
   assert.equal(changed.statusCode, 409);
   assert.equal(changed.json().code, "AGENT_MIGRATION_TARGET_CHANGED");

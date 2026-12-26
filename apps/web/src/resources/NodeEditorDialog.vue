@@ -351,6 +351,15 @@ async function generateScript(kind: "setup" | "upgrade" | "reinstall" | "rotate"
     || (kind === "setup" ? !validateForm(form.value) : !nodeId)) return;
   let body: string | undefined;
   if (kind === "setup") body = JSON.stringify(onboardingPayload());
+  if (kind === "upgrade" || kind === "reinstall") {
+    const inventoryRevision = review.revision.value;
+    if (conflict.value || inventoryRevision == null || dashboard.value?.inventoryRevision !== inventoryRevision) {
+      setup.value = null;
+      review.recordConflict(new ApiError("请先核对最新节点再生成安装脚本", { code: "STATE_CONFLICT" }));
+      return;
+    }
+    body = JSON.stringify({ inventoryRevision });
+  }
   if (kind === "rotate") {
     const saved = dashboard.value?.inventory.nodes.find(item => item.id === nodeId);
     if (!saved || saved.transport !== "agent" || review.revision.value == null || conflict.value) {
@@ -362,7 +371,7 @@ async function generateScript(kind: "setup" | "upgrade" | "reinstall" | "rotate"
   }
   const title = { setup: "脚本", upgrade: "Agent 升级脚本", reinstall: "重新安装脚本", rotate: "新凭据脚本" }[kind];
   const suffix = kind === "upgrade" ? "agent-upgrade-script" : "reinstall-script";
-  const url = body ? "/api/nodes/setup-script" : `/api/nodes/${encodeURIComponent(nodeId!)}/${suffix}`;
+  const url = kind === "setup" || kind === "rotate" ? "/api/nodes/setup-script" : `/api/nodes/${encodeURIComponent(nodeId!)}/${suffix}`;
   pending.value = true;
   setup.value = null;
   // Generating another setup token invalidates the previously tested Agent.
@@ -373,6 +382,7 @@ async function generateScript(kind: "setup" | "upgrade" | "reinstall" | "rotate"
   try {
     const result = await api<NodeSetupScriptResponse>(url, { method: "POST", body });
     if (typeof result?.script !== "string" || !result.script.trim()
+      || (kind !== "setup" && result.nodeId !== nodeId)
       || (isAgent.value && kind === "setup" && (typeof result.nodeId !== "string" || !result.nodeId.trim()))) {
       throw new ApiError("未收到完整的节点脚本，请检查控制器响应", { code: "INVALID_RESPONSE" });
     }
@@ -391,8 +401,8 @@ async function generateScript(kind: "setup" | "upgrade" | "reinstall" | "rotate"
   } catch (error) {
     onboardingStatus.value = "生成失败";
     onboardingState.value = "error";
+    if (kind !== "setup") review.recordConflict(error);
     if (kind === "rotate") {
-      review.recordConflict(error);
       const uncertain = error instanceof ApiError && (error.unknownOutcome || !error.status || error.code === "INVALID_RESPONSE");
       if (uncertain) {
         onboardingStatus.value = "重置结果未确认，旧凭据可能已失效，请核对 Agent 状态";
@@ -790,7 +800,7 @@ onBeforeUnmount(() => {
             <p v-else-if="isAgent" class="dialog-note">旧版整文件模式无法确认运行实例已加载配置。请按节点运维指南迁移到使用 Include 的 BIRD 2 实例，再接入 Agent。</p>
             <p v-else class="dialog-note">该 SSH 节点未使用托管密钥和 Include。请使用下方的“升级为 Agent 管理”恢复接入。</p>
             <div v-if="!editing || canReinstall" class="node-onboarding-actions">
-              <button v-if="editing" id="reinstallNodeButton" class="secondary-button" type="button" :disabled="pending" @click="generateScript('reinstall')">生成重新安装脚本</button>
+              <button v-if="editing" id="reinstallNodeButton" class="secondary-button" type="button" :disabled="pending || !!conflict || review.revision.value == null" @click="generateScript('reinstall')">生成重新安装脚本</button>
               <button v-else id="generateNodeSetupButton" class="secondary-button" type="button" :disabled="pending" @click="generateScript('setup')">{{ pending && onboardingStatus === "正在生成" ? "正在生成" : "生成准备脚本" }}</button>
               <button id="testNodeConnectionButton" class="secondary-button" type="button" :disabled="pending" @click="testConnection">测试连接</button>
             </div>
@@ -807,7 +817,7 @@ onBeforeUnmount(() => {
             <div class="node-onboarding-head"><strong>升级为 Agent 管理</strong><span :class="onboardingState">{{ onboardingStatus }}</span></div>
             <p v-if="legacy" class="dialog-note">升级前先按节点运维指南备份并拆分运行中的主配置。将受管协议放入同路径的 .agent.conf 片段，核对主配置中的 Include、device 协议和控制套接字。迁移期间请暂停 SSH 下发。</p>
             <p class="dialog-note">在目标节点执行升级脚本，确认 Agent 已连接后再切换。控制器会检查 BIRD 2 实例并重新下发配置。</p>
-            <div class="node-onboarding-actions"><button class="secondary-button" type="button" :disabled="pending" @click="generateScript('upgrade')">生成升级脚本</button><button class="primary-button" type="button" :disabled="pending || readingTasks" @click="promoteToAgent">切换为 Agent</button></div>
+            <div class="node-onboarding-actions"><button class="secondary-button" type="button" :disabled="pending || !!conflict || review.revision.value == null" @click="generateScript('upgrade')">生成升级脚本</button><button class="primary-button" type="button" :disabled="pending || readingTasks || !!conflict || review.revision.value == null" @click="promoteToAgent">切换为 Agent</button></div>
           </section>
           <section v-if="editing && isAgent" id="nodeAgentSelfUpgradePanel" class="node-onboarding full-width">
             <div class="node-onboarding-head"><strong>Agent 版本</strong><span :class="agentStatus?.connected ? 'ready' : 'error'">{{ agentStatus?.connected ? `在线 · ${agentStatus.agentVersion}` : "未连接" }}</span></div>

@@ -93,6 +93,6 @@ export class NodeSetupDelivery {
     const script = sshSetupScript(node, publicKey, rpkiRequirements);
     const setupScriptUrl = this.#publish(newId(), node.id, script.script);
     logger.info("节点 SSH 准备脚本已生成", { nodeId: node.id });
-    return { status: 200, payload: { ...script, setupScriptUrl, publicKey, rpkiRequirements } };
+    return { status: 200, payload: { ...script, setupScriptUrl, publicKey, nodeId: node.id, rpkiRequirements } };
   }
 }

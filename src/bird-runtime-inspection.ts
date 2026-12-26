@@ -15,6 +15,13 @@ export function inspectionTimeout(timeoutMs: number): number {
   return Math.max(250, Math.min(Math.ceil(timeoutMs), 120_000));
 }
 
+/** Older birdc output may have no greeting. When present its daemon
+ * version is independent of the parser found on the management PATH. */
+export function incompatibleBirdDaemon(raw: string): boolean {
+  const greeting = raw.match(/^[ \t]*(?:0001[ -])?BIRD[ \t]+(\d+)\.[^\s]*[ \t]+ready\.?[ \t]*\r?$/mi);
+  return !!greeting && greeting[1] !== "2";
+}
+
 export async function inspectNode(nodeInput: unknown, timeoutMs = 20_000, signal?: AbortSignal): Promise<NodeRuntime> {
   const node = normalizeNode(nodeInput);
   const boundedTimeout = inspectionTimeout(timeoutMs);
@@ -43,7 +50,7 @@ printf '%s\\n---BIRDBOX---\\n%s\\n---BIRDBOX-STATUS---\\nversion=%s\\nprotocols=
     .map(value => value.trim()).filter(Boolean).join("\n");
   return {
     nodeId: node.id, reachable,
-    bird2: !badVersion && /BIRD version 2\./.test(version),
+    bird2: !badVersion && /BIRD version 2\./.test(version) && !incompatibleBirdDaemon(raw),
     version: version.trim() || null,
     protocols: parseProtocolStatuses(raw),
     error: reachable ? null : redactDiagnostic(diagnostic || "节点不可达"),

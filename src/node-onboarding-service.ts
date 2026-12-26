@@ -111,9 +111,10 @@ export class NodeOnboardingService {
     return this.#deliveries.ssh(node, await this.#options.store.read());
   }
 
-  async createReinstallScript(nodeId: string) {
+  async createReinstallScript(nodeId: string, body: Record<string, unknown> = {}) {
     return this.#options.withDeploymentLock(async () => {
       const inventory = await this.#options.store.read();
+      if (body.inventoryRevision !== undefined) assertInventoryRevision(body, this.#options.store.revisionOf(inventory), "重装脚本");
       const node = findNode(inventory, nodeId);
       if (node.transport !== "agent" && node.transport !== "ssh") fail(409, "本地节点无需重新安装接入服务");
       if (node.transport === "ssh" && (node.deploymentMode !== "include" || node.sshIdentity !== "managed")) {
@@ -130,9 +131,10 @@ export class NodeOnboardingService {
     }, { allowPendingJournal: true });
   }
 
-  async createAgentUpgradeScript(nodeId: string) {
+  async createAgentUpgradeScript(nodeId: string, body: Record<string, unknown> = {}) {
     return this.#options.deploymentService.runWithNodeLocks([nodeId], async () => {
       const inventory = await this.#options.store.read();
+      if (body.inventoryRevision !== undefined) assertInventoryRevision(body, this.#options.store.revisionOf(inventory), "升级脚本");
       const node = findNode(inventory, nodeId);
       if (node.transport !== "ssh") fail(409, "只有旧 SSH 节点可以生成 Agent 升级脚本");
       const candidate = agentUpgradeTarget(node);

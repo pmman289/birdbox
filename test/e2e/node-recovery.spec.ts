@@ -195,6 +195,22 @@ test("删除已提交的错误回执不能代替远端清理证明", async ({ pa
   await expect.poll(() => state.reads).toBe(1);
 });
 
+test("旧页面请求升级脚本时携带已核对的版本，冲突后不允许交接或重装", async ({ page }) => {
+  await openSsh(page);
+  const dialog = page.locator("#nodeDialog");
+  const generate = dialog.getByRole("button", { name: "生成升级脚本", exact: true });
+  await page.route("**/api/nodes/edge/agent-upgrade-script", route => {
+    expect(route.request().postDataJSON()).toEqual({ inventoryRevision: initialRevision });
+    return route.fulfill({ status: 409, json: { code: "STATE_CONFLICT", error: "节点已更换主机" } });
+  });
+  await generate.click();
+  await expect(dialog.getByLabel("库存冲突对比")).toBeVisible();
+  await expect(generate).toBeDisabled();
+  await expect(dialog.locator("#reinstallNodeButton")).toBeDisabled();
+  await expect(dialog.getByRole("button", { name: "切换为 Agent", exact: true })).toBeDisabled();
+  await expect(dialog.locator("#nodeSetupGuide")).toHaveCount(0);
+});
+
 test("切换前确认目标和路径，另一管理员变更后不将旧版本转交 Agent", async ({ page }) => {
   await openSsh(page);
   let writes = 0;
