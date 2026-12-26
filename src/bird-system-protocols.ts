@@ -3,6 +3,7 @@ import net from "node:net";
 import type { AddressFamily, ChannelPolicy, DirectProtocol, KernelExportPolicy, KernelProtocol } from "../packages/contracts/src/inventory.js";
 import {
   assertValidation,
+  reservedBirdName,
   normalizeEnum,
   normalizeId,
   normalizeLabel,
@@ -10,25 +11,12 @@ import {
   normalizeOptionalInteger,
 } from "./bird-normalize-common.js";
 import { normalizeChannelPolicy } from "./bird-session.js";
-import { normalizeRoutingTableReference } from "./bird-pipe.js";
+import { normalizeRoutingTableReference } from "./bird-routing-tables.js";
 
 type RecordValue = Record<string, unknown>;
 
-// These declarations are emitted by Birdbox itself. Direct and Kernel
-// resources are user-named, so reject collisions here before a duplicate
-// protocol block can make an otherwise valid deployment unloadable.
-const RESERVED_PROTOCOL_NAMES = new Set([
-  "birdbox_device",
-  "birdbox_static",
-  "birdbox_static4",
-  "birdbox_static6",
-  "birdbox_bfd",
-  "master4",
-  "master6",
-]);
-
 function assertAvailableProtocolName(name: string, label: string): void {
-  assertValidation(!RESERVED_PROTOCOL_NAMES.has(name) && !name.startsWith("bb_spe_"), `${label}与 Birdbox 内部协议冲突`);
+  assertValidation(!reservedBirdName(name) && !name.startsWith("bb_spe_"), `${label}与 Birdbox 内部协议冲突`);
 }
 
 function record(value: unknown, message: string): RecordValue {

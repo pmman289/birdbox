@@ -10,6 +10,7 @@ import type {
 } from "../packages/contracts/src/inventory.js";
 import {
   assertValidation,
+  reservedBirdName,
   normalizeEnum,
   normalizeId,
   normalizeIPAddress,
@@ -20,7 +21,7 @@ import {
 } from "./bird-normalize-common.js";
 import { isExactPrefix, normalizeBirdPrefixPattern } from "./bird-prefix.js";
 import { normalizeChannelPolicy } from "./bird-session.js";
-import { normalizeRoutingTableReference } from "./bird-pipe.js";
+import { normalizeRoutingTableReference } from "./bird-routing-tables.js";
 import { normalizeBirdBlockSource } from "./bird-source.js";
 
 type UnknownRecord = Record<string, unknown>;
@@ -238,7 +239,7 @@ export function normalizeStaticProtocol(inputValue: unknown): StaticProtocol {
   assertValidation(["all", "none"].includes(importPolicy.formAction), "Static Import 前缀筛选请使用 Filter");
   assertValidation(action !== null || raw || routes.length, "Static 资源至少需要标准路由或自定义指令");
   const name = normalizeId(input.name, "Static 协议名称");
-  assertValidation(!new Set(["birdbox_device", "birdbox_static", "birdbox_static4", "birdbox_static6", "birdbox_bfd"]).has(name), "Static 协议名称与 Birdbox 内部协议冲突");
+  assertValidation(!reservedBirdName(name), "Static 协议名称与 Birdbox 内部协议冲突");
   return {
     id: normalizeId(input.id, "Static 资源 ID"),
     nodeId: normalizeId(input.nodeId, "Static 所属节点 ID"),

@@ -2,6 +2,7 @@ import crypto from "node:crypto";
 import net from "node:net";
 
 import type {
+  KernelProtocol,
   ManagedNode,
   SourcePolicyEgress,
   SourcePolicyEgressGroup,
@@ -17,6 +18,9 @@ import {
   normalizeMultiNodeResourceScope,
   normalizeOptionalInteger,
 } from "./bird-normalize-common.js";
+
+import { canonicalIPv4Cidr, assertDisjointSources } from "./bird-source-selectors.js";
+export { sourcePolicyGatewayConflicts, type SourcePolicyGatewayConflict } from "./bird-source-selectors.js";
 
 type UnknownRecord = Record<string, unknown>;
 
@@ -41,34 +45,6 @@ function record(value: unknown, message: string): UnknownRecord {
   return value as UnknownRecord;
 }
 
-function canonicalIPv4Cidr(value: unknown): string {
-  const source = String(value ?? "").trim();
-  const match = /^(\d{1,3}(?:\.\d{1,3}){3})\/(\d{1,2})$/.exec(source);
-  assertValidation(match, `源地址必须是合法的 IPv4 CIDR：${source}`);
-  const address = normalizeIPv4(match?.[1] ?? "", "源地址");
-  const prefix = Number(match?.[2]);
-  assertValidation(Number.isInteger(prefix) && prefix >= 0 && prefix <= 32, `源地址前缀长度不合法：${source}`);
-  const octets = (address ?? "").split(".").map(Number);
-  const valueNumber = (((octets[0] ?? 0) << 24) | ((octets[1] ?? 0) << 16) | ((octets[2] ?? 0) << 8) | (octets[3] ?? 0)) >>> 0;
-  const mask = prefix === 0 ? 0 : (0xffffffff << (32 - prefix)) >>> 0;
-  const network = (valueNumber & mask) >>> 0;
-  return `${[(network >>> 24) & 255, (network >>> 16) & 255, (network >>> 8) & 255, network & 255].join(".")}/${prefix}`;
-}
-
-function cidrRange(prefix: string): [number, number] {
-  const [address, lengthValue] = prefix.split("/");
-  const octets = (address ?? "").split(".").map(Number);
-  const value = ((((octets[0] ?? 0) << 24) | ((octets[1] ?? 0) << 16) | ((octets[2] ?? 0) << 8) | (octets[3] ?? 0)) >>> 0);
-  const length = Number(lengthValue);
-  const hostBits = 32 - length;
-  const size = hostBits === 32 ? 0xffffffff : (2 ** hostBits) - 1;
-  return [value, value + size];
-}
-
-function rangesOverlap(left: [number, number], right: [number, number]): boolean {
-  return left[0] <= right[1] && right[0] <= left[1];
-}
-
 function stableNumber(value: string): number {
   return Number.parseInt(crypto.createHash("sha256").update(value).digest("hex").slice(0, 8), 16);
 }
@@ -81,20 +57,16 @@ function groupInputSources(input: UnknownRecord): unknown[] {
 
 function normalizeGroup(inputValue: unknown, index: number): SourcePolicyEgressGroup {
   const input = record(inputValue, "源地址出口组不能为空");
-  const sources = groupInputSources(input).map((source) => canonicalIPv4Cidr(
+  const sourceInputs = groupInputSources(input);
+  assertValidation(sourceInputs.length > 0, "每个出口组至少需要一个源 CIDR");
+  assertValidation(sourceInputs.length <= MAX_SOURCE_POLICY_SOURCES_PER_GROUP, `单个出口组最多支持 ${MAX_SOURCE_POLICY_SOURCES_PER_GROUP} 个源 CIDR`);
+  const sources = sourceInputs.map((source) => canonicalIPv4Cidr(
     source && typeof source === "object" && !Array.isArray(source)
       ? (source as UnknownRecord).prefix
       : source,
   ));
-  assertValidation(sources.length > 0, "每个出口组至少需要一个源 CIDR");
-  assertValidation(sources.length <= MAX_SOURCE_POLICY_SOURCES_PER_GROUP, `单个出口组最多支持 ${MAX_SOURCE_POLICY_SOURCES_PER_GROUP} 个源 CIDR`);
   assertValidation(new Set(sources).size === sources.length, "同一出口组不能重复使用源 CIDR");
-  const ranges = sources.map((prefix) => cidrRange(prefix));
-  for (let left = 0; left < ranges.length; left += 1) {
-    for (let right = left + 1; right < ranges.length; right += 1) {
-      assertValidation(!rangesOverlap(ranges[left]!, ranges[right]!), `同一出口组的源 CIDR 不能重叠：${sources[left]} 与 ${sources[right]}`);
-    }
-  }
+  assertDisjointSources(sources, (a, b) => `同一出口组的源 CIDR 不能重叠：${a} 与 ${b}`);
   const kernelTable = normalizeOptionalInteger(input.kernelTable, "内核路由表", SOURCE_POLICY_TABLE_MIN, SOURCE_POLICY_TABLE_MAX) ?? (SOURCE_POLICY_AUTO_TABLE_MIN + index);
   assertValidation(!RESERVED_KERNEL_TABLES.has(kernelTable), "内核路由表不能使用 0、253、254 或 255");
   return {
@@ -136,6 +108,26 @@ export function normalizeSourcePolicyEgress(inputValue: unknown): SourcePolicyEg
   };
 }
 
+/** Each policy reserves a complete priority block even when only one group is active. */
+export function validateNodeSourcePolicies(name: string, policies: readonly SourcePolicyEgress[]): void {
+  const active = policies.filter((policy) => policy.enabled);
+  if (!active.length) return;
+  const sources = active.flatMap((policy) => policy.groups.flatMap((group) => group.sources));
+  assertDisjointSources(sources, (a, b) => `节点 ${name} 的源 CIDR ${a} 与 ${b} 存在出口映射冲突`);
+  const tables = new Set<number>();
+  for (const policy of active) {
+    for (const { kernelTable } of policy.groups) {
+      assertValidation(!tables.has(kernelTable), `节点 ${name} 的内核路由表 ${kernelTable} 被多个源地址出口映射占用`);
+      tables.add(kernelTable);
+    }
+  }
+  const bases = active.map((policy) => policy.rulePriorityBase).sort((a, b) => a - b);
+  for (let i = 1; i < bases.length; i++) {
+    const base = bases[i]!;
+    assertValidation(base - bases[i - 1]! >= SOURCE_POLICY_PRIORITY_WIDTH, `节点 ${name} 的规则 priority ${base} 被多个源地址出口映射占用`);
+  }
+}
+
 function nextFree<T>(values: ReadonlySet<T>, candidates: Iterable<T>): T | null {
   for (const candidate of candidates) if (!values.has(candidate)) return candidate;
   return null;
@@ -148,14 +140,22 @@ function allocateKernelTable(used: ReadonlySet<number>): number {
   assertValidation(false, "自动分配的 Linux 内核路由表空间已耗尽；请为出口组手工指定 table ID");
 }
 
-function allocatePriorityBase(id: string, used: ReadonlySet<number>): number {
+function allocatePriorityBase(id: string, used: readonly number[]): number {
   const slots = Math.floor((SOURCE_POLICY_PRIORITY_MAX - SOURCE_POLICY_PRIORITY_MIN + 1) / SOURCE_POLICY_PRIORITY_WIDTH);
   const start = stableNumber(id) % Math.max(slots, 1);
   for (let offset = 0; offset < slots; offset += 1) {
     const slot = (start + offset) % slots;
     const candidate = SOURCE_POLICY_PRIORITY_MIN + slot * SOURCE_POLICY_PRIORITY_WIDTH;
-    if (!used.has(candidate)) return candidate;
+    if (used.every((base) => Math.abs(base - candidate) >= SOURCE_POLICY_PRIORITY_WIDTH)) return candidate;
   }
+  // Custom bases can straddle two aligned slots. Search the actual gaps
+  // before reporting exhaustion, leaving every existing block untouched.
+  let first = SOURCE_POLICY_PRIORITY_MIN;
+  for (const base of [...used].sort((a, b) => a - b)) {
+    if (first + SOURCE_POLICY_PRIORITY_WIDTH <= base) return first;
+    first = Math.max(first, base + SOURCE_POLICY_PRIORITY_WIDTH);
+  }
+  if (first + SOURCE_POLICY_PRIORITY_WIDTH - 1 <= SOURCE_POLICY_PRIORITY_MAX) return first;
   assertValidation(false, "Linux 源地址策略规则优先级空间已耗尽");
 }
 
@@ -164,12 +164,18 @@ export function prepareSourcePolicyEgress(
   previous: SourcePolicyEgress | null,
   existing: readonly SourcePolicyEgress[],
   makeId: (prefix: string) => string,
+  kernels: readonly KernelProtocol[] = [],
 ): SourcePolicyEgress {
   const requested = record(inputValue, "源地址出口映射不能为空");
   const input = { ...(previous ?? {}), ...requested } as UnknownRecord;
   const id = normalizeId(input.id ?? previous?.id ?? makeId("source_policy"), "源地址出口映射 ID");
   const rawGroups = input.groups ?? input.mappings;
   assertValidation(Array.isArray(rawGroups), "源地址出口映射必须包含出口组列表");
+  assertValidation(rawGroups.length > 0 && rawGroups.length <= MAX_SOURCE_POLICY_GROUPS, `出口组数量必须为 1 到 ${MAX_SOURCE_POLICY_GROUPS}`);
+  const nodeIds = normalizeMultiNodeResourceScope(input.nodeIds, input.nodeId);
+  const intersects = (resource: KernelProtocol | SourcePolicyEgress) =>
+    nodeIds === null || nodeIds.some((nodeId) => resourceAppliesToNode(resource, nodeId));
+  const otherPolicies = existing.filter((item) => item.id !== previous?.id && item.id !== id && intersects(item));
   const previousById = new Map((previous?.groups ?? []).map((group) => [group.id, group]));
   const previousByAddress = new Map((previous?.groups ?? []).map((group) => [group.egressAddress, group]));
   const requestedGroups = rawGroups.map((value) => {
@@ -177,25 +183,35 @@ export function prepareSourcePolicyEgress(
     const requestedId = raw.id === undefined ? null : normalizeId(raw.id, "出口组 ID");
     const address = normalizeIPv4(raw.egressAddress ?? raw.gateway, "出口地址");
     const old = (requestedId ? previousById.get(requestedId) : null) ?? previousByAddress.get(address) ?? null;
-    return { raw, requestedId, address, old };
+    const table = normalizeOptionalInteger(raw.kernelTable, "内核路由表", SOURCE_POLICY_TABLE_MIN, SOURCE_POLICY_TABLE_MAX) ?? old?.kernelTable;
+    const slot = old?.ruleSlot ?? normalizeOptionalInteger(raw.ruleSlot, "规则分配槽位", 0, MAX_SOURCE_POLICY_GROUPS - 1);
+    return { raw, requestedId, address, old, table, slot };
   });
-  const usedTables = new Set<number>(requestedGroups.map((group) => group.old?.kernelTable).filter((value): value is number => value !== undefined));
-  for (const resource of existing) {
-    if (resource.id === previous?.id || resource.id === id) continue;
+  // Reserve all explicit and retained allocations before assigning a new group.
+  // Otherwise an early automatic group can steal a later group's requested table.
+  const usedTables = new Set<number>();
+  const usedSlots = new Set<number>();
+  for (const { table, slot } of requestedGroups) {
+    if (table !== undefined) usedTables.add(table);
+    if (slot !== null) usedSlots.add(slot);
+  }
+  for (const resource of otherPolicies) {
     for (const group of resource.groups) usedTables.add(group.kernelTable);
   }
-  const usedSlots = new Set<number>(requestedGroups.map((group) => group.old?.ruleSlot).filter((value): value is number => value !== undefined));
-  const groups = requestedGroups.map(({ raw, requestedId, address, old }, index) => {
+  for (const kernel of kernels) {
+    if (kernel.ipv4 && intersects(kernel)) usedTables.add(kernel.table ?? 254);
+  }
+  const slots = Array.from({ length: MAX_SOURCE_POLICY_GROUPS }, (_, index) => index);
+  const groups = requestedGroups.map(({ raw, requestedId, address, old, table, slot }) => {
     const groupId = old?.id ?? requestedId ?? makeId("source_gateway");
-    const normalized = normalizeGroup({ ...raw, id: groupId, egressAddress: address }, index);
-    const slot = old?.ruleSlot ?? normalizeOptionalInteger(raw.ruleSlot, "规则分配槽位", 0, MAX_SOURCE_POLICY_GROUPS - 1) ?? nextFree(usedSlots, Array.from({ length: MAX_SOURCE_POLICY_GROUPS }, (_, item) => item)) ?? index;
-    usedSlots.add(slot);
-    const requestedKernelTable = normalizeOptionalInteger(raw.kernelTable, "内核路由表", SOURCE_POLICY_TABLE_MIN, SOURCE_POLICY_TABLE_MAX);
-    const kernelTable = requestedKernelTable ?? old?.kernelTable ?? allocateKernelTable(usedTables);
+    const ruleSlot = slot ?? nextFree(usedSlots, slots);
+    assertValidation(ruleSlot !== null, "规则分配槽位已耗尽");
+    usedSlots.add(ruleSlot);
+    const kernelTable = table ?? allocateKernelTable(usedTables);
     usedTables.add(kernelTable);
-    return { ...normalized, ruleSlot: slot, kernelTable };
+    return { ...raw, id: groupId, egressAddress: address, ruleSlot, kernelTable };
   });
-  const usedBases = new Set(existing.filter((resource) => resource.id !== previous?.id && resource.id !== id).map((resource) => resource.rulePriorityBase));
+  const usedBases = otherPolicies.map((resource) => resource.rulePriorityBase);
   const rulePriorityBase = previous?.rulePriorityBase ?? normalizeOptionalInteger(input.rulePriorityBase, "规则优先级范围", SOURCE_POLICY_PRIORITY_MIN, SOURCE_POLICY_PRIORITY_MAX - SOURCE_POLICY_PRIORITY_WIDTH + 1) ?? allocatePriorityBase(id, usedBases);
   return normalizeSourcePolicyEgress({ ...input, id, groups, rulePriorityBase });
 }
@@ -298,56 +314,14 @@ export function sourcePolicyManagedRulesForNode(
   }));
 }
 
-export interface SourcePolicyGatewayConflict {
-  gatewayResourceId: string;
-  gatewayResourceLabel: string;
-  gatewayGroupId: string;
-  gateway: string;
-  sourceResourceId: string;
-  sourceResourceLabel: string;
-  sourceGroupId: string;
-  source: string;
-}
-
-function addressNumber(address: string): number {
-  const octets = address.split(".").map(Number);
-  return ((((octets[0] ?? 0) << 24) | ((octets[1] ?? 0) << 16) | ((octets[2] ?? 0) << 8) | (octets[3] ?? 0)) >>> 0);
-}
-
-/** Find gateways which would themselves be covered by a source selector. */
-export function sourcePolicyGatewayConflicts(resources: readonly SourcePolicyEgress[]): SourcePolicyGatewayConflict[] {
-  const conflicts: SourcePolicyGatewayConflict[] = [];
-  for (const gatewayResource of resources) {
-    for (const gatewayGroup of gatewayResource.groups) {
-      const gateway = addressNumber(gatewayGroup.egressAddress);
-      for (const sourceResource of resources) {
-        for (const sourceGroup of sourceResource.groups) {
-          for (const source of sourceGroup.sources) {
-            const [start, end] = cidrRange(source);
-            if (gateway < start || gateway > end) continue;
-            conflicts.push({
-              gatewayResourceId: gatewayResource.id,
-              gatewayResourceLabel: gatewayResource.label,
-              gatewayGroupId: gatewayGroup.id,
-              gateway: gatewayGroup.egressAddress,
-              sourceResourceId: sourceResource.id,
-              sourceResourceLabel: sourceResource.label,
-              sourceGroupId: sourceGroup.id,
-              source,
-            });
-          }
-        }
-      }
-    }
-  }
-  return conflicts;
-}
-
 export function renderSourcePolicyEgress(
   resourceInput: unknown,
   internalDefineNames: readonly string[] = [],
 ): string {
-  const resource = normalizeSourcePolicyEgress(resourceInput);
+  return renderSourcePolicy(normalizeSourcePolicyEgress(resourceInput), internalDefineNames);
+}
+
+export function renderSourcePolicy(resource: SourcePolicyEgress, internalDefineNames: readonly string[]): string {
   if (!resource.enabled) return "";
   let output = `\n# birdbox-source-policy id=${resource.id} label=${resource.label}\n`;
   for (const group of resource.groups) {

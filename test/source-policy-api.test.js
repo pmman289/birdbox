@@ -239,3 +239,29 @@ test("a reviewed source policy edit cannot be sent to the create endpoint", asyn
   assert.equal(h.calls.length, 0);
   assert.deepEqual(await h.store.read(), before);
 });
+
+test("automatic egress allocation reserves Kernel and explicit table IDs before preview, then survives edit and read", async (t) => {
+  const h = await setupResourceApi(t);
+  await h.service.createKernel({
+    label: "Other", name: "owned_kernel", nodeIds: ["one"], ipv4: true, ipv6: false, table: 200,
+  });
+  const p = await preview(h, input({
+    groups: [
+      { egressAddress: "192.0.2.102", sources: ["198.18.101.0/24"] },
+      { egressAddress: "192.0.2.103", sources: ["198.18.102.0/24"], kernelTable: 201, ruleSlot: 0 },
+    ],
+  }));
+  const { groups } = p.resource;
+  assert.deepEqual(groups.map(({ kernelTable, ruleSlot }) => [kernelTable, ruleSlot]), [[202, 1], [201, 0]]);
+  const response = await h.request("POST", "/api/source-policies", accepted(p));
+  assert.equal(response.statusCode, 201, response.body);
+  const saved = (await h.store.read()).sourcePolicies[0];
+  assert.deepEqual(saved.groups, groups);
+  const changed = await preview(h, { ...saved, groups: [...groups].reverse().map(({ id, sources, egressAddress }) => ({ id, sources, egressAddress })) });
+  assert.deepEqual(changed.resource.groups, [...groups].reverse());
+  const update = await h.request("PUT", `/api/source-policies/${saved.id}`, accepted(changed));
+  assert.equal(update.statusCode, 200, update.body);
+  const latest = await h.store.read();
+  assert.deepEqual(latest.sourcePolicies[0].groups, changed.resource.groups);
+  assert.equal(latest.kernelProtocols[0].table, 200);
+});

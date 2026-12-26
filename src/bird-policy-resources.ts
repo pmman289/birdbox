@@ -1,6 +1,7 @@
 import type { PolicyDefine, PolicyFilter, PolicyFunction } from "../packages/contracts/src/inventory.js";
 import {
   assertValidation,
+  reservedBirdName,
   normalizeId,
   normalizeLabel,
   normalizeMultiNodeResourceScope,
@@ -32,7 +33,6 @@ function nullableDate(value: unknown, label: string): string | null {
   assertValidation(!Number.isNaN(Date.parse(normalized)), `${label}不合法`);
   return normalized;
 }
-const RESERVED_PROTOCOL_NAMES = new Set(["birdbox_device", "birdbox_static", "birdbox_static4", "birdbox_static6", "birdbox_bfd"]);
 
 function record(value: unknown, message: string): UnknownRecord {
   assertValidation(value && typeof value === "object" && !Array.isArray(value), message);
@@ -90,7 +90,7 @@ function normalizeDefineValue(input: unknown): string {
 export function normalizeDefine(inputValue: unknown): PolicyDefine {
   const input = record(inputValue, "Define 参数不能为空");
   const name = normalizeId(input.name, "BIRD Define 名称");
-  assertValidation(!RESERVED_PROTOCOL_NAMES.has(name), "Define 名称与 Birdbox 内部协议冲突");
+  assertValidation(!reservedBirdName(name), "Define 名称与 Birdbox 内部协议冲突");
   const requestedType = String(input.type ?? "expression").trim().toLowerCase();
   const type = requestedType === "cidr" ? "cidr4" : requestedType;
   assertValidation(type === "cidr4" || type === "cidr6" || type === "expression", "Define 类型不合法");
@@ -233,7 +233,7 @@ function normalizePolicyResource(inputValue: unknown, kind: PolicyKind): PolicyF
   const input = record(inputValue, `${noun} 参数不能为空`);
   const name = normalizeId(input.name, `BIRD ${noun} 名称`);
   const label = normalizeLabel(input.label ?? input.name, `${noun} 显示名称`);
-  assertValidation(!RESERVED_PROTOCOL_NAMES.has(name), "策略名称与 Birdbox 内部协议冲突");
+  assertValidation(!reservedBirdName(name), "策略名称与 Birdbox 内部协议冲突");
   const declaration = inspectPolicyDeclaration(input.source, kind, name);
   const base = {
     id: normalizeId(input.id, `${noun} ID`),

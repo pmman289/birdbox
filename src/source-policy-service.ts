@@ -101,7 +101,7 @@ export function createSourcePolicyService(operations: ResourceOperations): Opera
     if (!resourceId && current.sourcePolicies.some(item => item.id === id)) {
       fail(409, "源地址出口映射已存在，请重新加载", "STATE_CONFLICT");
     }
-    const resource = prepareSourcePolicyEgress({ ...body, id }, previous, current.sourcePolicies, makeId);
+    const resource = prepareSourcePolicyEgress({ ...body, id }, previous, current.sourcePolicies, makeId, current.kernelProtocols);
     if (token && (token.resourceId !== id || previewHash(resource) !== token.hash)) fail(409, "源地址出口草稿已变化，请重新预检", "SOURCE_POLICY_PREVIEW_STALE");
     return { current, previous, resource, revision: store.revisionOf(current) };
   }

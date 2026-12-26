@@ -7,6 +7,7 @@ import {
   prepareSourcePolicyEgress,
   renderBirdConfig,
   renderSourcePolicyEgress,
+  sourcePolicyGatewayConflicts,
   sourcePolicyGatewayRules,
   sourcePolicyManagedRules,
   sourcePolicyManagedRulesForNode,
@@ -267,4 +268,54 @@ test("marks legacy SSH source-policy plans with an upgrade warning", () => {
   assert.equal(plan.management, "manual");
   assert.equal(plan.upgradeRequired, true);
   assert.match(plan.warning, /升级为 Agent/);
+});
+
+test("automatic priority allocation avoids the full width of custom blocks and preserves existing assignments", () => {
+  const requested = { ...resource(), id: "auto_policy", rulePriorityBase: undefined };
+  const first = prepareSourcePolicyEgress(requested, null, [], () => "unused");
+  const custom = resource({ id: "custom_policy", rulePriorityBase: first.rulePriorityBase + 1 });
+  const next = prepareSourcePolicyEgress(requested, null, [custom], () => "unused");
+  assert.ok(Math.abs(next.rulePriorityBase - custom.rulePriorityBase) >= 1024);
+  const edited = prepareSourcePolicyEgress({ label: "New name" }, next, [custom, next], () => "unused");
+  assert.equal(edited.rulePriorityBase, next.rulePriorityBase);
+  assert.deepEqual(edited.groups, next.groups);
+  const ignored = prepareSourcePolicyEgress(requested, null, [{ ...custom, nodeIds: ["remote"] }], () => "unused");
+  assert.equal(ignored.rulePriorityBase, first.rulePriorityBase);
+});
+
+test("source selector validation handles the IPv4 boundaries and adjacent intervals without reordering priorities", () => {
+  const [gateway] = resource().groups;
+  const sources = ["255.255.255.255/32", "0.0.0.0/1", "255.255.255.254/32", "128.0.0.0/2"];
+  const policy = resource({ groups: [{ ...gateway, sources }] });
+  const state = validateInventory(inventory({ sourcePolicies: [policy] }));
+  assert.deepEqual(sourcePolicyRules(state.sourcePolicies[0]).map((rule) => rule.source), sources);
+  for (const prefix of ["0.0.0.0/0", "255.255.255.254/31", "127.255.255.255/32"]) {
+    assert.throws(() => normalizeSourcePolicyEgress(resource({
+      groups: [{ ...gateway, sources: [...sources, prefix] }],
+    })), /不能重叠/);
+  }
+});
+
+test("allocation finds a complete unaligned priority block without shifting existing custom priorities", () => {
+  const previous = Array.from({ length: 11 }, (_, i) =>
+    resource({ id: `prior_${i}`, rulePriorityBase: 10512 + 2048 * i }));
+  const requested = { ...resource(), id: "unaligned", rulePriorityBase: undefined };
+  const created = prepareSourcePolicyEgress(requested, null, previous, () => "unused");
+  assert.equal(created.rulePriorityBase, 11536);
+  assert.ok(previous.every((item) => Math.abs(created.rulePriorityBase - item.rulePriorityBase) >= 1024));
+  const full = Array.from({ length: 22 }, (_, i) =>
+    resource({ id: `full_${i}`, rulePriorityBase: 10000 + 1024 * i }));
+  assert.throws(() => prepareSourcePolicyEgress(requested, null, full, () => "unused"), /优先级空间已耗尽/);
+});
+
+test("gateway overlap diagnostics preserve inventory order and include both IPv4 boundaries", () => {
+  const groups = [
+    { id: "high", egressAddress: "255.255.255.255", sources: ["0.0.0.0/0"] },
+    { id: "low", egressAddress: "0.0.0.0", sources: ["255.255.255.255/32"] },
+    { id: "mid", egressAddress: "128.0.0.0", sources: ["0.0.0.0/1"] },
+  ];
+  const conflicts = sourcePolicyGatewayConflicts([resource({ groups })]);
+  assert.deepEqual(conflicts.map((item) => [item.gatewayGroupId, item.sourceGroupId]), [
+    ["high", "high"], ["high", "low"], ["low", "high"], ["low", "mid"], ["mid", "high"],
+  ]);
 });

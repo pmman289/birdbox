@@ -1,3 +1,4 @@
+import { assertTableFamily } from "./bird-routing-tables.js";
 import type {
   AddressFamily,
   BgpChannel,
@@ -11,6 +12,7 @@ import type {
 import {
   RUNTIME,
   assertValidation,
+  reservedBirdName,
   normalizeAsn,
   normalizeEnum,
   normalizeId,
@@ -27,7 +29,6 @@ type UnknownRecord = Record<string, unknown>;
 type PolicyDirection = "import" | "export";
 
 const NAME_RE = /^[A-Za-z_][A-Za-z0-9_]{0,63}$/;
-const RESERVED_PROTOCOL_NAMES = new Set(["birdbox_device", "birdbox_static", "birdbox_static4", "birdbox_static6", "birdbox_bfd"]);
 const POLICY_MODES = new Set(["form", "combined", "custom"] as const);
 const FUNCTION_STEP_ACTIONS = new Set(["accept", "reject", "execute"] as const);
 const SWITCH_SETTINGS = new Set(["default", "on", "off"] as const);
@@ -306,8 +307,10 @@ function normalizeChannelOptions(family: AddressFamily, input: UnknownRecord): O
   const minLongLivedStaleTime = normalizeOptionalInteger(input.minLongLivedStaleTime, "Channel 最小 LLGR Stale 时间", 0, MAX_LONG_LIVED_STALE_TIME);
   const maxLongLivedStaleTime = normalizeOptionalInteger(input.maxLongLivedStaleTime, "Channel 最大 LLGR Stale 时间", 0, MAX_LONG_LIVED_STALE_TIME);
   assertValidation(minLongLivedStaleTime === null || maxLongLivedStaleTime === null || minLongLivedStaleTime <= maxLongLivedStaleTime, "Channel LLGR Stale 时间范围必须从小到大");
+  const table = normalizeOptionalName(input.table, `${label} 路由表名称`);
+  if (table) assertTableFamily(table, family, label);
   return {
-    table: normalizeOptionalName(input.table, `${label} 路由表名称`),
+    table,
     preference: normalizeOptionalInteger(input.preference, "Channel Preference"),
     importKeepFiltered: input.importKeepFiltered === true,
     rpkiReload: normalizeEnum(input.rpkiReload, SWITCH_SETTINGS, "default", "RPKI Reload 设置"),
@@ -367,7 +370,7 @@ export function normalizeSession(inputValue: unknown): BgpSession {
   const input = record(inputValue, "会话参数不能为空");
   const protocolName = String(input.protocolName ?? "").trim();
   assertValidation(NAME_RE.test(protocolName), "协议名称只能包含字母、数字和下划线，且必须以字母或下划线开头");
-  assertValidation(!RESERVED_PROTOCOL_NAMES.has(protocolName), "协议名称与 Birdbox 内部协议冲突");
+  assertValidation(!reservedBirdName(protocolName), "协议名称与 Birdbox 内部协议冲突");
   const legacyIpv4 = {
     ...optionalRecord(input.ipv4),
     enabled: true,
