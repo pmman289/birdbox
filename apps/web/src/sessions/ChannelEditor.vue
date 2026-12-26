@@ -16,7 +16,7 @@ import NullableNumberInput from "../shared/NullableNumberInput.vue";
 import OptionalTextInput from "../shared/OptionalTextInput.vue";
 import PolicyEditor from "./PolicyEditor.vue";
 import { policySummary as summarizePolicy } from "./channel-policy";
-import { channelRequiresExtendedNextHop } from "./session-draft";
+import { useChannelNextHop } from "./channel-next-hop";
 
 const fieldId = useId();
 const props = withDefaults(defineProps<{
@@ -40,21 +40,17 @@ const label = computed(() => props.family === "ipv4" ? "IPv4" : "IPv6");
 const disabled = computed(() => !model.value.enabled);
 const capabilitiesEnabled = computed(() => props.bgp.capabilities !== "off");
 const multihop = computed(() => props.bgp.connectionMode === "multihop");
-const automaticExtendedNextHop = computed(() => model.value.enabled && channelRequiresExtendedNextHop(props.peer, props.family));
+const { automatic: automaticExtendedNextHop, enabled: extendedNextHop, required: requireExtendedNextHop } = useChannelNextHop(model, props);
 const extendedNextHopLabel = computed(() => automaticExtendedNextHop.value ? "Extended Next Hop · 自动" : "Extended Next Hop");
 function policySummary(policy: ChannelPolicy, direction: "import" | "export"): string {
   return summarizePolicy(policy, direction, props.defines, model.value.exportDefineId, props.filters);
 }
 
-watch(automaticExtendedNextHop, (automatic) => {
-  if (automatic) model.value.extendedNextHop = true;
-}, { immediate: true });
-
 watch(capabilitiesEnabled, enabled => {
   if (!enabled) model.value.mandatory = false;
 });
 
-watch([capabilitiesEnabled, () => model.value.extendedNextHop], ([capabilities, extended]) => {
+watch([capabilitiesEnabled, extendedNextHop], ([capabilities, extended]) => {
   if (!capabilities || !extended) model.value.requireExtendedNextHop = false;
 });
 
@@ -169,8 +165,8 @@ watch(() => props.bgp.disableAfterError, (disabledAfterError) => {
               <label class="compact-toggle"><span>Import Table</span><input v-model="model.importTable" type="checkbox" :disabled="disabled"><i aria-hidden="true"></i></label>
               <label class="compact-toggle"><span>Export Table</span><input v-model="model.exportTable" type="checkbox" :disabled="disabled"><i aria-hidden="true"></i></label>
               <label class="compact-toggle"><span>Secondary</span><input v-model="model.secondary" type="checkbox" :disabled="disabled"><i aria-hidden="true"></i></label>
-              <label class="compact-toggle" :class="{ automatic: automaticExtendedNextHop }" :title="automaticExtendedNextHop ? `${peer.address.includes(':') ? 'IPv6' : 'IPv4'} 邻居承载 ${label} Channel，已自动启用` : ''"><span>{{ extendedNextHopLabel }}</span><input v-model="model.extendedNextHop" type="checkbox" :disabled="disabled || automaticExtendedNextHop"><i aria-hidden="true"></i></label>
-              <label v-if="family === 'ipv4'" class="compact-toggle"><span>Require Extended Next Hop</span><input v-model="model.requireExtendedNextHop" type="checkbox" :disabled="disabled || !capabilitiesEnabled || !model.extendedNextHop"><i aria-hidden="true"></i></label>
+              <label class="compact-toggle" :class="{ automatic: automaticExtendedNextHop }" :title="automaticExtendedNextHop ? `${peer.address.includes(':') ? 'IPv6' : 'IPv4'} 邻居承载 ${label} Channel，已自动启用` : ''"><span>{{ extendedNextHopLabel }}</span><input v-model="extendedNextHop" type="checkbox" :disabled="disabled || automaticExtendedNextHop"><i aria-hidden="true"></i></label>
+              <label v-if="family === 'ipv4'" class="compact-toggle"><span>Require Extended Next Hop</span><input v-model="requireExtendedNextHop" type="checkbox" :disabled="disabled || !capabilitiesEnabled || !extendedNextHop"><i aria-hidden="true"></i></label>
               <label class="compact-toggle"><span>Require Add Paths</span><input v-model="model.requireAddPaths" type="checkbox" :disabled="disabled || !capabilitiesEnabled || model.addPaths === 'off'"><i aria-hidden="true"></i></label>
               <div class="field full-width"><label :for="fieldId + '-raw'">{{ label }} Channel Block</label><textarea :id="fieldId + '-raw'" v-model="model.raw" class="compact-code-editor" spellcheck="false" placeholder="debug { routes };" :disabled="disabled"></textarea></div>
             </div>

@@ -71,7 +71,9 @@ export class SessionApplicationService {
       (_, hash) => session !== null && hash === previewHash(session),
       identity => identity.nodeId === nodeId && identity.peerId === peerId,
     );
-    return { status: 200, payload: { inventoryRevision, session, ...comparison } };
+    // The remote endpoint can change without changing any session fields.
+    // Include it even when there is no saved session for this peer yet.
+    return { status: 200, payload: { inventoryRevision, peer, session, ...comparison } };
   }
 
   async preview(body: Record<string, unknown>, signal?: AbortSignal) {

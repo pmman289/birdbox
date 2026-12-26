@@ -332,6 +332,8 @@ export interface OspfRuntimeResponse {
 
 export interface SessionEditorContext {
   inventoryRevision: number | null;
+  /** Remote endpoint from the same inventory read. Older controllers omit it. */
+  peer?: Peer;
   session: BgpSession | null;
   /** Omitted for normal reads, null when the preview is no longer available. */
   matchesPreview?: boolean | null;

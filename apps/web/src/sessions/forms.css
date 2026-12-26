@@ -12,6 +12,16 @@
 .session-section [data-field="connectionMode"] .session-options { padding-top: 0; border-top: 0; }
 .session-section .protocol-action-bar { padding-block: 10px; }
 .session-section .protocol-action-state { overflow-wrap: anywhere; line-height: 1.5; }
+.session-section .pair-summary strong { overflow-wrap: anywhere; white-space: normal; }
+.session-peer-comparison {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(225px, 100%), 1fr));
+  gap: 12px;
+  margin: 12px 0;
+  overflow-wrap: anywhere;
+}
+.session-peer-comparison dt { font-size: 12px; color: var(--muted); }
+.session-peer-comparison dd { margin: 4px 0 0; font-weight: 600; }
 .policy-action-dialog { --form-width: 680px; }
 
 .session-options, .channel-advanced-settings, .advanced-settings { container-type: inline-size; }

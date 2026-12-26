@@ -2,7 +2,7 @@
 import FormHeader from "../shared/FormHeader.vue";
 import { scrollBehavior } from "../shared/motion";
 import UiIcon from "../shared/UiIcon.vue";
-import { computed, onBeforeUnmount, ref, watch } from "vue";
+import { computed, onBeforeUnmount, ref, shallowRef, watch } from "vue";
 
 import type {
   AddressFamily,
@@ -10,6 +10,7 @@ import type {
 } from "@birdbox/contracts/inventory";
 import type {
   ChangeEvent,
+  DashboardResponse,
   SessionEditorContext,
   SessionApplyResponse,
   SessionDeleteResponse,
@@ -18,8 +19,10 @@ import type {
 import type { BgpSession } from "@birdbox/contracts/inventory";
 
 import { editorSessionSnapshot } from "../dashboard/session-control-state";
-import { loadDashboard, refreshDashboardRuntime, setDashboardSnapshot, useDashboardStore } from "../dashboard/dashboard-store";
-import { isEbgpDashboardPeer } from "../dashboard/peer-kind";
+import {
+  adoptDashboardSnapshot, loadDashboard, readDashboardSnapshot,
+  refreshDashboardRuntime, setDashboardSnapshot, useDashboardStore,
+} from "../dashboard/dashboard-store";
 import NullableNumberInput from "../shared/NullableNumberInput.vue";
 import OptionalTextInput from "../shared/OptionalTextInput.vue";
 import ProtocolWorkflow from "../shared/ProtocolWorkflow.vue";
@@ -36,6 +39,7 @@ import { fieldForMessage, firstSessionProblem } from "./session-validation";
 import { credentialSafeSummary, SECRET_PLACEHOLDER } from "@birdbox/contracts/credential-fields";
 import { useSessionStore } from "./session-store";
 import { extractBgpProtocolConfig } from "./session-config";
+import { matchesEditorContext, peerDescription, sameEndpoint, sameSession, sessionSource, type SessionSource } from "./session-context";
 
 interface SessionErrorData {
   config?: string;
@@ -45,9 +49,11 @@ interface SessionErrorData {
 
 const props = withDefaults(defineProps<{ active?: boolean }>(), { active: true });
 const families: AddressFamily[] = ["ipv4", "ipv6"];
-const { dashboard, loading: dashboardLoading } = useDashboardStore();
+const { dashboard, loading: dashboardLoading, loadGeneration, inventoryChanged } = useDashboardStore();
 const {
   draft,
+  savedSource,
+  currentSource,
   dirty,
   remoteChanged,
   previewPending,
@@ -72,7 +78,7 @@ const errorField = ref<string | null>(null);
 const inventoryRevision = ref<number | null>(null);
 const contextPending = ref(false);
 const stateConflict = ref(false);
-const comparisonOpen = ref(false);
+const comparison = shallowRef<{ snapshot: DashboardResponse; source: SessionSource; generation: number } | null>(null);
 const reviewedPreview = ref<SessionPreviewResponse | null>(null);
 const lifetime = new AbortController();
 let contextGeneration = 0;
@@ -82,19 +88,18 @@ let autoPreviewQueued = false;
 let previewTask: Promise<boolean> | null = null;
 
 const node = computed(() => dashboard.value?.node ?? null);
-const peer = computed(() => {
-  const selected = dashboard.value?.selectedPeer;
-  return isEbgpDashboardPeer(selected) ? selected : null;
-});
-const existingSession = computed(() => peer.value?.session ?? null);
+const peer = computed(() => savedSource.value?.peer ?? null);
+const existingSession = computed(() => savedSource.value?.session ?? null);
 const unavailable = computed(() => !node.value || !peer.value || !draft.value);
 const unavailableTitle = computed(() => !node.value ? "尚未选择受管节点" : "请选择或创建 eBGP 远端");
 const pairLocal = computed(() => draft.value
   ? `${draft.value.localAddress || "自动选择"} · ${draft.value.localAsn ? `AS${draft.value.localAsn}` : "ASN 未设置"}`
   : "-");
-const pairRemote = computed(() => peer.value ? `${peer.value.address} · AS${peer.value.asn}` : "-");
-const hasConflict = computed(() => stateConflict.value || remoteChanged.value);
-const currentPreview = computed(() => !hasConflict.value && reviewedPreview.value && reviewedPreview.value.inventoryRevision === inventoryRevision.value && lastPreviewSignature.value === currentPayloadSignature() ? reviewedPreview.value : null);
+const pairRemote = computed(() => peer.value ? peerDescription(peer.value) : "-");
+const hasConflict = computed(() => !!contextKey.value && (stateConflict.value || remoteChanged.value || inventoryChanged.value));
+const currentPreview = computed(() => !hasConflict.value && !contextPending.value && inventoryRevision.value !== null
+  && reviewedPreview.value?.inventoryRevision === inventoryRevision.value && lastPreviewSignature.value === currentPayloadSignature()
+  ? reviewedPreview.value : null);
 const workflowSteps = computed(() => [
   { id: "basics", title: "基础连接", detail: "确认地址与 ASN" },
   { id: "channels", title: "路由策略", detail: families.filter(family => draft.value?.channels[family].enabled).map(family => family === "ipv4" ? "IPv4" : "IPv6").join(" / ") || "尚未启用通道" },
@@ -120,40 +125,61 @@ function readEditorContext(nodeId: string, peerId: string, previewId?: string, s
 async function loadEditorContext(compare = false): Promise<void> {
   const key = contextKey.value, nodeId = node.value?.id, peerId = peer.value?.id;
   if (!props.active || !key || !nodeId || !peerId || lifetime.signal.aborted) return;
+  if (!compare && hasConflict.value) return;
   contextRequest?.abort();
   const controller = new AbortController();
   contextRequest = controller;
   const request = ++contextGeneration;
-  if (!compare) inventoryRevision.value = null;
+  const generation = loadGeneration.value;
+  comparison.value = null;
+  inventoryRevision.value = null;
   contextPending.value = true;
   try {
-    if (compare && !await loadDashboard(nodeId, peerId)) return;
+    // A comparison must not change the selected peer, discard the original
+    // session or publish a newer revision before the operator accepts it.
+    const snapshot = compare ? await readDashboardSnapshot(nodeId, peerId, controller.signal) : dashboard.value;
     if (controller.signal.aborted) return;
-    const result = await readEditorContext(nodeId, peerId, undefined, controller.signal);
-    if (request !== contextGeneration || key !== contextKey.value) return;
-    inventoryRevision.value = result.inventoryRevision;
-    if (compare && dashboard.value && isEbgpDashboardPeer(dashboard.value.selectedPeer)) {
-      setDashboardSnapshot(editorSessionSnapshot(dashboard.value, peerId, result.session));
-      comparisonOpen.value = true;
-    } else if (JSON.stringify(result.session) !== JSON.stringify(existingSession.value)) {
+    const source = sessionSource(snapshot);
+    if (!snapshot || !source || source.peer.id !== peerId || source.peer.nodeId !== nodeId) {
       stateConflict.value = true;
-      await presentError("编辑期间服务端会话已变化，请加载最新版本并对比。", false);
+      await presentError("该 Peer 已移除或不再属于当前节点。请先核对远端和节点，草稿已保留。", false);
+      return;
     }
+    const result = await readEditorContext(nodeId, peerId, undefined, controller.signal);
+    if (controller.signal.aborted || request !== contextGeneration || key !== contextKey.value) return;
+    if (!matchesEditorContext(source, result) || (!compare && remoteChanged.value)) {
+      stateConflict.value = true;
+      await presentError("库存版本、远端或会话已变化，请重新加载最新版本并对比。", false);
+      return;
+    }
+    if (compare) comparison.value = { snapshot, source, generation };
+    else inventoryRevision.value = result.inventoryRevision;
+    clearError();
   } catch (error) {
-    if (request === contextGeneration) await presentError(error instanceof Error ? error.message : "读取编辑版本失败", false);
+    if (request !== contextGeneration || controller.signal.aborted) return;
+    if (error instanceof ApiError && [400, 404, 409].includes(error.status)) stateConflict.value = true;
+    await presentError(error instanceof Error ? error.message : "读取编辑版本失败", false);
   } finally {
     if (request === contextGeneration) { contextRequest = null; contextPending.value = false; if (!compare) scheduleAutoPreview(0, true); }
   }
 }
 
 function resolveConflict(keep: boolean): void {
+  const latest = comparison.value;
+  if (!latest || contextPending.value || applyPending.value) return;
+  comparison.value = null;
+  if (!adoptDashboardSnapshot(latest.snapshot, latest.generation)) {
+    void presentError("对比期间库存已刷新，请重新加载最新版本并对比。", false);
+    return;
+  }
   const credentials = draft.value?.bgp;
-  if (keep && credentials && (!existingSession.value || credentials.authentication !== existingSession.value.bgp.authentication)) {
+  if (keep && credentials && (!latest.source.session || credentials.authentication !== latest.source.session.bgp.authentication)) {
     if (credentials.password === SECRET_PLACEHOLDER) credentials.password = null;
     if (credentials.aoKeys === SECRET_PLACEHOLDER) credentials.aoKeys = "";
   }
   if (keep) rebaseDraft(); else resetDraft();
-  stateConflict.value = false; comparisonOpen.value = false; reviewedPreview.value = null;
+  inventoryRevision.value = latest.source.inventoryRevision;
+  stateConflict.value = false; reviewedPreview.value = null;
   clearError(); scheduleAutoPreview(0, true);
 }
 
@@ -235,14 +261,17 @@ async function reconcileAppliedSession(
   );
   if (!current() || !dashboard.value || !saved?.session) return false;
   const previous = reviewed.inventoryRevision;
-  const directSuccessor = previous !== null && saved.inventoryRevision === previous + 1;
   const currentDashboard = dashboard.value;
+  if (previous === null || saved.inventoryRevision !== previous + 1 || !peer.value
+    || (saved.peer !== undefined && (!saved.peer || !sameEndpoint(saved.peer, peer.value)))
+    || saved.session.nodeId !== nodeId || saved.session.peerId !== peerId) return false;
+  const alreadyRefreshed = currentSource.value && matchesEditorContext(currentSource.value, saved);
+  if (!alreadyRefreshed && (currentDashboard.inventoryRevision !== previous || remoteChanged.value)) return false;
   const next = editorSessionSnapshot(currentDashboard, peerId, saved.session);
-  setDashboardSnapshot(directSuccessor && currentDashboard.inventoryRevision === previous
-    ? { ...next, inventoryRevision: saved.inventoryRevision } : next);
-  inventoryRevision.value = directSuccessor ? saved.inventoryRevision : null;
+  setDashboardSnapshot({ ...next, inventoryRevision: saved.inventoryRevision });
+  inventoryRevision.value = saved.inventoryRevision;
   resetDraft();
-  if (!directSuccessor) stateConflict.value = true;
+  stateConflict.value = false;
   refreshRuntime();
   return true;
 }
@@ -271,6 +300,7 @@ async function performPreview(silent = false): Promise<boolean> {
     return false;
   }
   if (!payload) return false;
+  const revision = inventoryRevision.value;
   const signature = JSON.stringify(payload);
   reviewedPreview.value = null;
   previewController.value?.abort();
@@ -281,11 +311,11 @@ async function performPreview(silent = false): Promise<boolean> {
   try {
     const result = await api<SessionPreviewResponse>("/api/sessions/preview", {
       method: "POST",
-      body: JSON.stringify({ ...payload, inventoryRevision: inventoryRevision.value }),
+      body: JSON.stringify({ ...payload, inventoryRevision: revision }),
       signal: controller.signal,
       mutationWait: false,
     });
-    if (controller.signal.aborted || previewController.value !== controller) return false;
+    if (controller.signal.aborted || previewController.value !== controller || hasConflict.value || revision !== inventoryRevision.value) return false;
     if (signature !== currentPayloadSignature()) {
       autoPreviewQueued = true;
       return false;
@@ -304,7 +334,7 @@ async function performPreview(silent = false): Promise<boolean> {
     if (!silent) dispatchToast("配置预检通过", "success");
     return true;
   } catch (error) {
-    if (controller.signal.aborted) return false;
+    if (controller.signal.aborted || hasConflict.value || revision !== inventoryRevision.value) return false;
     if (signature !== currentPayloadSignature()) {
       autoPreviewQueued = true;
       return false;
@@ -359,8 +389,9 @@ async function openApplyDialog(): Promise<void> {
 }
 
 function reloadSavedSession(): void {
+  if (hasConflict.value || contextPending.value || applyPending.value) return;
   if (dirty.value && !window.confirm("重新加载将放弃当前 eBGP 草稿，是否继续？")) return;
-  resetDraft(); clearError(); stateConflict.value = false; comparisonOpen.value = false; void loadEditorContext();
+  resetDraft(); clearError(); reviewedPreview.value = null; void loadEditorContext();
 }
 
 function closeApplyDialog(): void {
@@ -368,7 +399,7 @@ function closeApplyDialog(): void {
 }
 
 async function applySession(): Promise<void> {
-  if (applyPending.value || hasConflict.value || !validateDraft(true)) return;
+  if (applyPending.value || contextPending.value || hasConflict.value || !validateDraft(true)) return;
   const reviewed = currentPreview.value;
   if (!reviewed?.valid) { closeApplyDialog(); await preview(false); return; }
   if (!node.value || !peer.value) return;
@@ -381,6 +412,12 @@ async function applySession(): Promise<void> {
   try {
     const result = await api<SessionApplyResponse>("/api/sessions/apply", { method: "POST", body: JSON.stringify({ ...reviewed.session, mode: "apply", inventoryRevision: reviewed.inventoryRevision, previewId: reviewed.previewId, candidateHash: reviewed.candidateHash }) });
     if (!dashboard.value || nodeId !== node.value?.id || peerId !== peer.value?.id) return;
+    if (remoteChanged.value || dashboard.value.inventoryRevision !== reviewed.inventoryRevision
+      || result.session.nodeId !== nodeId || result.session.peerId !== peerId) {
+      stateConflict.value = true;
+      dispatchToast("会话已应用，库存已刷新，请核对最新版本。");
+      return;
+    }
     setDashboardSnapshot(editorSessionSnapshot(dashboard.value, peerId, result.session, result));
     resetDraft(false);
     reviewedPreview.value = null;
@@ -406,7 +443,7 @@ async function applySession(): Promise<void> {
     if (error instanceof ApiError && error.code === "STATE_CONFLICT") stateConflict.value = true;
     let reason = error instanceof Error ? error.message : "应用会话失败";
     try {
-      await loadDashboard(nodeId, peerId);
+      if (!stateConflict.value) await loadDashboard(nodeId, peerId);
     } catch (refreshError) {
       reason += "。刷新当前配置失败，请稍后重试";
       if (refreshError instanceof Error) reason += "（" + refreshError.message + "）";
@@ -433,10 +470,12 @@ async function removeSession(): Promise<void> {
   reviewedPreview.value = null;
   try {
     let warning = "";
+    let committedRevision: number | null = null;
     try {
-      await api<SessionDeleteResponse>(`/api/sessions/${encodeURIComponent(id)}`, {
+      const deleted = await api<SessionDeleteResponse>(`/api/sessions/${encodeURIComponent(id)}`, {
         method: "DELETE", body: JSON.stringify({ inventoryRevision: revision }),
       });
+      committedRevision = deleted.inventoryRevision ?? null;
     } catch (error) {
       if (!current()) return;
       if (!needsReconciliation(error)) {
@@ -454,13 +493,17 @@ async function removeSession(): Promise<void> {
         await presentError("暂时无法确认移除结果，请加载最新版本并对比。", false);
         return;
       }
+      committedRevision = saved.inventoryRevision;
       if (error.committed) warning = error.message;
     }
     if (!current() || !dashboard.value) return;
     // Commit and subsequent refresh have independent failure modes. Do not
     // offer a second deletion when only the read after a successful write failed.
     inventoryRevision.value = null;
-    setDashboardSnapshot(editorSessionSnapshot({ ...dashboard.value, config: "" }, peerId, null));
+    const confirmed = committedRevision === revision + 1 && dashboard.value.inventoryRevision === revision && !remoteChanged.value;
+    setDashboardSnapshot(editorSessionSnapshot({
+      ...dashboard.value, config: "", inventoryRevision: confirmed ? committedRevision : dashboard.value.inventoryRevision,
+    }, peerId, null));
     resetDraft();
     dispatchToast(warning || "会话已移除", warning ? "" : "success");
     try {
@@ -491,8 +534,14 @@ function insertPolicyFunction(resource: PolicyFunction, revision: number | null)
   const channel = draft.value.channels[family];
   const policyKey = direction === "import" ? "importPolicy" : "exportPolicy";
   channel[policyKey] = insertFunction(channel[policyKey], resource.id);
-  if (revision != null) inventoryRevision.value = revision;
-  if (revision == null) stateConflict.value = true;
+  // The inline function commit is the only non-session edit we can adopt
+  // directly. It must be our own contiguous revision with an unchanged peer.
+  if (inventoryRevision.value !== null && revision === inventoryRevision.value + 1
+    && savedSource.value && currentSource.value?.inventoryRevision === revision
+    && sameSession(savedSource.value, currentSource.value)) {
+    rebaseDraft();
+    inventoryRevision.value = revision;
+  } else stateConflict.value = true;
   policyActionContext.value = null;
 }
 
@@ -505,6 +554,18 @@ watch(draftSignature, () => {
   scheduleAutoPreview();
 });
 
+watch(hasConflict, blocked => {
+  if (!blocked) return;
+  stateConflict.value = true;
+  inventoryRevision.value = null;
+  reviewedPreview.value = null;
+  lastPreviewSignature.value = null;
+  lastPreviewFailureSignature.value = null;
+  previewController.value?.abort();
+  setPreviewConfig(null);
+  applyDialog.value?.close();
+});
+
 // A newly selected Peer starts with an already initialized draft signature. Force
 // one preview so a new session gets a visible block before it is saved.
 watch([contextKey, () => props.active], () => {
@@ -514,7 +575,9 @@ watch([contextKey, () => props.active], () => {
   contextPending.value = false;
   inventoryRevision.value = null;
   stateConflict.value = false;
-  comparisonOpen.value = false;
+  comparison.value = null;
+  policyActionContext.value = null;
+  if (props.active && !dirty.value) resetDraft();
   reviewedPreview.value = null;
   if (autoPreviewTimer !== null) window.clearTimeout(autoPreviewTimer);
   autoPreviewTimer = null;
@@ -549,9 +612,26 @@ onBeforeUnmount(() => {
         {{ dirty ? "有未应用修改" : existingSession ? "已保存配置" : "尚未配置" }}
       </span>
     </div>
-    <div v-if="hasConflict" class="protocol-notice" role="alert">服务端配置已变化，本地草稿已保留。<button class="secondary-button" type="button" :disabled="contextPending || applyPending" @click="loadEditorContext(true)">加载最新版本并对比</button></div>
+    <div v-if="hasConflict" class="protocol-notice" role="alert">
+      库存版本、远端或会话已变化。本地草稿已保留，核对后才能继续。
+      <button class="secondary-button" type="button" :disabled="contextPending || dashboardLoading || applyPending" @click="loadEditorContext(true)">加载最新版本并对比</button>
+    </div>
     <div v-else-if="draft && inventoryRevision === null && !contextPending" class="protocol-notice" role="alert">暂时无法读取编辑版本，草稿已保留。<button class="secondary-button" type="button" @click="loadEditorContext()">重试读取编辑版本</button></div>
-    <section v-if="comparisonOpen" class="protocol-preview session-conflict-comparison" role="region" aria-label="eBGP 冲突对比"><h3>最新配置与本地草稿</h3><details><summary>服务端最新会话</summary><pre>{{ comparisonSummary(existingSession) }}</pre></details><details><summary>本地草稿</summary><pre>{{ comparisonSummary(draft) }}</pre></details><p>认证字段不在此处展示。保留草稿后需重新预检并确认应用。</p><div class="form-actions"><button class="secondary-button" type="button" @click="resolveConflict(false)">采用最新配置</button><button class="secondary-button" type="button" @click="resolveConflict(true)">保留草稿，重新预检</button></div></section>
+    <section v-if="comparison && savedSource" class="protocol-preview session-conflict-comparison" role="region" aria-label="eBGP 冲突对比">
+      <h3>最新配置与本地草稿</h3>
+      <dl class="session-peer-comparison">
+        <div><dt>打开时的远端 · 库存版本 {{ savedSource.inventoryRevision ?? '未知' }}</dt><dd>{{ savedSource.peer.name }} · {{ pairRemote }}</dd></div>
+        <div><dt>最新远端 · 库存版本 {{ comparison.source.inventoryRevision }}</dt><dd>{{ comparison.source.peer.name }} · {{ peerDescription(comparison.source.peer) }}</dd></div>
+      </dl>
+      <details><summary>打开时的会话</summary><pre>{{ comparisonSummary(existingSession) }}</pre></details>
+      <details><summary>服务端最新会话</summary><pre>{{ comparisonSummary(comparison.source.session) }}</pre></details>
+      <details><summary>本地草稿</summary><pre>{{ comparisonSummary(draft) }}</pre></details>
+      <p>认证字段不在此处展示。保留草稿会改用最新远端和库存中的策略，应用前需重新预检并确认。</p>
+      <div class="form-actions">
+        <button class="secondary-button" type="button" :disabled="contextPending || dashboardLoading || applyPending" @click="resolveConflict(false)">采用最新配置</button>
+        <button class="secondary-button" type="button" :disabled="contextPending || dashboardLoading || applyPending" @click="resolveConflict(true)">保留草稿，重新预检</button>
+      </div>
+    </section>
     <div class="session-preview-overlay" role="status" aria-live="polite" aria-atomic="true" :hidden="!previewPending">
       <div class="session-preview-notice"><span class="session-preview-spinner" aria-hidden="true"></span><div><strong>正在预检会话配置</strong><span>等待节点返回检查结果</span></div></div>
     </div>
@@ -613,7 +693,7 @@ onBeforeUnmount(() => {
           <button class="primary-button" type="button" :disabled="previewPending || applyPending || contextPending || hasConflict || inventoryRevision === null" @click="openApplyDialog">应用会话变更</button>
         </div>
       </div>
-      <div class="form-actions protocol-maintenance-actions"><button class="secondary-button" type="button" :disabled="applyPending" @click="reloadSavedSession">重新加载已保存配置</button></div>
+      <div class="form-actions protocol-maintenance-actions"><button class="secondary-button" type="button" :disabled="applyPending || contextPending || hasConflict" @click="reloadSavedSession">重新加载已保存配置</button></div>
       <button v-if="existingSession" class="text-danger-button" type="button" :disabled="applyPending || contextPending || hasConflict || inventoryRevision === null" @click="removeSession">移除当前会话</button>
     </form>
   </section>
@@ -624,11 +704,11 @@ onBeforeUnmount(() => {
         eBGP · 仅应用当前已预检草稿
       </FormHeader>
       <div class="form-body">
-        <div class="dialog-route"><span>{{ pairLocal }}</span><i></i><span>{{ peer?.name ?? "远端" }} · AS{{ peer?.asn ?? "-" }}</span></div>
+        <div class="dialog-route"><span>{{ pairLocal }}</span><i></i><span>{{ peer?.name ?? "远端" }} · {{ pairRemote }}</span></div>
         <p class="dialog-note">将合并此节点的全部已启用会话，重新预检后更新该节点。</p>
         <details v-if="currentPreview" class="session-apply-diff"><summary>查看配置差异</summary><pre>{{ currentPreview.diff || '配置无变化' }}</pre></details>
       </div>
-      <div class="dialog-actions form-footer"><button class="secondary-button" type="button" @click="closeApplyDialog">取消</button><button class="primary-button" type="submit">确认应用</button></div>
+      <div class="dialog-actions form-footer"><button class="secondary-button" type="button" @click="closeApplyDialog">取消</button><button class="primary-button" type="submit" :disabled="!currentPreview || applyPending">确认应用</button></div>
     </form>
   </dialog>
   <PolicyActionDialog ref="policyActionDialog" :local-asn="draft?.localAsn ?? null" :inventory-revision="inventoryRevision" :conflict="hasConflict"
