@@ -28,7 +28,9 @@ function putCandidate(draft: Inventory, collection: Collection, body: Body, id: 
   } else if (collection === "kernelProtocols") {
     const previous = draft.kernelProtocols.find(item => item.id === id);
     const input = { ...previous, ...body, id };
-    if (Object.hasOwn(body, "importPolicy") && !Object.hasOwn(body, "importPolicies")) delete input.importPolicies;
+    for (const [legacy, modern] of [["nodeId", "nodeIds"], ["importPolicy", "importPolicies"], ["exportPolicy", "exportPolicies"]] as const) {
+      if (Object.hasOwn(body, legacy) && !Object.hasOwn(body, modern)) delete input[modern];
+    }
     putResource(draft.kernelProtocols, normalizeKernelProtocol(input));
   } else if (collection === "pipeProtocols") {
     const previous = draft.pipeProtocols.find(item => item.id === id);

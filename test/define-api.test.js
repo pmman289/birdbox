@@ -286,3 +286,25 @@ test("Define discards an IRR response arriving after cancellation or a concurren
   }
   assert.equal(h.registry.calls.length, 2);
 });
+
+test("IRR refresh crossing 256 exact prefixes keeps the Static configuration readable and deploys once", async t => {
+  const entries = Array.from({ length: 257 }, (_, i) => ({ prefix: `10.${Math.floor(i / 256)}.${i % 256}.0/24`, exact: true }));
+  let count = 256;
+  const h = await setup(t, createIrrResolver(async () => JSON.stringify({ prefixes: entries.slice(0, count) })));
+  const resource = (await h.service.createPolicy("defines", define({
+    entrySource: { kind: "irr-as-set", asSet: "AS-LAB", server: "rr.example", prefixLimit: 1000 },
+  }))).payload.resource;
+  await h.service.createStatic({ nodeId: "one", name: "irr_static", defineId: resource.id, action: "blackhole",
+    routeActions: { "10.0.1.0/24": "unreachable" } });
+  h.calls.length = 0;
+  count = 257;
+  const refreshed = await h.service.syncIrrDefine(resource.id);
+  assert.equal(refreshed.status, 200);
+  assert.deepEqual(h.calls.map(call => call.method), ["bird.stage", "bird.apply"]);
+  const current = await h.store.read();
+  assert.equal(current.defines[0].entries.length, 257);
+  assert.deepEqual(current.staticProtocols[0].routeActions, { "10.0.1.0/24": "unreachable" });
+  assert.deepEqual(validateInventory(JSON.parse(JSON.stringify(current))), current);
+  assert.match(h.calls[0].params.config, /route 10\.1\.0\.0\/24 blackhole;/);
+  assert.match(h.calls[0].params.config, /route 10\.0\.1\.0\/24 unreachable;/);
+});

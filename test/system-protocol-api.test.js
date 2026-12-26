@@ -217,3 +217,30 @@ test("Kernel inline symbols protect Define and RPKI edits before any node is con
   await assert.rejects(h.service.previewSystemProtocol("kernels", { id: kernel.id, nodeIds: ["two"] }), /作用域不兼容/);
   assert.equal(h.calls.length, 0);
 });
+
+test("Kernel legacy nodeId and singular policies override saved modern projections on preview and PUT", async t => {
+  const h = await setupResourceApi(t);
+  const saved = (await h.service.createKernel(resource("kernels"))).payload.resource;
+  const policy = formAction => ({ mode: "form", formAction });
+  const patch = { nodeId: "two", importPolicy: policy("all"), exportPolicy: policy("none") };
+  const preview = await h.request("POST", "/api/kernels/preview", { id: saved.id, ...patch });
+  assert.equal(preview.statusCode, 200, preview.body);
+  const p = preview.json();
+  assert.deepEqual(p.resource.nodeIds, ["two"]);
+  assert.deepEqual(p.configs.map(item => item.nodeId), ["one", "two"]);
+  for (const family of ["ipv4", "ipv6"]) {
+    assert.equal(p.resource.importPolicies[family].formAction, "all");
+    assert.equal(p.resource.exportPolicies[family].policy.formAction, "none");
+  }
+  const applied = await h.request("PUT", "/api/kernels/" + saved.id, {
+    ...patch, mode: "apply", inventoryRevision: p.inventoryRevision, previewId: p.previewId, candidateHash: p.candidateHash,
+  });
+  assert.equal(applied.statusCode, 200, applied.body);
+  assert.deepEqual((await h.store.read()).kernelProtocols[0], p.resource);
+  const dual = (await h.service.updateKernel(saved.id, {
+    ...patch, nodeIds: ["one"], exportPolicies: { ipv4: { mode: "visual", policy: policy("all") } },
+  })).payload.resource;
+  assert.deepEqual(dual.nodeIds, ["one"]);
+  assert.equal(dual.exportPolicies.ipv4.policy.formAction, "all");
+  assert.equal(dual.exportPolicies.ipv6.policy.formAction, "none");
+});

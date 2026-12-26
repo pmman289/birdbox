@@ -79,20 +79,76 @@ function normalizeStaticRouteAction(value: unknown, family: AddressFamily, label
   return `via ${address}`;
 }
 
-function normalizeStaticRouteActions(value: unknown, family: AddressFamily): Record<string, StaticRouteAction> {
-  if (value === null || value === undefined) return {};
-  const input = record(value, "Static CIDR 动作必须是对象");
-  const entries = Object.entries(input);
-  assertValidation(entries.length <= 256, "Static CIDR 动作最多支持 256 个条目");
-  const normalized: Record<string, StaticRouteAction> = {};
-  for (const [prefixInput, actionInput] of entries) {
+const MAX_STATIC_OVERRIDES = 256;
+const MAX_STATIC_ACTION_BYTES = 1024 * 1024;
+const MAX_LINKED_PREFIXES = 100_000; // Same ceiling as an IRR-backed CIDR Define.
+
+function actionSignature(action: StaticRouteAction | null): string | null {
+  if (action === null || typeof action === "string") return action;
+  return (action.enabled ? "" : "disabled ") + staticRouteAction(action);
+}
+
+function emptyFilter(filter: StaticRouteFilter): boolean {
+  return !filter.operations.length && !filter.custom;
+}
+
+// Older inventories and editors expand defaults onto every prefix. Validate
+// the whole projection, but apply the per-resource limits to actual overrides.
+// Retain the historical short-list shape for clients that enumerate the maps.
+function boundedOverrides<T>(
+  values: Record<string, T>, fallback: (item: T) => boolean, limit: number, label: string,
+): Record<string, T> {
+  const entries = Object.entries(values);
+  if (entries.length <= MAX_STATIC_OVERRIDES && Buffer.byteLength(JSON.stringify(values)) <= limit) return values;
+  const overrides = entries.filter(([, value]) => !fallback(value));
+  assertValidation(overrides.length <= MAX_STATIC_OVERRIDES, `${label}最多支持 256 个条目`);
+  const sparse = Object.fromEntries(overrides);
+  assertValidation(Buffer.byteLength(JSON.stringify(sparse)) <= limit,
+    limit === MAX_STATIC_ACTION_BYTES ? "Static CIDR 转发配置不能超过 1 MiB" : "单个 Static 的 per-route 配置不能超过 256 KiB");
+  return sparse;
+}
+
+function normalizeOverrides<T>(
+  value: unknown, family: AddressFamily, label: string, limit: number,
+  normalize: (item: unknown, prefix: string) => T, fallback: (item: T) => boolean,
+): Record<string, T> {
+  if (value == null) return {};
+  const entries = Object.entries(record(value, `${label}必须是对象`));
+  assertValidation(entries.length <= MAX_LINKED_PREFIXES, `${label}超过关联前缀上限`);
+  const normalized: Record<string, T> = {};
+  const seen = new Set<string>();
+  let count = 0;
+  for (const [prefixInput, item] of entries) {
     const prefix = normalizeBirdPrefixPattern(prefixInput, family === "ipv4" ? 4 : 6);
     assertValidation(isExactPrefix(prefix), `Static CIDR 条目必须是完整 CIDR: ${prefixInput}`);
-    assertValidation(!Object.hasOwn(normalized, prefix), `Static CIDR 条目重复: ${prefix}`);
-    normalized[prefix] = normalizeStaticRouteAction(actionInput, family, `Static CIDR ${prefix} 动作`);
+    assertValidation(!seen.has(prefix), `Static CIDR 条目重复: ${prefix}`);
+    seen.add(prefix);
+    const result = normalize(item, prefix);
+    if (entries.length > MAX_STATIC_OVERRIDES && fallback(result)) continue;
+    assertValidation(++count <= MAX_STATIC_OVERRIDES, `${label}最多支持 256 个条目`);
+    normalized[prefix] = result;
   }
-  assertValidation(Buffer.byteLength(JSON.stringify(normalized), "utf8") <= 1024 * 1024, "Static CIDR 转发配置不能超过 1 MiB");
-  return normalized;
+  return boundedOverrides(normalized, fallback, limit, label);
+}
+
+export function bindStaticPrefixes(resource: StaticProtocol, exactPrefixes: string[]): StaticProtocol {
+  const routeActions: Record<string, StaticRouteAction> = {};
+  const routeFilters: Record<string, StaticRouteFilter> = {};
+  const sparse = exactPrefixes.length > MAX_STATIC_OVERRIDES;
+  const defaultAction = actionSignature(resource.action);
+  const inherited = (action: StaticRouteAction) => actionSignature(action) === defaultAction;
+  for (const prefix of exactPrefixes) {
+    const action = resource.routeActions[prefix] ?? resource.action;
+    assertValidation(action !== null, `Static 资源 ${resource.name} 未为 ${prefix} 设置标准动作`);
+    if (!sparse || (action !== resource.action && !inherited(action))) routeActions[prefix] = action;
+    const filter = resource.routeFilters[prefix];
+    if (!sparse || (filter && !emptyFilter(filter))) routeFilters[prefix] = filter ?? { operations: [], custom: "" };
+  }
+  return {
+    ...resource,
+    routeActions: boundedOverrides(routeActions, inherited, MAX_STATIC_ACTION_BYTES, "Static CIDR 动作"),
+    routeFilters: boundedOverrides(routeFilters, emptyFilter, MAX_STATIC_ROUTE_FILTER_TOTAL_LENGTH, "Static CIDR per-route 配置"),
+  };
 }
 
 function normalizeStaticRouteFilterOperation(inputValue: unknown, prefix: string, index: number): StaticRouteFilterOperation {
@@ -151,22 +207,6 @@ function normalizeStaticRouteFilter(inputValue: unknown, prefix: string): Static
   };
 }
 
-function normalizeStaticRouteFilters(value: unknown, family: AddressFamily): Record<string, StaticRouteFilter> {
-  if (value === null || value === undefined) return {};
-  const input = record(value, "Static CIDR per-route 配置必须是对象");
-  const entries = Object.entries(input);
-  assertValidation(entries.length <= 256, "Static CIDR per-route 配置最多支持 256 个条目");
-  const normalized: Record<string, StaticRouteFilter> = {};
-  for (const [prefixInput, filterInput] of entries) {
-    const prefix = normalizeBirdPrefixPattern(prefixInput, family === "ipv4" ? 4 : 6);
-    assertValidation(isExactPrefix(prefix), `Static CIDR per-route 条目必须是完整 CIDR: ${prefixInput}`);
-    assertValidation(!Object.hasOwn(normalized, prefix), `Static CIDR per-route 条目重复: ${prefix}`);
-    normalized[prefix] = normalizeStaticRouteFilter(filterInput, prefix);
-  }
-  assertValidation(Buffer.byteLength(JSON.stringify(normalized), "utf8") <= MAX_STATIC_ROUTE_FILTER_TOTAL_LENGTH, "单个 Static 的 per-route 配置不能超过 256 KiB");
-  return normalized;
-}
-
 function normalizeNextHop(value: unknown, family: AddressFamily): StaticNextHop {
   const input = record(value, "Static 下一跳必须是对象");
   let iface = input.interface ? String(input.interface).trim() : null;
@@ -223,8 +263,12 @@ export function normalizeStaticProtocol(inputValue: unknown): StaticProtocol {
   const action = input.action === null || input.action === undefined || input.action === ""
     ? null
     : normalizeStaticRouteAction(input.action, family, "静态路由动作");
-  const routeActions = normalizeStaticRouteActions(input.routeActions, family);
-  const routeFilters = normalizeStaticRouteFilters(input.routeFilters, family);
+  const inherited = actionSignature(action);
+  const routeActions = normalizeOverrides(input.routeActions, family, "Static CIDR 动作", MAX_STATIC_ACTION_BYTES,
+    (item, prefix) => normalizeStaticRouteAction(item, family, `Static CIDR ${prefix} 动作`),
+    item => actionSignature(item) === inherited);
+  const routeFilters = normalizeOverrides(input.routeFilters, family, "Static CIDR per-route 配置", MAX_STATIC_ROUTE_FILTER_TOTAL_LENGTH,
+    normalizeStaticRouteFilter, emptyFilter);
   assertValidation((defineId === null) === (action === null), "Static CIDR Define 与标准动作必须同时设置");
   assertValidation(defineId !== null || !Object.keys(routeActions).length, "未选择 Static CIDR Define 时不能设置逐条动作");
   assertValidation(defineId !== null || !Object.keys(routeFilters).length, "未选择 Static CIDR Define 时不能设置 per-route 配置");

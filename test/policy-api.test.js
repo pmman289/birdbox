@@ -102,3 +102,18 @@ for (const collection of ["defines", "functions"]) {
     assert.deepEqual((await h.store.read())[collection].map(item => item.id), ids);
   });
 }
+
+test("unterminated Function and Filter bodies are public input errors before staging", async t => {
+  const h = await setupResourceApi(t);
+  for (const kind of ["functions", "filters"]) {
+    const resource = body(kind);
+    resource.source = resource.source.slice(0, -1) + ' # literal }';
+    for (const path of ["/api/" + kind, "/api/" + kind + "/preview"]) {
+      const response = await h.request("POST", path, resource);
+      assert.equal(response.statusCode, 400, response.body);
+      assert.match(response.json().error, /缺少结束花括号/);
+    }
+    assert.deepEqual((await h.store.read())[kind], []);
+  }
+  assert.deepEqual(h.calls, []);
+});

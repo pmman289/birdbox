@@ -104,3 +104,28 @@ test('Linked Define routes render native dual-stack forwarding and attributes, s
  for (const s of state.staticProtocols) for (const action of Object.values(s.routeActions)) action.enabled = false;
  const disabled = configForNode(state, state.nodes[0]); assert.match(disabled, /protocol static s0/); assert.match(disabled, /protocol static s1/); assert.doesNotMatch(disabled, /\n  route /);
 });
+
+test("large IRR-backed Static resources retain sparse overrides across JSON upgrade, normalization and rendering", () => {
+  const entries = Array.from({ length: 257 }, (_, i) => `10.${Math.floor(i / 256)}.${i % 256}.0/24`);
+  const defined = { id: "routes", name: "ROUTES", label: "IRR", type: "cidr4", nodeIds: null, entries,
+    entrySource: { kind: "irr-as-set", asSet: "AS-LAB", server: "rr.example", prefixLimit: 1024 } };
+  const base = resource({ routes: [], defineId: defined.id, action: "blackhole" });
+  const state = validateInventory({ nodes: [node], defines: [defined], staticProtocols: [base] });
+  assert.deepEqual(validateInventory(JSON.parse(JSON.stringify(state))), state);
+  const filter = { operations: [], custom: "ospf_metric1 = 54;" };
+  const dense = {
+    ...base,
+    routeActions: Object.fromEntries(entries.map((p, i) => [p, i === 1 ? "unreachable" : { type: "blackhole" }])),
+    routeFilters: Object.fromEntries(entries.map((p, i) => [p, i === 2 ? filter : { operations: [], custom: "" }])),
+  };
+  const restored = validateInventory({ ...state, staticProtocols: [dense] });
+  assert.deepEqual(restored.staticProtocols[0].routeActions, { [entries[1]]: "unreachable" });
+  assert.deepEqual(restored.staticProtocols[0].routeFilters, { [entries[2]]: filter });
+  assert.deepEqual(validateInventory(JSON.parse(JSON.stringify(restored))), restored);
+  const text = configForNode(restored, restored.nodes[0]);
+  assert.equal((text.match(/route 10\./g) ?? []).length, 257);
+  assert.match(text, /route 10\.0\.1\.0\/24 unreachable;/);
+  assert.match(text, /ospf_metric1 = 54;/);
+  assert.throws(() => normalizeStaticProtocol({ ...base, routeActions: Object.fromEntries(entries.map(p => [p, "unreachable"])) }), /256/);
+  assert.throws(() => normalizeStaticProtocol({ ...base, routeFilters: Object.fromEntries(entries.map(p => [p, filter])) }), /256/);
+});

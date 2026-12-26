@@ -207,7 +207,7 @@ function findDeclarationEnd(source: string, openingBrace: number): number {
       assertValidation(depth >= 0, "策略源码的花括号不匹配");
     }
   }
-  throw new Error("策略源码缺少结束花括号");
+  assertValidation(false, "策略源码缺少结束花括号");
 }
 
 function inspectPolicyDeclaration(sourceInput: unknown, kind: PolicyKind, name: string): { source: string; callable: boolean } {

@@ -96,7 +96,8 @@ export function renderStaticProtocols(staticProtocols: StaticProtocol[], binding
       }
     }
     routes.push(...(resource.routes ?? []).filter(route => route.enabled).map(route => ({ prefix: route.prefix, action: staticRouteAction(route), routeFilter: route.filter })));
-    const hasDirectRoutes = Boolean(resource.routes?.length || Object.values(resource.routeActions).some(action => typeof action !== "string"));
+    const hasDirectRoutes = Boolean(resource.routes?.length || Object.values(resource.routeActions).some(action => typeof action !== "string")
+      || (resource.action && typeof resource.action !== "string" && staticDefine?.entries.some(isExactPrefix)));
     if (!routes.length && !resource.raw && !hasDirectRoutes) continue;
     if (routes.some((route) => requiresBfd(route.action)) || requiresBfd(resource.raw)) needsBfd = true;
     config += `\nprotocol static ${resource.name} {\n` +

@@ -14,7 +14,7 @@ import { normalizeDefine, normalizePolicyFilter, normalizePolicyFunction } from 
 import { isExactPrefix } from "./bird-prefix.js";
 import { normalizeRPKISource } from "./bird-rpki.js";
 import { normalizeSession } from "./bird-session.js";
-import { normalizeStaticProtocol } from "./bird-static.js";
+import { bindStaticPrefixes, normalizeStaticProtocol } from "./bird-static.js";
 import { normalizeSourcePolicyEgress } from "./bird-source-policy.js";
 import { normalizeIbgpDomain } from "./ibgp-domain.js";
 import { validateResourceDependencyGraph } from "./bird-resource-dependencies.js";
@@ -179,16 +179,7 @@ export function validateInventory(inputValue: unknown, options: InventoryValidat
   staticProtocols = staticProtocols.map((resource) => {
     assertValidation(nodeMap.has(resource.nodeId), `Static 资源 ${resource.name} 引用了不存在的节点`);
     const exactPrefixes = resolveStaticDefine(resource, defineMap)?.entries.filter(isExactPrefix) ?? [];
-    const routeActions = Object.fromEntries(exactPrefixes.map((prefix) => {
-      const action = resource.routeActions[prefix] ?? resource.action;
-      assertValidation(action !== null, `Static 资源 ${resource.name} 未为 ${prefix} 设置标准动作`);
-      return [prefix, action];
-    }));
-    const routeFilters = Object.fromEntries(exactPrefixes.map((prefix) => [
-      prefix,
-      resource.routeFilters[prefix] ?? { operations: [], custom: "" },
-    ]));
-    return { ...resource, routeActions, routeFilters };
+    return bindStaticPrefixes(resource, exactPrefixes);
   });
 
   for (const peer of peers) {
