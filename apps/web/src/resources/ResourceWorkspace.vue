@@ -42,11 +42,14 @@ const allTypes = ref(false);
 const vertical = ref(false);
 const directory = ref<HTMLElement>();
 const sectionHeading = ref<HTMLElement>();
+let lastWidth = 0;
 const orientation = new ResizeObserver(entries => {
   const width = entries[0]?.contentRect.width;
-  if (!width || vertical.value === (width >= 1060)) return;
+  if (!width || width === lastWidth) return;
+  lastWidth = width;
   vertical.value = width >= 1060;
-  allTypes.value = false;
+  if (vertical.value) allTypes.value = false;
+  else if (!allTypes.value) void nextTick(() => revealTab("instant"));
 });
 // Keep the table headings available on each row in the narrow layout.
 const columnLabels = computed(() => Object.fromEntries(
@@ -67,6 +70,22 @@ const resourceCounts = computed(() => {
     filters: inventory?.filters.length ?? 0, rpki: inventory?.rpki.length ?? 0, sourcePolicies: inventory?.sourcePolicies?.length ?? 0,
   };
 });
+// Count the whole collection, even when one of its shortcuts is active.
+// Unknown health is distinct from a negative response.
+const breakdown = computed(() => {
+  const byFamily = activeTab.value === "peers";
+  const labels = activeTab.value === "nodes"
+    ? [["online", "在线"], ["offline", "离线"], ["unknown", "未检查"]] as const
+    : byFamily ? [["ipv4", "IPv4"], ["ipv6", "IPv6"]] as const
+      : [["enabled", "已启用"], ["disabled", "已停用"]] as const;
+  const counts = new Map<string, number>();
+  for (const item of listItems.value) {
+    const key = byFamily ? item.families[0] : item.status;
+    if (key) counts.set(key, (counts.get(key) ?? 0) + 1);
+  }
+  return labels.map(([key, label]) => ({ key, label, count: counts.get(key) ?? 0 }));
+});
+const shortcutField = computed(() => activeTab.value === "peers" ? "family" : "status");
 const emptyTitle = computed(() => ({ nodes: '尚无受管节点', peers: '尚无 eBGP 远端', defines: '尚无 Define', statics: '尚无 Static 资源', directs: '尚无 Direct 资源', kernels: '尚无 Kernel 资源', pipes: '尚无 Pipe 资源', functions: '尚无 Function', filters: '尚无 Filter', rpki: '尚无 RPKI 来源', sourcePolicies: '尚无源地址出口映射' })[activeTab.value]);
 watch(() => visibleIds.value.join(","), () => tableWrap.value?.scrollTo({ top: 0 }), { flush: "post" });
 watch(loadGeneration, () => { refreshError.value = ""; });
@@ -101,18 +120,28 @@ function openBatchUpgrade(): void {
   }
 }
 
+function revealTab(behavior: ScrollBehavior): HTMLButtonElement | undefined {
+  const tab = directory.value?.querySelector<HTMLButtonElement>(".resource-tab.active");
+  const strip = tab?.parentElement;
+  if (tab && strip && !vertical.value && !allTypes.value) {
+    strip.scrollTo({ left: tab.offsetLeft - (strip.clientWidth - tab.offsetWidth) / 2, behavior });
+  }
+  return tab ?? undefined;
+}
+
 function selectTab(target: ResourceWorkspaceTarget, focus = false): void {
   if (!focus) allTypes.value = false;
   activeTab.value = target;
   void nextTick(() => {
-    const tab = document.querySelector<HTMLButtonElement>(`#resourceWorkspaceApp [data-resource-tab="${target}"]`);
-    if (!vertical.value && !allTypes.value) {
-      const strip = tab?.parentElement;
-      if (tab && strip) strip.scrollTo({ left: tab.offsetLeft - (strip.clientWidth - tab.offsetWidth) / 2, behavior: scrollBehavior() });
-    }
+    const tab = revealTab(scrollBehavior());
     if (tableWrap.value) tableWrap.value.scrollLeft = 0;
     if (focus) tab?.focus();
   });
+}
+
+function toggleShortcut(value: string): void {
+  const field = shortcutField.value;
+  query.value[field] = query.value[field] === value ? "" : value;
 }
 
 // A command may arrive before this lazily loaded workspace has mounted.
@@ -176,6 +205,10 @@ function tabDomId(target: ResourceWorkspaceTarget): string {
   return `resource${target[0]?.toUpperCase() ?? ""}${target.slice(1)}Tab`;
 }
 
+const groupHeadings: Partial<Record<ResourceWorkspaceTarget, string>> = {
+  nodes: "接入与定义", statics: "路由协议", functions: "策略与安全",
+};
+
 function rowsDomId(target: ResourceWorkspaceTarget): string {
   const names: Record<ResourceWorkspaceTarget, string> = {
     nodes: "managementNodeRows",
@@ -219,25 +252,29 @@ onBeforeUnmount(() => {
     <div class="resource-header">
       <h2>资源管理</h2>
       <button v-if="!vertical" type="button" class="type-switch" :aria-expanded="allTypes"
+        :aria-label="allTypes ? '收起分类' : '全部分类'" :title="allTypes ? '收起分类' : '全部分类'"
         aria-controls="resourceTypes" @click="allTypes ? selectTab(activeTab) : allTypes = true">
-        <UiIcon :name="allTypes ? 'close' : 'grid'" :size="15" />{{ allTypes ? "收起分类" : "全部分类" }}
+        <UiIcon :name="allTypes ? 'close' : 'grid'" :size="17" /><span>{{ allTypes ? "收起分类" : "全部分类" }}</span>
       </button>
     </div>
     <nav id="resourceTypes" class="resource-tabs" :class="{ expanded: allTypes }" role="tablist" aria-label="资源类型"
       :aria-orientation="vertical ? 'vertical' : 'horizontal'" @keydown.esc="allTypes && selectTab(activeTab)">
-      <button v-for="(tab, index) in tabs" :id="tabDomId(tab.id)" :key="tab.id" class="resource-tab"
-        :class="{ active: activeTab === tab.id }" type="button" role="tab" :aria-label="tab.label"
-        :aria-selected="activeTab === tab.id" :aria-controls="`resource-${tab.id}`" :data-resource-tab="tab.id"
-        :tabindex="activeTab === tab.id ? 0 : -1" @click="selectTab(tab.id)" @keydown="moveTab($event, index)">
-        <UiIcon :name="tab.icon" :size="16" />{{ tab.label }}<span class="resource-tab-count" aria-hidden="true">{{ resourceCounts[tab.id] }}</span>
-      </button>
+      <template v-for="(tab, index) in tabs" :key="tab.id">
+        <span v-if="groupHeadings[tab.id]" class="resource-tab-group" aria-hidden="true">{{ groupHeadings[tab.id] }}</span>
+        <button :id="tabDomId(tab.id)" class="resource-tab"
+          :class="{ active: activeTab === tab.id }" type="button" role="tab" :aria-label="tab.label"
+          :aria-selected="activeTab === tab.id" :aria-controls="`resource-${tab.id}`" :data-resource-tab="tab.id"
+          :tabindex="activeTab === tab.id ? 0 : -1" @click="selectTab(tab.id)" @keydown="moveTab($event, index)">
+          <UiIcon :name="tab.icon" :size="17" />{{ tab.label }}<span v-if="dashboard" class="resource-tab-count" aria-hidden="true">{{ resourceCounts[tab.id] }}</span>
+        </button>
+      </template>
     </nav>
   </div>
   <section :id="`resource-${active.id}`" class="resource-section resource-panel" :class="{ 'resource-highlight': highlighted }" role="tabpanel" :aria-labelledby="tabDomId(active.id)">
     <div class="section-heading compact">
-      <h3 ref="sectionHeading" tabindex="-1">{{ active.title }} <span class="protocol-count">{{ listItems.length }}</span></h3>
+      <h3 ref="sectionHeading" tabindex="-1">{{ active.title }} <span v-if="dashboard" class="protocol-count">{{ listItems.length }}</span></h3>
       <div class="resource-heading-actions">
-        <button class="secondary-button" type="button" title="刷新列表" aria-label="刷新列表" :disabled="loading" @click="refresh">
+        <button class="secondary-button" type="button" title="刷新列表" aria-label="刷新列表" :aria-busy="loading" :disabled="loading" @click="refresh">
           <UiIcon name="refresh" :size="16" /><span>{{ loading ? '刷新中…' : '刷新列表' }}</span>
         </button>
         <button class="primary-button" type="button" :aria-label="'+ ' + active.addLabel"
@@ -245,50 +282,52 @@ onBeforeUnmount(() => {
           <UiIcon name="plus" :size="16" />{{ active.addLabel }}
         </button>
       </div>
+      <div v-if="listItems.length" class="resource-breakdown" role="group" aria-label="按资源总数快速筛选">
+        <button v-for="part in breakdown" :key="part.key" type="button"
+          :class="part.key" :aria-pressed="query[shortcutField] === part.key"
+          :title="query[shortcutField] === part.key ? '清除此筛选' : '仅看' + part.label"
+          :aria-label="`筛选${part.label}资源，共 ${part.count} 项`" @click="toggleShortcut(part.key)">
+          {{ part.label }} <strong>{{ part.count }}</strong>
+        </button>
+      </div>
     </div>
     <SourcePolicyTasks ref="sourceTasks" :active="active.id === 'sourcePolicies'" :inventory-revision="dashboard?.inventoryRevision ?? 0" />
-    <div class="resource-list-card">
+    <div class="resource-list-card" :class="{ 'refreshing': loading }">
       <ResourceListFilters v-model="queries[active.id]" :kind="active.id" :nodes="nodes"
-        :selected-only="active.id === 'nodes' && selectedOnly" @reset="resetFilters" />
+        :ordered="ordered" :selected-only="active.id === 'nodes' && selectedOnly" @reset="resetFilters" />
       <div v-if="refreshError" class="resource-error" role="alert">
         <UiIcon name="warning" :size="16" /><span>{{ refreshError }}{{ dashboard ? '。保留上次读取的列表。' : '' }}</span>
         <button class="secondary-button compact-command" type="button" :disabled="loading" @click="refresh">重试</button>
       </div>
-      <div class="resource-results-toolbar">
+      <div v-if="filterCount" class="resource-results-toolbar">
         <p role="status">
-          {{ filterCount ? `筛选结果 ${filteredItems.length} 项 / 全部 ${listItems.length} 项` : `全部 ${listItems.length} 项` }}
-          <span v-if="filterCount" class="resource-filter-count">{{ filterCount }} 个筛选条件</span>
+          筛选结果 {{ filteredItems.length }} 项 / 全部 {{ listItems.length }} 项
+          <span class="resource-filter-count">{{ filterCount }} 个筛选条件</span>
         </p>
-        <label for="resourceSort">排序
-          <select id="resourceSort" v-model="query.sort">
-            <option value="inventory">{{ ordered ? '声明顺序' : '默认顺序' }}</option>
-            <option value="name-asc">名称升序</option>
-            <option value="name-desc">名称降序</option>
-          </select>
-        </label>
       </div>
       <p v-if="ordered" class="resource-order-hint">
         序号为真实声明顺序。{{ filterCount || query.sort !== 'inventory' ? '清除筛选并选择“声明顺序”后，可使用上移、下移调整。' : '上移、下移会调整全局声明顺序，支持跨页移动。' }}
       </p>
-      <div v-if="active.id === 'nodes' && agents.size" class="resource-selection-toolbar">
+      <div v-if="active.id === 'nodes' && agents.size" class="resource-selection-toolbar" :class="{ 'has-selection': selectedNodeIds.length }">
         <label class="resource-page-selection">
           <input type="checkbox" :checked="allPageAgentsSelected" :indeterminate="somePageAgentsSelected"
             :disabled="!pageAgentIds.length" @change="togglePageAgents">选择本页 Agent
         </label>
-        <button class="secondary-button compact-command" type="button" :disabled="!matchingAgentIds.length || selectedOnly"
-          @click="selectAllAgents">选择全部筛选结果（{{ matchingAgentIds.length }} 个 Agent）</button>
+        <button class="resource-select-action" type="button" :disabled="!matchingAgentIds.length || selectedOnly"
+          :aria-label="`选择全部筛选结果（${matchingAgentIds.length} 个 Agent）`"
+          @click="selectAllAgents">{{ filterCount ? '选择匹配的' : '选择全部' }} {{ matchingAgentIds.length }} 个 Agent</button>
         <span class="selection-count" role="status">已选 {{ selectedNodeIds.length }} 个<span v-if="selectedNodeIds.length"> · 跨页保留<span v-if="offPageSelectionCount">（{{ offPageSelectionCount }} 个不在本页）</span></span></span>
-        <button v-if="selectedNodeIds.length" class="secondary-button compact-command" type="button" :aria-pressed="selectedOnly"
+        <button v-if="selectedNodeIds.length" class="resource-select-action" type="button" :aria-pressed="selectedOnly"
           @click="selectedOnly = !selectedOnly">仅看已选</button>
-        <button v-if="selectedNodeIds.length" class="secondary-button compact-command" type="button" @click="clearSelectedNodes">清除选择</button>
+        <button v-if="selectedNodeIds.length" class="resource-select-action" type="button" @click="clearSelectedNodes">清除选择</button>
         <span v-if="selectedNodeIds.length > MAX_BATCH_AGENTS" class="field-error" role="alert">每批最多 {{ MAX_BATCH_AGENTS }} 个 Agent，请减少选择或分批升级。</span>
-        <button class="secondary-button compact-command" type="button" :disabled="!selectedNodeIds.length || selectedNodeIds.length > MAX_BATCH_AGENTS" @click="openBatchUpgrade">批量升级 Agent</button>
+        <button class="compact-command resource-batch" :class="selectedNodeIds.length ? 'primary-button' : 'secondary-button'" type="button" :disabled="!selectedNodeIds.length || selectedNodeIds.length > MAX_BATCH_AGENTS" @click="openBatchUpgrade"><UiIcon name="arrowUp" :size="15" />批量升级 Agent</button>
       </div>
       <div ref="tableWrap" class="resource-table-wrap" :class="{ 'is-empty': !page.total }"
         :aria-busy="loading || movePending" tabindex="0" aria-label="可滚动的资源列表">
         <table :class="active.tableClass" :style="columnLabels" :aria-label="`${active.label}资源列表`">
           <thead><tr><th v-for="column in active.columns" :key="column" scope="col">{{ column }}</th></tr></thead>
-          <tbody :id="rowsDomId(active.id)">
+          <tbody :id="rowsDomId(active.id)" :key="active.id + '-' + page.page">
             <tr v-if="!page.total">
               <td :colspan="active.columns.length" class="resource-empty-cell">
                 <div data-testid="resource-list-empty">
@@ -333,8 +372,3 @@ onBeforeUnmount(() => {
 </template>
 
 <style src="./directory.css"></style>
-
-<style scoped>
-.resource-heading-actions { display: flex; align-items: center; justify-content: flex-end; flex-wrap: wrap; gap: 8px; }
-.selection-count { color: var(--muted); font-size: .9rem; overflow-wrap: anywhere; }
-</style>

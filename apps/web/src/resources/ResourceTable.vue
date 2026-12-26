@@ -136,16 +136,33 @@ function sourcePolicySources(resource: SourcePolicyEgress): number {
 <template>
   <template v-if="kind === 'nodes'">
     <tr v-if="!inventory?.nodes.length"><td colspan="6" class="empty-cell">尚无受管节点</td></tr>
-    <tr v-for="node in nodes" v-else :key="node.id" :data-resource-id="node.id">
-      <td><label v-if="node.transport === 'agent'" class="resource-node-select"><input type="checkbox" :checked="selection.has(node.id)" :aria-label="`选择节点 ${node.name} 批量升级 Agent`" title="选择此 Agent 节点" @change="emit('toggle-node', node.id)"><strong>{{ node.name }}</strong></label><strong v-else>{{ node.name }}</strong><small :title="node.id">{{ node.id }}</small></td>
+    <tr v-for="node in nodes" v-else :key="node.id" :data-resource-id="node.id" :class="{ 'is-selected': selection.has(node.id) }">
       <td>
-        <template v-if="node.transport === 'ssh'">SSH<small>{{ node.sshUser ? `${node.sshUser}@` : "" }}{{ node.sshHost }}:{{ node.sshPort }}</small></template>
-        <template v-else-if="node.transport === 'agent'">Agent<small>节点主动连接</small></template>
-        <template v-else>本机</template>
+        <div class="resource-node">
+          <label v-if="node.transport === 'agent'" class="resource-node-select">
+            <input type="checkbox" :checked="selection.has(node.id)" :aria-label="`选择节点 ${node.name} 批量升级 Agent`"
+              title="选择此 Agent 节点" @change="emit('toggle-node', node.id)">
+            <span><strong>{{ node.name }}</strong><small :title="node.id">{{ node.id }}</small></span>
+          </label>
+          <template v-else>
+            <UiIcon name="server" :size="17" /><span><strong>{{ node.name }}</strong><small :title="node.id">{{ node.id }}</small></span>
+          </template>
+        </div>
+      </td>
+      <td>
+        <span class="resource-transport">
+          <UiIcon :name="node.transport === 'agent' ? 'network' : node.transport === 'ssh' ? 'link' : 'server'" :size="15" />
+          {{ node.transport === 'agent' ? 'Agent' : node.transport === 'ssh' ? 'SSH' : '本机' }}
+        </span>
+        <small v-if="node.transport === 'ssh'">{{ node.sshUser ? `${node.sshUser}@` : "" }}{{ node.sshHost }}:{{ node.sshPort }}</small>
+        <small v-if="node.transport === 'agent'" class="agent-description">节点主动连接</small>
       </td>
       <td><code>{{ node.routerId }}</code><small v-if="node.igpAddress">IGP {{ node.igpAddress }}</small></td>
-      <td>{{ node.listenPort }}</td>
-      <td><span class="resource-state" :class="nodeConnectionStatus(nodeHealth.get(node.id))" :title="nodeHealth.get(node.id)?.error ?? undefined">{{ connectionLabel(node.id) }}</span></td>
+      <td><code>{{ node.listenPort }}</code></td>
+      <td>
+        <span class="resource-state" :class="nodeConnectionStatus(nodeHealth.get(node.id))" :title="nodeHealth.get(node.id)?.error ?? undefined">{{ connectionLabel(node.id) }}</span>
+        <small v-if="nodeHealth.get(node.id)?.reachable && nodeHealth.get(node.id)?.bird2 === false" class="resource-bird-warning">BIRD 不可用</small>
+      </td>
       <td><button class="row-edit-button" type="button" title="编辑节点" :aria-label="`编辑节点 ${node.name}`" @click="edit('nodes', node.id)"><UiIcon name="edit" :size="16" /></button></td>
     </tr>
   </template>
@@ -156,7 +173,7 @@ function sourcePolicySources(resource: SourcePolicyEgress): number {
       <td><strong>{{ peer.name }}</strong><small :title="peer.id">{{ peer.id }}</small></td>
       <td>{{ nodeNames.get(peer.nodeId) ?? peer.nodeId }}</td>
       <td><code>{{ peer.address.includes(":") ? `[${peer.address}]` : peer.address }}:{{ peer.port }}</code></td>
-      <td>AS{{ peer.asn }}</td>
+      <td><code>AS{{ peer.asn }}</code></td>
       <td><button class="row-edit-button" type="button" title="编辑 Peer" :aria-label="`编辑 Peer ${peer.name}`" @click="edit('peers', peer.id)"><UiIcon name="edit" :size="16" /></button></td>
     </tr>
   </template>

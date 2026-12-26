@@ -16,7 +16,7 @@ interface Filter {
   options: Array<{ value: string; label: string }>;
 }
 
-const props = defineProps<{ kind: ResourceWorkspaceTarget; nodes: ManagedNode[]; selectedOnly: boolean }>();
+const props = defineProps<{ kind: ResourceWorkspaceTarget; nodes: ManagedNode[]; ordered: boolean; selectedOnly: boolean }>();
 const query = defineModel<ResourceListQuery>({ required: true });
 const emit = defineEmits<{ reset: [] }>();
 const canReset = computed(() => !!activeResourceFilters(query.value) || query.value.sort !== "inventory" || props.selectedOnly);
@@ -40,7 +40,7 @@ const filters = computed<Filter[]>(() => {
     fields.push({ key: "family", control: "resourceFamilyFilter", label: "地址族", placeholder: "全部地址族", options });
   }
   const type = resourceTypeOptions[kind];
-  if (type) fields.push({ key: "type", control: "resourceTypeFilter", placeholder: "全部类型", ...type });
+  if (type) fields.push({ key: "type", control: "resourceTypeFilter", placeholder: kind === "nodes" ? "全部管理方式" : "全部类型", ...type });
   return fields;
 });
 const applied = computed(() => filters.value.flatMap(field => {
@@ -62,20 +62,30 @@ function clear(field: Filter) {
 </script>
 
 <template>
-  <form class="resource-list-filters" role="search" aria-label="资源筛选" @submit.prevent>
-    <label class="resource-search-field" for="resourceKeyword">关键词
+  <form class="resource-list-filters" role="search" aria-label="资源筛选" :style="{ '--filter-count': filters.length }" @submit.prevent>
+    <label class="resource-search-field" for="resourceKeyword"><span class="filter-label">关键词</span>
       <span class="resource-search-input">
         <UiIcon name="search" :size="16" />
         <input id="resourceKeyword" v-model="query.keyword" type="search" autocomplete="off" :placeholder="placeholders[kind]">
       </span>
     </label>
-    <label v-for="field in filters" :key="field.key" :for="field.control">{{ field.label }}
+    <label v-for="field in filters" :key="field.key" :for="field.control"><span class="filter-label">{{ field.label }}</span>
       <select :id="field.control" v-model="query[field.key]" :class="{ 'is-filtered': query[field.key] }">
         <option value="">{{ field.placeholder }}</option>
         <option v-for="option in field.options" :key="option.value" :value="option.value">{{ option.label }}</option>
       </select>
     </label>
-    <button class="secondary-button resource-filter-reset" type="button" :disabled="!canReset" @click="emit('reset')">重置筛选</button>
+    <label class="resource-sort-field" for="resourceSort"><span class="filter-label">排序</span>
+      <select id="resourceSort" v-model="query.sort" :class="{ 'is-filtered': query.sort !== 'inventory' }">
+        <option value="inventory">{{ ordered ? '声明顺序' : '默认顺序' }}</option>
+        <option value="name-asc">名称升序</option>
+        <option value="name-desc">名称降序</option>
+      </select>
+    </label>
+    <button class="secondary-button resource-filter-reset" type="button" :disabled="!canReset"
+      title="重置筛选" aria-label="重置筛选" @click="emit('reset')">
+      <UiIcon name="back" :size="15" />重置
+    </button>
     <div v-if="applied.length" class="applied-filters" role="group" aria-label="当前筛选条件">
       <button v-for="field in applied" :key="field.key" type="button" :aria-label="'清除' + field.label + '筛选 ' + field.text"
         :title="field.label + ' · ' + field.text" @click="clear(field)">
