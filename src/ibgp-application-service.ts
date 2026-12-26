@@ -1,45 +1,20 @@
-import { normalizeLayout } from "./topology-layout.js";
+import { layoutPatch } from "./topology-layout.js";
 import type { IbgpPreviewSide } from "../packages/contracts/src/api.js";
-import type { BgpSession, IbgpDomain, Inventory, ManagedNode } from "../packages/contracts/src/inventory.js";
+import type { BgpSession, IbgpDomain, ManagedNode } from "../packages/contracts/src/inventory.js";
 import { extractBgpProtocolConfig } from "../packages/contracts/src/config-snippet.js";
 import type { MutationService } from "./application-contracts.js";
-import { validateInventory } from "./bird.js";
+import { ibgpCandidate } from "./ibgp-candidate.js";
 import type { DomainOperations } from "./resource-operations.js";
 import { fail } from "./errors.js";
 import { assertInventoryRevision, PreviewCache, topologyHash } from "./preview-cache.js";
 import { uniqueNodeIds } from "./resource-impact.js";
-import { normalizeSession } from "./bird-session.js";
 import { resourcePreview } from "./config-preflight.js";
-import { expandIbgpDomain, normalizeIbgpDomain } from "./ibgp-domain.js";
-import { putResource } from "./inventory-domain.js";
-import { resolveSubmittedSecrets, restoreSecretPlaceholders } from "./inventory-redaction.js";
 import { logger } from "./logger.js";
 
 type Operations = Pick<MutationService,
   "listIbgpDomains" | "previewIbgpDomain" | "createIbgpDomain" |
   "updateIbgpDomain" | "deleteIbgpDomain" | "updateIbgpDomainLayout"
 >;
-
-// Replace this domain's entries in place, dropping withdrawn ones. Moving
-// sessions past unrelated protocols changes the rendered file on both ends.
-function replaceManagedEntries<T extends Pick<BgpSession, "id" | "managedBy">>(
-  current: T[], domainId: string, next: T[],
-): T[] {
-  const pending = new Map(next.map(entry => [entry.id, entry]));
-  const result: T[] = [];
-  for (const entry of current) {
-    if (entry.managedBy?.domainId !== domainId) {
-      result.push(entry);
-      continue;
-    }
-    const replacement = pending.get(entry.id);
-    if (replacement) {
-      result.push(replacement);
-      pending.delete(entry.id);
-    }
-  }
-  return result.concat([...pending.values()]);
-}
 
 export function createIbgpApplicationService(operations: DomainOperations): Operations {
   const { store, makeId, event, events, previewConfigs, mutateResources, discardDomainLayout } = operations;
@@ -76,97 +51,9 @@ export function createIbgpApplicationService(operations: DomainOperations): Oper
     return { ...domain, layout };
   }
 
-  function assertDomainUnique(state: Inventory, id: string, name: string, excludedId: string | null = null): void {
-    if (state.ibgpDomains.some((item) => item.id !== excludedId && item.id === id)) fail(409, "iBGP 域 ID 已存在");
-    if (state.ibgpDomains.some((item) => item.id !== excludedId && item.name === name)) fail(409, "iBGP 域名称已存在");
-  }
-
-  function materializeDomain(input: Record<string, unknown>, previous: IbgpDomain | null = null): IbgpDomain {
-    const restoredInput = previous ? restoreSecretPlaceholders(input, previous) : input;
-    const base = { ...(previous ?? {}), ...restoredInput } as Record<string, unknown>;
-    const members = Array.isArray(base.members) ? base.members : previous?.members ?? [];
-    const requested = Array.isArray(base.adjacencies) ? base.adjacencies : [];
-    const seed = normalizeIbgpDomain({
-      ...base,
-      id: previous?.id ?? base.id ?? makeId("ibgp"),
-      members,
-      adjacencies: [],
-    });
-    const previousByPair = new Map((previous?.adjacencies ?? []).map((adjacency) => [
-      `${adjacency.leftNodeId}:${adjacency.rightNodeId}`,
-      adjacency,
-    ]));
-    const adjacencies = requested.map((value, index) => {
-      if (!value || typeof value !== "object" || Array.isArray(value)) fail(400, `iBGP 邻接 ${index + 1} 必须是对象`);
-      const pair = value as Record<string, unknown>;
-      const leftNodeId = String(pair.leftNodeId ?? "");
-      const rightNodeId = String(pair.rightNodeId ?? "");
-      const old = previousByPair.get(`${leftNodeId}:${rightNodeId}`) ?? previousByPair.get(`${rightNodeId}:${leftNodeId}`);
-      const reversed = old?.rightNodeId === leftNodeId;
-      const rawId = old?.id ?? pair.id ?? makeId("ibgp_adj");
-      const id = String(rawId || `${seed.id}_adj_${index + 1}`);
-      return {
-        id,
-        leftNodeId,
-        rightNodeId,
-        enabled: pair.enabled !== false,
-        leftSessionId: String(pair.leftSessionId ?? (reversed ? old.rightSessionId : old?.leftSessionId) ?? `${id}_left`),
-        rightSessionId: String(pair.rightSessionId ?? (reversed ? old.leftSessionId : old?.rightSessionId) ?? `${id}_right`),
-      };
-    });
-    return normalizeIbgpDomain({ ...seed, adjacencies });
-  }
-
-  function sessionUpdates(body: Record<string, unknown>, existing: BgpSession[]): BgpSession[] {
-    const updates = Array.isArray(body.sessionUpdates) ? body.sessionUpdates : [];
-    const byId = new Map(existing.map((session) => [session.id, session]));
-    for (const value of updates) {
-      if (!value || typeof value !== "object" || Array.isArray(value)) continue;
-      const item = value as Record<string, unknown>;
-      const id = String(item.id ?? "");
-      const previous = byId.get(id);
-      if (previous) {
-        byId.set(id, normalizeSession(resolveSubmittedSecrets({
-          ...previous,
-          ...item,
-          id,
-          nodeId: previous.nodeId,
-          peerId: previous.peerId,
-          localAsn: previous.localAsn,
-          sessionType: "ibgp",
-          managedBy: previous.managedBy,
-        }, previous)));
-      }
-    }
-    return [...byId.values()];
-  }
-
-  function expandDomainWithUpdates(
-    domain: IbgpDomain,
-    nodes: ManagedNode[],
-    body: Record<string, unknown>,
-    existing: BgpSession[] = [],
-  ) {
-    const initial = expandIbgpDomain(domain, nodes, existing);
-    return expandIbgpDomain(domain, nodes, sessionUpdates(body, initial.sessions));
-  }
-
   const ibgpPreviews = new PreviewCache<{ domain: IbgpDomain; sessions: BgpSession[] }>();
   function ibgpHash(domain: IbgpDomain, sessions: BgpSession[]): string {
     return topologyHash({ domain, sessions });
-  }
-  function ibgpCandidate(current: Inventory, body: Record<string, unknown>, previous?: IbgpDomain, id?: string, existing?: BgpSession[]) {
-    const domain = materializeDomain({ ...body, id: id ?? previous?.id ?? (body.id || makeId("ibgp")) }, previous ?? null);
-    assertDomainUnique(current, domain.id, domain.name, previous?.id ?? null);
-    const candidate = structuredClone(current);
-    const expanded = expandDomainWithUpdates(domain, candidate.nodes, body, existing ?? current.sessions.filter(item => item.managedBy?.domainId === domain.id));
-    putResource(candidate.ibgpDomains, domain);
-    candidate.peers = replaceManagedEntries(candidate.peers, domain.id, expanded.peers);
-    candidate.sessions = replaceManagedEntries(candidate.sessions, domain.id, expanded.sessions);
-    const inventory = validateInventory(candidate);
-    const scope = uniqueNodeIds(previous ? domainNodeIds(previous) : [], domainNodeIds(domain));
-    const sessions = inventory.sessions.filter(item => item.managedBy?.domainId === domain.id);
-    return { domain, sessions, inventory, scope };
   }
   async function saveIbgp(body: Record<string, unknown>, domainId?: string) {
     let affected: string[] = [];
@@ -182,8 +69,8 @@ export function createIbgpApplicationService(operations: DomainOperations): Oper
         if (!token || token.domain.id !== id || body.candidateHash !== token.hash || body.inventoryRevision !== token.revision) fail(409, "iBGP 预检已失效，请重新预检当前草稿", "IBGP_PREVIEW_STALE");
         if (token.revision !== store.revisionOf(current)) fail(409, "iBGP 库存已变化，请加载最新版本并对比", "STATE_CONFLICT");
       }
-      const restored = token ? restoreSecretPlaceholders(body, { ...token.domain, sessionUpdates: token.sessions }) : body;
-      const candidate = ibgpCandidate(draft, restored, previous, id, token?.sessions);
+      if (body.id && body.id !== id) fail(409, "iBGP 域 ID 与提交目标不一致", "IBGP_PREVIEW_STALE");
+      const candidate = ibgpCandidate(draft, body, makeId, previous, id, token?.sessions);
       if (token && ibgpHash(candidate.domain, candidate.sessions) !== token.hash) fail(409, "iBGP 草稿已变化，请重新预检", "IBGP_PREVIEW_STALE");
       affected = candidate.scope;
       Object.assign(draft, candidate.inventory);
@@ -222,7 +109,7 @@ export function createIbgpApplicationService(operations: DomainOperations): Oper
       assertInventoryRevision(body, store.revisionOf(current), "iBGP");
       const requestedId = body.id ? String(body.id) : undefined;
       const previous = current.ibgpDomains.find(item => item.id === requestedId);
-      const candidate = ibgpCandidate(current, body, previous);
+      const candidate = ibgpCandidate(current, body, makeId, previous);
       const revision = store.revisionOf(current);
       const previews = await previewConfigs(current, candidate.inventory, candidate.scope, { signal });
       const configs = previews.filter(item => item.checked)
@@ -273,10 +160,12 @@ export function createIbgpApplicationService(operations: DomainOperations): Oper
       const state = await store.read();
       const target = state.ibgpDomains.find(item => item.id === domainId);
       if (!target) fail(404, "iBGP 域不存在");
-      if (!body.layout || typeof body.layout !== "object" || Array.isArray(body.layout)) fail(400, "拓扑布局必须是对象");
+      assertInventoryRevision(body, store.revisionOf(state), "iBGP");
       const displayed = domainWithCurrentNodes(target, state.nodes);
-      const patch = normalizeLayout(body.layout, new Set(displayed.members.map(item => item.nodeId)), "ibgp");
-      const saved = await store.saveTopologyLayout("ibgp", `domain:${domainId}`, patch);
+      const patch = layoutPatch(body.layout, new Set(displayed.members.map(item => item.nodeId)), "ibgp");
+      const saved = Object.keys(patch).length
+        ? await store.saveTopologyLayout("ibgp", `domain:${domainId}`, patch)
+        : (await store.readTopologyLayouts("ibgp"))[`domain:${domainId}`];
       const domain = withIbgpLayout(displayed, saved);
       return { status: 200, payload: { domain, inventory: state, inventoryRevision: store.revisionOf(state) } };
     },

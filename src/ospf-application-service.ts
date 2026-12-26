@@ -1,4 +1,4 @@
-import { normalizeLayout } from "./topology-layout.js";
+import { layoutPatch, normalizeLayout } from "./topology-layout.js";
 import type { OspfDomain } from "../packages/contracts/src/inventory.js";
 import type { MutationService } from "./application-contracts.js";
 import { validateInventory } from "./bird.js";
@@ -8,7 +8,7 @@ import { assertInventoryRevision, PreviewCache, topologyHash } from "./preview-c
 import { uniqueNodeIds } from "./resource-impact.js";
 import { configBundleText } from "./config-bundle.js";
 import { configBundleForNode, findNode } from "./inventory-domain.js";
-import { resolveSubmittedSecrets } from "./inventory-redaction.js";
+import { resolveOspfCredentials } from "./ospf-credentials.js";
 import { normalizeOspfDomain, ospfDomainNodeIds, toOspfDomainModel } from "./ospf.js";
 
 type Operations = Pick<MutationService,
@@ -20,7 +20,10 @@ export function createOspfApplicationService(operations: DomainOperations): Oper
   const { store, makeId, event, events, previewConfigs, mutateResources, discardDomainLayout, withDeploymentLock } = operations;
 
   function materializeOspf(input: Record<string, unknown>, previous: OspfDomain | null, credentials = previous): OspfDomain {
-    const restoredInput = resolveSubmittedSecrets(input, credentials && toOspfDomainModel(credentials));
+    for (const key of ["nodeConfigs", "links", "members", "areas"] as const) {
+      if (input[key] !== undefined && !Array.isArray(input[key])) fail(400, `OSPF ${key} 必须是数组`);
+    }
+    const restoredInput = resolveOspfCredentials(input, credentials);
     const candidate = { ...(previous ?? {}), ...restoredInput, id: previous?.id ?? input.id ?? makeId("ospf") } as Record<string, unknown>;
     // The editor may submit the compact shape for a structured saved domain.
     // Stale projections must not override its edited nodes and endpoints.
@@ -28,7 +31,11 @@ export function createOspfApplicationService(operations: DomainOperations): Oper
       delete candidate.members;
       delete candidate.areas;
     }
-    return normalizeOspfDomain(candidate);
+    const domain = normalizeOspfDomain(candidate);
+    if (input.layout !== undefined) {
+      domain.layout = layoutPatch(input.layout, new Set(domain.nodeConfigs.map((item) => item.nodeId)), "ospf");
+    }
+    return domain;
   }
 
   function withLayout(domain: OspfDomain, positions?: OspfDomain["layout"]) {
@@ -63,10 +70,11 @@ export function createOspfApplicationService(operations: DomainOperations): Oper
   }
   async function saveOspfDraft(body: Record<string, unknown>, domainId?: string) {
     return withDeploymentLock(async () => {
-      const { domain, current } = await ospfCandidate({ ...body, ...(domainId ? { id: domainId } : {}) });
+      if (domainId && body.id && body.id !== domainId) fail(409, "OSPF 域 ID 与提交目标不一致", "STATE_CONFLICT");
+      const { domain, current, draftSavedAt } = await ospfCandidate({ ...body, ...(domainId ? { id: domainId } : {}) });
       const revision = store.revisionOf(current);
       if (current.ospfDomains.some((item) => item.id !== domain.id && item.name === domain.name)) fail(409, "OSPF 域名称已存在");
-      await store.saveOspfDraft(domain, revision, body.draftSavedAt);
+      await store.saveOspfDraft(domain, revision, draftSavedAt);
       return { status: 200, payload: { domain: toOspfDomainModel(domain), inventoryRevision: revision, draft: true, deployment: { applied: false, nodeIds: [], nodes: [], sessions: [] } } };
     });
   }
@@ -79,11 +87,15 @@ export function createOspfApplicationService(operations: DomainOperations): Oper
       const revision = assertInventoryRevision(body, store.revisionOf(current), "OSPF");
       if (body.mode !== undefined && body.mode !== "apply") fail(400, "无效的 OSPF 保存模式");
       const previous = draft.ospfDomains.find(item => item.id === id) ?? null;
+      if (domainId && body.id && body.id !== domainId) fail(409, "OSPF 域 ID 与提交目标不一致", "OSPF_PREVIEW_STALE");
       if (domainId && !previous) fail(404, "OSPF 域不存在");
       if (!domainId && previous) fail(409, "OSPF 域已存在，请重新加载", "STATE_CONFLICT");
       if (body.mode === "apply" || body.previewId !== undefined) {
         if (!token || token.domain.id !== id || body.candidateHash !== token.hash) fail(409, "预检已失效，请重新预检当前草稿", "OSPF_PREVIEW_STALE");
         if (token.revision !== revision) fail(409, "库存已变化，请对比后重新预检", "STATE_CONFLICT");
+        if (draftSavedAt !== undefined && draftSavedAt !== token.draftSavedAt) {
+          fail(409, "OSPF 草稿版本与预检不一致，请重新预检", "STATE_CONFLICT");
+        }
         draftSavedAt = token.draftSavedAt;
       }
       const updated = materializeOspf({ ...body, id }, previous, token?.domain);
@@ -116,11 +128,13 @@ export function createOspfApplicationService(operations: DomainOperations): Oper
     },
 
     async updateOspfLayout(body) {
-      if (!body.layout || typeof body.layout !== "object" || Array.isArray(body.layout)) fail(400, "拓扑布局必须是对象");
       const state = await store.read();
+      assertInventoryRevision(body, store.revisionOf(state), "OSPF");
       const members = new Set(state.nodes.map(node => node.id));
-      const layout = normalizeLayout(body.layout, members, "global");
-      const saved = await store.saveTopologyLayout("ospf", "global", layout);
+      const layout = layoutPatch(body.layout, members, "global");
+      const saved = Object.keys(layout).length
+        ? await store.saveTopologyLayout("ospf", "global", layout)
+        : (await store.readTopologyLayouts("ospf")).global;
       return { status: 200, payload: { layout: normalizeLayout(saved, members, "global"), inventoryRevision: store.revisionOf(state) } };
     },
 
@@ -128,6 +142,10 @@ export function createOspfApplicationService(operations: DomainOperations): Oper
       const { domain, inventory, affected, current, draftSavedAt } = await ospfCandidate(body);
       const configs = (await previewConfigs(current, inventory, affected, { signal }))
         .map(({ nodeId, config, changes, checked, validation }) => ({ nodeId, config, diff: changes, checked, validation }));
+      // Draft writes do not increment the live inventory revision. Recheck
+      // both independently before issuing a ticket after remote preflight.
+      await store.readOspfDraft(domain.id, draftSavedAt);
+      signal?.throwIfAborted();
       const valid = configs.every((item) => item.validation.ok);
       const candidateHash = ospfCandidateHash(domain);
       const previewId = ospfPreviews.issue(valid ? { domain, draftSavedAt, hash: candidateHash, revision: store.revisionOf(current) } : null);
@@ -185,9 +203,11 @@ export function createOspfApplicationService(operations: DomainOperations): Oper
     async updateOspfDomainLayout(domainId, body) {
       const state = await store.read(), target = state.ospfDomains.find(item => item.id === domainId);
       if (!target) fail(404, "OSPF 域不存在");
-      if (!body.layout || typeof body.layout !== "object" || Array.isArray(body.layout)) fail(400, "拓扑布局必须是对象");
-      const normalized = normalizeLayout(body.layout, new Set(target.nodeConfigs.map(config => config.nodeId)), "ospf");
-      const saved = await store.saveTopologyLayout("ospf", `domain:${domainId}`, normalized);
+      assertInventoryRevision(body, store.revisionOf(state), "OSPF");
+      const normalized = layoutPatch(body.layout, new Set(target.nodeConfigs.map(config => config.nodeId)), "ospf");
+      const saved = Object.keys(normalized).length
+        ? await store.saveTopologyLayout("ospf", `domain:${domainId}`, normalized)
+        : (await store.readTopologyLayouts("ospf"))[`domain:${domainId}`];
       return { status: 200, payload: { domain: withLayout(target, saved), inventoryRevision: store.revisionOf(state) } };
     },
   };

@@ -19,8 +19,13 @@ function areaSettings(area: RecordValue | OspfArea) {
 function structuredAreaOptions(area: RecordValue): OspfAreaOptions {
   const options = area.options && typeof area.options === "object" && !Array.isArray(area.options)
     ? ospfRecord(area.options, "OSPF Area options") : {};
-  const prefixes = Array.isArray(area.prefixes)
-    ? area.prefixes.filter(item => item && typeof item === "object") as RecordValue[] : [];
+  assertValidation(area.prefixes === undefined || Array.isArray(area.prefixes), "OSPF Area 前缀必须是数组");
+  const prefixes = (area.prefixes ?? []).map((raw, index) => {
+    const value = ospfRecord(raw, `OSPF Area 前缀 ${index + 1}`);
+    assertValidation(value.kind === "network" || value.kind === "external" || value.kind === "stubnet", "OSPF Area 前缀类型无效");
+    assertValidation(typeof value.prefix === "string" && value.prefix.trim(), "OSPF Area 前缀不能为空");
+    return value;
+  });
   function prefixList(kind: string, key: string) {
     const original = new Map<unknown, RecordValue>();
     if (Array.isArray(options[key])) {
@@ -29,6 +34,7 @@ function structuredAreaOptions(area: RecordValue): OspfAreaOptions {
         original.set(entry.prefix, entry);
       }
     }
+    if (area.prefixes === undefined) return [...original.values()];
     return prefixes.filter(item => item.kind === kind).map(item => ({
       ...original.get(item.prefix), ...item, prefix: String(item.prefix ?? "").trim(),
     }));
@@ -57,6 +63,9 @@ export function adaptStructuredDomain(input: RecordValue, previousConfigs: OspfN
   const previousAreas = toOspfDomainModel({ id: "", name: "", nodeConfigs: previousConfigs, links: [], layout: {} }).areas ?? [];
   const previousByArea = new Map(previousAreas.map(area => [area.area, area]));
   const areaById = new Map<string, string>();
+  const areaNames = new Set<string>();
+  const memberIds = new Set(rawMembers.map((raw, index) =>
+    String(ospfRecord(raw, `OSPF 成员 ${index + 1}`).nodeId ?? "").trim()));
   const memberVirtualLinks = new Map<string, OspfVirtualLink[]>();
   const preparedAreas = rawAreas.map((raw, index) => {
     const area = ospfRecord(raw, `OSPF Area ${index + 1}`);
@@ -66,19 +75,23 @@ export function adaptStructuredDomain(input: RecordValue, previousConfigs: OspfN
     const type = area.type ?? "normal";
     assertValidation(type === "normal" || type === "stub" || type === "nssa", `OSPF Area ${index + 1} 类型无效`);
     const areaName = String(area.area ?? "").trim();
+    assertValidation(!areaNames.has(areaName), `OSPF Area ${areaName} 重复`);
+    areaNames.add(areaName);
     areaById.set(id, areaName);
     assertValidation(net.isIP(areaName) === 4, `OSPF Area ${areaName} 必须是 IPv4 Area ID`);
-    for (const rawLink of Array.isArray(area.virtualLinks) ? area.virtualLinks : []) {
+    assertValidation(area.virtualLinks == null || Array.isArray(area.virtualLinks), "OSPF 虚链路必须是数组");
+    for (const rawLink of area.virtualLinks ?? []) {
       const link = ospfRecord(rawLink, "OSPF 虚链路");
       const nodeId = String(link.nodeId ?? "").trim();
-      if (!nodeId) continue;
+      assertValidation(memberIds.has(nodeId), "OSPF 虚链路必须属于域成员");
+      assertValidation(link.area == null || String(link.area).trim() === areaName, "OSPF 虚链路与所属 Area 不一致");
       const list = memberVirtualLinks.get(nodeId) ?? [];
       list.push({ ...link, id: String(link.id ?? "").trim(), area: String(link.area ?? areaName).trim(), nodeId } as OspfVirtualLink);
       memberVirtualLinks.set(nodeId, list);
     }
     const previous = previousByArea.get(areaName);
     const unchanged = previous && isDeepStrictEqual(areaSettings(area), areaSettings(previous));
-    return { areaName, unchanged, options: structuredAreaOptions(area) };
+    return { areaName, unchanged, options: structuredAreaOptions(area), model: { ...area, id, area: areaName, type } };
   });
   const nodeConfigs = rawMembers.map((raw, index) => {
     const member = ospfRecord(raw, `OSPF 成员 ${index + 1}`);
@@ -136,12 +149,6 @@ export function adaptStructuredDomain(input: RecordValue, previousConfigs: OspfN
       options: endpoint.options && typeof endpoint.options === "object" && !Array.isArray(endpoint.options) ? endpoint.options as OspfInterfaceOptions : {},
     });
     const left = endpointValue(first); const right = endpointValue(second);
-    const authInput = link.authentication;
-    const auth = typeof authInput === "string"
-      ? authInput
-      : authInput && typeof authInput === "object" && !Array.isArray(authInput)
-        ? String((authInput as RecordValue).mode ?? (authInput as RecordValue).type ?? (authInput as RecordValue).method ?? "none")
-        : "none";
     return {
       ...link,
       area,
@@ -151,13 +158,12 @@ export function adaptStructuredDomain(input: RecordValue, previousConfigs: OspfN
       remoteInterface: right.interfaceName,
       localOptions: left.options,
       remoteOptions: right.options,
-      authentication: auth,
       localInterfaceSource: left.interfaceSource,
       remoteInterfaceSource: right.interfaceSource,
       endpoints: [left, right],
     };
   });
-  return { ...input, nodeConfigs, links };
+  return { ...input, nodeConfigs, links, areas: preparedAreas.map(({ model }) => model) };
 }
 
 /** Project the renderer-friendly record into the topology-first API shape. */
