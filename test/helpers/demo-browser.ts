@@ -1,3 +1,4 @@
+import { testIdentity } from "./test-identity.js";
 import { readFile } from "node:fs/promises";
 import { test as base } from "@playwright/test";
 import { prepareDemo } from "../../scripts/demo-controller.js";
@@ -16,7 +17,11 @@ export const test = base.extend({
     const fixture: unknown = JSON.parse(await readFile(new URL("../../scripts/fixtures/ospf-demo.json", import.meta.url), "utf8"));
     const { options, clean } = await prepareDemo(demoInventory(fixture), {});
     try {
-      const controller = await startController({ ...options, settings: { ...options.settings, port: 0 } });
+      const controller = await startController({
+        ...options,
+        settings: { ...options.settings, port: 0 },
+        adapters: { ...options.adapters, runSshKeygen: testIdentity(options.settings.controllerSshDirectory) },
+      });
       try {
         await use(controller.address);
       } finally {

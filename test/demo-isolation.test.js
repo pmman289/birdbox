@@ -1,3 +1,4 @@
+import { testIdentity } from "./helpers/test-identity.js";
 import assert from "node:assert/strict";
 import { readFile, stat } from "node:fs/promises";
 import test from "node:test";
@@ -71,7 +72,11 @@ test("a prepared demo has no open setup window and cleans its private identity o
   let server;
   try {
     assert.ok(!hint.includes(password));
-    server = await startController({ ...options, settings: { ...options.settings, port: 0 } });
+    server = await startController({
+        ...options,
+        settings: { ...options.settings, port: 0 },
+        adapters: { ...options.adapters, runSshKeygen: testIdentity(options.settings.controllerSshDirectory) },
+      });
     const post = (path, data) => fetch(server.address + path, {
       method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(data),
     });

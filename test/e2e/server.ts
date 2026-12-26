@@ -1,8 +1,11 @@
 import { promises as fs, rmSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { guardTestProcesses } from "../helpers/process-guard.js";
+import { testIdentity } from "../helpers/test-identity.js";
 import { isolatedNodeProcess } from "./node-process.js";
 
+guardTestProcesses();
 const root = await fs.mkdtemp(path.join(os.tmpdir(), "birdbox-e2e-"));
 process.once("exit", () => rmSync(root, { recursive: true, force: true }));
 const dataDir = path.join(root, "data");
@@ -79,6 +82,7 @@ const { version } = JSON.parse(await fs.readFile(path.join(project, "package.jso
 const server = await startController({
   settings, database: new MemoryDatabase(), appVersion: version,
   adapters: {
+    runSshKeygen: testIdentity(settings.controllerSshDirectory),
     runNodeProcess: isolatedNodeProcess(root),
     resolveIrr: async () => { throw new Error("测试节点不执行外部 IRR 查询"); },
   },

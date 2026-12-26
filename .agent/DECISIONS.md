@@ -9,3 +9,5 @@
 6. [Fastify 的 requestTimeout](https://fastify.dev/docs/latest/Reference/Server/#requesttimeout) 限制接收完整请求，独立于处理时限。设置请求/头部上限并继续支持长轮询和分钟级提交。[默认 JSON 解析器](https://fastify.dev/docs/latest/Reference/ContentTypeParser/) 处理非空 JSON，兼容原无正文的注销/删除。审计积压限制在 2048 条，超载或写入失败计入指标并告警。
 7. Vite 使用内容寻址的工作区模块、固定入口和样式清单，保留版本化应用地址，消除仓库内独立拼音包。控制台仅在认证后加载，工作区仅在首次访问加载，出错需显式确认整页重载。桌面保留固定导航，移动端让位于内容。
 8. 快照可带 healthScope=selected。先读取当前节点，后台读取其余节点并仅合并同版本结果。不同浏览器在同版本内共用未完成的检查。每轮最多并发 12 个节点，每个节点的常规健康检查超时 5 秒，整轮 15 秒，避免不可达节点拖延全部响应。保留旧请求的完整读语义。
+9. 本次版本标识 0.39.0-alpha.1 未发布。Compose 保留原部署入口，增加本地源码合并文件，按 [Compose 文件合并规则](https://docs.docker.com/compose/how-tos/multiple-compose-files/merge/) 跟随主文件解析路径。Docker 和控制器的 Agent 版本取同一来源并检查一致。更新到仍在[维护窗口](https://go.dev/doc/devel/release)的 Go 1.26 构建，保留 go.mod 最低兼容要求。
+10. 根据 [mysql2 上游公告](https://github.com/advisories/GHSA-f763-mv98-7rv9) 升级驱动到 3.27.0，原有数据库关系、连接和备份仍然兼容。CI 使用隔离的 [MySQL 服务容器](https://docs.github.com/en/actions/tutorials/use-containerized-services/create-postgresql-service-containers) 和 [Chromium](https://playwright.dev/docs/ci)，只在本地构建镜像，CI 不推送。
