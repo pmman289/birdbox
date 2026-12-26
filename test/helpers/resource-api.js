@@ -19,7 +19,7 @@ import { DashboardService } from "../../src/dashboard-service.js";
 import { dashboardRoutes } from "../../src/http/dashboard-routes.js";
 const node = id => ({ id, name: id, transport: "agent", routerId: id === "one" ? "192.0.2.1" : "192.0.2.2", deploymentMode: "include", mainConfigPath: "/etc/bird/bird.conf", generatedConfigPath: "/var/lib/birdbox/generated.conf", socketPath: "/run/bird.ctl" });
 import { fail } from "../../src/errors.js";
-export async function setupResourceApi(t, { database = new MemoryDatabase(), inventory, protocolTimeoutMs, revokeAgent } = {}) {
+export async function setupResourceApi(t, { database = new MemoryDatabase(), inventory, protocolTimeoutMs, revokeAgent, nodeOnboarding = {} } = {}) {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), "birdbox-protocol-api-"));
   t.after(() => fs.rm(root, { recursive: true, force: true }));
   await database.createState("inventory", inventory ?? validateInventory({ nodes: [node("one"), node("two")] }));
@@ -42,7 +42,7 @@ export async function setupResourceApi(t, { database = new MemoryDatabase(), inv
   const deploymentService = new DeploymentService({ database, store, revokeAgent, withDeploymentLock: lock, withNodeOperationLock, withPreviewLock: withRuntimeLock, configForNode: configBundleForNode, emptyConfigForNode, findNode, validationError: (_config, diagnostic) => String(diagnostic), addEvent: () => {}, fail });
   await deploymentService.initialize();
   let sequence = 0;
-  const serviceOptions = { store, deploymentService, nodeOnboarding: {}, withDeploymentLock: lock, makeId: prefix => `${prefix}_${++sequence}`, addEvent: () => ({}), getEvents: () => [] };
+  const serviceOptions = { store, deploymentService, nodeOnboarding, withDeploymentLock: lock, makeId: prefix => `${prefix}_${++sequence}`, addEvent: () => ({}), getEvents: () => [] };
   const sessions = new SessionApplicationService(serviceOptions);
   const service = createResourceApplicationService({ ...serviceOptions, sessions });
   const app = Fastify();

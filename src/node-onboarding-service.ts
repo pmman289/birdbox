@@ -154,11 +154,14 @@ export class NodeOnboardingService {
     return { inventory, inventoryRevision: this.#options.store.revisionOf(inventory), events: this.#options.getEvents() };
   }
 
-  async promoteToAgent(nodeId: string) {
+  async promoteToAgent(nodeId: string, body: Record<string, unknown> = {}) {
     const { store, agentBroker, deploymentService, withDeploymentLock } = this.#options;
     if (!agentBroker) fail(503, "Agent 通信服务尚未初始化");
     return withDeploymentLock(async () => {
       const current = await store.read();
+      // A different writer can change the SSH endpoint or include paths
+      // between opening the dialog and acquiring the deployment lock.
+      assertInventoryRevision(body, store.revisionOf(current), "切换 Agent");
       const previous = findNode(current, nodeId);
       if (previous.transport === "agent") return { status: 200, payload: { node: previous, ...this.#receipt(current), deployment: { applied: false, nodeIds: [], nodes: [], sessions: [] } } };
       if (previous.transport !== "ssh") fail(409, "只有 SSH 节点可以切换到 Agent");

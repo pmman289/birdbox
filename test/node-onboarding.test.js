@@ -688,12 +688,14 @@ test("node decommission acquires the node operation lock before remote cleanup",
 async function agentOnboarding(t, credentials = new MemoryDatabase()) {
   const broker = new AgentBroker({ database: credentials });
   await broker.initialize();
-  const h = await setupResourceApi(t, { database: credentials, revokeAgent: id => broker.revokeRemovedNode(id) });
+  const nodeOnboarding = {};
+  const h = await setupResourceApi(t, { database: credentials, nodeOnboarding, revokeAgent: id => broker.revokeRemovedNode(id) });
   const service = new NodeOnboardingService({
     store: h.store, deploymentService: h.deploymentService, withDeploymentLock: h.lock,
     agentBroker: broker, agentControllerUrl: "https://controller.example",
     getEvents: () => [], addEvent: () => {},
   });
+  nodeOnboarding.promoteToAgent = service.promoteToAgent.bind(service);
   return { ...h, service, broker };
 }
 
@@ -741,6 +743,31 @@ test("failed Agent creation publishes no new credential and keeps existing setup
   await assert.rejects(service.create(node), /inventory write failed/);
   assert.equal(broker.authenticate(node.id, token), true);
   assert.equal((await store.read()).nodes.length, 2);
+});
+
+test("an SSH promotion refuses a stale operator review before any remote action, even if only the SSH host changed", async t => {
+  const { broker, store, calls, outputs, request } = await agentOnboarding(t);
+  await store.mutate(draft => {
+    Object.assign(draft.nodes[0], { transport: "ssh", sshHost: "before.example", sshPort: 22, sshUser: "birdbox", sshIdentity: "managed" });
+  });
+  const inventoryRevision = store.revisionOf(await store.read());
+  const token = await broker.issueToken("one");
+  await broker.register({ nodeId: "one", token, agentVersion: "test", protocolVersion: 1 });
+  await store.mutate(draft => { draft.nodes[0].sshHost = "after.example"; });
+  for (const value of [inventoryRevision, null, String(inventoryRevision + 1)]) {
+    const response = await request("POST", "/api/nodes/one/promote-agent", { inventoryRevision: value });
+    assert.equal(response.statusCode, 409);
+    assert.equal(response.json().code, "STATE_CONFLICT");
+  }
+  assert.deepEqual(calls, []);
+  const current = await store.read();
+  assert.equal(current.nodes[0].transport, "ssh");
+  assert.equal(current.nodes[0].sshHost, "after.example");
+  outputs.set("one:bird.inspect", "BIRD version 2.17.5\n---BIRDBOX---\n");
+  const promoted = await request("POST", "/api/nodes/one/promote-agent", { inventoryRevision: store.revisionOf(current) });
+  assert.equal(promoted.statusCode, 200);
+  assert.equal(promoted.json().node.transport, "agent");
+  assert.deepEqual(calls.map(call => call.method), ["bird.access", "bird.inspect", "bird.stage", "bird.apply"]);
 });
 
 test("promotion is based on a single locked inventory snapshot and is idempotent for Agents", async t => {

@@ -59,7 +59,7 @@ export function createResourceApplicationService(
     createNodeReinstallScript: (nodeId) => options.nodeOnboarding.createReinstallScript(nodeId),
     getNodeSetupScript: (deliveryToken) => options.nodeOnboarding.getSetupScript(deliveryToken),
     createNodeAgentUpgradeScript: (nodeId) => options.nodeOnboarding.createAgentUpgradeScript(nodeId),
-    promoteNodeToAgent: (nodeId) => options.nodeOnboarding.promoteToAgent(nodeId),
+    promoteNodeToAgent: (nodeId, body) => options.nodeOnboarding.promoteToAgent(nodeId, body),
     testNode: (body, signal) => options.nodeOnboarding.test(body, signal),
     createNode: (body) => options.nodeOnboarding.create(body),
 
