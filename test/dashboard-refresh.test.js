@@ -7,7 +7,8 @@ import {
   editorSessionSnapshot, runtimeDashboardSnapshot, sessionProtocolEnabledSnapshot,
 } from "../apps/web/src/dashboard/session-control-state.ts";
 import {
-  clearDashboard, loadDashboard, refreshDashboardRuntime, setDashboardSnapshot, useDashboardStore,
+  adoptDashboardSnapshot, clearDashboard, loadDashboard, readDashboardSnapshot,
+  refreshDashboardRuntime, setDashboardSnapshot, useDashboardStore,
 } from "../apps/web/src/dashboard/dashboard-store.ts";
 
 function initial() {
@@ -20,10 +21,18 @@ function initial() {
   ];
   const protocol = { name: "ext", configured: true, established: true, disabled: false, imported: 14, state: "Established" };
   const peer = { id: "p", nodeId: "one", session, protocol };
-  const inventory = { nodes, sessions };
+  const collections = {
+    defines: [], functions: [], filters: [], rpki: [], staticProtocols: [],
+    directProtocols: [], kernelProtocols: [], pipeProtocols: [], sourcePolicies: [],
+  };
+  const inventory = {
+    version: 31, ...collections, nodes, sessions, peers: [peer], ospfDomains: [], ibgpDomains: [], ospfLayout: {},
+  };
   const runtime = { nodeId: "one", reachable: true, bird2: true, protocols: [protocol, { ...protocol, name: "internal" }] };
   const other = { ...runtime, nodeId: "two", protocols: [protocol] };
   const dashboard = {
+    ...collections, inventoryRevision: 1, selection: { nodeId: "one", peerId: "p" },
+    config: "", events: [], cidrDefines: { ipv4: [], ipv6: [] },
     node: nodes[0], inventory, selectedPeer: peer, peers: [peer], runtime, established: true,
     health: summarizeInventoryHealth(inventory, [runtime, other]),
   };
@@ -170,4 +179,57 @@ test("a background health read merges with the latest live snapshot and never cr
   clearDashboard();
   assert.equal(store.inventoryChanged.value, false);
   assert.equal(store.healthError.value, "");
+});
+
+test("invalid success bodies never replace the active dashboard or dismiss a revision warning", async t => {
+  const { dashboard } = initial();
+  const previous = globalThis.window;
+  globalThis.window = Object.assign(new EventTarget(), { setTimeout, clearTimeout });
+  t.after(() => { clearDashboard(); globalThis.window = previous; });
+  setDashboardSnapshot(dashboard);
+  const store = useDashboardStore();
+  const generation = store.loadGeneration.value;
+  store.inventoryChanged.value = true;
+  let body;
+  t.mock.method(globalThis, "fetch", async () => Response.json(body));
+  for (body of [{}, null, { ...dashboard, peers: null }, { ...dashboard, health: {} },
+    { ...dashboard, selection: { nodeId: "other", peerId: "p" } },
+    { ...dashboard, inventory: { ...dashboard.inventory, sessions: [null] } }]) {
+    await assert.rejects(loadDashboard(), /控制器/);
+    assert.equal(store.dashboard.value, dashboard);
+    assert.equal(store.inventoryChanged.value, true);
+    assert.equal(store.loadGeneration.value, generation);
+    assert.equal(store.loading.value, false);
+  }
+  body = {};
+  await assert.rejects(refreshDashboardRuntime(), /运行信息/);
+  assert.equal(store.dashboard.value, dashboard);
+});
+
+test("reviewing a peer never publishes its dashboard before confirmation or across generations", async t => {
+  const { dashboard } = initial();
+  const previous = globalThis.window;
+  globalThis.window = Object.assign(new EventTarget(), { setTimeout, clearTimeout });
+  t.after(() => { clearDashboard(); globalThis.window = previous; });
+  setDashboardSnapshot(dashboard);
+  const store = useDashboardStore();
+  const generation = store.loadGeneration.value;
+  store.inventoryChanged.value = true;
+  t.mock.method(globalThis, "fetch", async url => {
+    assert.equal(url, "/api/dashboard?health=selected&nodeId=one&peerId=p");
+    return Response.json({ ...dashboard, inventoryRevision: 2, config: "new" });
+  });
+  const compared = await readDashboardSnapshot("one", "p");
+  assert.equal(store.dashboard.value, dashboard);
+  assert.equal(store.inventoryChanged.value, true);
+  assert.equal(adoptDashboardSnapshot(compared, generation), true);
+  assert.equal(store.dashboard.value.config, "new");
+  assert.equal(store.inventoryChanged.value, false);
+  assert.equal(store.loadGeneration.value, generation + 1);
+  assert.equal(adoptDashboardSnapshot(dashboard, generation + 1), false);
+  assert.equal(adoptDashboardSnapshot(compared, generation), false);
+  clearDashboard();
+  setDashboardSnapshot(dashboard);
+  assert.equal(adoptDashboardSnapshot(compared, generation + 1), false);
+  assert.equal(store.dashboard.value, dashboard);
 });

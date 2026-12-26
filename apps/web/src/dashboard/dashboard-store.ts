@@ -4,6 +4,7 @@ import type { DashboardResponse, DashboardRuntimeResponse, NodeHealthResponse } 
 
 import { aggregateHealth } from "../../../../packages/contracts/src/dashboard-health.js";
 import { api } from "../shared/api-client";
+import { checkedDashboard, checkNodeHealth, checkRuntime } from "./dashboard-response";
 import { runtimeDashboardSnapshot, sessionProtocolEnabledSnapshot } from "./session-control-state";
 
 const dashboardState = shallowRef<DashboardResponse | null>(null);
@@ -59,6 +60,7 @@ export function setDashboardLoading(loading: boolean): void {
 
 export function clearDashboard(): void {
   dashboardRequestId += 1;
+  dashboardLoadGeneration.value += 1;
   pauseBackgroundReads();
   inventoryChanged.value = false;
   healthError.value = "";
@@ -69,6 +71,31 @@ export function clearDashboard(): void {
   setDashboardLoading(false);
 }
 
+/** Load a candidate for comparison without replacing the edited snapshot. */
+export async function readDashboardSnapshot(
+  nodeId: string | null, peerId: string | null, signal?: AbortSignal,
+): Promise<DashboardResponse> {
+  return checkedDashboard(await api<DashboardResponse>(dashboardPath(nodeId, peerId), { signal }));
+}
+
+function publishSnapshot(snapshot: DashboardResponse): void {
+  inventoryChanged.value = false;
+  healthError.value = "";
+  setDashboardSnapshot(snapshot);
+  dashboardLoadGeneration.value += 1;
+}
+
+export function adoptDashboardSnapshot(snapshot: DashboardResponse, expectedGeneration: number): boolean {
+  const current = dashboardState.value;
+  if (!current || dashboardLoading.value || dashboardLoadGeneration.value !== expectedGeneration
+    || snapshot.inventoryRevision == null || (current.inventoryRevision ?? 0) > snapshot.inventoryRevision) return false;
+  checkedDashboard(snapshot);
+  pauseBackgroundReads();
+  publishSnapshot(snapshot);
+  if (snapshot.healthScope === "selected") void refreshOtherNodeHealth();
+  return true;
+}
+
 export async function loadDashboard(nodeId: string | null = null, peerId: string | null = null): Promise<DashboardResponse | null> {
   const requestId = ++dashboardRequestId;
   pauseBackgroundReads();
@@ -77,12 +104,9 @@ export async function loadDashboard(nodeId: string | null = null, peerId: string
   dashboardAbortController = controller;
   setDashboardLoading(true);
   try {
-    const dashboard = await api<DashboardResponse>(dashboardPath(nodeId, peerId), { signal: controller.signal });
+    const dashboard = await readDashboardSnapshot(nodeId, peerId, controller.signal);
     if (requestId !== dashboardRequestId) return null;
-    inventoryChanged.value = false;
-    healthError.value = "";
-    setDashboardSnapshot(dashboard);
-    dashboardLoadGeneration.value += 1;
+    publishSnapshot(dashboard);
     return dashboard;
   } catch (error) {
     if (controller.signal.aborted || requestId !== dashboardRequestId) return null;
@@ -113,6 +137,7 @@ export async function refreshOtherNodeHealth(): Promise<void> {
     const current = dashboardState.value;
     if (controller.signal.aborted || current?.node?.id !== exclude
       || current.inventoryRevision !== initial.inventoryRevision) return;
+    checkNodeHealth(result);
     if (result.inventoryRevision !== current.inventoryRevision) {
       inventoryChanged.value = true;
       return;
@@ -148,6 +173,7 @@ export async function refreshDashboardRuntime(): Promise<DashboardResponse | nul
     });
     const latest = dashboardState.value;
     if (controller.signal.aborted || latest?.node?.id !== nodeId) return null;
+    checkRuntime(response, nodeId);
     if (response.inventoryRevision != null && latest.inventoryRevision !== response.inventoryRevision) {
       inventoryChanged.value = true;
       return null;
