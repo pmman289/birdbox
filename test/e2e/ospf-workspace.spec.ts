@@ -1,4 +1,5 @@
-import { expect, test } from "@playwright/test";
+import { expect, test, type Route } from "@playwright/test";
+import { deploymentReport, skippedDeployment } from "./review-fixtures";
 test.afterEach(async ({ page }) => { await page.unrouteAll({ behavior: 'ignoreErrors' }); await page.request.post('/api/auth/logout'); });
 
 type NodeId = "local" | "edge" | "core" | "backup";
@@ -117,21 +118,26 @@ test("OSPF 桌面工作区覆盖拓扑、链路、策略、预览、详情和失
   page.on("pageerror", (error) => pageErrors.push(error.message));
   page.on("request", (request) => requests.push(`${request.method()} ${new URL(request.url()).pathname}`));
   await page.route("**/api/dashboard*", async (route) => await route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(dashboardPayload()) }));
-  await page.route("**/api/ospf", async (route) => {
-    if (route.request().method() === "GET") return route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ domains: [domain], layout: domain.layout, inventory }) });
+  let saved = structuredClone(domain), revision = 1;
+  const writeDomain = (route: Route) => {
     const body = route.request().postDataJSON();
-    if (body.mode === "draft") return route.fulfill({ json: { domain: body, inventoryRevision: 1, draft: true } });
-    return route.fulfill({ status: 201, contentType: "application/json", body: JSON.stringify({ domain, inventory: { ...inventory, ospfDomains: [domain] }, inventoryRevision: 1, deployment: { applied: true, nodeIds: nodes.map((node) => node.id), nodes, sessions: [] }, events: [] }) });
-  });
-  await page.route("**/api/ospf/ospf_e2e", async (route) => {
-    const body = route.request().postDataJSON();
-    if (body?.mode === "draft") return route.fulfill({ json: { domain: body, inventoryRevision: 1, draft: true } });
-    if (route.request().method() === "PUT") return route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ domain, inventory: { ...inventory, ospfDomains: [domain] }, inventoryRevision: 1, deployment: { applied: true, nodeIds: nodes.map((node) => node.id), nodes, sessions: [], nodeResults: nodes.map((node) => ({ nodeId: node.id, status: "success" })), transactionId: "tx_e2e" }, events: [] }) });
-    return route.continue();
-  });
+    const next = { ...saved, ...body };
+    if (body.mode === "draft") return route.fulfill({ json: {
+      domain: next, inventoryRevision: revision, draft: true, deployment: skippedDeployment,
+    } });
+    saved = next;
+    return route.fulfill({ status: route.request().method() === "POST" ? 201 : 200, json: {
+      domain: saved, inventory: { ...inventory, ospfDomains: [saved] }, inventoryRevision: ++revision,
+      deployment: { ...deploymentReport(nodes.map(node => node.id)), transactionId: "tx_e2e" }, events: [],
+    } });
+  };
+  await page.route("**/api/ospf", route => route.request().method() === "GET" ? route.fulfill({ json: {
+    domains: [saved], layout: saved.layout, inventory: { ...inventory, ospfDomains: [saved] }, inventoryRevision: revision,
+  } }) : writeDomain(route));
+  await page.route("**/api/ospf/ospf_e2e", route => route.request().method() === "PUT" ? writeDomain(route) : route.continue());
   await page.route("**/api/ospf/*/runtime", async (route) => await route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(runtime) }));
   await page.route("**/api/ospf/preview", async (route) => await route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ valid: true, previewId: "preview_e2e", candidateHash: "hash_e2e", domain, configs: nodes.map((node) => ({ nodeId: node.id, config: `protocol ospf v2 ospf_e2e_v2 {\n  router id ${node.routerId};\n}`, validation: { ok: true, stdout: "", stderr: "" } })) }) }));
-  await page.route("**/api/ospf/layout", async (route) => await route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ layout: domain.layout, inventory, inventoryRevision: 1 }) }));
+  await page.route("**/api/ospf/layout", async (route) => await route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ layout: saved.layout, inventory, inventoryRevision: revision }) }));
   await page.route("**/api/nodes/*/interfaces", async (route) => {
     const id = new URL(route.request().url()).pathname.split("/").at(-2) as NodeId;
     const interfaces: Record<NodeId, string[]> = { local: ["bbtest23", "eth0"], edge: ["bbtest23", "bbtest24"], core: ["bbtest34", "eth0"], backup: ["bbtest24"] };
@@ -601,7 +607,7 @@ test("OSPF 两个窗口并发保存时可对比生效配置和新草稿，保留
       return route.fulfill({ status: 409, json: { code: "STATE_CONFLICT", error: "OSPF 草稿已被其他操作修改" } });
     }
     draft = body;
-    return route.fulfill({ json: { domain: draft, inventoryRevision: 9, draft: true } });
+    return route.fulfill({ json: { domain: { ...domain, ...draft }, inventoryRevision: 9, draft: true, deployment: skippedDeployment } });
   });
   await context.route("**/api/ospf/*/runtime", route => route.fulfill({ json: runtime }));
   await context.route("**/api/nodes/*/interfaces", route => route.fulfill({ json: { interfaces: ["bbtest23"] } }));

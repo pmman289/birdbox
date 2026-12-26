@@ -399,8 +399,24 @@ test("2xx alone never confirms a write to a node, protocol, draft, layout or sel
   const forced = { ...removed, cleanupRequired: true, deployment: { ...deployment, applied: false } };
   const saved = { ...revision, deployment, resource: { id: "a" }, inventory: { staticProtocols: [{ id: "a" }] } };
   const confirmation = { ...revision, confirmed: true, taskId: "task_1" };
-  const draft = { ...revision, domain: { id: "domain" }, draft: true };
-  const session = { id: "s1", nodeId: "r1", peerId: "p1" };
+  const base = { inventoryRevision: 6 };
+  const skipped = { applied: false, nodeIds: [], nodes: [], sessions: [] };
+  const ospf = { id: "domain", name: "OSPF", nodeConfigs: [], links: [], layout: {} };
+  const ibgp = { id: "domain", name: "iBGP", asn: 64512, members: [], adjacencies: [], layout: {} };
+  const draft = { ...revision, domain: ospf, draft: true, deployment: skipped };
+  const discard = { ...revision, draft: true, deletedDraftId: ospf.id, deployment: skipped, inventory: { ospfDomains: [] } };
+  const applied = { ...revision, domain: ospf, inventory: { ospfDomains: [ospf] }, deployment };
+  const mesh = { ...revision, domain: ibgp, inventory: { ibgpDomains: [ibgp] }, deployment };
+  const session = {
+    id: "s1", nodeId: "r1", peerId: "p1", enabled: true, protocolName: "external",
+    localAsn: 64512, localPort: 179, localAddress: null, sessionType: "ebgp", bgp: {}, channels: { ipv4: {}, ipv6: {} },
+  };
+  const connected = {
+    ...revision, applied: true, enabled: true, established: false, session, config: "cfg", sessionConfig: "s", events: [],
+    deployment: { ...deployment, sessions: [{ id: "s1", nodeId: "r1", protocolName: "external" }] },
+  };
+  const promoted = { ...revision, deployment: skipped, node: { ...node, transport: "agent" }, inventory: { nodes: [{ ...node, transport: "agent" }] } };
+  const scoped = { ...saved, resource: { id: "a", nodeIds: ["r1"] }, inventory: { staticProtocols: [{ id: "a", nodeIds: ["r1"] }] } };
   const cases = [
     ["/api/nodes/r1", "DELETE", {}, removed, [
       forced, { ...removed, inventory: { nodes: [node] } }, { ...removed, cleanupRequired: undefined },
@@ -410,27 +426,68 @@ test("2xx alone never confirms a write to a node, protocol, draft, layout or sel
     ["/api/nodes/r1?force=false", "DELETE", {}, removed, [forced]],
     ["/api/nodes/r1", "PUT", node, { ...revision, node, inventory: { nodes: [node] }, deployment },
       [{ ...revision, node: { id: "r2" } }]],
+    ["/api/nodes/r1/promote-agent", "POST", revision, promoted, [
+      { ...promoted, inventoryRevision: 8 }, { ...promoted, deployment },
+      { ...promoted, inventory: { nodes: [{ ...node, transport: "ssh" }] } },
+    ]],
+    ["/api/nodes", "POST", { ...base, ...node, transport: "agent" }, { ...promoted, agentToken: "temporary" }, [
+      promoted, { ...promoted, agentToken: "temporary", inventoryRevision: 6 },
+    ]],
     ["/api/peers/p1", "DELETE", {}, { ...revision, deployment, inventory: { peers: [] } },
       [{ ...revision, inventory: { peers: [{ id: "p1" }] } }]],
-    ["/api/nodes/r1/peers", "POST", { candidateId: "p1" }, { ...revision, deployment, peer: { id: "p1", nodeId: "r1" }, inventory: { peers: [{ id: "p1" }] } },
+    ["/api/nodes/r1/peers", "POST", { candidateId: "p1" }, { ...revision, deployment, peer: { id: "p1", nodeId: "r1" }, inventory: { peers: [{ id: "p1", nodeId: "r1" }] } },
       [{ ...revision, peer: { id: "p2", nodeId: "r1" } }, { ...revision, peer: { id: "p1", nodeId: "r3" } }]],
-    ["/api/ospf/domain", "PUT", { mode: "draft" }, draft, [{ ...draft, draft: false }, { ...draft, domain: { id: "other" } }]],
-    ["/api/ospf/domain", "PUT", { mode: "apply" }, { ...revision, domain: { id: "domain" }, deployment }, [draft]],
-    ["/api/ospf/layout", "PATCH", {}, { ...revision, layout: {} }, [{ layout: "invalid" }]],
-    ["/api/ibgp-domains/domain/layout", "PATCH", {}, { ...revision, domain: { id: "domain" } },
-      [{ ...revision, domain: { id: "another" } }]],
-    ["/api/sessions/apply", "POST", session, { ...revision, applied: true, session },
-      [{ ...revision, applied: true, session: { ...session, peerId: "p2" } }]],
+    ["/api/ospf/domain", "PUT", { ...revision, mode: "draft" }, draft, [
+      { ...draft, draft: false }, { ...draft, domain: { id: "domain" } }, { ...draft, domain: { ...ospf, id: "other" } },
+      { ...draft, deployment }, { ...draft, inventoryRevision: 8 },
+    ]],
+    ["/api/ospf/domain", "DELETE", { ...revision, draftOnly: true }, discard,
+      [{ ...discard, deletedDraftId: "other" }, { ...discard, draft: false }, { ...discard, deployment }]],
+    ["/api/ospf/domain", "DELETE", { ...base, draftOnly: false }, { ...revision, deployment, inventory: { ospfDomains: [] } }, [discard]],
+    ["/api/ospf/domain", "PUT", { ...base, mode: "apply" }, applied, [
+      draft, { ...applied, domain: { id: "domain" } }, { ...applied, inventoryRevision: 6 },
+      { ...applied, deployment: skipped }, { ...applied, inventory: { ospfDomains: [{ id: "domain" }] } },
+      { ...applied, domain: { ...ospf, nodeConfigs: [null] } },
+    ]],
+    ["/api/ospf/layout", "PATCH", {}, { ...revision, layout: {} }, [{ ...revision, layout: "invalid" }, { ...revision, layout: { r1: {} } }]],
+    ["/api/ibgp-domains/domain/layout", "PATCH", {}, { ...revision, domain: ibgp },
+      [{ ...revision, domain: { id: "domain" } }, { ...revision, domain: { ...ibgp, id: "another" } }]],
+    ["/api/ibgp-domains/domain", "PUT", base, mesh, [
+      { ...mesh, domain: { id: "domain" } }, { ...mesh, inventoryRevision: 6 }, { ...mesh, inventory: undefined },
+      { ...mesh, deployment: undefined }, { ...mesh, domain: { ...ibgp, members: [{}] } },
+    ]],
+    ["/api/sessions/apply", "POST", { ...session, ...base }, connected, [
+      { ...connected, session: { ...session, peerId: "p2" } }, { ...connected, inventoryRevision: 8 },
+      { ...connected, session: { id: "s1", nodeId: "r1", peerId: "p1" } }, { ...connected, enabled: false },
+      { ...connected, deployment }, { ...connected, deployment: undefined }, { ...connected, deployment: skipped },
+      { ...connected, sessionConfig: undefined }, { ...connected, session: { ...session, channels: {} } },
+    ]],
+    ["/api/sessions/s1", "DELETE", base, { ...revision, inventory: { sessions: [] }, deployment },
+      [{ ...revision, inventory: { sessions: [] } }, { ...revision, inventory: { sessions: [] }, deployment: skipped }]],
     ["/api/sessions/s1/control", "POST", { action: "disable" }, { sessionId: "s1", action: "disable", enabled: false, result: { ok: true } },
       [{ sessionId: "s1", action: "enable", enabled: true, result: { ok: true } }]],
     ["/api/statics/a", "PUT", { id: "a", inventoryRevision: 6 }, saved, [
       { ...revision, resource: { id: "a" } }, { ...saved, deployment: undefined }, { ...saved, inventory: undefined },
-      { ...saved, inventoryRevision: 6 }, { ...saved, deployment: { applied: true } },
+      { ...saved, inventoryRevision: 6 }, { ...saved, inventoryRevision: 8 }, { ...saved, deployment: { applied: true } },
+      { ...saved, deployment: { ...deployment, applied: false } },
+      { ...saved, deployment: { ...deployment, nodeResults: [] } },
+      ...["failed", "rolled_back", "not_attempted", "unknown"].map(status =>
+        ({ ...saved, deployment: { ...deployment, nodeResults: [{ nodeId: "r1", status }] } })),
+      { ...saved, deployment: { ...deployment, nodeResults: [{ nodeId: "r2", status: "success" }] } },
+      { ...saved, deployment: { ...deployment, rollback: { attempted: true, succeeded: true } } },
+      { ...saved, deployment: { ...deployment, nodeResults: [{ nodeId: "r1", status: "success", error: "failed" }] } },
       { ...saved, deployment: { ...deployment, nodes: [] } }, { ...saved, deployment: { ...deployment, sessions: null } },
       { ...saved, deployment: { ...deployment, nodes: [{ id: "another", name: "router" }] } },
       { ...saved, deployment: { ...deployment, sessions: [{}] } }, { ...saved, resource: { id: "other" } },
       { ...revision, resource: { id: "b" } }, { ...revision, resource: { id: "a" }, inventory: { staticProtocols: [] } },
     ]],
+    ["/api/statics/a", "PUT", { ...base, id: "a", nodeIds: ["r1"] }, scoped, [
+      { ...scoped, resource: { id: "a", nodeIds: null } },
+      { ...scoped, inventory: { staticProtocols: [{ id: "a", nodeIds: ["r2"] }] } },
+    ]],
+    ["/api/defines/a/move", "POST", { ...revision, direction: "up" },
+      { ...saved, inventory: { defines: [saved.resource] }, deployment: skipped },
+      [{ ...saved, inventory: { defines: [saved.resource] } }]],
     ["/api/source-policy-tasks/task_1/confirm", "POST", { ...revision, taskRevision: 2 }, confirmation,
       [{ ...confirmation, confirmed: false }, { ...confirmation, taskId: "task_2" }, { ...confirmation, inventoryRevision: 8 }]],
     ["/api/pipes/one", "DELETE", {}, { ...revision, deployment, inventory: { pipeProtocols: [] } },

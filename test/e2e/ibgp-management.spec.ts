@@ -1,4 +1,5 @@
 import { expect, test, type Page } from '@playwright/test';
+import { deploymentReport } from "./review-fixtures";
 import type { BgpSession } from '../../packages/contracts/src/inventory';
 import { defaultBgpOptions, defaultChannel } from '../../apps/web/src/sessions/session-draft';
 test.afterEach(async ({ page }) => { await page.unrouteAll({ behavior: 'ignoreErrors' }); await page.request.post('/api/auth/logout'); });
@@ -41,7 +42,7 @@ async function fixture(page: Page, disconnectedMember = false) {
     else { saved = { ...b }; sessions = b.sessionUpdates; for (const key of ['sessionUpdates', 'mode', 'inventoryRevision', 'previewId', 'candidateHash']) delete saved[key]; }
     revision++;
     if (failure === 'LOST_RESPONSE') { failure = ''; return r.abort('connectionreset'); }
-    return r.fulfill({ json: { domain: saved, inventoryRevision: revision, inventory: { ...inventory, sessions, ibgpDomains: saved ? [saved] : [] }, deployment: { applied: true, nodeResults: [{ nodeId: 'local', status: 'success' }] } } });
+    return r.fulfill({ json: { domain: saved, inventoryRevision: revision, inventory: { ...inventory, sessions, ibgpDomains: saved ? [saved] : [] }, deployment: deploymentReport(['local', 'edge']) } });
   });
   await page.goto('/'); await expect(page.locator('#authTitle')).toHaveText(/^(设置管理密码|登录 Birdbox)$/);
   await page.locator('#authPassword').fill('playwright-admin-password'); if (await page.locator('#authTitle').textContent() === '设置管理密码') await page.locator('#authConfirmation').fill('playwright-admin-password');

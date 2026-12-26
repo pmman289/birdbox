@@ -157,6 +157,7 @@ export async function api<Response>(path: string, options: ApiRequestOptions = {
   const taskConfirmation = method === "POST" && pathname.startsWith("/api/source-policy-tasks/");
   const needsReceipt = deployment || accountWrite || taskConfirmation;
   const accountWarning = "暂时无法确认账号变更结果，请核对登录状态和会话后再操作。";
+  const taskWarning = "无法确认任务是否已登记，请刷新任务清单核对。";
   const controller = new AbortController();
   const signals = [controller.signal, sessionController.signal];
   if (callerSignal) signals.push(callerSignal);
@@ -195,7 +196,7 @@ export async function api<Response>(path: string, options: ApiRequestOptions = {
       const unknownOutcome = (needsReceipt && (response.ok || response.status >= 500)) || (layoutWrite && response.ok);
       if (response.status === 401) dispatchAuthRequired();
       if (unknownOutcome && deployment) dispatchUnknownMutationOutcome(pathname, method);
-      throw new ApiError(taskConfirmation && unknownOutcome ? "无法确认任务是否已登记，请刷新任务清单核对。" : unknownOutcome
+      throw new ApiError(taskConfirmation && unknownOutcome ? taskWarning : unknownOutcome
         ? accountWrite ? accountWarning : layoutWrite ? "无法确认布局保存结果，请刷新拓扑核对。"
           : "服务器返回了无效响应，变更可能已经生效，正在自动刷新状态确认结果"
         : `服务器返回了无效响应 (${response.status})`, {
@@ -221,7 +222,7 @@ export async function api<Response>(path: string, options: ApiRequestOptions = {
       if (code === "DEPLOYMENT_CLEANUP_PENDING") {
         window.dispatchEvent(new CustomEvent("birdbox:deployment-committed", { detail: { path: pathname, method } }));
       }
-      throw new ApiError(accountWrite && unknownOutcome ? accountWarning : message, {
+      throw new ApiError(taskConfirmation && unknownOutcome ? taskWarning : accountWrite && unknownOutcome ? accountWarning : message, {
         status: response.status, code, data, unknownOutcome, requestId: correlation,
       });
     }
@@ -230,7 +231,7 @@ export async function api<Response>(path: string, options: ApiRequestOptions = {
     if (error instanceof ApiError) throw error;
     if (controller.signal.aborted && signal.reason === controller.signal.reason) {
       if (deployment) dispatchUnknownMutationOutcome(pathname, method);
-      throw new ApiError(deployment ? "请求超时，服务端可能仍在处理，正在自动刷新状态确认结果" : accountWrite ? accountWarning : "请求超时，请重试", {
+      throw new ApiError(deployment ? "请求超时，服务端可能仍在处理，正在自动刷新状态确认结果" : taskConfirmation ? taskWarning : accountWrite ? accountWarning : "请求超时，请重试", {
         code: "REQUEST_TIMEOUT", unknownOutcome: needsReceipt,
       });
     }
@@ -238,7 +239,7 @@ export async function api<Response>(path: string, options: ApiRequestOptions = {
     if (error instanceof TypeError) {
       if (deployment) dispatchUnknownMutationOutcome(pathname, method);
       throw new ApiError(
-        deployment ? "连接中断，变更可能已经生效，正在自动刷新状态确认结果" : accountWrite ? accountWarning : "无法连接服务器",
+        deployment ? "连接中断，变更可能已经生效，正在自动刷新状态确认结果" : taskConfirmation ? taskWarning : accountWrite ? accountWarning : "无法连接服务器",
         { code: "NETWORK_ERROR", unknownOutcome: needsReceipt },
       );
     }

@@ -1,12 +1,5 @@
-type Fields = Record<string, unknown>;
-
-function object(value: unknown): value is Fields {
-  return !!value && typeof value === "object" && !Array.isArray(value);
-}
-
-function text(value: unknown): value is string {
-  return typeof value === "string" && value.trim().length > 0;
-}
+import { deploymentReport, matchesId, object, sessionReceipt, text, validDomain, validLayout, type Fields } from "./receipt-shapes";
+import { matchesResourceScope } from "./review-scope";
 
 /** Only credential replacement changes the current Agent's access.
  * Generating an ordinary setup script remains a short request. */
@@ -35,10 +28,6 @@ const collections = new Map([
   ["pipes", "pipeProtocols"], ["source-policies", "sourcePolicies"],
 ]);
 
-function matchesId(item: unknown, id: unknown): item is Fields & { id: string } {
-  return object(item) && text(item.id) && (!text(id) || item.id === id);
-}
-
 function upgradeReceipt(path: string, data: Fields, request: Fields): boolean {
   if (path !== "/api/agent/upgrades/batch") {
     return data.ok === true && typeof data.stdout === "string" && typeof data.stderr === "string";
@@ -52,20 +41,6 @@ function upgradeReceipt(path: string, data: Fields, request: Fields): boolean {
     && ["pending", "running", "success", "failed", "skipped"].includes(String(item.status)));
 }
 
-/** All resource writes return the committed inventory together with a
- * deployment report, including writes that changed no router files. */
-function deploymentReport(value: unknown): boolean {
-  if (!object(value) || typeof value.applied !== "boolean") return false;
-  const { nodes, nodeIds, sessions } = value;
-  if (!Array.isArray(nodeIds) || !nodeIds.every(text) || !Array.isArray(nodes)
-      || nodes.length !== nodeIds.length || !Array.isArray(sessions)) return false;
-  const targets = new Set(nodeIds);
-  if (targets.size !== nodeIds.length
-      || !sessions.every(session => object(session) && text(session.id) && text(session.nodeId) && targets.has(session.nodeId)
-        && text(session.protocolName))) return false;
-  return nodes.every(node => object(node) && text(node.id) && text(node.name) && targets.delete(node.id));
-}
-
 function deletionReceipt(kind: string, id: string, items: unknown, data: Fields, force: boolean): boolean {
   if (!Array.isArray(items) || !items.every(item => object(item) && text(item.id) && item.id !== id)) return false;
   if (kind !== "nodes") return true;
@@ -75,11 +50,37 @@ function deletionReceipt(kind: string, id: string, items: unknown, data: Fields,
     && Array.isArray(deployment.nodeIds) && deployment.nodeIds.length === 1 && deployment.nodeIds[0] === id;
 }
 
-function sessionReceipt(data: Fields, request: Fields): boolean {
-  const { session } = data;
-  return data.applied === true && matchesId(session, request.id)
-    && text(session.nodeId) && session.nodeId === request.nodeId
-    && text(session.peerId) && session.peerId === request.peerId;
+function sameScope(request: Fields, resource: Fields): boolean {
+  if ("nodeIds" in request) {
+    return (request.nodeIds === null || Array.isArray(request.nodeIds)) && matchesResourceScope(request.nodeIds, resource);
+  }
+  return !("nodeId" in request) || (text(request.nodeId) && matchesResourceScope(request.nodeId, resource));
+}
+
+function matchingRevision(request: Fields, current: number, increment: 0 | 1): boolean {
+  const base = request.inventoryRevision;
+  return base == null || (typeof base === "number" && Number.isSafeInteger(base) && base > 0 && current === base + increment);
+}
+
+function savedTarget(kind: string, operation: string | undefined, id: string, request: Fields, data: Fields, items: unknown[]): boolean {
+  const newPeer = kind === "nodes" && operation === "peers";
+  const domain = kind === "ospf" || kind === "ibgp-domains";
+  const value = newPeer || kind === "peers" ? data.peer : kind === "nodes" ? data.node : domain ? data.domain : data.resource;
+  if (!matchesId(value, newPeer ? request.candidateId : id || request.id)) return false;
+  const saved = items.find(item => matchesId(item, value.id));
+  if (!object(saved)) return false;
+  if (domain) {
+    return validDomain(kind, value, value.id) && validDomain(kind, saved, value.id) && saved.name === value.name
+      && (!text(request.name) || value.name === request.name.trim());
+  }
+  if (newPeer || kind === "peers") {
+    return text(value.nodeId) && value.nodeId === saved.nodeId && (!newPeer || value.nodeId === id);
+  }
+  if (kind === "nodes") {
+    const transport = operation === "promote-agent" ? "agent" : request.transport;
+    return !text(transport) || (value.transport === transport && saved.transport === transport);
+  }
+  return sameScope(request, value) && sameScope(request, saved);
 }
 
 /** A 2xx from an intermediary may describe a different request or contain only
@@ -87,7 +88,7 @@ function sessionReceipt(data: Fields, request: Fields): boolean {
 export function hasWriteReceipt(
   url: string, method: string, data: unknown, rotatedNode: string | null, body?: BodyInit | null,
 ): boolean {
-  if (!object(data) || data.ok === false) return false;
+  if (!object(data) || data.ok === false || data.success === false || data.error != null) return false;
   const [path = "", query = ""] = url.split("#", 1)[0]!.split("?", 2);
   if (path.startsWith("/api/auth/")) return accountReceipt(path, data);
   if (rotatedNode !== null) {
@@ -101,35 +102,40 @@ export function hasWriteReceipt(
     return data.sessionId === id && data.action === request.action && data.enabled === (request.action === "enable")
       && object(data.result) && data.result.ok === true;
   }
-  const { inventoryRevision: revision } = data;
-  if (typeof revision !== "number" || !Number.isSafeInteger(revision) || revision < 1
-      || (typeof request.inventoryRevision === "number" && revision < request.inventoryRevision)) return false;
+  const { inventoryRevision: revision, deployment } = data;
+  if (typeof revision !== "number" || !Number.isSafeInteger(revision) || revision < 1) return false;
   if (kind === "source-policy-tasks") {
     return method === "POST" && operation === "confirm" && text(id) && data.confirmed === true
       && data.taskId === id && revision === request.inventoryRevision;
   }
-  if (kind === "sessions" && method === "POST") return sessionReceipt(data, request);
   if (method === "PATCH") {
-    return path === "/api/ospf/layout" ? object(data.layout) : matchesId(data.domain, id);
+    return matchingRevision(request, revision, 0)
+      && (path === "/api/ospf/layout" ? validLayout(data.layout) : validDomain(kind, data.domain, id));
   }
-  const newPeer = kind === "nodes" && operation === "peers";
-  const collection = collections.get(newPeer ? "peers" : kind);
-  if (!collection) return false;
-  const items = object(data.inventory) ? data.inventory[collection] : null;
-  const domain = kind === "ospf" || kind === "ibgp-domains";
-  const resourceWrite = !domain && kind !== "sessions";
-  if (resourceWrite && (!Array.isArray(items) || !deploymentReport(data.deployment))) return false;
-  if (resourceWrite && !operation && revision === request.inventoryRevision) return false;
+  if (!deploymentReport(deployment)) return false;
+
+  // Draft storage, idempotent promotion and a move at the list boundary
+  // leave the inventory untouched. Force deletion still advances it.
+  const draft = kind === "ospf" && (method === "DELETE" ? request.draftOnly === true : request.mode === "draft");
+  const unchanged = !deployment.applied && ((kind === "nodes" && operation === "promote-agent")
+    || ((kind === "defines" || kind === "functions") && operation === "move"));
+  const forced = kind === "nodes" && method === "DELETE" && new URLSearchParams(query).get("force") === "true";
+  const untestedAgent = kind === "nodes" && method === "POST" && !id && request.onboardingPreviewId === undefined
+    && object(data.node) && data.node.transport === "agent" && text(data.agentToken);
+  if (draft || unchanged || untestedAgent) {
+    if (deployment.applied || deployment.nodeIds.length) return false;
+  } else if (deployment.applied !== !forced) return false;
+  if (!matchingRevision(request, revision, draft || unchanged ? 0 : 1)) return false;
+  if (draft !== (data.draft === true)) return false;
+  if (draft && method !== "DELETE") return validDomain(kind, data.domain, id || request.id);
+  if (draft && data.deletedDraftId !== id) return false;
+  if (kind === "sessions" && method === "POST") return sessionReceipt(data, request, deployment);
+
+  const collection = collections.get(kind === "nodes" && operation === "peers" ? "peers" : kind);
+  if (!collection || !object(data.inventory)) return false;
+  const items = data.inventory[collection];
+  if (!Array.isArray(items)) return false;
   if (kind === "source-policies" && (!Array.isArray(data.manualPlans) || !Array.isArray(data.manualTasks))) return false;
-  if (method === "DELETE") return !!id && deletionReceipt(kind, id, items, data, new URLSearchParams(query).get("force") === "true");
-  if (kind === "ospf" && request.mode === "draft") {
-    return data.draft === true && matchesId(data.domain, id || request.id);
-  }
-  if (data.draft === true) return false;
-  const value = newPeer || kind === "peers" ? data.peer : kind === "nodes" ? data.node : domain ? data.domain : data.resource;
-  const expected = newPeer ? request.candidateId : id || request.id;
-  if (!matchesId(value, expected)) return false;
-  if (newPeer && value.nodeId !== id) return false;
-  if (kind === "nodes" && operation === "promote-agent" && value.transport !== "agent") return false;
-  return data.inventory === undefined || (Array.isArray(items) && items.some(item => matchesId(item, value.id)));
+  if (method === "DELETE") return !!id && deletionReceipt(kind, id, items, data, forced);
+  return savedTarget(kind, operation, id, request, data, items);
 }

@@ -1,4 +1,5 @@
 import { expect, test, type Page } from '@playwright/test';
+import { deploymentReport, skippedDeployment } from "./review-fixtures";
 test.afterEach(async ({ page }) => { await page.unrouteAll({ behavior: 'ignoreErrors' }); await page.request.post('/api/auth/logout'); });
 async function fixture(page: Page, draftOnly = false, runtime: any = { nodes: [] }) {
  const policy = (formAction: string) => ({ mode: 'form', formAction, steps: [{ type: 'form' }], filterId: null });
@@ -14,14 +15,21 @@ async function fixture(page: Page, draftOnly = false, runtime: any = { nodes: []
  });
  const mutate = async (route: import('@playwright/test').Route) => {
   const body = route.request().postDataJSON(); writes.push({ method: route.request().method(), body });
-  if (body.mode === 'draft') { draft = { domain: body, inventoryRevision: revision }; return route.fulfill({ json: { ...draft, draft: true } }); }
+  if (body.mode === 'draft') { draft = { domain: { layout: {}, ...body }, inventoryRevision: revision }; return route.fulfill({ json: { ...draft, draft: true, deployment: skippedDeployment } }); }
   if (conflict) { conflict = false; revision++; active.name = 'Remote OSPF'; return route.fulfill({ status: 409, json: { code: 'STATE_CONFLICT', error: '库存已变化' } }); }
   if (failApply) { failApply = false; return route.fulfill({ status: 500, json: { error: '第二节点应用失败，已回滚', deployment: { applied: false, nodeResults: [{ nodeId: 'local', status: 'rolled_back' }, { nodeId: 'edge', status: 'unknown', error: '节点失联，回滚待确认' }], rollback: { attempted: true, succeeded: false } } } }); }
-  active = route.request().method() === 'DELETE' ? null : body;
+  if (route.request().method() === 'DELETE' && draft && !active) {
+    draft = null;
+    return route.fulfill({ json: {
+      draft: true, deletedDraftId: 'review', deployment: skippedDeployment,
+      inventory: { ospfDomains: [] }, inventoryRevision: revision,
+    } });
+  }
+  active = route.request().method() === 'DELETE' ? null : { layout: {}, ...body };
   draft = null;
   revision++;
   if (loseResponse) { loseResponse = false; return route.abort('connectionreset'); }
-  return route.fulfill({ json: { domain: active, inventoryRevision: revision, inventory: { ospfDomains: active ? [active] : [] }, deployment: { applied: true, nodeResults: ['local', 'edge'].map(nodeId => ({ nodeId, status: 'success' })) } } });
+  return route.fulfill({ json: { domain: active, inventoryRevision: revision, inventory: { ospfDomains: active ? [active] : [] }, deployment: deploymentReport(['local', 'edge']) } });
  };
  await page.route('**/api/ospf/review', mutate);
  await page.route('**/api/ospf/render', route => route.fulfill({ json: { configs: [{ nodeId: 'local', config: 'server generated draft' }] } }));
@@ -105,6 +113,15 @@ test('OSPF saved-only draft resumes and applies through create rather than updat
  await page.locator('.ospf-apply-dialog').getByRole('button', { name: '确认应用', exact: true }).click(); await expect(page.locator('.ospf-apply-dialog').getByRole('button', { name: '完成', exact: true })).toBeVisible();
  expect(h.writes.find(r => r.body.mode === 'apply').method).toBe('POST'); expect(h.errors).toEqual([]);
 });
+test("OSPF 只删独立草稿时明确声明意图，不下发运行节点", async ({ page }) => {
+  const h = await fixture(page, true);
+  page.once("dialog", dialog => dialog.accept());
+  await page.getByRole("button", { name: "删除域", exact: true }).click();
+  await expect(page.getByRole("textbox", { name: "OSPF 域名称" })).toHaveValue("新 OSPF 域");
+  expect(h.writes).toEqual([{ method: "DELETE", body: { draftOnly: true, draftSavedAt: null, inventoryRevision: 1 } }]);
+  expect(h.errors).toEqual([]);
+});
+
 test('OSPF apply failure shows rollback and unknown nodes separately while retaining edits', async ({ page }) => {
  const h = await fixture(page); h.failApply(); await page.getByRole('textbox', { name: 'OSPF 域名称' }).fill('Local edits'); await applyPlan(page);
  await page.locator('.ospf-apply-dialog').getByRole('button', { name: '确认应用', exact: true }).click();
@@ -181,7 +198,7 @@ test("OSPF reconciles a lost apply response and permits deletion without another
   await expect(page.locator("#toastRegion")).toContainText("已确认服务端不再包含该 OSPF 域");
   await expect(name).toHaveValue("新 OSPF 域");
   expect(h.writes.map(write => write.method)).toEqual(["PUT", "DELETE"]);
-  expect(h.writes[1].body).toMatchObject({ inventoryRevision: 2, draftSavedAt: null });
+  expect(h.writes[1].body).toMatchObject({ inventoryRevision: 2, draftSavedAt: null, draftOnly: false });
   expect(h.errors).toEqual([]);
 });
 

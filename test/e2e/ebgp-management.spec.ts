@@ -1,4 +1,5 @@
 import { expect, test, type Page } from '@playwright/test';
+import { deploymentReport } from "./review-fixtures";
 test.afterEach(async({page})=>{await page.unrouteAll({behavior:'ignoreErrors'});await page.request.post('/api/auth/logout');});
 async function fixture(page:Page, options: { empty?: boolean; ipv6?: boolean; changeBeforeContext?: boolean } = {}){
  let saved:any, seed:any, revision=1, failure='', loseResponse=false, valid=true, hold=false, release=()=>{};let barrier=Promise.resolve();const writes:any[]=[],previews:any[]=[],errors:string[]=[];
@@ -38,8 +39,14 @@ async function fixture(page:Page, options: { empty?: boolean; ipv6?: boolean; ch
    }});
  });
  await page.route('**/api/sessions/preview',async r=>{const b=r.request().postDataJSON();previews.push(b);if(hold)await barrier;if(b.inventoryRevision!==revision)return r.fulfill({status:409,json:{code:'STATE_CONFLICT',error:'库存已变化，草稿已保留'}});const session={...seed,...b,id:saved?.id??'ebgp_new'};for(const k of['inventoryRevision','previewId','candidateHash','mode'])delete session[k];await r.fulfill({status:valid?200:422,json:{valid,inventoryRevision:revision,previewId:'preview',candidateHash:'hash',session,config:`protocol bgp ${b.protocolName} { local ${b.localAddress} as ${b.localAsn}; }`,sessionConfig:`protocol bgp ${b.protocolName} { local ${b.localAddress} as ${b.localAsn}; }`,previousConfig:'OLD',diff:'+ SERVER_REVIEWED_DIFF',validation:{ok:valid,stdout:'',stderr:valid?'':'原生预检失败'},error:valid?undefined:'原生预检失败',events:[]}});});
- await page.route('**/api/sessions/apply',async r=>{const b=r.request().postDataJSON();writes.push(b);if(failure){const code=failure;failure='';return r.fulfill({status:code==='STATE_CONFLICT'?409:500,json:{code,error:code==='STATE_CONFLICT'?'库存已变化，草稿已保留':'部署失败，已回滚'}});}saved={...b,id:saved?.id??'ebgp_new'};for(const k of['inventoryRevision','previewId','candidateHash','mode'])delete saved[k];revision++;if(loseResponse){loseResponse=false;return r.abort('connectionreset');}await r.fulfill({json:{applied:true,inventoryRevision:revision,enabled:saved.enabled,established:false,session:saved,config:'APPLIED',sessionConfig:'APPLIED_SESSION',events:[]}});});
- await page.route(/\/api\/sessions\/[^/?]+$/,r=>{if(r.request().method()!=='DELETE')return r.fallback();writes.push({method:'DELETE',...r.request().postDataJSON()});saved=null;revision++;return r.fulfill({json:{inventory:{sessions:[]},inventoryRevision:revision,events:[]}});});
+ await page.route('**/api/sessions/apply',async r=>{const b=r.request().postDataJSON();writes.push(b);if(failure){const code=failure;failure='';return r.fulfill({status:code==='STATE_CONFLICT'?409:500,json:{code,error:code==='STATE_CONFLICT'?'库存已变化，草稿已保留':'部署失败，已回滚'}});}saved={...seed,...b,id:saved?.id??'ebgp_new'};for(const k of['inventoryRevision','previewId','candidateHash','mode'])delete saved[k];revision++;if(loseResponse){loseResponse=false;return r.abort('connectionreset');}
+   const { id, nodeId, protocolName } = saved;
+   const deployment = { ...deploymentReport([nodeId]), sessions: [{ id, nodeId, protocolName }] };
+   await r.fulfill({ json: {
+     deployment, applied: true, inventoryRevision: revision, enabled: saved.enabled, established: false,
+     session: saved, config: 'APPLIED', sessionConfig: 'APPLIED_SESSION', events: [],
+   } });});
+ await page.route(/\/api\/sessions\/[^/?]+$/,r=>{if(r.request().method()!=='DELETE')return r.fallback();writes.push({method:'DELETE',...r.request().postDataJSON()});const deployment = deploymentReport([saved.nodeId]); saved=null;revision++;return r.fulfill({json:{deployment,inventory:{sessions:[]},inventoryRevision:revision,events:[]}});});
  await page.goto('/');await expect(page.locator('#authTitle')).toHaveText(/^(设置管理密码|登录 Birdbox)$/);await page.locator('#authPassword').fill('playwright-admin-password');if(await page.locator('#authTitle').textContent()==='设置管理密码')await page.locator('#authConfirmation').fill('playwright-admin-password');await page.locator('#authSubmitButton').click();
  await expect(page.locator('#protocolName')).toHaveValue(options.empty ? /.+/ : 'e2e_peer');
  if (options.changeBeforeContext) await expect(page.getByRole('button',{name:'加载最新版本并对比',exact:true})).toBeVisible();
