@@ -35,7 +35,7 @@ async function fixture(page: Page) {
   const path = new URL(route.request().url()).pathname; if (path.endsWith('/preview') || path.endsWith('/editor-context')) return route.fallback();
   const body = route.request().postDataJSON(); writes.push({ method: route.request().method(), body });
   if (fail) { fail = false; revision++; resource.label = '服务端最新出口'; return route.fulfill({ status: 409, json: { code: 'STATE_CONFLICT', error: '版本冲突，草稿保留' } }); }
-  if (route.request().method() === 'DELETE') { const deleted = resource; resource = null; revision++; return route.fulfill({ json: { manualPlans: [plan(deleted)], inventoryRevision: revision } }); }
+  if (route.request().method() === 'DELETE') { const deleted = resource; resource = null; revision++; return route.fulfill({ json: { manualPlans: [plan(deleted)], inventoryRevision: revision, inventory: { sourcePolicies: [] } } }); }
   const { mode: _mode, inventoryRevision: _revision, previewId: _preview, candidateHash: _hash, ...normalized } = body;
   resource = normalized; revision++;
   return route.fulfill({ json: { resource, manualPlans: [plan(resource)], inventoryRevision: revision, deployment: { applied: true, nodeIds: ['local'] } } });

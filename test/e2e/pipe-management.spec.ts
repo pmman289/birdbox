@@ -16,7 +16,7 @@ async function fixture(page: Page) {
     if (url.pathname.endsWith("/preview")) { const body = route.request().postDataJSON(); return route.fulfill({ json: { valid: true, previewId: "reviewed-pipe", candidateHash: "reviewed-hash", inventoryRevision: revision, resource: { ...body, id: body.id ?? "saved_pipe" }, configs: [{ nodeId: "local", config: `protocol pipe ${body.name} { table ${body.table.name}; peer table ${body.peerTable.name}; }`, validation: { ok: true, stdout: "Syntax OK", stderr: "" } }] } }); }
     if (url.pathname.endsWith("/runtime")) return route.fulfill({ json: { resourceId: "saved_pipe", lastCheckedAt: new Date().toISOString(), nodes: [{ nodeId: "local", ok: true, state: "up", primary: { table: "master4", imported: 0, exported: 1 }, peer: { table: "peer4", imported: null, exported: null }, raw: "Pipe up" }, { nodeId: "edge", ok: false, state: "error", error: "Agent offline", primary: { imported: null, exported: null }, peer: {} }] } });
     if (url.pathname.endsWith("/routes")) return route.fulfill({ json: { resourceId: "saved_pipe", nodeId: url.searchParams.get("nodeId"), side: url.searchParams.get("side"), family: "ipv4", table: url.searchParams.get("side") === "peer" ? "peer4" : "master4", routes: [{ prefix: "198.51.100.0/24", summary: "blackhole [original_static 00:00] * (200)", details: "Type: static univ\nBGP.local_pref: 177" }], truncated: true, limit: 200 } });
-    if (method === "DELETE") { pipes = []; writes.push({ method, body: route.request().postDataJSON() }); revision++; return route.fulfill({ json: { inventory: { pipeProtocols: [] } } }); }
+    if (method === "DELETE") { pipes = []; writes.push({ method, body: route.request().postDataJSON() }); revision++; return route.fulfill({ json: { inventoryRevision: revision, inventory: { pipeProtocols: [] } } }); }
     const body = route.request().postDataJSON(); writes.push({ method, body });
     if (fail) return route.fulfill({ status: 422, json: { error: "节点预检失败，未应用" } });
     revision++;
@@ -24,7 +24,7 @@ async function fixture(page: Page) {
     for (const key of ["previewId", "candidateHash", "inventoryRevision", "mode"]) delete saved[key];
     pipes = [saved];
     if (lost) { lost = false; return route.abort("connectionreset"); }
-    return route.fulfill({ json: { resource: pipes[0] } });
+    return route.fulfill({ json: { inventoryRevision: revision, resource: pipes[0], inventory: { pipeProtocols: pipes } } });
   });
   await authenticate(page); await page.locator("#resourceWorkspaceTab").click(); await page.locator("#resourcePipesTab").click();
   return { writes, setFail(value: boolean) { fail = value; }, loseNext() { lost = true; } };

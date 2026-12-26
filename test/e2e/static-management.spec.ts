@@ -26,7 +26,7 @@ async function fixture(page: Page, withDefines = false, largeEntries?: string[])
   }
   const body = route.request().postDataJSON(); writes.push(body);
   if (fail) return route.fulfill({ status: 409, json: { code: 'STATE_CONFLICT', error: '库存已变化，请重新预检' } });
-  statics = [{ ...body, id: 'saved_static' }]; return route.fulfill({ json: { resource: statics[0], deployment: { applied: true, nodeIds: ['local'] } } });
+  statics = [{ ...body, id: 'saved_static' }]; return route.fulfill({ json: { inventoryRevision: 2, inventory: { staticProtocols: statics }, resource: statics[0], deployment: { applied: true, nodeIds: ['local'] } } });
  });
  await page.goto('/'); const title = page.locator('#authTitle'); await expect(title).toHaveText(/^(设置管理密码|登录 Birdbox)$/); await page.locator('#authPassword').fill('playwright-admin-password'); if (await title.textContent() === '设置管理密码') await page.locator('#authConfirmation').fill('playwright-admin-password'); await page.locator('#authSubmitButton').click(); await expect(page.locator('#appMain')).toBeVisible();
  await page.locator('#resourceWorkspaceTab').click(); await page.locator('#resourceStaticsTab').click();

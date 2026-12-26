@@ -30,7 +30,7 @@ async function fixture(page: Page, irr = false) {
  await page.route(/\/api\/defines(?:\/[^/?]+)?$/, async route => {
   const path = new URL(route.request().url()).pathname, method = route.request().method();
   if (path.endsWith('/preview') || path.endsWith('/editor-context')) return route.fallback();
-  if (method === 'DELETE') { resources = []; return route.fulfill({ json: {} }); }
+  if (method === 'DELETE') { resources = []; return route.fulfill({ json: { inventoryRevision: ++revision, inventory: { defines: resources } } }); }
   if (!['POST', 'PUT'].includes(method)) return route.continue();
   const body = route.request().postDataJSON(); writes.push(body); writeMethods.push(method);
   if (failApply) {
@@ -43,7 +43,7 @@ async function fixture(page: Page, irr = false) {
   if (fail) { fail = false; revision++; resources[0].label = '服务端新备注'; return route.fulfill({ status: 409, json: { code: 'STATE_CONFLICT', error: '库存已变化，草稿保留' } }); }
   resources = [{ ...body, id: body.id ?? 'new_define' }]; revision++;
   if (loseResponse) { loseResponse = false; return route.fulfill({ status: 200, contentType: 'text/plain', body: 'response interrupted' }); }
-  await route.fulfill({ json: { resource: resources[0], deployment: { applied: true, nodeIds: ['local'] } } });
+  await route.fulfill({ json: { resource: resources[0], inventoryRevision: revision, inventory: { defines: resources }, deployment: { applied: true, nodeIds: ['local'] } } });
  });
  await page.goto('/'); await expect(page.locator('#authTitle')).toHaveText(/^(设置管理密码|登录 Birdbox)$/);
  await page.locator('#authPassword').fill('playwright-admin-password'); if (await page.locator('#authTitle').textContent() === '设置管理密码') await page.locator('#authConfirmation').fill('playwright-admin-password'); await page.locator('#authSubmitButton').click(); await expect(page.locator('#appMain')).toBeVisible();

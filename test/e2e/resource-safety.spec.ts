@@ -201,7 +201,7 @@ test("manual source-policy commands require an applied receipt or a matching sav
     return route.fulfill({ json: { plan: plan(saved.id, "reconcile", "fetched") } });
   });
   await page.route(path + "/" + saved.id, route => route.fulfill({ json: {
-    deployment: { applied: true }, inventoryRevision: ++revision, manualPlans: [plan(saved.id, "delete", "retired")],
+    deployment: { applied: true }, inventoryRevision: ++revision, inventory: { sourcePolicies: [] }, manualPlans: [plan(saved.id, "delete", "retired")],
   } }));
   await createMapping(page);
   const dialog = page.locator("#sourcePolicyDialog");

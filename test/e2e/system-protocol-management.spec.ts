@@ -22,7 +22,7 @@ async function fixture(page: Page, kind: 'directs' | 'kernels') {
   const method = route.request().method(), b = route.request().postDataJSON(); writes.push({ method, ...b });
   if (fail) { const code = fail; fail = ''; if (code === 'STATE_CONFLICT') { revision++; resources[0].label = '服务器上的新名称'; } return route.fulfill({ status: 409, json: { code, error: code === 'STATE_CONFLICT' ? '库存已变化，草稿保留' : '部署失败，已回滚' } }); }
   resources = method === 'DELETE' ? [] : [{ ...b, id: method === 'POST' ? 'system_new' : 'system_demo' }]; revision++;
-  await route.fulfill({ json: { deployment: { applied: true } } });
+  await route.fulfill({ json: { resource: resources[0], inventoryRevision: revision, inventory: { [collection]: resources }, deployment: { applied: true } } });
  });
  await page.route(`**/api/${kind}/*/runtime`, route => route.fulfill({ json: { resourceId: 'system_demo', nodes: [{ nodeId: 'local', lastCheckedAt: new Date().toISOString(), protocols: [{ name: `demo_${kind}`, family: 'dual', state: 'up', imported: 3, exported: 7, error: null, raw: 'Real raw fixture' }] }, { nodeId: 'edge', lastCheckedAt: new Date().toISOString(), protocols: [{ name: `demo_${kind}`, family: 'dual', state: 'error', imported: null, exported: null, error: '节点超时', raw: '' }] }] } }));
  await page.route(`**/api/${kind}/*/routes*`, route => route.fulfill({ json: { resourceId: 'system_demo', nodeId: 'local', table: new URL(route.request().url()).searchParams.get('family') === 'ipv6' ? 'master6' : 'master4', routes: [{ prefix: '198.51.100.0/24', summary: 'via 192.0.2.2', details: 'BGP.local_pref: 150' }], truncated: true } }));
