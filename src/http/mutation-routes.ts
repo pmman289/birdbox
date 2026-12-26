@@ -14,13 +14,21 @@ interface MutationRoutesOptions extends SessionOptions, UpgradeRouteOptions {
 type NodeTarget = { Params: { nodeId: string } };
 type PeerTarget = { Params: { peerId: string } };
 type Domain = { Params: { domainId: string } };
+// Only authenticated editors can submit complete domain and channel graphs.
+const domainLimits = { bodyLimit: 8 * 1024 * 1024 };
+const sessionLimits = { bodyLimit: 1024 * 1024 };
 type Review = { Querystring: { previewId?: string } };
 
 export const mutationRoutes: FastifyPluginAsync<MutationRoutesOptions> = async (app, options) => {
   const { service } = options;
   // A fresh installation cannot supply an admin cookie. Only this one route
   // uses a short-lived delivery capability instead of the authenticated scope.
-  app.get<{ Params: { deliveryToken: string } }>("/api/nodes/setup-script/:deliveryToken", async (request, reply) => {
+  const deliveryPath = "/api/nodes/setup-script/:deliveryToken";
+  // Never consume a limited download or reveal a ticket's existence on HEAD.
+  app.head(deliveryPath, (_request, reply) => reply.code(405).header("allow", "GET").send());
+  app.get<{ Params: { deliveryToken: string } }>(deliveryPath, {
+    exposeHeadRoute: false,
+  }, async (request, reply) => {
     const token = request.params.deliveryToken;
     if (!/^[A-Za-z0-9_-]{32,}$/.test(token)) fail(404, "准备脚本不存在或已过期");
     const script = await service.getNodeSetupScript(token);
@@ -80,10 +88,10 @@ export const mutationRoutes: FastifyPluginAsync<MutationRoutesOptions> = async (
           service.getSessionContext(validId(req.query.nodeId), validId(req.query.peerId), req.query.previewId),
         ),
     );
-    admin.post("/api/sessions/preview", (req, reply) =>
+    admin.post("/api/sessions/preview", sessionLimits, (req, reply) =>
       respond(reply, service.previewSession(jsonBody(req), readSignal(reply))),
     );
-    admin.post("/api/sessions/apply", (req, reply) => respond(reply, service.applySession(jsonBody(req))));
+    admin.post("/api/sessions/apply", sessionLimits, (req, reply) => respond(reply, service.applySession(jsonBody(req))));
     admin.delete<{ Params: { sessionId: string } }>("/api/sessions/:sessionId", (req, reply) =>
       respond(reply, service.deleteSession(validId(req.params.sessionId), jsonBody(req))),
     );
@@ -94,7 +102,7 @@ export const mutationRoutes: FastifyPluginAsync<MutationRoutesOptions> = async (
       admin.get<Review>(path, (req, reply) =>
         respond(reply, ibgp ? service.listIbgpDomains(req.query.previewId) : service.listOspfDomains(req.query.previewId)),
       );
-      admin.post(path + "/preview", (req, reply) =>
+      admin.post(path + "/preview", domainLimits, (req, reply) =>
         respond(
           reply,
           ibgp
@@ -102,10 +110,10 @@ export const mutationRoutes: FastifyPluginAsync<MutationRoutesOptions> = async (
             : service.previewOspfDomain(jsonBody(req), readSignal(reply)),
         ),
       );
-      admin.post(path, (req, reply) =>
+      admin.post(path, domainLimits, (req, reply) =>
         respond(reply, ibgp ? service.createIbgpDomain(jsonBody(req)) : service.createOspfDomain(jsonBody(req))),
       );
-      admin.put<Domain>(path + "/:domainId", (req, reply) =>
+      admin.put<Domain>(path + "/:domainId", domainLimits, (req, reply) =>
         respond(
           reply,
           ibgp
@@ -121,7 +129,7 @@ export const mutationRoutes: FastifyPluginAsync<MutationRoutesOptions> = async (
             : service.deleteOspfDomain(validId(req.params.domainId), jsonBody(req)),
         ),
       );
-      admin.patch<Domain>(path + "/:domainId/layout", (req, reply) =>
+      admin.patch<Domain>(path + "/:domainId/layout", domainLimits, (req, reply) =>
         respond(
           reply,
           ibgp
@@ -130,7 +138,7 @@ export const mutationRoutes: FastifyPluginAsync<MutationRoutesOptions> = async (
         ),
       );
     }
-    admin.patch("/api/ospf/layout", (req, reply) => respond(reply, service.updateOspfLayout(jsonBody(req))));
-    admin.post("/api/ospf/render", (req, reply) => respond(reply, service.renderOspfDomain(jsonBody(req))));
+    admin.patch("/api/ospf/layout", domainLimits, (req, reply) => respond(reply, service.updateOspfLayout(jsonBody(req))));
+    admin.post("/api/ospf/render", domainLimits, (req, reply) => respond(reply, service.renderOspfDomain(jsonBody(req))));
   });
 };

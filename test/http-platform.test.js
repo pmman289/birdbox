@@ -7,6 +7,8 @@ import { parseAuditPageQuery } from "../packages/contracts/src/audit.js";
 import { MemoryDatabase } from "../src/database.js";
 import { createHttpApplication } from "../src/http/application.js";
 import { AttemptWindow } from "../src/http/auth-attempts.js";
+import { normalizeStaticProtocol } from "../src/bird-static.js";
+import { normalizeKernelProtocol } from "../src/bird-system-protocols.js";
 import { AuditWriter } from "../src/observability.js";
 
 async function fixture(t, overrides = {}) {
@@ -149,6 +151,77 @@ test("JSON parsing, query validation and origin checks precede application actio
   assert.equal(calls, 0);
   assert.equal((await post({}, { origin: "https://console.example:9000" })).statusCode, 201);
   assert.equal(calls, 1);
+});
+
+test("bulk editing accepts normalized Static previews, large Defines and domain drafts only on the intended routes", async t => {
+  let commits = 0;
+  const commit = async () => ({ status: 200, payload: { commits: ++commits } });
+  const { app, headers } = await fixture(t, {
+    mutationService: {
+      previewStatic: async raw => ({ status: 200, payload: { resource: normalizeStaticProtocol(raw) } }),
+      createStatic: commit, updateStatic: commit, createPolicy: commit, updatePolicy: commit,
+      previewDefine: commit, previewOspfDomain: commit, updateOspfDomain: commit, renderOspfDomain: commit,
+      createIbgpDomain: commit, previewIbgpDomain: commit, previewSession: commit, applySession: commit,
+    },
+  });
+  const raw = {
+    id: "large_routes", name: "large_static", nodeId: "node_a", family: "ipv4",
+    routes: Array.from({ length: 1024 }, (_, i) => ({ prefix: "10.0." + Math.floor(i / 256) + "." + i % 256 + "/32" })),
+  };
+  const preview = await app.inject({ method: "POST", url: "/api/statics/preview", headers, payload: raw });
+  assert.equal(preview.statusCode, 200);
+  const payload = preview.json().resource;
+  assert.equal(payload.routes.length, 1024);
+  assert.ok(Buffer.byteLength(JSON.stringify(payload)) > 128 * 1024);
+  const paths = [
+    "/api/statics", "/api/statics/large_routes", "/api/defines", "/api/defines/preview", "/api/defines/large_routes",
+    "/api/ospf/preview", "/api/ospf/render", "/api/ospf/large_routes", "/api/ibgp-domains/preview", "/api/ibgp-domains",
+    "/api/sessions/preview", "/api/sessions/apply",
+  ];
+  for (const url of paths) {
+    const method = url.endsWith("/large_routes") ? "PUT" : "POST";
+    const result = await app.inject({ method, url, headers, payload });
+    assert.equal(result.statusCode, 200, url);
+  }
+  assert.equal((await app.inject({ method: "POST", url: "/api/statics", payload })).statusCode, 401);
+  const oversized = { oversized: "x".repeat(4 * 1024 * 1024) };
+  assert.equal((await app.inject({ method: "POST", url: "/api/statics", headers, payload: oversized })).statusCode, 413);
+  assert.equal(commits, paths.length);
+});
+
+test("legacy import and export policies can be submitted after per-family normalization", async t => {
+  const policy = { mode: "custom", inlineFilterSource: "# " + "a".repeat(24 * 1024) + "\naccept;" };
+  const input = { id: "kernel", name: "test_kernel", importPolicy: policy, exportPolicy: policy };
+  const { app, headers } = await fixture(t, {
+    mutationService: {
+      previewSystemProtocol: async (_kind, body) => ({ status: 200, payload: { resource: normalizeKernelProtocol(body) } }),
+      createKernel: async body => ({ status: 201, payload: { resource: normalizeKernelProtocol(body) } }),
+      createPipe: async () => ({ status: 201, payload: { ok: true } }),
+    },
+  });
+  const post = (url, payload) => app.inject({ method: "POST", url, headers, payload });
+  const preview = await post("/api/kernels/preview", input);
+  assert.equal(preview.statusCode, 200);
+  const resource = preview.json().resource;
+  assert.ok(Buffer.byteLength(JSON.stringify(resource)) > 128 * 1024);
+  assert.equal((await post("/api/kernels", resource)).statusCode, 201);
+  const translated = { ...policy, inlineFilterSource: "# " + "注".repeat(24 * 1024) + "\naccept;" };
+  assert.equal((await post("/api/pipes", { importPolicy: translated, exportPolicy: translated })).statusCode, 201);
+});
+
+test("a metadata probe does not use a limited setup script download", async t => {
+  let consumed = 0;
+  const { app } = await fixture(t, { mutationService: { getNodeSetupScript: async () => { consumed++; return "sample"; } } });
+  const url = "/api/nodes/setup-script/" + "a".repeat(32);
+  const probe = await app.inject({ method: "HEAD", url });
+  assert.equal(probe.statusCode, 405);
+  assert.equal(probe.headers.allow, "GET");
+  assert.equal(probe.body.length, 0);
+  assert.equal(consumed, 0);
+  const download = await app.inject({ url });
+  assert.equal(download.statusCode, 200);
+  assert.equal(download.body, "sample");
+  assert.equal(consumed, 1);
 });
 
 test("concurrent reservations survive a different successful login and expire independently", () => {

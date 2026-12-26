@@ -16,6 +16,16 @@ interface ResourceActions {
   remove(id: string, body: Body): Result;
 }
 
+// A preview may materialize defaults on 1024 routes or an IRR snapshot
+// containing 100,000 prefixes. Accept the same representation on commit.
+const bulkLimits = new Map([
+  ["statics", 4 * 1024 * 1024],
+  ["defines", 8 * 1024 * 1024],
+  // Normalizing the old policy fields materializes both address families.
+  ["kernels", 1024 * 1024],
+  ["pipes", 1024 * 1024],
+]);
+
 export async function respond(reply: FastifyReply, operation: Result): Promise<FastifyReply> {
   const { status, payload } = await operation;
   return jsonReply(reply, status, payload);
@@ -31,9 +41,10 @@ function reviewed(app: FastifyInstance, collection: string, actions: ResourceAct
       respond(reply, context(request.query.id ? validId(request.query.id) : null)),
     );
   }
-  app.post(path + "/preview", (request, reply) => respond(reply, actions.preview(jsonBody(request), readSignal(reply))));
-  app.post(path, (request, reply) => respond(reply, actions.create(jsonBody(request))));
-  app.put<Item>(path + "/:resourceId", (request, reply) =>
+  const limits = { bodyLimit: bulkLimits.get(collection) };
+  app.post(path + "/preview", limits, (request, reply) => respond(reply, actions.preview(jsonBody(request), readSignal(reply))));
+  app.post(path, limits, (request, reply) => respond(reply, actions.create(jsonBody(request))));
+  app.put<Item>(path + "/:resourceId", limits, (request, reply) =>
     respond(reply, actions.update(validId(request.params.resourceId), jsonBody(request))),
   );
   app.delete<Item>(path + "/:resourceId", (request, reply) =>
