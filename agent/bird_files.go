@@ -210,7 +210,12 @@ func atomicWriteOwned(path string, data []byte, mode os.FileMode, owner birdFile
 // The pinned base may itself be a bind mount or alias. The directories
 // created below it for versions/resources must not redirect writes or chown.
 func ensureBirdDirectory(path string, gid int) error {
-	if err := os.MkdirAll(path, 0750); err != nil {
+	// All callers prepare the parent first. During SSH promotion that parent
+	// can belong to the SSH account, which must still be able to deploy if
+	// parsing, activation or the controller's final inventory commit fails.
+	err := os.Mkdir(path, 0750)
+	created := err == nil
+	if !created && !os.IsExist(err) {
 		return err
 	}
 	dir, err := os.OpenFile(path, os.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW, 0)
@@ -219,7 +224,17 @@ func ensureBirdDirectory(path string, gid int) error {
 	}
 	defer dir.Close()
 	if gid >= 0 {
-		if err := dir.Chown(os.Geteuid(), gid); err != nil {
+		uid := -1 // never take ownership of an existing directory
+		if created && os.Geteuid() == 0 {
+			var parent syscall.Stat_t
+			if err := syscall.Stat(filepath.Dir(path), &parent); err != nil {
+				return err
+			}
+			if int(parent.Gid) == gid {
+				uid = int(parent.Uid)
+			}
+		}
+		if err := dir.Chown(uid, gid); err != nil {
 			return err
 		}
 		if err := dir.Chmod(0750); err != nil {
