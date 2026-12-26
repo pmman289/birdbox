@@ -2,7 +2,7 @@
 import UiIcon from "../shared/UiIcon.vue";
 import type { StaticRouteFilterOperation } from "@birdbox/contracts/inventory";
 
-const props = defineProps<{ operation: StaticRouteFilterOperation; index: number; total: number }>();
+const props = defineProps<{ operation: StaticRouteFilterOperation; index: number; total: number; pageOnly?: boolean; noTarget?: boolean }>();
 const emit = defineEmits<{
   update: [operation: StaticRouteFilterOperation];
   remove: [];
@@ -114,7 +114,7 @@ function updatePrepend(field: "asn" | "count", event: Event): void {
       </template>
     </div>
     <div class="static-filter-operation-actions">
-      <button type="button" class="compact-icon" title="应用到全部条目" :aria-label="`应用第 ${index + 1} 项到全部条目`" @click="emit('applyAll')"><UiIcon name="copy" :size="15" /></button>
+      <button type="button" class="compact-icon" :title="pageOnly ? '应用到本页 CIDR' : '应用到全部条目'" :disabled="noTarget" :aria-label="`应用第 ${index + 1} 项到${pageOnly ? '本页 CIDR' : '全部条目'}`" @click="emit('applyAll')"><UiIcon name="copy" :size="15" /></button>
       <button type="button" class="compact-icon" title="上移" :aria-label="`上移第 ${index + 1} 项`" :disabled="index === 0" @click="emit('move', 'up')"><UiIcon name="arrowUp" :size="15" /></button>
       <button type="button" class="compact-icon" title="下移" :aria-label="`下移第 ${index + 1} 项`" :disabled="index === total - 1" @click="emit('move', 'down')"><UiIcon name="arrowDown" :size="15" /></button>
       <button type="button" class="compact-icon" title="删除" :aria-label="`删除第 ${index + 1} 项`" @click="emit('remove')"><UiIcon name="close" :size="15" /></button>

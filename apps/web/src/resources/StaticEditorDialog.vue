@@ -7,10 +7,7 @@ import type {
   AddressFamily,
   CidrDefine,
   StaticProtocol,
-  StaticRouteFilter,
   StaticRoute,
-  StaticRouteAction,
-  StaticRouteForwarding,
 } from "@birdbox/contracts/inventory";
 import { resourceAppliesToNode } from "@birdbox/contracts/resource-scope";
 
@@ -26,7 +23,7 @@ import InventoryConflict from "./InventoryConflict.vue";
 import { useInventoryReview } from "./use-inventory-review";
 import StaticRoutesEditor from "./StaticRoutesEditor.vue";
 import PolicyEditor from "../sessions/PolicyEditor.vue";
-import { defineRoute, routeForwarding } from "../shared/static-route-sources";
+import { MAX_STATIC_OVERRIDES, useStaticDefineRoutes } from "./static-define-routes";
 
 type StaticDraft = Omit<StaticMutationRequest, "routeActions" | "routeFilters">;
 
@@ -53,12 +50,6 @@ const previewPending = ref(false), previewError = ref("");
 const tableCatalog = ref<Array<{ nodeId: string; name: string; family: AddressFamily }>>([]);
 let previewGeneration = 0, catalogGeneration = 0, previewController: AbortController | null = null, savedSignature = "";
 
-const routeActions = reactive<Record<string, StaticRouteAction>>({});
-const defineDrafts = reactive<Record<string, StaticRoute>>({});
-const defineDefaults = reactive<Record<string, StaticRouteAction>>({});
-const originalDefineId = ref<string | null>(null);
-const hydrating = ref(false);
-const routeFilters = reactive<Record<string, StaticRouteFilter>>({});
 const { dashboard } = useDashboardStore();
 
 const draft = reactive<StaticDraft>({
@@ -84,7 +75,15 @@ const compatibleDefines = computed<CidrDefine[]>(() => (inventory.value?.defines
   && resourceAppliesToNode(resource, draft.nodeId),
 ));
 const selectedDefine = computed(() => compatibleDefines.value.find((resource) => resource.id === draft.defineId) ?? null);
-const routeEntries = computed(() => (selectedDefine.value?.entries ?? []).filter((entry) => /^[0-9A-Fa-f:.]+\/\d{1,3}$/.test(entry)));
+const linked = useStaticDefineRoutes(() => selectedDefine.value);
+const {
+  entries: routeEntries, large: largeDefine, query: prefixSearch, page: prefixPage,
+  pages: prefixPages, matching: matchingPrefixes, rows: generatedRoutes, overrides, action,
+} = linked;
+const actionCount = computed(() => Object.keys(overrides.value.routeActions).length);
+const filterCount = computed(() => Object.keys(overrides.value.routeFilters).length);
+const overrideLimit = computed(() => actionCount.value > MAX_STATIC_OVERRIDES || filterCount.value > MAX_STATIC_OVERRIDES);
+const routeTotal = computed(() => routeEntries.value.length + (draft.routes?.length ?? 0));
 const references = computed<ReferenceItem[]>(() => {
   const current = inventory.value;
   if (!current) return [];
@@ -107,47 +106,15 @@ const fieldMappings = [
   [/Static 资源至少|Static 指令/, "staticRaw"],
 ] as const;
 
-function emptyFilter(): StaticRouteFilter {
-  return { operations: [], custom: "" };
-}
-
-function cloneFilter(filter: StaticRouteFilter | undefined): StaticRouteFilter {
-  return cloneReactive(filter ?? emptyFilter());
-}
-
-function clearRecord<Value>(record: Record<string, Value>): void {
-  for (const key of Object.keys(record)) delete record[key];
-}
-
-function generatedRoute(prefix: string): StaticRoute {
-  const defineId = draft.defineId!;
-  const key = `${defineId}:${prefix}`;
-  if (!defineDrafts[key]) {
-    const original = defineId === originalDefineId.value;
-    defineDrafts[key] = defineRoute(prefix, defineId, (original ? routeActions[prefix] : undefined) ?? defineDefaults[defineId] ?? "blackhole", (original ? routeFilters[prefix] : undefined) ?? emptyFilter());
-  }
-  return defineDrafts[key]!;
-}
-const generatedRoutes = computed(() => !hydrating.value && draft.defineId ? routeEntries.value.map(generatedRoute) : []);
 const origins = computed(() => Object.fromEntries(generatedRoutes.value.map(route => [route.id, selectedDefine.value?.label ?? selectedDefine.value?.name ?? "CIDR Define"])));
 const allRoutes = computed<StaticRoute[]>({
   get: () => [...generatedRoutes.value, ...draft.routes ?? []],
   set: routes => {
     const generatedIds = new Set(generatedRoutes.value.map(route => route.id));
     draft.routes = routes.filter(route => !generatedIds.has(route.id));
-    for (const route of routes.filter(route => generatedIds.has(route.id))) defineDrafts[`${draft.defineId}:${route.prefix}`] = route;
+    linked.replaceVisible(routes.filter(route => generatedIds.has(route.id)));
   },
 });
-function setDefaultForwarding(value: StaticRouteForwarding): void {
-  if (draft.defineId) defineDefaults[draft.defineId] = { ...cloneReactive(value), enabled: true };
-}
-function syncRoutes(): void {
-  if (draft.defineId) {
-    defineDefaults[draft.defineId] ??= "blackhole";
-    routeEntries.value.forEach(generatedRoute);
-  }
-}
-
 function syncName(): void {
   if (editing.value || nameEdited.value || !draft.label || !inventory.value) return;
   draft.name = uniqueBirdName(inventory.value, draft.family === "ipv6" ? "birdbox_static6" : "birdbox_static4", draft.label);
@@ -157,7 +124,6 @@ function changeFamily(): void {
   if (draft.table && ["master4", "master6"].includes(draft.table.name)) draft.table.name = draft.family === "ipv4" ? "master4" : "master6";
   if (!compatibleDefines.value.some((resource) => resource.id === draft.defineId)) draft.defineId = null;
   if (!editing.value && !nameEdited.value) syncName();
-  syncRoutes();
 }
 
 function open(resource: StaticProtocol | null): void {
@@ -169,8 +135,6 @@ function open(resource: StaticProtocol | null): void {
   }
   review.begin(resource);
   invalidatePreview(); previewError.value = ""; routeEditorVersion.value++;
-  // Populate all source snapshots before reactive readers can initialize route drafts.
-  hydrating.value = true;
   editingId.value = resource?.id ?? null;
   Object.assign(draft, {
     nodeId: selectedNodeId,
@@ -188,15 +152,8 @@ function open(resource: StaticProtocol | null): void {
     igpTable: resource?.igpTable ?? null, checkLink: resource?.checkLink ?? false,
     importPolicy: cloneReactive(resource?.importPolicy ?? { mode: "form", formAction: resource?.import ?? "all", steps: [], filterId: null, inlineFilterSource: null }),
   });
-  clearRecord(defineDrafts); clearRecord(defineDefaults); originalDefineId.value = resource?.defineId ?? null;
-  if (resource?.defineId) defineDefaults[resource.defineId] = cloneReactive(resource.action ?? "blackhole");
-  clearRecord(routeActions);
-  clearRecord(routeFilters);
-  Object.assign(routeActions, cloneReactive(resource?.routeActions ?? {}));
-  for (const [prefix, filter] of Object.entries(resource?.routeFilters ?? {})) routeFilters[prefix] = cloneFilter(filter);
+  linked.reset(resource);
   nameEdited.value = Boolean(resource);
-  syncRoutes();
-  hydrating.value = false;
   if (form.value) clearFormValidation(form.value);
   savedSignature = signature.value;
   dialog.value?.querySelectorAll("details[open]").forEach(item => item.removeAttribute("open"));
@@ -214,17 +171,14 @@ function close(): void {
 }
 
 function payload(): StaticMutationRequest {
-  const generated = generatedRoutes.value;
-  const action = draft.defineId ? defineDefaults[draft.defineId] ?? "blackhole" : null;
   return {
     nodeId: draft.nodeId,
     label: draft.label,
     name: draft.name,
     family: draft.family,
     defineId: draft.defineId,
-    action,
-    routeActions: draft.defineId ? Object.fromEntries(generated.map(route => [route.prefix, routeForwarding(route)])) : {},
-    routeFilters: draft.defineId ? Object.fromEntries(generated.map(route => [route.prefix, cloneFilter(route.filter)])) : {},
+    action: action.value,
+    ...overrides.value,
     import: draft.import,
     export: draft.export,
     raw: draft.raw,
@@ -234,15 +188,16 @@ function payload(): StaticMutationRequest {
   };
 }
 
-const signature = computed(() => JSON.stringify([draft, generatedRoutes.value, defineDefaults[draft.defineId ?? ""]]));
+const signature = computed(() => JSON.stringify([draft, action.value, overrides.value]));
+const prefixSignature = computed(() => routeEntries.value.join("\n"));
 const tableSuggestions = computed(() => tableCatalog.value.filter(item => item.nodeId === draft.nodeId && item.family === draft.family));
 const policyFunctions = computed(() => inventory.value?.functions.filter(item => item.enabled && resourceAppliesToNode(item, draft.nodeId)) ?? []);
 const policyFilters = computed(() => inventory.value?.filters.filter(item => item.enabled && resourceAppliesToNode(item, draft.nodeId)) ?? []);
 function invalidatePreview() { previewGeneration++; previewController?.abort(); previewController = null; previewPending.value = false; serverPreview.value = null; }
-watch(signature, () => {
+watch([signature, prefixSignature], () => {
   invalidatePreview();
   for (const id of ["staticDefineId", "staticRaw"]) form.value?.querySelector<HTMLInputElement>(`#${id}`)?.setCustomValidity("");
-}, { flush: "sync" });
+});
 function resolveConflict(saved: boolean) {
   review.accept(saved, open, id => {
     editingId.value = id;
@@ -252,7 +207,7 @@ function resolveConflict(saved: boolean) {
   });
 }
 async function inspect(): Promise<boolean> {
-  if (conflict.value || pending.value) return false;
+  if (conflict.value || pending.value || overrideLimit.value) return false;
   if (!form.value || !validateForm(form.value)) return false;
   invalidatePreview(); const request = previewGeneration; previewController = new AbortController(); const signal = previewController.signal;
   previewPending.value = true; previewError.value = "";
@@ -267,7 +222,7 @@ async function inspect(): Promise<boolean> {
 }
 
 async function save(): Promise<void> {
-  if (!form.value || conflict.value || pending.value || previewPending.value) return;
+  if (!form.value || conflict.value || pending.value || previewPending.value || overrideLimit.value) return;
   const defineInput = form.value.querySelector<HTMLSelectElement>("#staticDefineId");
   const rawInput = form.value.querySelector<HTMLTextAreaElement>("#staticRaw");
   defineInput?.setCustomValidity(draft.defineId && !routeEntries.value.length && !draft.raw.trim() && !draft.routes?.length ? "所选 CIDR Define 没有可用于 Static 的完整 CIDR 条目" : "");
@@ -332,7 +287,6 @@ function handleEdit(event: CustomEvent<{ kind: string; id: string }>): void {
   if (resource) open(resource);
 }
 
-watch(() => [draft.nodeId, draft.family, draft.defineId, routeEntries.value.join("\n")], syncRoutes);
 onMounted(() => {
   window.addEventListener("birdbox:resource-create", handleCreate);
   window.addEventListener("birdbox:resource-edit", handleEdit);
@@ -372,7 +326,22 @@ onBeforeUnmount(() => {
         <section class="protocol-section" aria-labelledby="staticRoutesTitle">
           <div class="protocol-section-title"><span>3</span><div><h3 id="staticRoutesTitle">配置路由</h3><p>直接添加或关联 Define，所有条目在此统一编辑。</p></div></div>
           <div class="field protocol-source-field"><label for="staticDefineId">关联 CIDR Define（可选）</label><select id="staticDefineId" v-model="draft.defineId"><option :value="null">不关联，仅直接添加路由</option><option v-for="resource in compatibleDefines" :key="resource.id" :value="resource.id">{{ resource.label }} · {{ resource.name }} · {{ resourceScopeShortLabel(resource, draft.nodeId) }}</option></select><p class="protocol-help">关联后自动生成网段，可与手动路由一起编辑。网段随 Define 更新，转发设置可逐条覆盖；不再需要的条目可单独停用。</p></div>
-          <StaticRoutesEditor :key="routeEditorVersion" v-model="allRoutes" :origins="origins" :references="references" :family="draft.family" @apply-forwarding="setDefaultForwarding" />
+          <div v-if="largeDefine" class="static-define-pages">
+            <div class="static-prefix-controls">
+              <input v-model.trim="prefixSearch" type="search" aria-label="搜索关联的 CIDR" placeholder="按前缀搜索" @keydown.enter.prevent>
+              <button type="button" class="secondary-button" :disabled="prefixPage <= 1" @click="prefixPage--">上一页</button>
+              <span>{{ prefixPage }} / {{ prefixPages }}</span>
+              <button type="button" class="secondary-button" :disabled="prefixPage >= prefixPages" @click="prefixPage++">下一页</button>
+            </div>
+            <p role="status">匹配 {{ matchingPrefixes.length }} / {{ routeEntries.length }} 条 CIDR · 转发覆盖 {{ actionCount }} 条 · 路由属性 {{ filterCount }} 条</p>
+            <p v-if="!matchingPrefixes.length" class="protocol-help">未找到匹配的前缀，请调整搜索条件。直接添加的路由始终显示。</p>
+            <p :role="overrideLimit ? 'alert' : undefined" :class="overrideLimit ? 'form-error' : 'protocol-help'">
+              每类最多覆盖 {{ MAX_STATIC_OVERRIDES }} 条。统一转发和清空属性会作用于所有页面及直接路由。
+            </p>
+          </div>
+          <StaticRoutesEditor :key="routeEditorVersion" v-model="allRoutes" :origins="origins" :references="references"
+            :family="draft.family" :total="routeTotal" :paged="largeDefine"
+            @apply-forwarding="linked.setForwarding" @clear-filters="linked.clearFilters" />
         </section>
         <details class="static-protocol-advanced protocol-disclosure"><summary>协议高级设置与 Import 策略</summary>
           <div class="dialog-grid"><label class="protocol-form-field">递归查询的 IGP 表（可选）<input id="staticIgpTable" v-model.trim="draft.igpTable" list="staticKnownTables" placeholder="默认使用当前 BIRD 路由表"></label><label class="protocol-checkbox"><input id="staticCheckLink" v-model="draft.checkLink" type="checkbox">检测出口接口链路状态（check link）</label></div>
@@ -386,12 +355,16 @@ onBeforeUnmount(() => {
       <p v-if="previewError" role="alert" class="protocol-notice">{{ previewError }}</p>
       <section v-if="serverPreview" id="staticServerPreview" class="protocol-preview"><h3>{{ serverPreview.valid ? '预检通过' : '预检未通过' }}</h3><p>受影响节点：{{ nodes.find(node => node.id === draft.nodeId)?.name }}。{{ draft.enabled ? '' : '当前为停用配置；已额外检查启用后的合法性。' }}</p><article v-for="item in serverPreview.configs" :key="item.nodeId"><pre>{{ item.validation.stdout }}{{ item.validation.stderr }}</pre><details open><summary>配置变更</summary><pre>{{ item.diff }}</pre></details><details><summary>服务端生成的完整配置</summary><pre>{{ item.config }}</pre></details></article></section>
       </fieldset></div>
-      <div class="dialog-actions form-footer protocol-editor-actions"><button v-if="editing" id="deleteStaticButton" class="text-danger-button" type="button" :disabled="pending || !!conflict" @click="remove">删除 Static</button><span class="protocol-save-hint">{{ pending ? '正在下发配置，请稍候' : serverPreview?.valid ? '预检通过 · 等待确认应用' : signature !== savedSignature ? '有未保存修改 · 请先预检' : editing ? '已保存 · 修改后需重新预检' : '新建资源 · 请先预检' }}</span><button class="secondary-button" type="button" data-close="staticDialog" :disabled="pending" @click.stop="close">取消</button><button v-if="serverPreview" class="secondary-button" type="button" :disabled="pending || previewPending || !!conflict" @click="inspect">{{ previewPending ? "预检中…" : "重新预检" }}</button><button id="saveStaticButton" class="primary-button" type="submit" :disabled="pending || previewPending || !!conflict">{{ pending ? "正在应用…" : previewPending ? "预检中…" : serverPreview?.valid ? "保存并应用" : "预检并查看变更" }}</button></div>
+      <div class="dialog-actions form-footer protocol-editor-actions"><button v-if="editing" id="deleteStaticButton" class="text-danger-button" type="button" :disabled="pending || !!conflict" @click="remove">删除 Static</button><span class="protocol-save-hint">{{ pending ? '正在下发配置，请稍候' : serverPreview?.valid ? '预检通过 · 等待确认应用' : signature !== savedSignature ? '有未保存修改 · 请先预检' : editing ? '已保存 · 修改后需重新预检' : '新建资源 · 请先预检' }}</span><button class="secondary-button" type="button" data-close="staticDialog" :disabled="pending" @click.stop="close">取消</button><button v-if="serverPreview" class="secondary-button" type="button" :disabled="pending || previewPending || !!conflict || overrideLimit" @click="inspect">{{ previewPending ? "预检中…" : "重新预检" }}</button><button id="saveStaticButton" class="primary-button" type="submit" :disabled="pending || previewPending || !!conflict || overrideLimit">{{ pending ? "正在应用…" : previewPending ? "预检中…" : serverPreview?.valid ? "保存并应用" : "预检并查看变更" }}</button></div>
     </form>
   </dialog>
 </template>
 
 <style scoped>
+.static-define-pages { display: grid; gap: 6px; margin-block: 12px; font-size: 12px; color: var(--muted); }
+.static-define-pages p { margin: 0; }
+.static-prefix-controls { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+.static-prefix-controls input { flex: 1 1 160px; min-width: 0; }
 .static-fields { display: grid; gap: 16px; border: 0; min-width: 0; margin: 0; padding: 0; }
 .static-source-field { margin: 16px 0; }
 .static-dialog pre { max-width: 100%; white-space: pre-wrap; overflow-wrap: anywhere; overflow: auto; }

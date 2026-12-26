@@ -13,6 +13,12 @@ export interface ResourceListQuery {
   pageSize: number;
 }
 
+interface StaticDefineIndex {
+  name: string;
+  count: number;
+  search: string;
+}
+
 export interface ResourceListItem {
   id: string;
   label: string;
@@ -22,6 +28,7 @@ export interface ResourceListItem {
   type: string;
   search: string;
   position: number;
+  staticDefine?: StaticDefineIndex;
 }
 
 export const GLOBAL_SCOPE = '@global';
@@ -46,6 +53,12 @@ export function activeResourceFilters(query: ResourceListQuery): number {
 
 export function nodeConnectionStatus(health: Pick<NodeHealthSummary, 'reachable'> | undefined): string {
   return health?.reachable === true ? 'online' : health?.reachable === false ? 'offline' : 'unknown';
+}
+
+/** Define entries are normalized on input. Length-range patterns are valid
+ * for BIRD filters but never expand into individual Static routes. */
+export function isStaticPrefix(entry: string) {
+  return /^[0-9A-Fa-f:.]+\/\d{1,3}$/.test(entry);
 }
 
 /** Build a searchable view of inventory; never sort or mutate declaration arrays. */
@@ -86,17 +99,25 @@ export function resourceListItems(inventory: Inventory | null, kind: ResourceWor
           : fields);
       });
     case 'statics': {
-      // Build the dependency index once per inventory projection, never once per row.
+      // Count and index inherited routes once per referenced Define. A large
+      // Define can have 100,000 entries shared by many Static protocols.
       const defines = new Map(inventory.defines.map(define => [define.id, define]));
+      const prefixes = new Map<string, StaticDefineIndex>();
       return inventory.staticProtocols.map((resource, i) => {
         const define = resource.defineId ? defines.get(resource.defineId) : undefined;
+        let staticDefine = resource.defineId ? prefixes.get(resource.defineId) : undefined;
+        if (!staticDefine && (define?.type === 'cidr4' || define?.type === 'cidr6')) {
+          const entries = define.entries.filter(isStaticPrefix);
+          staticDefine = { name: define.label ?? define.name, count: entries.length, search: entries.join(' ').toLowerCase() };
+          prefixes.set(define.id, staticDefine);
+        }
         const manual = Boolean(resource.routes?.length);
         return item(resource, i, {
-          nodeIds: [resource.nodeId], families: [resource.family],
+          nodeIds: [resource.nodeId], families: [resource.family], staticDefine,
           type: resource.defineId ? manual ? 'mixed' : 'define' : manual ? 'manual' : 'custom',
         }, [
           resource.table?.name, resource.igpTable, resource.defineId, define?.label, define?.name,
-          ...Object.keys(resource.routeActions ?? {}),
+          ...(staticDefine ? [] : Object.keys(resource.routeActions ?? {})),
           ...(resource.routes ?? []).flatMap(route => [route.prefix, route.recursiveVia, route.type,
             ...route.nextHops.flatMap(hop => [hop.address, hop.interface])]),
         ]);
@@ -138,11 +159,23 @@ const nameOrder = new Intl.Collator('zh-CN', { numeric: true, sensitivity: 'base
 export function filterResourceItems(items: ResourceListItem[], query: ResourceListQuery): ResourceListItem[] {
   if (query.sort === 'inventory' && !activeResourceFilters(query)) return items;
   const words = query.keyword.trim().toLocaleLowerCase().split(/\s+/).filter(Boolean);
-  const result = items.filter(item => words.every(word => item.search.includes(word))
-    && (!query.nodeId || (query.nodeId === GLOBAL_SCOPE ? item.nodeIds === null : item.nodeIds === null || item.nodeIds.includes(query.nodeId)))
+  const prefixMatches = new Map<StaticDefineIndex, Set<string>>();
+  function matches(item: ResourceListItem, word: string): boolean {
+    if (item.search.includes(word)) return true;
+    const source = item.staticDefine;
+    if (!source) return false;
+    let found = prefixMatches.get(source);
+    if (!found) {
+      found = new Set(words.filter(term => source.search.includes(term)));
+      prefixMatches.set(source, found);
+    }
+    return found.has(word);
+  }
+  const result = items.filter(item => (!query.nodeId || (query.nodeId === GLOBAL_SCOPE ? item.nodeIds === null : item.nodeIds === null || item.nodeIds.includes(query.nodeId)))
     && (!query.status || item.status === query.status)
     && (!query.type || item.type === query.type)
-    && (!query.family || (query.family === 'dual' ? item.families.length === 2 : item.families.includes(query.family as AddressFamily))));
+    && (!query.family || (query.family === 'dual' ? item.families.length === 2 : item.families.includes(query.family as AddressFamily)))
+    && words.every(word => matches(item, word)));
   if (query.sort !== 'inventory') result.sort((a, b) => (nameOrder.compare(a.label, b.label) || a.position - b.position) * (query.sort === 'name-desc' ? -1 : 1));
   return result;
 }

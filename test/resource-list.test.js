@@ -98,6 +98,32 @@ test('static projection indexes Defines in one pass and the default query reuses
  assert.equal(filterResourceItems(items, query({ keyword: 'define_3999' }))[0].id, 'static_0');
 });
 
+test('Static counts and searches inherited routes once per Define, excluding filter-only patterns', () => {
+  const inv = inventory();
+  const entries = Array.from({ length: 4097 }, (_, index) => '2001:db8:' + index.toString(16) + '::/48');
+  entries.push('2001:db8:aaa0::/48+', '2001:db8:bbb0::/48-', '2001:db8:ccc0::/48{48,64}');
+  let reads = 0;
+  inv.defines[1] = { ...inv.defines[1], get entries() { reads++; return entries; } };
+  inv.staticProtocols = Array.from({ length: 500 }, (_, i) => ({
+    ...inv.staticProtocols[1], id: 's_' + i, name: 'static_' + i, routeActions: {},
+  }));
+  const items = resourceListItems(inv, 'statics');
+  assert.equal(reads, 1);
+  const source = items[0].staticDefine;
+  assert.equal(source.count, 4097);
+  assert.ok(items.every(item => item.staticDefine === source && item.search.length < 200));
+  const index = source.search;
+  let queries = 0;
+  Object.defineProperty(source, 'search', { get() { queries++; return index; } });
+  assert.equal(filterResourceItems(items, query({ keyword: '2001:DB8:FFF::/48' })).length, 500);
+  assert.equal(queries, 1);
+  assert.deepEqual(filterResourceItems(items, query({ keyword: 'static_410 2001:DB8:1000::/48' })).map(item => item.id), ['s_410']);
+  for (const prefix of ['aaa0', 'bbb0', 'ccc0']) {
+    assert.equal(filterResourceItems(items, query({ keyword: '2001:db8:' + prefix + '::/48' })).length, 0);
+  }
+  assert.equal(reads, 1);
+});
+
 test('resource page projections resolve arbitrary ordering and deleted IDs without rescanning inventory on each page', async () => {
   const { resourcePageLookup } = await import('../apps/web/src/shared/resource-list.ts');
   let reads = 0;

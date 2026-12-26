@@ -301,7 +301,7 @@ onBeforeUnmount(() => {
                 </div>
               </td>
             </tr>
-            <ResourceTable v-else :kind="active.id" :resource-ids="visibleIds" :reorder-disabled="reorderDisabled"
+            <ResourceTable v-else :kind="active.id" :items="page.items" :reorder-disabled="reorderDisabled"
               :selected-node-ids="selectedNodeIds" @toggle-node="toggleNode" @move="handleMove" />
           </tbody>
         </table>

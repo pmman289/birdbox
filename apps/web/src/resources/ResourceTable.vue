@@ -13,10 +13,10 @@ import type {
 
 import type { ResourceEditKind } from "../shared/events";
 import { useDashboardStore } from "../dashboard/dashboard-store";
-import { nodeConnectionStatus, resourcePageLookup } from "../shared/resource-list";
+import { nodeConnectionStatus, resourcePageLookup, type ResourceListItem } from "../shared/resource-list";
 import { resourceScopeCompactLabel, resourceScopeLabel } from "../shared/resource-scope";
 
-const props = defineProps<{ kind: ResourceEditKind; selectedNodeIds?: string[]; resourceIds?: string[]; reorderDisabled?: boolean }>();
+const props = defineProps<{ kind: ResourceEditKind; selectedNodeIds?: string[]; items: ResourceListItem[]; reorderDisabled?: boolean }>();
 const emit = defineEmits<{
   "toggle-node": [nodeId: string];
   move: [collection: "defines" | "functions", id: string, direction: "up" | "down"];
@@ -25,17 +25,18 @@ const kind = toRef(props, "kind");
 const { dashboard } = useDashboardStore();
 const inventory = computed<Inventory | null>(() => dashboard.value?.inventory ?? null);
 const nodeNames = computed(() => new Map((inventory.value?.nodes ?? []).map((node) => [node.id, node.name])));
-const defineNames = computed(() => new Map((inventory.value?.defines ?? []).map((resource) => [resource.id, resource.label ?? resource.name])));
 const selection = computed(() => new Set(props.selectedNodeIds));
+const resourceIds = computed(() => props.items.map(item => item.id));
 function visibleRows<T extends { id: string }>(read: () => T[] | undefined) {
   const resources = computed(read);
   const lookup = computed(() => resourcePageLookup(resources.value ?? []));
-  return computed(() => lookup.value(props.resourceIds));
+  return computed(() => lookup.value(resourceIds.value));
 }
 const externalPeers = visibleRows(() => inventory.value?.peers.filter(peer => !peer.managedBy));
 const nodes = visibleRows(() => inventory.value?.nodes);
 const defines = visibleRows(() => inventory.value?.defines);
 const staticProtocols = visibleRows(() => inventory.value?.staticProtocols);
+const staticDefines = computed(() => new Map(props.items.map(item => [item.id, item.staticDefine])));
 const directProtocols = visibleRows(() => inventory.value?.directProtocols);
 const pipeProtocols = visibleRows(() => inventory.value?.pipeProtocols);
 const kernelProtocols = visibleRows(() => inventory.value?.kernelProtocols);
@@ -121,7 +122,8 @@ function staticSummary(resource: StaticProtocol): string {
   if (!resource.defineId) return `${resource.routes?.length ?? 0} 条直接路由${resource.raw ? " · + 自定义" : ""} · ${resource.table?.name ?? (resource.family === "ipv4" ? "master4" : "master6")}`;
   const filterCount = Object.values(resource.routeFilters ?? {})
     .filter((filter) => filter.operations.length > 0 || filter.custom).length;
-  const summary = `${defineNames.value.get(resource.defineId) ?? resource.defineId} · ${Object.keys(resource.routeActions ?? {}).length} 条 CIDR · ${filterCount} 条有 per-route 块`;
+  const source = staticDefines.value.get(resource.id);
+  const summary = `${source?.name ?? resource.defineId} · ${source ? source.count + " 条 CIDR" : "未找到关联 Define"} · ${filterCount} 条有 per-route 块`;
   return `${summary}${resource.routes?.length ? ` · ${resource.routes.length} 条直接路由` : ""}${resource.raw ? " · + 自定义" : ""} · ${resource.table?.name ?? (resource.family === "ipv4" ? "master4" : "master6")}`;
 }
 
