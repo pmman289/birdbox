@@ -1,55 +1,86 @@
 <script setup lang="ts">
 import type { ManagedNode } from "@birdbox/contracts/inventory";
 import type { DashboardPeer } from "@birdbox/contracts/api";
-import UiIcon from "../shared/UiIcon.vue";
+import NetworkDevice from "./NetworkDevice.vue";
 
 defineProps<{ peer: DashboardPeer; node: ManagedNode; established: boolean }>();
 </script>
 
 <template>
   <div class="session-link" :class="{ established }" role="group" aria-label="当前节点与 Peer 的会话关系">
-    <div class="endpoint local">
-      <small><UiIcon name="server" :size="15" />本地节点</small>
-      <strong>{{ node.name }}</strong>
-      <code>{{ peer.session?.localAddress || node.igpAddress || "自动选择" }}</code>
-      <span>{{ peer.session?.localAsn ? "AS" + peer.session.localAsn : "ASN 未设置" }}</span>
+    <div class="link-art">
+      <span class="link-label">eBGP</span>
+      <div class="signal-track outbound"></div>
+      <div class="signal-track inbound"></div>
+      <span v-if="peer.session" class="link-mode">{{ peer.session.bgp.connectionMode === 'multihop' ? '多跳' : '直连' }}</span>
     </div>
-    <div class="link-art" :title="established ? '会话已建立' : '会话未建立'" aria-hidden="true">
-      <UiIcon name="transfer" :size="17" />
+    <div class="endpoint local">
+      <NetworkDevice kind="node" />
+      <small>本地节点 <span>{{ peer.session?.localAsn ? "AS" + peer.session.localAsn : "ASN 未设置" }}</span></small>
+      <strong>{{ node.name }}</strong>
+      <code>{{ peer.session ? peer.session.localAddress || "自动选择" : "尚未配置" }}</code>
     </div>
     <div class="endpoint remote">
-      <small>远端 Peer <UiIcon name="globe" :size="15" /></small>
+      <NetworkDevice kind="peer" />
+      <small>远端 Peer <span>AS{{ peer.asn }}</span></small>
       <strong>{{ peer.address }}</strong>
       <code>TCP {{ peer.port }}</code>
-      <span>AS{{ peer.asn }}</span>
     </div>
   </div>
 </template>
 
 <style scoped>
 .session-link {
-  display: grid; grid-template-columns: minmax(0, 1fr) clamp(68px, 20%, 132px) minmax(0, 1fr);
-  gap: 10px; align-items: center; padding: 14px 16px;
-  border-block: 1px solid var(--line); background: var(--surface-soft);
+  --device: 90px;
+  --terminal: 21%;
+  display: flex; justify-content: space-between; position: relative;
+  text-align: center; padding-block: 4px 22px; color: var(--network-ink);
 }
-.endpoint { display: grid; gap: 2px; min-width: 0; overflow-wrap: anywhere; }
-.remote { text-align: right; justify-items: end; }
-.endpoint small { display: flex; gap: 6px; align-items: center; font-size: 12px; color: var(--muted); margin-bottom: 4px; }
-.endpoint small .ui-icon { color: var(--accent); }
-.endpoint strong { color: var(--ink); font-size: 15px; font-weight: 620; }
-.endpoint code, .endpoint span { color: var(--ink-soft); font: 13px/1.55 var(--font-mono); }
-.endpoint span { color: var(--accent-dark); font-weight: 600; }
+.endpoint { min-width: 0; width: calc(2 * var(--terminal)); display: flex; flex-direction: column; align-items: center; gap: 3px; overflow-wrap: anywhere; }
+.network-device { width: var(--device); margin-bottom: 6px; }
+.endpoint small {
+  display: flex; flex-wrap: wrap; justify-content: center; align-items: baseline;
+  gap: 0 7px; color: var(--network-muted); font-size: 12px;
+}
+.endpoint small span { color: #8af2d4; font: 600 12px var(--font-mono); }
+.endpoint strong { color: var(--network-ink); font-size: 16px; line-height: 1.35; font-weight: 630; }
+.endpoint code { font: 13px/1.45 var(--font-mono); color: #c2dcdb; }
+.remote strong { font-family: var(--font-mono); }
 .link-art {
-  position: relative; display: flex; gap: 6px; align-items: center; justify-content: center;
-  color: var(--neutral); padding-inline: 2px;
+  position: absolute; top: calc(4px + var(--device) * .4); transform: translateY(-50%);
+  inset-inline: calc(var(--terminal) + var(--device) * .55);
+  display: grid; justify-items: center; gap: 10px; color: #85a0a6;
 }
-.link-art::before, .link-art::after { content: ""; flex: 1; border-top: 1px dashed; }
-.established .link-art { color: var(--positive); }
-.established .link-art::before, .established .link-art::after { border-top: 2px solid; }
-@container peer-detail (max-width: 460px) {
-  .session-link { padding: 13px 10px; grid-template-columns: minmax(0, 1fr) 26px minmax(0, 1fr); gap: 6px; }
+.link-label { font-size: 12px; line-height: 1; font-weight: 650; }
+.link-mode { font-size: 12px; line-height: 1; color: var(--network-muted); }
+.signal-track { position: relative; width: 100%; height: 2px; background: repeating-linear-gradient(90deg, currentColor 0 4px, transparent 4px 9px); opacity: .6; }
+.signal-track::after {
+  content: ""; position: absolute; top: -2px; right: 0; width: 5px; height: 5px;
+  border: solid currentColor; border-width: 1.5px 1.5px 0 0; transform: rotate(45deg);
+}
+.inbound { transform: scaleX(-1); }
+.established .link-art { color: var(--network-wire); }
+.established .signal-track { opacity: 1; background: #53d5b87a; }
+.established .signal-track::before {
+  content: ""; position: absolute; inset: 0 auto 0 0; width: 16%; border-radius: 2px;
+  background: linear-gradient(90deg, transparent, #57ffce 76%, #e1fff6);
+  box-shadow: 4px 0 8px #20ffd5aa; animation: signal 2.65s ease-in-out infinite;
+}
+.established .inbound::before { animation-delay: -1.2s; }
+@keyframes signal {
+  0%, 90%, 100% { opacity: 0; }
+  15%, 70% { opacity: 1; }
+  0% { transform: translateX(0); }
+  90%, 100% { transform: translateX(525%); }
+}
+@container peer-detail (max-width: 525px) {
+  .session-link { --device: 72px; --terminal: 22.5%; }
   .endpoint strong { font-size: 14px; }
-  .endpoint code, .endpoint span { font-size: 12px; }
-  .link-art::before, .link-art::after { display: none; }
+  .endpoint code, .endpoint small, .endpoint small span { font-size: 11.5px; }
+}
+@container peer-detail (max-width: 345px) {
+  .session-link { --device: 62px; --terminal: 24%; }
+  .link-art { gap: 7px; }
+  .link-mode { font-size: 11px; }
 }
 </style>

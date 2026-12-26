@@ -734,7 +734,7 @@ test("OSPF 查询路径切换目标会取消旧查询，保留中途失败前的
     if (nodeId === "edge" && target === "10.0.0.8") {
       return route.fulfill({ json: { node: { id: nodeId }, target, routes: [], error: "读取 BIRD 失败", reachable: false } });
     }
-    const via = nodeId === "local" ? "bbtest23" : nodeId === "edge" ? "bbtest24" : null;
+    const via = nodeId === "local" || target === "10.0.0.6" ? "bbtest23" : nodeId === "edge" ? "bbtest24" : null;
     return route.fulfill({ json: {
       node: { id: nodeId }, target, reachable: true, error: null,
       routes: [{ prefix: `${target}/32`, summary: via ? "unicast" : "dev lo", details: "",
@@ -795,6 +795,12 @@ test("OSPF 查询路径切换目标会取消旧查询，保留中途失败前的
   await dialog.getByRole("button", { name: "重置路径拓扑视口" }).click();
   await expect(zoom).toHaveText(`${scale}%`);
   expect(await dialog.evaluate(element => element.scrollWidth <= element.clientWidth)).toBe(true);
+  await target.fill("10.0.0.6");
+  await send.click();
+  await expect(dialog.locator(".ospf-path-error")).toContainText("形成环路");
+  await expect(dialog.locator(".ospf-path-link.active")).toHaveCount(1);
+  await expect(dialog.locator(".ospf-path-arrow")).toHaveCount(2);
+  await expect(dialog.locator(".wire-trace")).toHaveCount(0);
   await start.selectOption("edge");
   await expect(dialog.locator(".ospf-path-step-list")).toHaveCount(0);
   await dialog.getByRole("button", { name: "关闭 OSPF 路径查询" }).click();

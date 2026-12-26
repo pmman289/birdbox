@@ -30,15 +30,18 @@ function manageNodes() {
     <button class="secondary-button" type="button" @click="manageNodes">管理节点</button>
   </div>
   <div class="topology-controls">
-    <select v-if="nodes.length" :aria-label="choosing ? '选择连接端点' : '定位节点或编辑连接'" @change="locate">
-      <option value="" disabled selected>{{ choosing ? "选择端点" : links.length ? "节点与连接" : "定位节点" }}</option>
-      <optgroup v-if="!choosing && links.length" label="编辑已有连接">
-        <option v-for="link in links" :key="link.id" :value="'link:' + link.id">{{ link.label }}</option>
-      </optgroup>
-      <optgroup :label="choosing ? '选择端点' : '定位节点'">
-        <option v-for="node in nodes" :key="node.id" :value="'node:' + node.id" :disabled="choosing && first === node.id">{{ node.name }}</option>
-      </optgroup>
-    </select>
+    <div v-if="nodes.length" class="topology-locator">
+      <UiIcon :name="choosing ? 'link' : 'search'" :size="15" />
+      <select :aria-label="choosing ? '选择连接端点' : '定位节点或编辑连接'" @change="locate">
+        <option value="" disabled selected>{{ choosing ? "选择端点" : links.length ? "节点与连接" : "定位节点" }}</option>
+        <optgroup v-if="!choosing && links.length" label="编辑已有连接">
+          <option v-for="link in links" :key="link.id" :value="'link:' + link.id">{{ link.label }}</option>
+        </optgroup>
+        <optgroup :label="choosing ? '选择端点' : '定位节点'">
+          <option v-for="node in nodes" :key="node.id" :value="'node:' + node.id" :disabled="choosing && first === node.id">{{ node.name }}</option>
+        </optgroup>
+      </select>
+    </div>
     <div class="topology-zoom" :class="protocol + '-topology-zoom'" role="group" aria-label="拓扑缩放">
       <button type="button" :disabled="scale <= (minimum ?? MIN_TOPOLOGY_SCALE)" aria-label="缩小拓扑" title="缩小" @click="emit('zoom', -0.1)"><UiIcon name="minus" :size="16" /></button>
       <span aria-live="polite" aria-atomic="true">{{ Math.round(scale * 100) }}%</span>

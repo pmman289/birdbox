@@ -24,11 +24,11 @@ export function indexPeers(snapshot: DashboardResponse | null) {
   });
 }
 
-type Entry = ReturnType<typeof indexPeers>[number];
+export type PeerEntry = ReturnType<typeof indexPeers>[number];
 
 export function peerMatches(
-  items: Entry[], query: string, filter: StatusFilter, config: ConfigFilter, order: SortMode,
-): Entry[] {
+  items: readonly PeerEntry[], query: string, filter: StatusFilter, config: ConfigFilter, order: SortMode,
+): PeerEntry[] {
   const terms = query.toLowerCase().trim().split(/\s+/).filter(Boolean);
   return items.filter(item => {
     if (filter === "attention" ? !item.attention : filter !== "all" && item.state !== filter) return false;
@@ -91,7 +91,7 @@ export function usePeerDirectory(
   watch(pages, count => { if (page.value > count) movePage(count); });
   watch(selectedId, revealSelection, { immediate: true });
   return {
-    searchTerm, statusFilter, configFilter, order, peers, sumByStatus, filtersActive,
+    searchTerm, statusFilter, configFilter, order, peers, rows, sumByStatus, filtersActive,
     filteredPeers, selectedPeer, selectedPage, visible, pages, page,
     clearFilters, movePage, moveFocus, revealSelection,
   };

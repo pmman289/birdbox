@@ -42,7 +42,7 @@ const resourceSelection = shallowRef<{ target: ResourceWorkspaceTarget } | null>
 const mutation = useMutations(reconcile);
 const failedRequest = ref("");
 const { selectionLost, selectionLock } = useDashboardStore();
-const { dashboard, health, details, loading, warning, refresh, retry, dashboardError } =
+const { dashboard, health, loading, warning, refresh, retry, dashboardError, stale } =
   useControllerStatus(active, () => Boolean(mutation.value), status => emit("leave", status));
 const hasPeers = computed(() => dashboard.value?.peers.some(isEbgpDashboardPeer) ?? false);
 
@@ -142,9 +142,9 @@ onBeforeUnmount(() => {
 
 <template>
   <a href="#appMain" class="skip-to-main">跳到工作区</a>
-  <ConsoleHeader :theme="theme" :active="active" :health="health" :details="details" :loading="loading"
+  <ConsoleHeader :theme="theme" :active="active" :health="health" :nodes="dashboard?.health.nodeStatuses" :warning="warning" :loading="loading"
     @toggle-theme="emit('toggleTheme')" @select="activate" @refresh="retry"
-    @jump="quickJump?.open()" @settings="account?.open()" @logout="logout" />
+    @jump="quickJump?.open()" @node="id => navigate({ kind: 'session', nodeId: id, peerId: null })" @settings="account?.open()" @logout="logout" />
   <QuickJump ref="quickJump" @navigate="navigate" />
 
   <div class="console-main">
@@ -159,7 +159,7 @@ onBeforeUnmount(() => {
       <section id="sessionWorkspace" class="workspace-panel" role="tabpanel"
         aria-labelledby="sessionWorkspaceTab" :hidden="active !== 'sessionWorkspace'">
         <div v-if="dashboard || !dashboardError" id="dashboardOverviewApp" class="dashboard-overview-host">
-          <DashboardOverview ref="overview" :select="selectDashboard" />
+          <DashboardOverview ref="overview" :select="selectDashboard" :stale="stale" />
         </div>
         <div v-show="dashboard?.node" class="session-workspace-grid" :class="{ 'single-column': !hasPeers }">
           <div v-show="hasPeers" id="sessionEditorApp">

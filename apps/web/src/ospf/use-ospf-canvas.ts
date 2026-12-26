@@ -35,7 +35,7 @@ export function useOspfCanvas(
 
   const {
     scale: topologyScale, position: topologyPosition, center: centerTopologyView,
-    compact: compactMap, zoom: zoomTopology, pointAt, viewportEvents, minimum: minimumScale, worldStyle, focusPoint,
+    compact: compactMap, overview, zoom: zoomTopology, pointAt, viewportEvents, minimum: minimumScale, worldStyle, gridStyle, focusPoint,
   } = useTopologyViewport(topologyCanvas, compact => new Map(Object.entries(nodePosition.value)
     .map(([id, point]) => [id, projectPosition(point, compact)])));
   function topologyCanvasPoint(x: number, y: number) {
@@ -146,7 +146,7 @@ export function useOspfCanvas(
   watch([blocked, compactMap], cancelNodeDrag, { flush: "sync" });
 
   return {
-    topologyScale, topologyPosition, centerTopologyView, zoomTopology, viewportEvents, minimumScale, worldStyle, focusPoint,
+    topologyScale, topologyPosition, centerTopologyView, zoomTopology, viewportEvents, minimumScale, worldStyle, gridStyle, overview, focusPoint,
     dragging, startNodeDrag, dragNode, stopNodeDrag, shouldSelect, ensureNodePositions, resetTopologyLayout, nodePosition,
     hydrateLayout, restoreLayout: queue.restore, layoutSaving: queue.pending, layoutSaveError: queue.error,
     retryLayoutSave: queue.retry, flushLayout: queue.flush,

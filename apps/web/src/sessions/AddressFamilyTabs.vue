@@ -23,7 +23,7 @@ function navigate(event: KeyboardEvent) {
 </script>
 
 <template>
-  <nav class="afi-tabs" role="tablist" :aria-label="label" @keydown="navigate">
+  <nav class="afi-tabs" :class="{ ipv6: current === 'ipv6' }" role="tablist" :aria-label="label" @keydown="navigate">
     <button v-for="family in families" :id="idPrefix + '-' + family + '-tab'" :key="family" class="afi-tab"
       :class="{ active: current === family, disabled: !channels[family].enabled }" type="button" role="tab"
       :aria-controls="idPrefix + '-' + family" :aria-selected="current === family"

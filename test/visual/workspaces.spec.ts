@@ -50,6 +50,17 @@ test("登录、五个工作区和运行详情在当前屏宽内可访问", async
     await expect(page.locator(selector)).toBeVisible();
   }
   await capture("ebgp-overview");
+  const graph = page.getByRole("dialog", { name: "Peer 拓扑" });
+  await page.getByRole("button", { name: "Peer 拓扑", exact: true }).click();
+  await expect(graph.locator(".map-peer")).toHaveCount(2);
+  await capture("ebgp-topology", graph);
+  await graph.getByRole("button", { name: "关闭 Peer 拓扑" }).click();
+  if ((page.viewportSize()?.width ?? 0) < 800) {
+    await page.locator(".peer-pick").first().click();
+    await expect(page.locator(".ebgp-peer-detail-panel")).toBeVisible();
+    await capture("ebgp-detail");
+    await page.getByRole("button", { name: "返回 Peer 列表" }).click();
+  }
 
   await page.locator("#resourceWorkspaceTab").click();
   await expect(page.locator("#resource-nodes tbody tr")).toHaveCount(3);

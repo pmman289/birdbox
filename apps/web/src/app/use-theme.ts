@@ -1,3 +1,4 @@
+import { motionKey, reducedMotion, syncReducedMotion } from "../shared/motion";
 import { onBeforeUnmount, onMounted, ref } from "vue";
 
 type Theme = "light" | "dark";
@@ -24,7 +25,7 @@ export function useTheme() {
     document.documentElement.style.colorScheme = next;
   }
 
-  function toggleTheme(): void {
+  function changeTheme(): void {
     apply(theme.value === "dark" ? "light" : "dark");
     try {
       window.localStorage.setItem(key, theme.value);
@@ -35,11 +36,21 @@ export function useTheme() {
     }
   }
 
+  function toggleTheme(): void {
+    if (!document.startViewTransition || reducedMotion() || document.hidden) return changeTheme();
+    // Do not queue visual effects or delay the state change on rapid clicks.
+    const transition = document.startViewTransition(changeTheme);
+    void transition.ready.catch(() => { /* Superseded by another transition. */ });
+  }
+
   function sync(): void {
     if (!memoryOnly) apply(storedTheme() ?? system());
   }
   function storage(event: StorageEvent): void {
     if (!event.key || event.key === key) sync();
+    if (!event.key || event.key === motionKey) {
+      syncReducedMotion(event.newValue === "reduce");
+    }
   }
 
   onMounted(() => {

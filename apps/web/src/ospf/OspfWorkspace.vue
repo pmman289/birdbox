@@ -23,6 +23,7 @@ import { useOspfPreview } from "./use-ospf-preview";
 import { useOspfCanvas } from "./use-ospf-canvas";
 import { useConnectionSelection } from "../topology/use-connection-selection";
 import ConnectionBar from "../topology/ConnectionBar.vue";
+import RouterGlyph from "../topology/RouterGlyph.vue";
 import TopologyConnector from "../topology/TopologyConnector.vue";
 import TopologyControls from "../topology/TopologyControls.vue";
 import OspfRoutePathDialog from "./OspfRoutePathDialog.vue";
@@ -317,7 +318,7 @@ const selectedLinkOptions = computed<OspfInterfaceOptions>(() => {
 });
 const topologyCanvas = useTemplateRef<HTMLElement>("topologyCanvas");
 const {
-  topologyScale, topologyPosition, centerTopologyView, zoomTopology, viewportEvents, minimumScale, worldStyle, focusPoint,
+  topologyScale, topologyPosition, centerTopologyView, zoomTopology, viewportEvents, minimumScale, worldStyle, gridStyle, overview, focusPoint,
   dragging, startNodeDrag, dragNode, stopNodeDrag, shouldSelect, ensureNodePositions, resetTopologyLayout, nodePosition,
   hydrateLayout, restoreLayout, layoutSaving, layoutSaveError, retryLayoutSave, flushLayout,
 } = useOspfCanvas(topologyCanvas, nodes,
@@ -460,6 +461,13 @@ watch(() => nodes.value.map(node => node.id).join(","), (_, previous) => {
 });
 const parallelGroups = computed(() => groupParallelLinks(topologyLinks.value));
 const projectedLinks = computed(() => topologyLines(parallelGroups.value, topologyPosition));
+// At fit-to-network scale, keep costs on the inspected links only. All
+// physical interfaces remain selectable from the keyboard-friendly locator.
+const simplifyCosts = computed(() => overview.value && parallelGroups.value.size > 8);
+function touchesSelectedNode(link: OspfLink) {
+  return inspectorTarget.value.kind === "node"
+    && (link.from === selectedNodeId.value || link.to === selectedNodeId.value);
+}
 // Cost is shared by every link in a node pair. Keep one centered badge
 // and one independent pointer and keyboard target per physical link.
 const costLabels = computed(() => Array.from(parallelGroups.value, ([id, group]) => {
@@ -470,8 +478,9 @@ const costLabels = computed(() => Array.from(parallelGroups.value, ([id, group])
     id, group, label, width: Math.max(68, label.length * 7 + 14),
     x: (a.x + b.x) / 2, y: (a.y + b.y) / 2,
     selected: group.some(link => selectedLinkId.value === link.id),
+    nearby: touchesSelectedNode(first),
   };
-}));
+}).filter(badge => !simplifyCosts.value || badge.nearby || badge.selected));
 
 function parallelLinks(link: OspfLink): OspfLink[] {
   return parallelGroups.value.get(nodePairKey(link.from, link.to)) ?? [];
@@ -830,7 +839,7 @@ onBeforeUnmount(() => {
       <div v-if="!showAddLink" class="panel-head">
         <div>
           <h3><UiIcon name="topology" :size="19" />OSPF 拓扑</h3>
-          <small>拖动卡片移位，从加号拖出连线</small>
+          <small>{{ simplifyCosts ? "选中节点或放大查看链路 Cost" : "拖动卡片移位，从加号拖出连线" }}</small>
           <span v-if="layoutSaving" class="ospf-layout-status" role="status">位置保存中…</span>
           <button v-else-if="layoutSaveError" type="button" class="secondary-button compact-button ospf-layout-status error"
             :title="layoutSaveError" @click="retryLayoutSave">重试保存位置</button>
@@ -842,7 +851,7 @@ onBeforeUnmount(() => {
             @click="resetTopologyLayout"
             :disabled="!nodes.length"
           >
-            重新排列
+            <UiIcon name="grid" :size="15" />重新排列
           </button>
           <button
             class="secondary-button compact-button"
@@ -851,7 +860,7 @@ onBeforeUnmount(() => {
             :disabled="!applied.nodes.length"
             :title="applied.nodes.length ? '使用已生效的链路查询' : '需先应用启用 OSPF 的域成员'"
           >
-            查询路径
+            <UiIcon name="routes" :size="16" />查询路径
           </button>
           <button
             class="secondary-button compact-button add-ospf-link"
@@ -867,17 +876,18 @@ onBeforeUnmount(() => {
       <ConnectionBar v-else protocol="ospf" :step="linkSelectionStep"
         :from="linkSelectionFromNode?.name" :to="linkSelectionToNode?.name"
         @change="connection.change" @edit="revealAddLinkConfig" @cancel="closeAddLink" />
-      <div ref="topologyCanvas" class="ospf-topology-canvas topology-surface"
+      <div ref="topologyCanvas" class="ospf-topology-canvas topology-surface" :style="gridStyle"
         :class="{ 'choosing-endpoint': linkConnectMode, zoomed: topologyScale > 1 }" v-on="viewportEvents"
           tabindex="0" role="group" aria-label="OSPF 拓扑画布" aria-describedby="ospf-canvas-help"
           aria-keyshortcuts="ArrowLeft ArrowRight ArrowUp ArrowDown Home 0 - =">
           <span id="ospf-canvas-help" class="topology-key-help">方向键平移，按住 Shift 加快。加减键缩放，0 或 Home 显示全部节点，Tab 选择节点与操作。</span>
-        <div class="ospf-topology-world topology-world" :style="worldStyle">
-          <svg :viewBox="`0 0 ${TOPOLOGY_WIDTH} ${TOPOLOGY_HEIGHT}`" role="img" aria-label="OSPF 节点拓扑">
-          <g v-for="link in topologyLinks" :key="link.id">
+        <div class="ospf-topology-world topology-world" :class="{ 'map-overview': overview }" :style="worldStyle">
+          <svg class="topology-edges" :viewBox="`0 0 ${TOPOLOGY_WIDTH} ${TOPOLOGY_HEIGHT}`" role="img" aria-label="OSPF 节点拓扑">
+          <g v-for="link in topologyLinks" :key="link.id"
+            :class="{ chosen: selectedLinkId === link.id, nearby: touchesSelectedNode(link) }">
             <line
               v-bind="linkGeometry(link)"
-              :class="['ospf-link', { selected: selectedLinkId === link.id }]"
+              :class="['ospf-link', 'topology-wire', { selected: selectedLinkId === link.id }]"
             />
             <line
               v-bind="linkGeometry(link)"
@@ -886,15 +896,15 @@ onBeforeUnmount(() => {
             />
           </g>
           <g v-for="badge in costLabels" :key="badge.id + '-label'" class="ospf-link-label"
-            :class="{ selected: badge.selected }" data-edge :transform="`translate(${badge.x},${badge.y})`">
-            <rect :x="-badge.width / 2" y="-11" :width="badge.width" height="22" rx="4" />
+            :class="{ selected: badge.selected, nearby: badge.nearby }" data-edge :transform="`translate(${badge.x},${badge.y})`">
+            <rect :x="-badge.width / 2" y="-11" :width="badge.width" height="22" rx="7" />
             <text text-anchor="middle" y="4">{{ badge.label }}</text>
           </g>
           </svg>
           <div v-for="badge in costLabels" :key="badge.id + '-buttons'" class="ospf-link-targets" data-edge
             :style="{ left: (badge.x / TOPOLOGY_WIDTH * 100) + '%', top: (badge.y / TOPOLOGY_HEIGHT * 100) + '%', width: badge.width + 'px' }">
             <button
-              v-for="link in badge.group" :key="link.id" type="button" class="ospf-link-hit-button"
+              v-for="link in badge.group" :key="link.id" type="button" class="ospf-link-hit-button" data-topology-link
               :disabled="linkConnectMode || !!ospfActionPending"
               :aria-label="`编辑 ${link.from} 到 ${link.to} 的 OSPF 链路` + (badge.group.length > 1 ? `（${link.localInterface} ↔ ${link.remoteInterface}）` : '')"
               :title="`${link.localInterface} ↔ ${link.remoteInterface} · ${badge.label}`"
@@ -904,12 +914,15 @@ onBeforeUnmount(() => {
           v-for="node in nodes"
           :key="node.id"
           type="button"
-          class="ospf-topology-node"
+          class="ospf-topology-node topology-router"
+          :aria-pressed="inspectorTarget.kind === 'node' && selectedNodeId === node.id"
           :data-topology-node="node.id"
           :title="node.name + (linkConnectMode ? ' · 选择端点' : ' · 点击编辑，拖动移位')"
           :draggable="false"
           :class="{
             selected: inspectorTarget.kind === 'node' && selectedNodeId === node.id,
+            nearby: selectedLink?.from === node.id || selectedLink?.to === node.id,
+            candidate: !nodeConfigs[node.id],
             dragging: dragging?.id === node.id,
             'connect-source': showAddLink && linkSelectionFromId === node.id,
             'connect-target': showAddLink && (linkSelectionStep === 'a' || (linkSelectionStep === 'b' && linkSelectionFromId !== node.id)),
@@ -927,14 +940,15 @@ onBeforeUnmount(() => {
           @dragstart.prevent
           @click.stop.prevent="handleNodeClick($event, node)"
         >
-          <span v-if="showAddLink && linkSelectionFromId === node.id" class="ospf-node-endpoint-badge ospf-node-endpoint-a">A</span>
-          <span v-else-if="showAddLink && !linkConnectMode && linkSelectionToId === node.id" class="ospf-node-endpoint-badge ospf-node-endpoint-b">B</span>
-          <span class="ospf-node-status" :class="{ enabled: node.health.tone === 'up', error: node.health.tone === 'warn' }" />
+          <span v-if="showAddLink && linkSelectionFromId === node.id" class="router-endpoint ospf-node-endpoint-badge ospf-node-endpoint-a">A</span>
+          <span v-else-if="showAddLink && !linkConnectMode && linkSelectionToId === node.id" class="router-endpoint ospf-node-endpoint-badge ospf-node-endpoint-b">B</span>
+          <RouterGlyph />
+          <span class="ospf-node-status router-status" :class="{ enabled: node.health.tone === 'up', error: node.health.tone === 'warn' }" />
           <strong>{{ node.name }}</strong>
           <small>{{ node.routerId }}</small>
-          <em v-if="!nodeConfigs[node.id]">{{ applied.members.has(node.id) ? '草稿中已移除' : '未加入域' }}</em>
-          <em v-else-if="node.health.tone !== 'up'">{{ node.health.label }}</em>
-          <em v-else>{{ node.health.counts?.neighbors }} 邻居 · {{ node.health.counts?.routes ?? '—' }} 路由</em>
+          <em class="router-note" v-if="!nodeConfigs[node.id]">{{ applied.members.has(node.id) ? '草稿中已移除' : '未加入域' }}</em>
+          <em class="router-note" v-else-if="node.health.tone !== 'up'">{{ node.health.label }}</em>
+          <em class="router-note" v-else>{{ node.health.counts?.neighbors }} 邻居 · {{ node.health.counts?.routes ?? '—' }} 路由</em>
         </button>
         <TopologyConnector :nodes="nodes" :position="topologyPosition" :offset="89" :half-height="40"
           :from="linkConnectMode ? linkSelectionFromId : null"
@@ -960,15 +974,15 @@ onBeforeUnmount(() => {
         </div>
         <div class="ospf-inspector-head-actions">
           <button v-if="displayedConfigPreview" class="secondary-button compact-button" type="button" @click="openOspfPreview">全屏查看</button>
-          <button v-if="inspectorTarget.kind !== 'domain'" class="icon-button" type="button" title="返回域摘要" aria-label="返回 OSPF 域摘要" @click="selectDomainInspector">×</button>
+          <button v-if="inspectorTarget.kind !== 'domain'" class="icon-button" type="button" title="返回域摘要" aria-label="返回 OSPF 域摘要" @click="selectDomainInspector"><UiIcon name="close" :size="18" /></button>
         </div>
       </div>
-      <button class="secondary-button ospf-mobile-back" type="button" @click="topologyCanvas?.scrollIntoView({ block: 'start' })">返回拓扑继续选择</button>
+      <button class="secondary-button ospf-mobile-back" type="button" @click="topologyCanvas?.scrollIntoView({ block: 'start' })"><UiIcon name="back" :size="16" />返回拓扑继续选择</button>
       <nav class="ospf-inspector-nav" aria-label="OSPF 对象导航">
-        <button type="button" :class="{ active: inspectorTarget.kind === 'domain' }" @click="selectDomainInspector">域摘要</button>
-        <button type="button" :disabled="!nodes.length" :class="{ active: inspectorTarget.kind === 'node' }" @click="openNodeInspector">节点</button>
-        <button type="button" :disabled="!topologyLinks.length" :class="{ active: inspectorTarget.kind === 'link' }" @click="(selectedLink ?? selectedNodeLinks[0] ?? topologyLinks[0]) && selectLink((selectedLink ?? selectedNodeLinks[0] ?? topologyLinks[0])!)">链路</button>
-        <button type="button" :class="{ active: inspectorTarget.kind === 'area' }" @click="selectAreaInspector(configuredAreas[0] ?? null)">Area</button>
+        <button type="button" :aria-pressed="inspectorTarget.kind === 'domain'" :class="{ active: inspectorTarget.kind === 'domain' }" @click="selectDomainInspector"><UiIcon name="layers" :size="15" />域摘要</button>
+        <button type="button" :aria-pressed="inspectorTarget.kind === 'node'" :disabled="!nodes.length" :class="{ active: inspectorTarget.kind === 'node' }" @click="openNodeInspector"><UiIcon name="server" :size="15" />节点</button>
+        <button type="button" :aria-pressed="inspectorTarget.kind === 'link'" :disabled="!topologyLinks.length" :class="{ active: inspectorTarget.kind === 'link' }" @click="(selectedLink ?? selectedNodeLinks[0] ?? topologyLinks[0]) && selectLink((selectedLink ?? selectedNodeLinks[0] ?? topologyLinks[0])!)"><UiIcon name="link" :size="15" />链路</button>
+        <button type="button" :aria-pressed="inspectorTarget.kind === 'area'" :class="{ active: inspectorTarget.kind === 'area' }" @click="selectAreaInspector(configuredAreas[0] ?? null)"><UiIcon name="network" :size="15" />Area</button>
       </nav>
       <section v-if="selectedNode && showNodePanel" v-show="inspectorTarget.kind === 'node'"
         class="ospf-runtime ospf-inspector-runtime-summary" aria-label="当前节点运行态摘要">
@@ -1325,3 +1339,5 @@ onBeforeUnmount(() => {
     />
   </section>
 </template>
+
+<style src="./workspace.css"></style>

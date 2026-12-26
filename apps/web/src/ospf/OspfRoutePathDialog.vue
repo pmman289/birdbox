@@ -8,6 +8,8 @@ import {
   groupParallelLinks, projectPosition, topologyLines, TOPOLOGY_HEIGHT, TOPOLOGY_WIDTH, type OspfNodePosition,
 } from "./topology-geometry";
 import { useTopologyViewport } from "../topology/use-topology-viewport";
+import RouterGlyph from "../topology/RouterGlyph.vue";
+import UiIcon from "../shared/UiIcon.vue";
 
 const props = defineProps<{
   initialNodeId: string;
@@ -25,22 +27,35 @@ const error = ref("");
 const names = computed(() => new Map(props.nodes.map(node => [node.id, node.name])));
 const activeNodes = computed(() => new Set(steps.value.flatMap(step =>
   step.nextNodeId ? [step.nodeId, step.nextNodeId] : [step.nodeId])));
+const stepNumbers = computed(() => new Map(steps.value.map((step, index) => [step.nodeId, index + 1])));
 const {
   scale: topologyScale, position: topologyPosition, center: centerTopologyView,
-  zoom: zoomTopology, viewportEvents, worldStyle,
+  zoom: zoomTopology, viewportEvents, worldStyle, gridStyle,
 } = useTopologyViewport(useTemplateRef<HTMLElement>("topologyCanvas"), compact =>
   new Map(Object.entries(props.positions).map(([id, point]) => [id, projectPosition(point, compact)])));
 
 const lines = computed(() => {
   const positions = topologyLines(groupParallelLinks(props.links), topologyPosition);
-  const origins = new Map(steps.value.filter(step => step.linkId).map(step => [step.linkId, step.nodeId]));
+  // A loop can cross the same link twice, once from each endpoint.
+  const origins = new Map<string, Set<string>>();
+  for (const step of steps.value) {
+    if (!step.linkId) continue;
+    const seen = origins.get(step.linkId) ?? new Set<string>();
+    seen.add(step.nodeId);
+    origins.set(step.linkId, seen);
+  }
   return props.links.map(link => {
     const line = positions.get(link.id)!;
-    const origin = origins.get(link.id);
-    const direction = origin === link.from ? 1 : -1;
-    const angle = Math.atan2((line.y2 - line.y1) * direction, (line.x2 - line.x1) * direction);
-    const middle = `${(line.x1 + line.x2) / 2} ${(line.y1 + line.y2) / 2}`;
-    return { id: link.id, line, arrow: origin ? `translate(${middle}) rotate(${angle * 180 / Math.PI})` : null };
+    const seen = origins.get(link.id);
+    const dx = line.x2 - line.x1;
+    const dy = line.y2 - line.y1;
+    const arrows = Array.from(seen ?? [], origin => {
+      const reverse = origin === link.to;
+      const ratio = seen?.size === 2 ? (reverse ? .4 : .6) : .5;
+      const angle = Math.atan2(dy, dx) * 180 / Math.PI + (reverse ? 180 : 0);
+      return `translate(${line.x1 + ratio * dx} ${line.y1 + ratio * dy}) rotate(${angle})`;
+    });
+    return { id: link.id, line, reverse: seen?.has(link.to), arrows };
   });
 });
 
@@ -88,11 +103,10 @@ onBeforeUnmount(() => {
     <div class="route-dialog-shell">
       <header class="route-dialog-head">
         <div>
-          <p class="eyebrow">OSPF PATH</p>
-          <h2 id="ospfPathDialogTitle">OSPF 路径查询</h2>
+          <h2 id="ospfPathDialogTitle"><UiIcon name="routes" :size="20" />OSPF 路径查询</h2>
           <span>{{ names.get(startNodeId) ?? "未选择开始节点" }} · 按已生效的 OSPF 拓扑查询，草稿链路不参与</span>
         </div>
-        <button class="icon-button" type="button" title="关闭" aria-label="关闭 OSPF 路径查询" @click="emit('close')">×</button>
+        <button class="icon-button" type="button" title="关闭" aria-label="关闭 OSPF 路径查询" @click="emit('close')"><UiIcon name="close" :size="18" /></button>
       </header>
       <form class="route-path-form" @submit.prevent="query">
         <div class="route-path-fields">
@@ -121,21 +135,24 @@ onBeforeUnmount(() => {
       <div v-else-if="!steps.length" class="route-dialog-state">输入目标 IP 后查看路径拓扑</div>
       <div v-if="steps.length" class="ospf-path-topology" aria-label="OSPF 路径拓扑">
         <div class="ospf-path-viewport-tools" role="toolbar" aria-label="路径拓扑视口控制">
-          <button class="icon-button" type="button" title="放大" aria-label="放大路径拓扑" @click="zoomTopology(.1)">＋</button>
-          <button class="icon-button" type="button" title="缩小" aria-label="缩小路径拓扑" @click="zoomTopology(-.1)">－</button>
-          <button class="icon-button" type="button" title="重置视口" aria-label="重置路径拓扑视口" @click="centerTopologyView">⟳</button>
+          <button class="icon-button" type="button" title="缩小" aria-label="缩小路径拓扑" @click="zoomTopology(-.1)"><UiIcon name="minus" :size="16" /></button>
           <span>{{ Math.round(topologyScale * 100) }}%</span>
+          <button class="icon-button" type="button" title="放大" aria-label="放大路径拓扑" @click="zoomTopology(.1)"><UiIcon name="plus" :size="16" /></button>
+          <button class="icon-button" type="button" title="重置视口" aria-label="重置路径拓扑视口" @click="centerTopologyView"><UiIcon name="fit" :size="16" /></button>
         </div>
         <div
-          ref="topologyCanvas" class="ospf-path-viewport" v-on="viewportEvents"
+          ref="topologyCanvas" class="ospf-path-viewport topology-surface" :class="{ zoomed: topologyScale > 1 }"
+          :style="gridStyle" v-on="viewportEvents" tabindex="0" role="group" aria-label="路径拓扑画布"
+          aria-keyshortcuts="ArrowLeft ArrowRight ArrowUp ArrowDown Home 0 - ="
         >
           <div
             class="ospf-path-world topology-world" :style="worldStyle"
           >
             <svg :viewBox="`0 0 ${TOPOLOGY_WIDTH} ${TOPOLOGY_HEIGHT}`" role="img" aria-label="OSPF 路径拓扑">
-              <line v-for="item in lines" :key="item.id" v-bind="item.line" class="ospf-path-link" :class="item.arrow ? 'active' : 'dim'" />
+              <line v-for="item in lines" :key="item.id" v-bind="item.line" class="ospf-path-link" :class="item.arrows.length ? 'active' : 'dim'" />
               <template v-for="item in lines" :key="item.id">
-                <polygon v-if="item.arrow" :transform="item.arrow" points="9,0 -6,5 -6,-5" class="ospf-path-arrow" />
+                <line v-if="item.arrows.length === 1" v-bind="item.line" class="wire-trace" :class="{ reverse: item.reverse }" />
+                <polygon v-for="arrow in item.arrows" :key="arrow" :transform="arrow" points="9,0 -6,5 -6,-5" class="ospf-path-arrow" />
               </template>
             </svg>
             <div
@@ -143,7 +160,9 @@ onBeforeUnmount(() => {
               :class="activeNodes.has(node.id) ? 'active' : 'dim'"
               :style="{ left: `${topologyPosition(node.id).x}px`, top: `${topologyPosition(node.id).y}px` }"
             >
+              <RouterGlyph />
               <strong>{{ node.name }}</strong><small>{{ node.routerId }}</small>
+              <span v-if="stepNumbers.has(node.id)" class="router-endpoint">{{ stepNumbers.get(node.id) }}</span>
             </div>
           </div>
         </div>

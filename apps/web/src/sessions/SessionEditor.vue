@@ -1,6 +1,5 @@
 <script setup lang="ts">
 import FormHeader from "../shared/FormHeader.vue";
-import { scrollBehavior } from "../shared/motion";
 import UiIcon from "../shared/UiIcon.vue";
 import { computed, onBeforeUnmount, ref, shallowRef, watch } from "vue";
 
@@ -26,6 +25,7 @@ import {
 import NullableNumberInput from "../shared/NullableNumberInput.vue";
 import OptionalTextInput from "../shared/OptionalTextInput.vue";
 import ProtocolWorkflow from "../shared/ProtocolWorkflow.vue";
+import { useEditorNavigation } from "./use-editor-navigation";
 import { api, ApiError } from "../shared/api-client";
 import { matchingSession, text } from "../shared/receipt-shapes";
 import { needsReconciliation, readCommittedState } from "../shared/reconcile-write";
@@ -107,11 +107,7 @@ const workflowSteps = computed(() => [
   { id: "channels", title: "路由策略", detail: families.filter(family => draft.value?.channels[family].enabled).map(family => family === "ipv4" ? "IPv4" : "IPv6").join(" / ") || "尚未启用通道" },
   { id: "review", title: "预检与应用", detail: currentPreview.value ? "当前草稿已通过预检" : "检查变更后确认应用" },
 ]);
-function focusWorkflowStep(id: string): void {
-  const target = form.value?.querySelector<HTMLElement>(`[data-workflow-section="${id}"]`);
-  target?.scrollIntoView({ behavior: scrollBehavior(), block: "start" });
-  target?.focus({ preventScroll: true });
-}
+const { currentSection, focusWorkflowStep } = useEditorNavigation(form);
 function comparisonSummary(value: BgpSession | typeof draft.value) {
   if (!value) return "会话尚未配置";
   const { protocolName, enabled, localAddress, localAsn, localPort, channels, bgp } = value;
@@ -653,10 +649,10 @@ onBeforeUnmount(() => {
     <div v-if="unavailable" class="empty-state"><strong>{{ unavailableTitle }}</strong><button class="secondary-button" type="button" @click="openPeerResources">前往资源管理</button></div>
 
     <form v-else-if="draft && peer" ref="form" novalidate :aria-busy="applyPending" :inert="applyPending" @submit.prevent="preview(false)">
-      <ProtocolWorkflow label="eBGP 配置步骤" :steps="workflowSteps" @select="focusWorkflowStep" />
+      <ProtocolWorkflow label="eBGP 配置步骤" :steps="workflowSteps" :current="currentSection" @select="focusWorkflowStep" />
       <section class="protocol-config-section" data-workflow-section="basics" tabindex="-1" aria-label="eBGP 基础连接">
         <div class="protocol-section-title connection-heading">
-          <span>1</span>
+          <UiIcon name="transfer" :size="18" />
           <h3>基础连接</h3>
           <label class="compact-toggle session-enabled-row" title="关闭后不生成该会话的 BGP 配置">
             <span>启用会话</span>
@@ -664,7 +660,11 @@ onBeforeUnmount(() => {
           </label>
         </div>
         <p v-if="!draft.enabled" class="protocol-help">当前会话已停用，应用后不会生成此会话的 BGP 配置。</p>
-        <div class="pair-summary"><div><span>本机</span><strong :title="pairLocal">{{ pairLocal }}</strong></div><i aria-hidden="true"></i><div><span>远端</span><strong :title="pairRemote">{{ pairRemote }}</strong></div></div>
+        <div class="pair-summary">
+          <div><span>本机</span><strong :title="pairLocal">{{ pairLocal }}</strong></div>
+          <UiIcon name="forward" :size="18" />
+          <div><span>远端</span><strong :title="pairRemote">{{ pairRemote }}</strong></div>
+        </div>
         <div class="session-connection-fields">
           <div class="field session-connection-field" data-field="protocolName" :class="{ 'field-invalid': errorField === 'protocolName' }"><label for="protocolName">BIRD 协议名称（自动，可编辑）</label><input id="protocolName" v-model.trim="draft.protocolName" required pattern="[A-Za-z_][A-Za-z0-9_]*" maxlength="64" autocomplete="off" :aria-invalid="errorField === 'protocolName'"></div>
           <div class="field session-connection-field" data-field="localAddress" :class="{ 'field-invalid': errorField === 'localAddress' }"><label for="session-localAddress">本地地址（可选）</label><OptionalTextInput id="session-localAddress" v-model="draft.localAddress" placeholder="自动选择" autocomplete="off" :aria-invalid="errorField === 'localAddress'" /></div>
@@ -674,7 +674,7 @@ onBeforeUnmount(() => {
       </section>
 
       <div class="channel-editors protocol-config-section" data-field="channels" data-workflow-section="channels" tabindex="-1" :class="{ 'field-invalid': errorField === 'channels' }">
-        <div class="protocol-section-title"><span>2</span><div><h3>地址族与路由策略</h3><p>IPv4 / IPv6 独立配置。导入是从远端接收，导出是向远端发布。</p></div></div>
+        <div class="protocol-section-title"><UiIcon name="routes" :size="18" /><div><h3>地址族与路由策略</h3><p>IPv4 / IPv6 独立配置。导入是从远端接收，导出是向远端发布。</p></div></div>
         <AddressFamilyTabs v-model="activeFamily" id-prefix="ebgp" label="BGP Address Family" :channels="draft.channels" />
         <ChannelEditor
           v-for="family in families"
@@ -695,7 +695,7 @@ onBeforeUnmount(() => {
 
       <div class="protocol-config-section" data-field="connectionMode"><BgpOptionsEditor v-model="draft.bgp" /></div>
       <section class="protocol-config-section" data-workflow-section="review" tabindex="-1" aria-label="eBGP 变更确认">
-      <div class="protocol-section-title"><span>3</span><div><h3>预检与应用</h3><p>影响节点：{{ node?.name }}。预检只检查配置，确认应用后才会部署。</p></div></div>
+      <div class="protocol-section-title"><UiIcon name="shield" :size="18" /><div><h3>预检与应用</h3><p>影响节点：{{ node?.name }}。预检只检查配置，确认应用后才会部署。</p></div></div>
       <p class="auth-error session-form-error" role="alert" :hidden="!errorMessage">{{ errorMessage }}</p>
       <p v-if="currentPreview" class="protocol-help" role="status">预检通过 · {{ dirty || !existingSession ? '尚未应用' : '与已保存配置一致' }}</p>
       <details v-if="currentPreview" class="session-change-summary"><summary>查看待应用配置差异</summary><pre>{{ currentPreview.diff || '配置无变化' }}</pre></details>

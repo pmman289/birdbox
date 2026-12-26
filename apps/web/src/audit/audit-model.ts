@@ -1,3 +1,4 @@
+import type { IconName } from "../shared/UiIcon.vue";
 import type { AuditAction, AuditEntry, AuditPage, AuditResult } from "@birdbox/contracts/audit";
 import { auditSemantics, parseAuditPageQuery } from "../../../../packages/contracts/src/audit.js";
 
@@ -28,7 +29,7 @@ const results: Record<AuditResult | AuditEntry["outcome"], Presentation> = {
   commit_unknown: { label: "提交结果未知", tone: "warning", guidance: "控制器未能确认提交结果。请先核对最新配置、凭据或登录状态，避免重复提交。" },
   rolled_back: { label: "失败已回滚", tone: "error", guidance: "本次变更失败，控制器已完成回滚。请核对节点状态后重新预检。" },
   rollback_pending: { label: "回滚未完成", tone: "warning", guidance: "部分节点仍需恢复。请先检查恢复进度和节点状态。" },
-  accepted: { label: "已受理", tone: "accepted", guidance: "控制器已接收升级任务。请在批量升级进度中查看各节点结果。" },
+  accepted: { label: "已受理", tone: "accepted", guidance: "控制器已接收升级任务。请在节点详情或批量升级进度中核对实际运行版本。" },
 };
 
 export function resultPresentation(event: Pick<AuditEntry, "result" | "outcome">): Presentation {
@@ -48,6 +49,20 @@ const resources = new Map([
   ["statics", "Static"], ["directs", "Direct"], ["kernels", "Kernel"], ["pipes", "Pipe"],
   ["source-policies", "源地址策略"], ["rpki", "RPKI"],
 ]);
+
+export function operationIcon({ path }: Pick<AuditEntry, "path">): IconName {
+  switch (path.split("/")[2]) {
+    case "auth": return "lock";
+    case "agent": return "arrowUp";
+    case "nodes": return "server";
+    case "ospf": return "topology";
+    case "ibgp-domains": return "network";
+    case "peers":
+    case "sessions": return "globe";
+    case "rpki": return "shield";
+    default: return "policy";
+  }
+}
 
 export function operationLabel({ method, path, action: intent }: Pick<AuditEntry, "method" | "path" | "action">): string {
   if (intent) return actionLabels[intent];

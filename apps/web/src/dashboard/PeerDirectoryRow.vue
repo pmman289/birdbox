@@ -18,7 +18,7 @@ defineEmits<{ select: []; edit: []; details: []; routes: []; move: [step: number
     <button type="button" class="peer-pick" :aria-pressed="selected" :disabled="loading"
       @click="$emit('select')" @keydown.down.prevent="$emit('move', 1)" @keydown.up.prevent="$emit('move', -1)">
       <span class="ebgp-peer-row-main">
-        <strong>{{ peer.name }}</strong>
+        <strong><UiIcon name="globe" :size="17" />{{ peer.name }}</strong>
         <span class="status-pill" :class="presentation.className">{{ presentation.label }}</span>
       </span>
       <span class="ebgp-peer-row-meta"><code>{{ peer.address }}</code><span>AS{{ peer.asn }}</span></span>
@@ -32,9 +32,9 @@ defineEmits<{ select: []; edit: []; details: []; routes: []; move: [step: number
       </span>
     </button>
     <div class="ebgp-peer-row-actions">
-      <button type="button" :disabled="!routes" @click="$emit('routes')">路由</button>
-      <button type="button" :disabled="!peer.session" @click="$emit('details')">协议详情</button>
-      <button type="button" :disabled="loading" @click="$emit('edit')">编辑配置</button>
+      <button type="button" :disabled="!routes" @click="$emit('routes')"><UiIcon name="routes" :size="14" />路由</button>
+      <button type="button" :disabled="!peer.session" @click="$emit('details')"><UiIcon name="activity" :size="14" />协议详情</button>
+      <button type="button" :disabled="loading" @click="$emit('edit')"><UiIcon name="edit" :size="14" />编辑配置</button>
     </div>
   </li>
 </template>

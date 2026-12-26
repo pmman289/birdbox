@@ -1,6 +1,40 @@
 /* Match controls to the width of the actual editor, including side-by-side iBGP. */
 .protocol-step-number { background: var(--accent-soft); }
-.session-section .protocol-config-section { padding-block: 14px; }
+.session-section .protocol-config-section { padding-block: 20px; gap: 16px; scroll-margin-top: 10px; }
+.session-section .protocol-section-title > svg { color: var(--accent); margin-top: 3px; }
+.session-section .protocol-section-title h3 { font-size: 16px; }
+.session-section .protocol-workflow {
+  margin: 0 calc(-1 * var(--panel-inset)); padding: 8px var(--panel-inset);
+  background: var(--surface); z-index: 2; border-bottom: 1px solid var(--line);
+}
+.session-section .protocol-workflow + .protocol-config-section { border-top: 0; }
+.protocol-workflow ol.tracked {
+  position: relative; background: var(--segmented); gap: 0; padding: 4px; border-radius: 10px;
+}
+.protocol-workflow .tracked::before {
+  content: ""; position: absolute; inset: 4px auto 4px 4px; width: calc((100% - 8px) / 3);
+  background: var(--surface); border-radius: 7px; box-shadow: 0 1px 4px #031e2821;
+  transform: translateX(calc(100% * var(--step))); transition: transform 320ms var(--ease);
+}
+.protocol-workflow .tracked button {
+  position: relative; border: none; background: transparent; justify-content: center;
+  min-height: 38px; padding: 6px; color: var(--muted);
+}
+.protocol-workflow .tracked button:is([aria-current], :hover, :focus-visible) { color: var(--accent); background: transparent; }
+.protocol-workflow .tracked button > span:nth-child(2) { flex: 0 1 auto; }
+.protocol-workflow .tracked .protocol-step-number {
+  background: var(--surface); color: var(--ink-soft); flex-basis: 21px; height: 21px;
+  transition: color var(--motion-base), background-color var(--motion-base);
+}
+.protocol-workflow .tracked [aria-current] .protocol-step-number { color: white; background: var(--accent-action); }
+@media (min-height: 590px) {
+  .session-section .protocol-workflow { position: sticky; top: 0; }
+  .session-section .protocol-config-section { scroll-margin-top: 64px; }
+  .session-section :is(input, select, textarea, summary) { scroll-margin-block: 80px 110px; }
+}
+@media (min-width: 1081px) and (min-height: 590px) {
+  .session-section .protocol-workflow { top: calc(-1 * var(--panel-inset)); }
+}
 .session-section .connection-heading { align-items: center; }
 .session-section .session-enabled-row { margin-left: auto; min-height: 34px; gap: 12px; }
 .session-connection-fields {
@@ -12,7 +46,17 @@
 .session-section [data-field="connectionMode"] .session-options { padding-top: 0; border-top: 0; }
 .session-section .protocol-action-bar { padding-block: 10px; }
 .session-section .protocol-action-state { overflow-wrap: anywhere; line-height: 1.5; }
-.session-section .pair-summary strong { overflow-wrap: anywhere; white-space: normal; }
+.pair-summary {
+  display: grid; grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
+  align-items: center; gap: 10px; border-radius: 9px; padding: 12px 14px;
+  background: var(--surface-soft); border: 1px solid var(--line);
+}
+.pair-summary span { color: var(--muted); font-size: 12px; }
+.pair-summary strong {
+  display: block; margin-top: 4px; font: 600 12px/1.55 var(--font-mono); overflow-wrap: anywhere;
+}
+.pair-summary div:last-child { text-align: right; }
+.pair-summary svg { color: var(--accent); }
 .session-target {
   display: flex;
   flex-wrap: wrap;
@@ -23,7 +67,8 @@
   line-height: 1.5;
   overflow-wrap: anywhere;
 }
-.session-target code { font-size: 12px; color: var(--accent); }
+.session-section .session-target { margin: -6px 0 8px; }
+.session-target code { font: 12px var(--font-mono); color: var(--accent); }
 .session-apply-dialog .session-target { font-weight: 650; margin-bottom: 10px; }
 .session-peer-comparison {
   display: grid;
@@ -61,8 +106,12 @@
   .ibgp-form-grid { grid-template-columns: minmax(0, 1fr); }
 }
 @container (max-width: 383px) {
+  .pair-summary { grid-template-columns: 1fr; gap: 9px; }
+  .pair-summary > div { display: grid; grid-template-columns: auto 1fr; gap: 10px; align-items: baseline; }
+  .pair-summary strong { margin-top: 0; }
+  .pair-summary div:last-child { text-align: left; }
+  .pair-summary svg { display: none; }
   .session-section .protocol-step-number { display: none; }
-  .session-section .protocol-workflow ol { gap: 6px; }
   .session-section .protocol-workflow button { min-height: 38px; padding-inline: 2px; text-align: center; }
   .session-section .protocol-workflow strong { font-size: 11px; }
   .session-section .protocol-action-state { font-size: 11px; }

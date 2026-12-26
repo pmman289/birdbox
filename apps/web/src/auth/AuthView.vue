@@ -178,7 +178,7 @@ onBeforeUnmount(() => {
       <ThemeToggle :theme="theme" @toggle="emit('toggleTheme')" />
     </header>
     <div class="auth-artwork" aria-hidden="true">
-      <FlightMap />
+      <FlightMap v-if="visible" />
     </div>
     <div class="auth-content">
       <div v-if="connectionError" class="auth-panel">

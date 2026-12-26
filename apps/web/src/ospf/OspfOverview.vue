@@ -51,14 +51,14 @@ const warningCount = computed(() => warnings.value.length);
 const enabledNodes = computed(() => props.nodes.filter(node => node.tone !== "off"));
 const checkedNodes = computed(() => enabledNodes.value.filter(node => node.counts));
 const neighborCount = computed(() => checkedNodes.value.reduce((total, node) => total + (node.counts?.neighbors ?? 0), 0));
-const routeCount = computed(() => checkedNodes.value.some(node => node.counts?.routes != null)
-  ? checkedNodes.value.reduce((total, node) => total + (node.counts?.routes ?? 0), 0) : null);
+const routeCounts = computed(() => checkedNodes.value.flatMap(node => node.counts?.routes ?? []));
+const routeCount = computed(() => !props.ready || !routeCounts.value.length ? null
+  : routeCounts.value.reduce((total, count) => total + count, 0));
 const hasRuntime = computed(() => props.ready && checkedNodes.value.length > 0);
-const runtimeNote = computed(() => {
-  if (!hasRuntime.value) return "暂无运行数据";
-  if (checkedNodes.value.length < enabledNodes.value.length) return `已统计 ${checkedNodes.value.length} / ${enabledNodes.value.length} 个启用节点`;
-  return null;
-});
+function coverage(reported: number, label: string) {
+  if (!props.ready || !reported) return "暂无运行数据";
+  return reported < enabledNodes.value.length ? `已统计 ${reported} / ${enabledNodes.value.length} 个启用节点` : label;
+}
 const statusLabel = computed(() => {
   if (props.loadingState === "loading") return "正在加载";
   if (props.loadingState === "error") return "加载失败";
@@ -135,19 +135,19 @@ const configLabel = computed(() => {
     <div id="ospfHealth" class="ospf-health-grid" aria-label="OSPF 健康总览">
       <article class="ospf-health-card" :class="{ warning: warningCount > 0 || loadingState === 'error' }">
         <span><UiIcon name="activity" :size="16" />域状态</span>
-        <strong>{{ statusLabel }}</strong><small>已生效 {{ nodes.length }} 个成员 · 启用 {{ enabledNodes.length }} 个</small>
+        <strong :key="statusLabel">{{ statusLabel }}</strong><small>已生效 {{ nodes.length }} 个成员 · 启用 {{ enabledNodes.length }} 个</small>
       </article>
       <article class="ospf-health-card">
         <span><UiIcon name="network" :size="16" />邻居</span>
-        <strong>{{ hasRuntime ? neighborCount.toLocaleString("zh-CN") : "—" }}</strong><small>{{ runtimeNote ?? "已生效节点汇总" }}</small>
+        <strong :key="hasRuntime ? neighborCount : 'pending'">{{ hasRuntime ? neighborCount.toLocaleString("zh-CN") : "—" }}</strong><small>{{ coverage(checkedNodes.length, "已生效节点汇总") }}</small>
       </article>
       <article class="ospf-health-card">
         <span><UiIcon name="routes" :size="16" />OSPF 路由</span>
-        <strong>{{ hasRuntime && routeCount !== null ? routeCount.toLocaleString("zh-CN") : "—" }}</strong><small>{{ runtimeNote ?? "v2 / v3 合计" }}</small>
+        <strong :key="routeCount ?? 'pending'">{{ routeCount?.toLocaleString("zh-CN") ?? "—" }}</strong><small>{{ coverage(routeCounts.length, "v2 / v3 合计") }}</small>
       </article>
       <article class="ospf-health-card" :class="{ warning: dirty || storedDraft }">
         <span><UiIcon name="layers" :size="16" />配置状态</span>
-        <strong>{{ configLabel }}</strong>
+        <strong :key="configLabel">{{ configLabel }}</strong>
         <small>{{ !ready ? "等待域数据" : dirty || storedDraft ? "预检后再应用" : domainId ? "与已保存配置一致" : "新建域" }}</small>
       </article>
     </div>

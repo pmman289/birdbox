@@ -162,21 +162,12 @@ export function useControllerStatus(
     }
     return { status: data.status, text: `${data.onlineNodes}/${data.totalNodes} 节点在线 · ${data.normalSessions}/${data.activeSessions} 会话正常` };
   });
-  const details = computed(() => {
-    const nodes = dashboard.value?.health.nodeStatuses?.map(node => {
-      if (node.status === "error") {
-        const reason = node.error || (!node.reachable ? "节点不可达" : "BIRD 未运行");
-        return `${node.name} · ${reason}`;
-      }
-      if (node.status === "warning") return `${node.name} · 在线，${node.activeSessions - node.normalSessions} 个会话异常`;
-      return node.name + " · 在线" + (node.version ? " · " + node.version : "");
-    }) ?? [];
-    if (warning.value) nodes.unshift(warning.value);
-    return nodes.length ? nodes : [dashboard.value ? "添加节点后，可在这里查看连接状态。" : "正在读取受管节点…"];
-  });
   function retry(): void {
     if (controllerError.value || recovery.value !== "idle") void check();
     if (recovery.value === "idle") void refresh();
   }
-  return { dashboard, health, details, warning, loading, refresh, retry, dashboardError };
+  // A failure on another node does not invalidate the open node's own runtime.
+  const stale = computed(() => Boolean(dashboardError.value || controllerError.value || runtimeError.value
+    || inventoryChanged.value || selectionLost.value));
+  return { dashboard, health, warning, loading, refresh, retry, dashboardError, stale };
 }
