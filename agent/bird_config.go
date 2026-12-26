@@ -186,11 +186,13 @@ func birdPaths(params map[string]any) (mode, mainPath, generatedPath, socketPath
 	return
 }
 
-func runBirdCheck(parent context.Context, mode, generated, socket string) commandResult {
+const unsupportedLegacyAgent = "整文件 Agent 不能确认运行实例已加载配置，请按节点运维文档迁移到 Include 模式"
+
+func runBirdCheck(parent context.Context, mode, _ string, socket string) commandResult {
 	if mode == "include" {
 		return runBirdcConfigure(parent, socket, "configure check")
 	}
-	return runCommand(parent, "bird", []string{"-p", "-c", generated}, 120*time.Second, 8*1024*1024)
+	return commandResult{code: "AGENT_INCLUDE_REQUIRED", stderr: unsupportedLegacyAgent}
 }
 
 // prepareIncludeValidationConfig creates an isolated include graph for a
@@ -275,11 +277,13 @@ func stageBirdTask(parent context.Context, params map[string]any, r result) resu
 		r.Stderr, r.Code = err.Error(), "INVALID_STAGE"
 		return r
 	}
-	if mode == "include" {
-		if err = requireIncludeConfig(main, generated); err != nil {
-			r.Stderr, r.Code = err.Error(), "STAGE_FAILED"
-			return r
-		}
+	if mode != "include" {
+		r.Stderr, r.Code = unsupportedLegacyAgent, "AGENT_INCLUDE_REQUIRED"
+		return r
+	}
+	if err = requireIncludeConfig(main, generated); err != nil {
+		r.Stderr, r.Code = err.Error(), "STAGE_FAILED"
+		return r
 	}
 	bundle, err := parseBirdBundle(params)
 	if err != nil {
@@ -300,9 +304,6 @@ func stageBirdTask(parent context.Context, params map[string]any, r result) resu
 	if err != nil {
 		r.Stderr, r.Code = err.Error(), "STAGE_FAILED"
 		return r
-	}
-	if mode == "legacy" {
-		main = ""
 	}
 	check := runIncludeBirdCheckWith(parent, runCommandInDir, main, generated, bundle, base, gid)
 	r.Stdout, r.Stderr, r.OK, r.Code = check.stdout, check.stderr, check.ok, check.code

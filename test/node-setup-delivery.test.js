@@ -91,7 +91,7 @@ test("SSH installer uses one public key snapshot and stages only restricted keys
 for (const committed of [false, true]) {
   test(`an SSH installer follows the committed promotion even when cleanup fails (committed: ${committed})`, async () => {
     const { service } = await fixture(sshNode, {
-      agentBroker: { status: () => ({ connected: true }) },
+      agentBroker: { currentRegistration: () => ({ isCurrent: () => true }) },
       deploymentService: {
         async applyPrepared() { throw Object.assign(new Error("cleanup failed"), { deployment: { applied: committed } }); },
       },

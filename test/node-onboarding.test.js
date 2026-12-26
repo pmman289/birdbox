@@ -663,9 +663,14 @@ test("node decommission acquires the node operation lock before remote cleanup",
   const nodes = [{ id: "locked", name: "Locked", transport: "agent", routerId: "192.0.2.1", deploymentMode: "include", mainConfigPath: "/etc/bird/bird.conf", generatedConfigPath: "/var/lib/birdbox/generated.conf", socketPath: "/run/bird/bird.ctl" }];
   let inventory = validateInventory({ version: 28, nodes, peers: [], defines: [], functions: [], filters: [], rpki: [], staticProtocols: [], directProtocols: [], kernelProtocols: [], sourcePolicies: [], sessions: [], ibgpDomains: [], ospfDomains: [], ospfLayout: {} });
   const locked = [];
-  const store = { read: async () => inventory, revisionOf: () => 1, replace: async () => assert.fail("unexpected commit") };
+  const database = new MemoryDatabase();
+  await database.createState("inventory", inventory);
+  const store = new InventoryStore({
+    database, dataDir: "/unused", nodesPath: "/unused/nodes.json", legacySessionPath: "/unused/session.json",
+  });
+  store.replace = async () => assert.fail("unexpected commit");
   const deploymentService = new DeploymentService({
-    store, database: new MemoryDatabase(),
+    store, database,
     withNodeOperationLock: async (id, operation) => { locked.push(id); return operation(); },
     configForNode: () => ({ main: "current", resources: [] }),
     emptyConfigForNode: () => ({ main: "", resources: [] }),
@@ -739,7 +744,8 @@ test("failed Agent creation publishes no new credential and keeps existing setup
 });
 
 test("promotion is based on a single locked inventory snapshot and is idempotent for Agents", async t => {
-  const { broker, store, service, calls } = await agentOnboarding(t);
+  const { broker, store, service, calls, outputs } = await agentOnboarding(t);
+  outputs.set("one:bird.inspect", "BIRD version 2.17.5\n---BIRDBOX---\n");
   await store.mutate(draft => {
     Object.assign(draft.nodes[0], { transport: "ssh", sshHost: "router.example", sshPort: 22, sshUser: "birdbox", sshIdentity: "managed" });
   });
@@ -749,10 +755,10 @@ test("promotion is based on a single locked inventory snapshot and is idempotent
   assert.equal(first.payload.deployment.applied, true);
   assert.equal(first.payload.node.transport, "agent");
   assert.equal(first.payload.node.sshHost, null);
-  assert.deepEqual(calls.map(call => call.method), ["bird.stage", "bird.apply"]);
+  assert.deepEqual(calls.map(call => call.method), ["bird.access", "bird.inspect", "bird.stage", "bird.apply"]);
   const second = await service.promoteToAgent("one");
   assert.equal(second.payload.deployment.applied, false);
-  assert.equal(calls.length, 2);
+  assert.equal(calls.length, 4);
 });
 
 test("committed removal blocks all credentials and pending polls during a credential database failure", async t => {

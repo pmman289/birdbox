@@ -1,6 +1,7 @@
 import type { NodeOnboardingRpkiRequirement, NodeRuntime } from "../packages/contracts/src/api.js";
 import type { Inventory, ManagedNode } from "../packages/contracts/src/inventory.js";
 import { checkIncludeNodeAccess, inspectNode, normalizeNode } from "./bird.js";
+import { activeConfigPath, normalizeAbsolutePath, RUNTIME } from "./bird-normalize-common.js";
 import { validateManagedPaths } from "./bird-include.js";
 import { fail, record } from "./errors.js";
 import { redactDiagnostic } from "./secret-redaction.js";
@@ -13,7 +14,7 @@ export type ManagedSshNode = ManagedNode & {
   sshIdentity: "managed";
   deploymentMode: "include";
 };
-export type ManagedAgentNode = ManagedNode & { transport: "agent" };
+export type ManagedAgentNode = ManagedNode & { transport: "agent"; deploymentMode: "include" };
 
 function normalizeSshNode(inputValue: unknown): ManagedNode {
   const input = record(inputValue, "节点参数不能为空");
@@ -34,8 +35,30 @@ export function normalizeAgentNode(inputValue: unknown, id = "node_onboarding"):
     sshUser: null,
     sshIdentity: "default",
   });
+  if (node.deploymentMode !== "include") {
+    fail(400, "Agent 接入只支持 Include。旧整文件节点请先按节点运维文档拆分主配置和受管片段", "AGENT_INCLUDE_REQUIRED");
+  }
   validateManagedPaths(node);
   return node as ManagedAgentNode;
+}
+
+/** Legacy SSH operates on the controller's runtime path. Its saved system
+ * mainConfigPath is unrelated and must never receive the whole managed file.
+ * The operator splits that running configuration before installing Agent. */
+export function agentUpgradeTarget(previous: ManagedNode): ManagedAgentNode {
+  if (previous.transport !== "ssh") fail(409, "只有 SSH 节点可以切换到 Agent");
+  if (previous.deploymentMode === "include") {
+    return normalizeAgentNode({ ...previous, transport: "agent" }, previous.id);
+  }
+  const main = activeConfigPath(previous);
+  const socket = normalizeAbsolutePath(RUNTIME.socketPath, "BIRD 控制套接字", "");
+  if (previous.generatedConfigPath !== main || previous.socketPath !== socket) {
+    fail(409, "旧 SSH 节点保存的路径或 Socket 与运行实例不符。请先核对旧实例，按节点运维文档迁移到独立 Include 节点", "LEGACY_INSTANCE_MISMATCH");
+  }
+  return normalizeAgentNode({
+    ...previous, transport: "agent", deploymentMode: "include",
+    mainConfigPath: main, generatedConfigPath: main + ".agent.conf", socketPath: socket,
+  }, previous.id);
 }
 
 export function normalizeOnboardingNode(inputValue: unknown, id = "node_onboarding"): ManagedSshNode | ManagedAgentNode {

@@ -26,6 +26,11 @@ function candidate(value: unknown): Inventory {
 
 type OspfDrafts = Record<string, OspfSavedDraft>;
 
+function nextDraftTimestamp(previous?: OspfSavedDraft): string {
+  const earliest = previous ? Date.parse(previous.savedAt) + 1 : 0;
+  return new Date(Math.max(Date.now(), earliest || 0)).toISOString();
+}
+
 function checkDraft(drafts: OspfDrafts, id: string, savedAt?: unknown): OspfSavedDraft | undefined {
   const draft = Object.hasOwn(drafts, id) ? drafts[id] : undefined;
   if (savedAt !== undefined && savedAt !== (draft?.savedAt ?? null)) {
@@ -178,10 +183,28 @@ export class InventoryStore {
   async saveOspfDraft(domain: OspfDomain, inventoryRevision: number | null, expected?: unknown): Promise<void> {
     await this.database.mutateState<OspfDrafts, void>(`${this.stateKey}_ospf_drafts`, {}, drafts => {
       const previous = checkDraft(drafts, domain.id, expected);
-      const earliest = previous ? Date.parse(previous.savedAt) + 1 : 0;
-      const savedAt = new Date(Math.max(Date.now(), earliest || 0)).toISOString();
+      const savedAt = nextDraftTimestamp(previous);
       return { value: { ...drafts, [domain.id]: { domain, inventoryRevision, savedAt } } };
     });
+  }
+
+  /** Decommission owns every draft referencing the retired node. Include even
+   * an absent row in the CAS so an overlapping insert cannot leave a dangling
+   * membership. Unrelated drafts keep their individual edit versions. */
+  async prepareOspfDraftUpdates(current: Inventory, update: (domain: OspfDomain) => OspfDomain): Promise<StateReplacement> {
+    const revision = this.revisionOf(current);
+    if (revision === null) fail(409, "无法确认库存版本，请刷新后重试", "STATE_CONFLICT");
+    const key = `${this.stateKey}_ospf_drafts`;
+    const record = await this.database.readState<OspfDrafts>(key);
+    const drafts = { ...record?.value };
+    for (const [id, previous] of Object.entries(drafts)) {
+      const domain = update(previous.domain);
+      if (domain === previous.domain) continue;
+      // A stale draft must still be reviewed against the intervening changes.
+      const inventoryRevision = previous.inventoryRevision === revision ? revision + 1 : previous.inventoryRevision;
+      drafts[id] = { ...previous, domain, inventoryRevision, savedAt: nextDraftTimestamp(previous) };
+    }
+    return { key, expectedRevision: record?.revision ?? 0, value: drafts };
   }
 
   /** Stash the expected revision before any remote work. Applying a domain

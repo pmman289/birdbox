@@ -89,6 +89,10 @@ apply_bird_include() {
     :
   else
     [ "$?" -eq 1 ] || { echo "无法检查 BIRD 主配置" >&2; return 1; }
+    if [ "\${1:-}" = existing ]; then
+      echo "旧运行实例缺少已准备的 Include，请先恢复拆分后的主配置" >&2
+      return 1
+    fi
     BACKUP_CANDIDATE=$(mktemp "$MAIN_CONFIG.birdbox.XXXXXX")
     if ! cp -p "$MAIN_CONFIG" "$BACKUP_CANDIDATE"; then
       rm -f "$BACKUP_CANDIDATE"

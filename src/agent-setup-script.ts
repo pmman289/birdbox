@@ -2,6 +2,7 @@ import type { NodeOnboardingRpkiRequirement } from "../packages/contracts/src/ap
 import type { ManagedNode } from "../packages/contracts/src/inventory.js";
 import { parsePublicUrl } from "./controller-settings.js";
 import { fail } from "./errors.js";
+import { includeChecks } from "./bird-include.js";
 import { birdIncludeTransaction, setupPreamble, shellSingleQuote } from "./setup-script-common.js";
 import { backupAgent, installGuard } from "./agent-setup-script-transaction.js";
 
@@ -193,12 +194,19 @@ export function agentSetupScript(
 
 export function prepareAgentSetup(
   node: ManagedNode, controllerUrl: string, requirements: readonly NodeOnboardingRpkiRequirement[],
+  existingInclude = false,
 ) {
+  if (node.deploymentMode !== "include") fail(400, "Agent 安装只支持 Include 模式", "AGENT_INCLUDE_REQUIRED");
   const { includeLine, script } = setupPreamble(node, requirements);
+  const migration = existingInclude ? [
+    'test -f "$GENERATED_CONFIG" && test ! -L "$GENERATED_CONFIG" || { echo "请先按节点运维文档拆分旧主配置，准备普通文件 $GENERATED_CONFIG" >&2; exit 1; }',
+    ...includeChecks(node),
+  ].join("\n") : "";
   const baseUrl = controllerUrl.replace(/\/+$/, "");
   return (token: string) => ({
     includeLine,
     script: `${script}
+${migration}
 for REQUIRED_COMMAND in birdc awk sed tr mktemp chmod cp mv ln ls chgrp mkdir rm wc; do
   command -v "$REQUIRED_COMMAND" >/dev/null 2>&1 || { echo "缺少 $REQUIRED_COMMAND 命令" >&2; exit 1; }
 done
@@ -248,7 +256,7 @@ ${serviceFiles}
 
 ${backupAgent}
 ${birdIncludeTransaction}
-apply_bird_include
+apply_bird_include${existingInclude ? " existing" : ""}
 
 ${startService}
 `,

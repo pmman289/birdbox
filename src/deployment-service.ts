@@ -36,6 +36,8 @@ export interface DeploymentHooks {
   onlyChanges?: boolean;
   /** Reinstalling a node must also restore unchanged managed Linux rules. */
   resync?: boolean;
+  /** A whole-file SSH migration can only roll back the Agent's fragment. */
+  requireRollbackMarker?: boolean;
   /** Recheck short-lived approval after acquiring every affected node. */
   assertReady?(): void;
   checkNode?(node: ManagedNode): Promise<void>;
@@ -266,6 +268,9 @@ export class DeploymentService {
             const diagnostic = validation.stderr || validation.stdout;
             const message = this.#options.validationError(config.main, diagnostic, `${node.name} 的 BIRD 语法检查失败`);
             throw new DeploymentValidationError(message, validation);
+          }
+          if (hooks.requireRollbackMarker && !validation.rollbackPrepared) {
+            this.#options.fail(409, "整文件 SSH 迁移需要支持事务回滚的 Agent，请先升级 Agent", "AGENT_ROLLBACK_REQUIRED");
           }
           if (validation.rollbackPrepared) (plan.rollbackPreparedNodeIds ??= []).push(node.id);
           delete currentNode.phase;

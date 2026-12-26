@@ -382,3 +382,24 @@ func TestRollbackDigestCompatibility(t *testing.T) {
 		t.Fatal("accepted an incomplete set of digests")
 	}
 }
+
+func TestLegacyAgentCannotClaimAParserOnlyDeployment(t *testing.T) {
+	dir := t.TempDir()
+	generated := filepath.Join(dir, "generated.conf")
+	params := map[string]any{
+		"deploymentMode": "legacy", "mainConfigPath": filepath.Join(dir, "main.conf"), "generatedConfigPath": generated,
+		"socketPath": filepath.Join(dir, "bird.ctl"), "baseDirectory": dir, "config": "reviewed", "deploymentId": "legacy",
+	}
+	if got := stageBirdTask(context.Background(), params, result{}); got.OK || got.Code != "AGENT_INCLUDE_REQUIRED" {
+		t.Fatalf("legacy stage: %+v", got)
+	}
+	if entries, err := os.ReadDir(dir); err != nil || len(entries) != 0 {
+		t.Fatal("legacy stage left side effects")
+	}
+	if got := markBirdStaged(generated, "legacy", result{OK: true}); !got.OK {
+		t.Fatal(got)
+	}
+	if got := (birdConfigCommands{}).change(context.Background(), params, result{}, false); got.OK || got.Code != "APPLY_NOT_STARTED" || !strings.Contains(got.Stderr, "Include") {
+		t.Fatalf("legacy apply: %+v", got)
+	}
+}

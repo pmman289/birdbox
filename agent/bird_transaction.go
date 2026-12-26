@@ -250,6 +250,11 @@ func (commands birdConfigCommands) change(parent context.Context, params map[str
 			return fail(fmt.Errorf("cannot apply a rolled-back deployment"))
 		}
 	}
+	// A legacy stage that never switched can be closed safely. For a real
+	// change the old parser-only path cannot prove a daemon reload.
+	if mode != "include" && !(rollback && record.Staged) {
+		return fail(fmt.Errorf("%s", unsupportedLegacyAgent))
+	}
 	var changes []birdFileChange
 	if rollback {
 		changes, err = prepareBirdRollback(bundle, generated, base, deploymentID)

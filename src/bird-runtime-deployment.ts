@@ -2,7 +2,7 @@ import path from "node:path";
 import type { ManagedNode } from "../packages/contracts/src/inventory.js";
 import { ACTIVE_BIRD_INCLUDE_AWK, activeDeviceCheckCommand, includeChecks, validateManagedPaths } from "./bird-include.js";
 import { APPLY_NOT_STARTED, birdFileTransaction, markDeploymentStaged, pruneStagedVersions, versionName } from "./bird-file-transaction.js";
-import { RUNTIME, activeConfigPath, assertValidation, normalizeNode } from "./bird-normalize-common.js";
+import { activeConfigPath, assertValidation, normalizeNode } from "./bird-normalize-common.js";
 import { configBundle, configResourcePath, type NodeConfigBundle } from "./config-bundle.js";
 import { executeNodeCommand, executeNodeRpc, type NodeCommandResult } from "./node-executor.js";
 
@@ -167,12 +167,19 @@ function executeBirdConfigTask(
   bundle: NodeConfigBundle,
   options: DeploymentTaskOptions,
 ): Promise<NodeCommandResult> {
+  options.signal?.throwIfAborted();
+  // Legacy Agents only ran a parser over a standalone file. They could not
+  // prove that the daemon reloaded it. Do not report a successful deployment.
+  if (node.deploymentMode !== "include") return Promise.resolve({
+    ok: false, stdout: "", code: method === "bird.apply" ? "APPLY_NOT_STARTED" : "AGENT_INCLUDE_REQUIRED",
+    stderr: "旧 Agent 整文件模式无法确认运行实例已加载配置。请核对旧实例，按节点运维文档迁移到 Include",
+  });
   return executeNodeRpc(node, method, {
     deploymentMode: node.deploymentMode,
     mainConfigPath: node.mainConfigPath,
     generatedConfigPath: node.generatedConfigPath,
     socketPath: node.socketPath,
-    baseDirectory: node.deploymentMode === "include" ? path.posix.dirname(node.generatedConfigPath) : RUNTIME.baseDir,
+    baseDirectory: path.posix.dirname(node.generatedConfigPath),
     config: bundle.main,
     resources: bundle.resources,
     removedResources: bundle.removedResources ?? [],

@@ -6,7 +6,7 @@ import { assertPreviewRevision } from "./config-preflight.js";
 import type { WithDeploymentLock } from "./deployment-coordinator.js";
 import { NodeSetupDelivery } from "./node-setup-delivery.js";
 import {
-  globalRpkiFileRequirements, inspectOnboardingNode, normalizeAgentNode, normalizeOnboardingNode,
+  agentUpgradeTarget, globalRpkiFileRequirements, inspectOnboardingNode, normalizeOnboardingNode,
   onboardingValidationError, type ManagedAgentNode,
 } from "./node-onboarding-checks.js";
 import { ExpiringCache } from "./expiring-cache.js";
@@ -15,7 +15,7 @@ import type { ChangeEvent } from "../packages/contracts/src/api.js";
 import type { Inventory, ManagedNode } from "../packages/contracts/src/inventory.js";
 import { validateInventory } from "./bird.js";
 import type { DeploymentService } from "./deployment-service.js";
-import { forgetNode, removeNode } from "./node-removal.js";
+import { detachOspfMember, forgetNode, removeNode } from "./node-removal.js";
 import { fail, type PublicError } from "./errors.js";
 import {
   configBundleForNode,
@@ -93,6 +93,11 @@ export class NodeOnboardingService {
         const inventory = await this.#options.store.read();
         const existing = inventory.nodes.find(item => item.id === node.id);
         if (existing?.transport === "local") fail(409, "本地节点不能申请 Agent 凭据");
+        if (existing?.deploymentMode === "legacy") {
+          fail(409, existing.transport === "ssh"
+            ? "请使用旧 SSH 节点的升级入口，并先按节点运维文档拆分整文件配置"
+            : "旧 Agent 使用整文件配置，请先按节点运维文档迁移到 Include", "AGENT_INCLUDE_REQUIRED");
+        }
         if (existing?.transport === "agent" && body.rotateCredential !== true) {
           fail(409, `节点 ${existing.name} 已存在，重新生成准备脚本会使当前 Agent 凭据失效。如确需重装，请明确选择重置 Agent 凭据`, "AGENT_CREDENTIAL_EXISTS");
         }
@@ -126,7 +131,18 @@ export class NodeOnboardingService {
       const inventory = await this.#options.store.read();
       const node = findNode(inventory, nodeId);
       if (node.transport !== "ssh") fail(409, "只有旧 SSH 节点可以生成 Agent 升级脚本");
-      return this.#agentScript(normalizeAgentNode({ ...node, transport: "agent" }, node.id), inventory, false);
+      const candidate = agentUpgradeTarget(node);
+      this.#checkUpgradePaths(inventory, node, candidate);
+      return this.#agentScript(candidate, inventory, false);
+    });
+  }
+
+  #checkUpgradePaths(inventory: Inventory, previous: ManagedNode, candidate: ManagedAgentNode) {
+    const targets = new SshTargets(inventory);
+    targets.check(previous);
+    targets.check({
+      ...previous, deploymentMode: "include", mainConfigPath: candidate.mainConfigPath,
+      generatedConfigPath: candidate.generatedConfigPath, socketPath: candidate.socketPath,
     });
   }
 
@@ -138,11 +154,19 @@ export class NodeOnboardingService {
       const previous = findNode(current, nodeId);
       if (previous.transport === "agent") return { status: 200, payload: { node: previous, inventory: current, deployment: { applied: false, nodeIds: [], nodes: [], sessions: [] }, events: this.#options.getEvents() } };
       if (previous.transport !== "ssh") fail(409, "只有 SSH 节点可以切换到 Agent");
-      if (!agentBroker.status(nodeId)?.connected) fail(409, "Agent 尚未注册，不能切换管理方式");
-      const candidate = normalizeAgentNode({ ...previous, transport: "agent", deploymentMode: "include" }, nodeId);
+      const candidate = agentUpgradeTarget(previous);
+      this.#checkUpgradePaths(current, previous, candidate);
+      const registration = agentBroker.currentRegistration(nodeId);
+      if (!registration) fail(409, "Agent 尚未注册，不能切换管理方式");
       const inventory = validateInventory({ ...current, nodes: current.nodes.map(node => node.id === nodeId ? candidate : node) });
       const { state, deployment } = await onCommitted(
-        () => deploymentService.applyPrepared(current, inventory, [nodeId]),
+        () => deploymentService.applyPrepared(current, inventory, [nodeId], {
+          async checkNode() {
+            await inspectOnboardingNode(candidate);
+            if (!registration.isCurrent()) fail(409, "Agent 已重新注册，请重新检查连接", "AGENT_REGISTRATION_CHANGED");
+          },
+          requireRollbackMarker: previous.deploymentMode === "legacy",
+        }),
         () => this.#deliveries.evict(nodeId, "ssh"),
       );
       this.#options.addEvent("success", `受管节点 ${candidate.name} 已切换为 Agent`, nodeId);
@@ -267,7 +291,10 @@ export class NodeOnboardingService {
       // locked and journaled until the credential revocation is durable.
       const inventory = force ? forgetNode(current, node) : removeNode(current, node);
       const { state } = await onCommitted(
-        () => deploymentService.applyPrepared(current, inventory, force ? [] : [nodeId], { applyFailureStatus: 500 }),
+        () => deploymentService.applyPrepared(current, inventory, force ? [] : [nodeId], {
+          applyFailureStatus: 500,
+          prepareState: () => store.prepareOspfDraftUpdates(current, domain => detachOspfMember(domain, node)),
+        }),
         () => {
           this.#deliveries.evict(nodeId);
           this.#agentPreviews.deleteWhere(preview => preview.node.id === nodeId);

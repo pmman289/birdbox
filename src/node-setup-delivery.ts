@@ -62,7 +62,8 @@ export class NodeSetupDelivery {
     ensureAgentControllerUrl(this.#base);
     const rpkiRequirements = globalRpkiFileRequirements(inventory);
     // Validate the installer and reserve its delivery ID before rotating a live credential.
-    const render = prepareAgentSetup(node, this.#base, rpkiRequirements);
+    const migration = inventory.nodes.some(item => item.id === node.id && item.transport === "ssh" && item.deploymentMode === "legacy");
+    const render = prepareAgentSetup(node, this.#base, rpkiRequirements, migration);
     const id = newId();
     const token = await agentBroker.issueToken(node.id, { preserveExisting });
     const script = render(token);
