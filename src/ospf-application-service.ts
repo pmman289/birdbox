@@ -180,13 +180,22 @@ export function createOspfApplicationService(operations: DomainOperations): Oper
     },
 
     async deleteOspfDomain(domainId, body = {}) {
-      if (!(await store.read()).ospfDomains.some(item => item.id === domainId)) {
+      const draftOnly = !(await store.read()).ospfDomains.some(item => item.id === domainId);
+      // Older clients rely solely on the revision. New clients also bind the
+      // destructive operation to the type of object the operator confirmed.
+      if (body.draftOnly !== undefined && body.draftOnly !== draftOnly) {
+        fail(409, "OSPF 草稿或运行配置已变化，请重新确认删除范围", "STATE_CONFLICT");
+      }
+      if (draftOnly) {
         return withDeploymentLock(async () => {
           const current = await store.read();
           assertInventoryRevision(body, store.revisionOf(current), "OSPF");
           if (current.ospfDomains.some(item => item.id === domainId)) fail(409, "此域刚刚已应用，请对比后重新删除", "STATE_CONFLICT");
           await store.deleteOspfDraft(domainId, body.draftSavedAt);
-          return { status: 200, payload: { inventory: current, inventoryRevision: store.revisionOf(current), deployment: { applied: false, nodeIds: [], nodes: [], sessions: [] }, events: events() } };
+          return { status: 200, payload: {
+            draft: true, deletedDraftId: domainId, inventory: current, inventoryRevision: store.revisionOf(current),
+            deployment: { applied: false, nodeIds: [], nodes: [], sessions: [] }, events: events(),
+          } };
         });
       }
       const { state, result: domain, deployment } = await mutateResources((draft, current) => {

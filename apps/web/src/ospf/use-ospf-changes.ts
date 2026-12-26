@@ -45,7 +45,7 @@ export function ospfChangeRequest(
   if (operation === "delete") {
     if (!selected) throw new Error("请选择要删除的 OSPF 域");
     return { path: selected, method: "DELETE", payload: {
-      inventoryRevision: draft.inventoryRevision, draftSavedAt: draft.draftSavedAt,
+      inventoryRevision: draft.inventoryRevision, draftSavedAt: draft.draftSavedAt, draftOnly: !active,
     } };
   }
   if (operation === "apply" && (!ticket?.previewId || !ticket.candidateHash)) {

@@ -33,7 +33,10 @@ test("an OSPF apply requires both preview fields and deleting only sends the sel
   assert.throws(() => ospfChangeRequest("delete", draft, null, false), /请选择/);
   assert.deepEqual(ospfChangeRequest("delete", draft, draft.id, true, ticket), {
     path: "/api/ospf/edge%2Frouter", method: "DELETE",
-    payload: { inventoryRevision: 8, draftSavedAt: draft.draftSavedAt },
+    payload: { inventoryRevision: 8, draftSavedAt: draft.draftSavedAt, draftOnly: false },
+  });
+  assert.deepEqual(ospfChangeRequest("delete", draft, draft.id, false).payload, {
+    inventoryRevision: 8, draftSavedAt: draft.draftSavedAt, draftOnly: true,
   });
 });
 
