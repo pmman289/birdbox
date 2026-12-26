@@ -1,10 +1,10 @@
 <script setup lang="ts">
 import FormHeader from "../shared/FormHeader.vue";
+import { useTableCatalog } from "./table-catalog";
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from "vue";
 
 import type { ResourceDeleteResponse, ResourceMutationResponse, StaticMutationRequest, StaticPreviewResponse } from "@birdbox/contracts/api";
 import type {
-  AddressFamily,
   CidrDefine,
   StaticProtocol,
   StaticRoute,
@@ -47,8 +47,7 @@ const nameEdited = ref(false);
 const routeEditorVersion = ref(0);
 const serverPreview = ref<StaticPreviewResponse | null>(null);
 const previewPending = ref(false), previewError = ref("");
-const tableCatalog = ref<Array<{ nodeId: string; name: string; family: AddressFamily }>>([]);
-let previewGeneration = 0, catalogGeneration = 0, previewController: AbortController | null = null, savedSignature = "";
+let previewGeneration = 0, previewController: AbortController | null = null, savedSignature = "";
 
 const { dashboard } = useDashboardStore();
 
@@ -66,6 +65,8 @@ const draft = reactive<StaticDraft>({
   routes: [], table: { name: "master4", source: "existing" }, igpTable: null, checkLink: false,
 });
 
+const { suggestions, notice: tableNotice, load: loadTables, clear: clearTables } =
+  useTableCatalog(() => draft.nodeId ? [draft.nodeId] : []);
 const editing = computed(() => editingId.value !== null);
 const inventory = computed(() => dashboard.value?.inventory ?? null);
 const nodes = computed(() => inventory.value?.nodes ?? []);
@@ -158,8 +159,7 @@ function open(resource: StaticProtocol | null): void {
   savedSignature = signature.value;
   dialog.value?.querySelectorAll("details[open]").forEach(item => item.removeAttribute("open"));
   if (!dialog.value?.open) dialog.value?.showModal();
-  tableCatalog.value = []; const request = ++catalogGeneration;
-  void api<{ tables: typeof tableCatalog.value }>("/api/pipes/tables").then(result => { if (request === catalogGeneration && dialog.value?.open) tableCatalog.value = result.tables; }).catch(() => {});
+  void loadTables();
   dialog.value?.scrollTo({ top: 0 });
   void nextTick(() => { dialog.value?.querySelector(".static-content")?.scrollTo({ top: 0 }); document.querySelector<HTMLInputElement>("#staticLabel")?.focus({ preventScroll: true }); });
 }
@@ -167,7 +167,7 @@ function open(resource: StaticProtocol | null): void {
 function close(): void {
   if (pending.value) return;
   if (signature.value !== savedSignature && !window.confirm("放弃尚未保存的 Static 修改？")) return;
-  catalogGeneration++; invalidatePreview(); dialog.value?.close();
+  clearTables(); invalidatePreview(); dialog.value?.close();
 }
 
 function payload(): StaticMutationRequest {
@@ -190,7 +190,7 @@ function payload(): StaticMutationRequest {
 
 const signature = computed(() => JSON.stringify([draft, action.value, overrides.value]));
 const prefixSignature = computed(() => routeEntries.value.join("\n"));
-const tableSuggestions = computed(() => tableCatalog.value.filter(item => item.nodeId === draft.nodeId && item.family === draft.family));
+
 const policyFunctions = computed(() => inventory.value?.functions.filter(item => item.enabled && resourceAppliesToNode(item, draft.nodeId)) ?? []);
 const policyFilters = computed(() => inventory.value?.filters.filter(item => item.enabled && resourceAppliesToNode(item, draft.nodeId)) ?? []);
 function invalidatePreview() { previewGeneration++; previewController?.abort(); previewController = null; previewPending.value = false; serverPreview.value = null; }
@@ -244,7 +244,7 @@ async function save(): Promise<void> {
     const peerId = dashboard.value?.node?.id === draft.nodeId ? dashboard.value.selectedPeer?.id ?? null : null;
     try { await loadDashboard(draft.nodeId, peerId); } catch { dispatchToast("Static 已应用，请刷新资源列表", "error"); }
     window.dispatchEvent(new CustomEvent("birdbox:resource-tab-select", { detail: { target: "statics" } }));
-    dialog.value?.close();
+    clearTables(); dialog.value?.close();
     dispatchToast(`Static 已${id ? "更新" : "添加"}，${deploymentSummary(result.deployment)}`, "success");
   } catch (error) {
     invalidatePreview();
@@ -266,7 +266,7 @@ async function remove(): Promise<void> {
     const result = await api<ResourceDeleteResponse>(`/api/statics/${encodeURIComponent(resource.id)}`, { method: "DELETE", body: JSON.stringify({ inventoryRevision: revision.value }) });
     try { await loadDashboard(resource.nodeId, dashboard.value?.node?.id === resource.nodeId ? dashboard.value.selectedPeer?.id ?? null : null); } catch { dispatchToast("Static 已删除，请刷新资源列表", "error"); }
     window.dispatchEvent(new CustomEvent("birdbox:resource-tab-select", { detail: { target: "statics" } }));
-    dialog.value?.close();
+    clearTables(); dialog.value?.close();
     dispatchToast(`Static 已删除，${deploymentSummary(result.deployment)}`, "success");
   } catch (error) {
     review.recordConflict(error);
@@ -292,7 +292,7 @@ onMounted(() => {
   window.addEventListener("birdbox:resource-edit", handleEdit);
 });
 onBeforeUnmount(() => {
-  catalogGeneration++; invalidatePreview();
+  clearTables(); invalidatePreview();
   window.removeEventListener("birdbox:resource-create", handleCreate);
   window.removeEventListener("birdbox:resource-edit", handleEdit);
 });
@@ -320,7 +320,8 @@ onBeforeUnmount(() => {
         <section v-if="draft.table" class="protocol-section static-table-settings" aria-labelledby="staticTableTitle">
           <div class="protocol-section-title"><span>2</span><div><h3 id="staticTableTitle">路由表</h3><p>静态路由写入此 BIRD 表，可通过 Pipe 传递到其它表。</p></div></div>
           <div class="dialog-grid"><label class="protocol-form-field">表来源<select v-model="draft.table.source" id="staticTableSource"><option value="existing">引用已有表</option><option value="managed">由 Birdbox 创建</option></select></label><label class="protocol-form-field">写入 BIRD 路由表<input id="staticTable" v-model.trim="draft.table.name" list="staticKnownTables" required placeholder="master4"></label></div>
-          <datalist id="staticKnownTables"><option v-for="item in tableSuggestions" :key="item.name" :value="item.name" /></datalist>
+          <p v-if="tableNotice" role="status" class="protocol-help">{{ tableNotice }}</p>
+          <datalist id="staticKnownTables"><option v-for="name in suggestions[draft.family]" :key="name" :value="name" /></datalist>
           <p class="protocol-help">这是 BIRD 路由表，不是 Linux 内核表编号。停用协议会保留管理表。</p>
         </section>
         <section class="protocol-section" aria-labelledby="staticRoutesTitle">

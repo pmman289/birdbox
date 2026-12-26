@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import FormHeader from "../shared/FormHeader.vue";
-import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from "vue";
+import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, shallowRef, watch } from "vue";
 
 import type { SourcePolicyEditorContext, SourcePolicyPreviewResponse, SourcePolicyManualPlan, SourcePolicyMutationResponse } from "@birdbox/contracts/api";
 import type { PolicyDefine, SourcePolicyEgress } from "@birdbox/contracts/inventory";
@@ -8,6 +8,9 @@ import type { PolicyDefine, SourcePolicyEgress } from "@birdbox/contracts/invent
 import { useDashboardStore, loadDashboard } from "../dashboard/dashboard-store";
 import MultiNodeScopeField from "../shared/MultiNodeScopeField.vue";
 import { api, ApiError } from "../shared/api-client";
+import { planSummary, verifiedPlans, type PlanField } from "./source-policy-plans";
+import SourcePolicyPlanDetails from "./SourcePolicyPlanDetails.vue";
+import { useEditorRecovery } from "./editor-recovery";
 import { copyText } from "../shared/copy-text";
 import { dispatchToast } from "../shared/events";
 import { clearFormValidation, presentFormError, validateForm } from "../shared/form-validation";
@@ -37,13 +40,15 @@ const deleted = ref(false);
 const scopeError = ref(false);
 const importText = ref("");
 const importOpen = ref(false);
-const plans = ref<SourcePolicyManualPlan[]>([]);
+const plans = shallowRef<ReturnType<typeof planSummary>[]>([]);
+const confirmedPlans = shallowRef(new Map<string, SourcePolicyManualPlan>());
 const selectedPlanIndex = ref(0);
 const previewPending = ref(false);
 const previewError = ref("");
 const reviewed = ref<SourcePolicyPreviewResponse | null>(null);
 const inventoryRevision = ref<number | null>(null), contextReady = ref(false), contextPending = ref(false);
-const conflict = ref(false), comparison = ref<SourcePolicyEditorContext | null>(null);
+const recovery = useEditorRecovery<SourcePolicyEditorContext>(() => "source-policies", editingId);
+const { comparison, conflict, status: recoveryStatus } = recovery;
 const initialResource = ref<SourcePolicyEgress | null>(null), savedSignature = ref("");
 let editorGeneration = 0;
 const { dashboard } = useDashboardStore();
@@ -67,21 +72,26 @@ async function loadContext(compare = false): Promise<void> {
   const request = ++editorGeneration;
   contextPending.value = true; previewError.value = "";
   try {
-    const result = await api<SourcePolicyEditorContext>(`/api/source-policies/editor-context${editingId.value ? `?id=${encodeURIComponent(editingId.value)}` : ""}`);
+    const result = await recovery.read();
     if (request !== editorGeneration || !dialog.value?.open) return;
     if (compare || JSON.stringify(result.resource) !== JSON.stringify(initialResource.value)) {
-      invalidatePreview(); comparison.value = result; conflict.value = true;
+      invalidatePreview(); recovery.compare(result);
       previewError.value = "服务端配置已变化。请对比后采用最新配置，或保留草稿重新预检。";
-    } else { inventoryRevision.value = result.inventoryRevision; contextReady.value = true; }
+    } else {
+      inventoryRevision.value = result.inventoryRevision;
+      contextReady.value = true;
+      void refreshPreview();
+    }
   } catch (error) { if (request === editorGeneration) previewError.value = error instanceof Error ? error.message : "读取版本失败"; }
   finally { if (request === editorGeneration) contextPending.value = false; }
 }
 function keepDraft(): void {
   if (!comparison.value) return;
-  if (editingId.value && !comparison.value.resource) { editingId.value = null; savedSignature.value = ""; }
-  else if (comparison.value.resource) savedSignature.value = JSON.stringify(draftFromResource(comparison.value.resource));
+  editingId.value = comparison.value.resource?.id ?? null;
+  if (!comparison.value.resource) savedSignature.value = "";
+  else savedSignature.value = JSON.stringify(draftFromResource(comparison.value.resource));
   initialResource.value = comparison.value.resource; inventoryRevision.value = comparison.value.inventoryRevision;
-  comparison.value = null; conflict.value = false; contextReady.value = true; previewError.value = ""; invalidatePreview();
+  recovery.clear(); contextReady.value = true; previewError.value = ""; invalidatePreview();
   void refreshPreview();
 }
 function adoptRemote(): void { if (comparison.value?.resource) open(comparison.value.resource); }
@@ -98,6 +108,66 @@ const nodes = computed(() => {
 const nodeNames = computed(() => new Map(nodes.value.map((node) => [node.id, node.name])));
 const defines = computed(() => (inventory.value?.defines ?? []).filter((item) => item.type === "cidr4" && item.enabled));
 const selectedPlan = computed(() => plans.value[selectedPlanIndex.value] ?? plans.value[0] ?? null);
+const expired = computed(() => inventoryRevision.value !== null
+  && (dashboard.value?.inventoryRevision ?? 0) > inventoryRevision.value);
+const confirmedPlan = computed(() => {
+  const selected = selectedPlan.value;
+  if (!selected || selected.resourceId !== editingId.value || dirty.value || expired.value || pending.value
+    || conflict.value || contextPending.value || !contextReady.value || inventoryRevision.value === null) return null;
+  return confirmedPlans.value.get(selected.nodeId) ?? null;
+});
+const planTitle = computed(() => {
+  if (confirmedPlan.value) return "已核对的系统规则与配置";
+  if (reviewed.value) return reviewed.value.valid ? "预检通过 · 尚未应用" : "预检未通过 · 不可执行";
+  return "草稿示意 · 尚未预检";
+});
+const canReadPlan = computed(() => editing.value && !dirty.value && !reviewed.value && !conflict.value
+  && !pending.value && !contextPending.value && contextReady.value && !previewPending.value
+  && selectedPlan.value?.management !== "agent" && !confirmedPlan.value);
+
+function acceptReceipt(result: { inventoryRevision: number | null; manualPlans: SourcePolicyManualPlan[] }, id: string, remove = false) {
+  const checked = Array.isArray(result.manualPlans) && verifiedPlans(result.manualPlans, id, remove ? "delete" : "save");
+  if (!checked || !Number.isSafeInteger(result.inventoryRevision) || Number(result.inventoryRevision) <= Number(inventoryRevision.value)) {
+    throw new ApiError("保存回执与预检版本或计划不一致，请核对最新库存。", { unknownOutcome: true });
+  }
+  inventoryRevision.value = result.inventoryRevision;
+  confirmedPlans.value = checked;
+  plans.value = result.manualPlans.map(planSummary);
+  selectedPlanIndex.value = 0;
+}
+
+async function readSavedPlan() {
+  const id = editingId.value;
+  const summary = selectedPlan.value;
+  if (!canReadPlan.value || !id || !summary || summary.resourceId !== id) return;
+  const request = ++previewGeneration;
+  const controller = new AbortController();
+  previewController = controller;
+  previewPending.value = true;
+  previewError.value = "";
+  try {
+    const path = `/api/source-policies/${encodeURIComponent(id)}/plan?nodeId=${encodeURIComponent(summary.nodeId)}`;
+    const { plan } = await api<{ plan: SourcePolicyManualPlan }>(path, { signal: controller.signal });
+    // The plan endpoint returns one node and no revision. Verify that no
+    // inventory commit occurred between opening this editor and reading it.
+    const latest = await recovery.read(controller.signal);
+    if (request !== previewGeneration || !dialog.value?.open) return;
+    if (latest.inventoryRevision !== inventoryRevision.value || JSON.stringify(latest.resource) !== JSON.stringify(initialResource.value)) {
+      invalidatePreview();
+      recovery.compare(latest);
+      previewError.value = "库存已变化，请先核对最新配置，再读取已生效计划。";
+      return;
+    }
+    if (!plan || !verifiedPlans([plan], id, "reconcile") || plan.nodeId !== summary.nodeId
+      || plan.management !== summary.management) throw new Error("计划与已保存的节点不匹配，请刷新后重试。");
+    confirmedPlans.value = new Map(confirmedPlans.value).set(plan.nodeId, plan);
+    plans.value = plans.value.map(item => item.nodeId === plan.nodeId ? planSummary(plan) : item);
+  } catch (error) {
+    if (request === previewGeneration) previewError.value = error instanceof Error ? error.message : "读取已生效计划失败";
+  } finally {
+    if (request === previewGeneration) { previewPending.value = false; previewController = null; }
+  }
+}
 
 function defineEntries(define: PolicyDefine): string {
   return define.type === "expression" ? "" : define.entries.join(", ");
@@ -124,6 +194,8 @@ function invalidatePreview(): void {
   previewTimer = null;
   previewPending.value = false;
   reviewed.value = null;
+  plans.value = [];
+  confirmedPlans.value = new Map();
 }
 
 function draftFromResource(resource: SourcePolicyEgress | null): Draft {
@@ -149,7 +221,7 @@ function setDraft(resource: SourcePolicyEgress | null): void {
 function open(resource: SourcePolicyEgress | null): void {
   if (pending.value) return;
   invalidatePreview();
-  editorGeneration++; contextReady.value = false; conflict.value = false; comparison.value = null;
+  editorGeneration++; contextReady.value = false; inventoryRevision.value = null; recovery.clear();
   initialResource.value = resource ? JSON.parse(JSON.stringify(resource)) as SourcePolicyEgress : null;
   deleted.value = false;
   scopeError.value = false;
@@ -166,8 +238,7 @@ function open(resource: SourcePolicyEgress | null): void {
     const content = dialog.value?.querySelector<HTMLElement>(".source-policy-content"); if (content) content.scrollTop = 0;
     document.querySelector<HTMLInputElement>("#sourcePolicyLabel")?.focus({ preventScroll: true });
   });
-  const loaded = loadContext(), generation = editorGeneration;
-  void loaded.then(() => { if (generation === editorGeneration && contextReady.value && dialog.value?.open) void refreshPreview(); });
+  void loadContext();
 }
 
 
@@ -300,10 +371,10 @@ async function refreshPreview(preflight = false): Promise<void> {
       body: JSON.stringify({ ...payload(), ...(preflight ? {} : { mode: "plan" }), inventoryRevision: inventoryRevision.value, id: editingId.value ?? undefined }),
     });
     if (generation === previewGeneration) {
-      plans.value = response.manualPlans;
+      plans.value = response.manualPlans.map(planSummary);
       selectedPlanIndex.value = 0;
       if (preflight) {
-        reviewed.value = response;
+        reviewed.value = { ...response, manualPlans: [] };
         await nextTick();
         const content = dialog.value?.querySelector<HTMLElement>(".source-policy-content"), panel = dialog.value?.querySelector<HTMLElement>("#sourcePolicyPreflight");
         if (content && panel) content.scrollTop += panel.getBoundingClientRect().top - content.getBoundingClientRect().top;
@@ -313,7 +384,7 @@ async function refreshPreview(preflight = false): Promise<void> {
     if (generation === previewGeneration) {
       plans.value = [];
       previewError.value = error instanceof Error ? error.message : "无法生成草稿预览";
-      if (error instanceof ApiError && error.code === "STATE_CONFLICT") conflict.value = true;
+      recovery.record(error);
       if (preflight) {
         presentFormError(form.value!, error, fieldMappings);
         await nextTick();
@@ -360,18 +431,19 @@ async function save(): Promise<void> {
       method: id ? "PUT" : "POST",
       body: JSON.stringify({ ...candidate.resource, mode: "apply", previewId: candidate.previewId, candidateHash: candidate.candidateHash, inventoryRevision: candidate.inventoryRevision }),
     });
+    if (result.resource?.id !== candidate.resource.id) {
+      throw new ApiError("保存回执与预检资源编号不一致，请核对最新库存。", { unknownOutcome: true });
+    }
+    acceptReceipt(result, candidate.resource.id);
     setDraft(result.resource);
     initialResource.value = structuredClone(result.resource); savedSignature.value = draftSignature.value;
-    inventoryRevision.value = result.inventoryRevision ?? null;
-    plans.value = result.manualPlans;
-    selectedPlanIndex.value = 0;
     await loadDashboard(draft.nodeIds?.[0] ?? dashboard.value?.node?.id ?? null, dashboard.value?.selectedPeer?.id ?? null).catch(() => dispatchToast("操作已成功，请刷新资源列表", "error"));
     window.dispatchEvent(new CustomEvent("birdbox:resource-tab-select", { detail: { target: "sourcePolicies" } }));
     const manual = result.manualPlans.some((plan) => plan.management !== "agent");
     dispatchToast(`${id ? "源地址出口映射已更新" : "源地址出口映射已添加"}；BIRD 与 Agent 系统规则已处理${manual ? "，部分节点仍需按计划执行系统规则" : ""}`, manual ? "" : "success");
   } catch (error) {
     previewError.value = error instanceof Error ? error.message : "应用失败，草稿已保留";
-    if (error instanceof ApiError && error.code === "STATE_CONFLICT") conflict.value = true;
+    recovery.record(error, candidate.resource.id);
     presentFormError(form.value, error, fieldMappings);
     await nextTick(); const content = dialog.value?.querySelector<HTMLElement>(".source-policy-content"); if (content) content.scrollTop = 0;
   } finally {
@@ -381,48 +453,37 @@ async function save(): Promise<void> {
 
 async function remove(): Promise<void> {
   if (pending.value || !contextReady.value || conflict.value) return;
-  const resource = editingId.value ? inventory.value?.sourcePolicies.find((item) => item.id === editingId.value) : null;
+  const resource = initialResource.value;
   if (!resource || !window.confirm(`删除源地址出口映射“${resource.label}”？将同时下发系统规则清理。`)) return;
   pending.value = true;
   invalidatePreview();
   previewError.value = "";
   try {
-    const result = await api<{ manualPlans: SourcePolicyManualPlan[] }>(`/api/source-policies/${encodeURIComponent(resource.id)}`, { method: "DELETE", body: JSON.stringify({ inventoryRevision: inventoryRevision.value }) });
-    plans.value = result.manualPlans;
-    selectedPlanIndex.value = 0;
+    const result = await api<{ inventoryRevision: number | null; manualPlans: SourcePolicyManualPlan[] }>(`/api/source-policies/${encodeURIComponent(resource.id)}`, { method: "DELETE", body: JSON.stringify({ inventoryRevision: inventoryRevision.value }) });
+    acceptReceipt(result, resource.id, true);
     deleted.value = true;
     await loadDashboard(dashboard.value?.node?.id ?? null, dashboard.value?.selectedPeer?.id ?? null).catch(() => dispatchToast("操作已成功，请刷新资源列表", "error"));
     const manual = result.manualPlans.some((plan) => plan.management !== "agent");
     dispatchToast(`映射集已删除，Agent 系统规则已处理${manual ? "，部分节点仍需按计划手工清理" : ""}`, manual ? "" : "success");
   } catch (error) {
     previewError.value = error instanceof Error ? error.message : "删除失败，草稿已保留";
-    if (error instanceof ApiError && error.code === "STATE_CONFLICT") conflict.value = true;
+    recovery.record(error);
     presentFormError(form.value!, error, fieldMappings);
   } finally {
     pending.value = false;
   }
 }
 
-async function copyPlanText(value: string | null, successMessage: string): Promise<void> {
+async function copyPlanText(plan: SourcePolicyManualPlan, field: PlanField): Promise<void> {
+  if (plan !== confirmedPlan.value || plan.management === "agent") return;
+  const value = plan[field];
   if (!value) return;
   try {
     await copyText(value);
-    dispatchToast(successMessage, "success");
+    dispatchToast(field === "systemdUnit" ? "systemd unit 已复制" : "脚本已复制", "success");
   } catch {
     dispatchToast("浏览器不允许访问剪切板，请手动选择脚本复制", "error");
   }
-}
-
-async function copyScript(): Promise<void> {
-  await copyPlanText(selectedPlan.value?.applyScript ?? selectedPlan.value?.cleanupScript ?? null, "脚本已复制");
-}
-
-async function copySystemdUnit(): Promise<void> {
-  await copyPlanText(selectedPlan.value?.systemdUnit ?? null, "systemd unit 已复制");
-}
-
-async function copySystemdInstallScript(): Promise<void> {
-  await copyPlanText(selectedPlan.value?.systemdInstallScript ?? null, "systemd 安装脚本已复制");
 }
 
 function handleCreate(event: CustomEvent<{ kind: string }>): void {
@@ -460,6 +521,7 @@ onBeforeUnmount(() => {
       </FormHeader>
       <div class="form-body source-policy-content">
         <p v-if="previewError" role="alert" class="protocol-notice protocol-error">{{ previewError }}</p>
+        <p v-if="recoveryStatus" role="status" class="protocol-notice">{{ recoveryStatus }}</p>
         <div v-if="!deleted && (conflict || (!contextReady && !contextPending))" class="source-policy-conflict-actions"><button type="button" class="secondary-button" :disabled="contextPending" @click="loadContext(conflict)">加载最新版本并对比</button></div>
         <section v-if="comparison" class="source-policy-comparison"><h3>版本对比 · 本地草稿仍保留</h3><p v-if="editing && !comparison.resource">此映射集已在服务端删除。保留本地草稿后，可作为新资源重新预检。</p><details><summary>打开时的配置</summary><pre>{{ JSON.stringify(initialResource, null, 2) }}</pre></details><details open><summary>服务端最新配置</summary><pre>{{ comparison.resource ? JSON.stringify(comparison.resource, null, 2) : '此映射集已删除' }}</pre></details><details><summary>我的草稿</summary><pre>{{ JSON.stringify(payload(), null, 2) }}</pre></details><div class="source-policy-conflict-actions"><button v-if="comparison.resource" type="button" class="secondary-button" @click="adoptRemote">采用最新配置</button><button type="button" class="secondary-button" @click="keepDraft">{{ editing && !comparison.resource ? '保留草稿并作为新映射预检' : '保留草稿并重新预检' }}</button></div></section>
         <template v-if="!deleted">
@@ -488,28 +550,16 @@ onBeforeUnmount(() => {
           </div>
           <section v-if="reviewed" id="sourcePolicyPreflight" class="protocol-preview" aria-live="polite"><h3>{{ reviewed.valid ? '预检通过 · 请确认变更后应用' : '预检未通过 · 请修正后重试' }}</h3><p>影响 {{ reviewed.configs?.length ?? 0 }} 个节点。表号与规则优先级已绑定到本次候选。</p><details v-for="item in reviewed.configs" :key="item.nodeId" :open="!item.validation.ok"><summary>{{ nodeNames.get(item.nodeId) ?? item.nodeId }} · {{ item.validation.ok ? '通过' : '失败' }}</summary><pre v-if="!item.validation.ok" role="alert">{{ item.validation.stderr || item.validation.stdout }}</pre><pre>{{ item.diff }}</pre><details><summary>完整候选配置（含资源片段）</summary><pre>{{ item.config }}</pre></details></details></section>
           <section class="source-policy-preview full-width" aria-labelledby="sourcePolicyPreviewTitle">
-            <div class="source-policy-section-head"><div><h3 id="sourcePolicyPreviewTitle">{{ reviewed ? '已预检的系统规则与配置' : '草稿示意 · 尚未预检' }}</h3><small>Agent 节点的系统规则随应用同步。草稿示意的自动分配结果以正式预检为准。<span v-if="previewPending">正在生成…</span></small></div><select v-if="plans.length > 1" v-model.number="selectedPlanIndex" aria-label="选择节点"><option v-for="(plan, index) in plans" :key="plan.nodeId" :value="index">{{ plan.nodeName }}</option></select></div>
+            <div class="source-policy-section-head"><div><h3 id="sourcePolicyPreviewTitle">{{ planTitle }}</h3><small>Agent 节点的系统规则随应用同步。草稿示意的自动分配结果以正式预检为准。<span v-if="previewPending">正在生成…</span></small></div><select v-if="plans.length > 1" v-model.number="selectedPlanIndex" aria-label="选择节点"><option v-for="(plan, index) in plans" :key="plan.nodeId" :value="index">{{ plan.nodeName }}</option></select></div>
             <div v-if="selectedPlan" class="source-policy-plan">
-              <div class="source-policy-plan-status"><strong>{{ selectedPlan.nodeName }}</strong><span>{{ selectedPlan.management === "agent" ? "Agent 自动下发" : selectedPlan.management === "local" ? "本机手工执行系统规则" : "旧 SSH 手工" }}</span><span>{{ selectedPlan.managedRules.length }} 条系统规则</span></div>
+              <div class="source-policy-plan-status"><strong>{{ selectedPlan.nodeName }}</strong><span>{{ selectedPlan.management === "agent" ? "Agent 自动下发" : selectedPlan.management === "local" ? "本机手工执行系统规则" : "旧 SSH 手工" }}</span><span>{{ selectedPlan.rules }} 条系统规则</span></div>
               <p v-if="selectedPlan.warning" class="form-error" role="alert">{{ selectedPlan.warning }}</p>
-              <div class="source-policy-code-grid">
-                <div><div class="source-policy-code-head"><span>BIRD 配置片段</span></div><pre>{{ selectedPlan.birdConfig || "删除后不再生成 BIRD 片段" }}</pre></div>
-                <div v-if="selectedPlan.management !== 'agent' && selectedPlan.platform === 'linux'"><div class="source-policy-code-head"><span>Linux root 脚本</span><button class="secondary-button compact-command" type="button" :disabled="!(selectedPlan.applyScript || selectedPlan.cleanupScript)" @click="copyScript">复制脚本</button></div><pre>{{ selectedPlan.applyScript || selectedPlan.cleanupScript || "无需要执行的规则" }}</pre></div>
-                <div v-else-if="selectedPlan.management !== 'agent'" class="source-policy-openwrt">
-                  <div v-if="selectedPlan.removeRules.length" class="source-policy-code-head"><span>1. 先在 LuCI 删除旧规则</span></div>
-                  <ol v-if="selectedPlan.removeManagedRules.length"><li v-for="rule in selectedPlan.removeManagedRules" :key="`remove:${rule.kind}:${rule.priority}:${rule.source ?? rule.destination}`"><code>Priority {{ rule.priority }}</code><code v-if="rule.kind === 'gateway'">to {{ rule.destination }}</code><code v-else>from {{ rule.source }}</code><code>lookup {{ rule.table === 254 ? "main" : rule.table }}</code></li></ol>
-                  <div class="source-policy-code-head"><span>{{ selectedPlan.removeManagedRules.length ? "2. 再添加当前规则" : "OpenWrt LuCI 规则清单" }}</span></div>
-                  <ol><li v-for="rule in selectedPlan.managedRules" :key="`${rule.kind}:${rule.priority}:${rule.source ?? rule.destination}`"><code>Priority {{ rule.priority }}</code><code v-if="rule.kind === 'gateway'">to {{ rule.destination }}</code><code v-else>from {{ rule.source }}</code><code>lookup {{ rule.table === 254 ? "main" : rule.table }}</code></li></ol>
-                </div>
+              <div v-if="!confirmedPlan && selectedPlan.management !== 'agent'" class="protocol-help">
+                <p v-if="expired">库存已变化，计划失效。请重新核对已保存配置。</p>
+                <p v-else>手工操作计划需在确认应用成功或读取已生效计划后查看。</p>
+                <button v-if="canReadPlan" type="button" class="secondary-button" @click="readSavedPlan">读取已生效计划</button>
               </div>
-              <div v-if="selectedPlan.management !== 'agent' && selectedPlan.platform === 'linux' && selectedPlan.systemdInstallScript" class="source-policy-systemd">
-                <div class="source-policy-section-head"><div><h3>systemd 持久化</h3><small>安装脚本会写入 helper 和 unit，执行 daemon-reload、enable，并立即重启服务。</small></div></div>
-                <div class="source-policy-code-grid">
-                  <div v-if="selectedPlan.systemdUnit"><div class="source-policy-code-head"><span>systemd unit</span><button class="secondary-button compact-command" type="button" @click="copySystemdUnit">复制 unit</button></div><pre>{{ selectedPlan.systemdUnit }}</pre></div>
-                  <div><div class="source-policy-code-head"><span>{{ selectedPlan.managedRules.length ? "systemd 安装/更新脚本" : "systemd 卸载脚本" }}</span><button class="secondary-button compact-command" type="button" @click="copySystemdInstallScript">复制脚本</button></div><pre>{{ selectedPlan.systemdInstallScript }}</pre></div>
-                </div>
-              </div>
-              <ul v-if="selectedPlan.management !== 'agent'" class="source-policy-instructions"><li v-for="instruction in selectedPlan.instructions" :key="instruction">{{ instruction }}</li></ul>
+              <SourcePolicyPlanDetails :plan="confirmedPlan" :bird-config="selectedPlan.birdConfig" @copy="copyPlanText" />
             </div>
             <p v-else class="empty-cell">填写映射集后生成各节点的下发预览。</p>
           </section>
@@ -518,15 +568,12 @@ onBeforeUnmount(() => {
           <section class="source-policy-preview">
             <p class="protocol-help">BIRD 配置已删除。Agent 节点已同步清理系统规则；本机和旧 SSH 节点仍需执行下面的清理计划。</p>
             <select v-if="plans.length > 1" v-model.number="selectedPlanIndex" aria-label="选择清理节点"><option v-for="(plan, index) in plans" :key="plan.nodeId" :value="index">{{ plan.nodeName }}</option></select>
-            <div v-if="selectedPlan" class="source-policy-plan">
-              <div class="source-policy-plan-status"><strong>{{ selectedPlan.nodeName }}</strong><span>{{ selectedPlan.removeManagedRules.length }} 条待清理规则</span></div>
-              <p v-if="selectedPlan.management === 'agent'" class="protocol-help">Agent 已完成规则同步，无需手工执行清理脚本。</p>
-              <template v-else-if="selectedPlan.platform === 'linux'">
-                <div class="source-policy-code-grid"><div><div class="source-policy-code-head"><span>Linux 清理脚本</span><button class="secondary-button compact-command" type="button" :disabled="!selectedPlan.cleanupScript" @click="copyScript">复制清理脚本</button></div><pre>{{ selectedPlan.cleanupScript || "无需要清理的规则" }}</pre></div></div>
-                <div v-if="selectedPlan.systemdInstallScript" class="source-policy-systemd"><div class="source-policy-section-head"><div><h3>systemd 卸载</h3><small>停止并禁用服务，删除 helper 与 unit 后清理对应规则。</small></div></div><div class="source-policy-code-grid"><div><div class="source-policy-code-head"><span>systemd 卸载脚本</span><button class="secondary-button compact-command" type="button" @click="copySystemdInstallScript">复制脚本</button></div><pre>{{ selectedPlan.systemdInstallScript }}</pre></div></div></div>
-              </template>
-              <div v-else class="source-policy-openwrt"><div class="source-policy-code-head"><span>OpenWrt LuCI 待删除规则</span></div><ol><li v-for="rule in selectedPlan.removeManagedRules" :key="`${rule.kind}:${rule.priority}:${rule.source ?? rule.destination}`"><code>Priority {{ rule.priority }}</code><code v-if="rule.kind === 'gateway'">to {{ rule.destination }}</code><code v-else>from {{ rule.source }}</code><code>lookup {{ rule.table === 254 ? "main" : rule.table }}</code></li></ol></div>
+            <div v-if="confirmedPlan" class="source-policy-plan">
+              <div class="source-policy-plan-status"><strong>{{ confirmedPlan.nodeName }}</strong><span>{{ confirmedPlan.removeManagedRules.length }} 条待清理规则</span></div>
+              <p v-if="confirmedPlan.management === 'agent'" class="protocol-help">Agent 已完成规则同步，无需手工执行清理脚本。</p>
+              <SourcePolicyPlanDetails v-else :plan="confirmedPlan" @copy="copyPlanText" />
             </div>
+            <p v-else-if="expired" class="protocol-notice" role="alert">库存已变化，请核对最新规则后再清理。</p>
             <p v-else class="empty-cell">没有待清理规则。</p>
           </section>
         </template>
@@ -550,7 +597,7 @@ onBeforeUnmount(() => {
 .source-policy-source-list .source-policy-source-row input { font: 13px var(--font-mono); }
 .source-policy-section-head small, .source-policy-internal .toggle-row small { font-size: 12px; line-height: 1.55; }
 @media (max-width: 700px) {
- .source-policy-editor-dialog .dialog-grid, .source-policy-editor-dialog .source-policy-group-head, .source-policy-editor-dialog .source-policy-code-grid { grid-template-columns: minmax(0, 1fr); }
+ .source-policy-editor-dialog .dialog-grid, .source-policy-editor-dialog .source-policy-group-head { grid-template-columns: minmax(0, 1fr); }
  .source-policy-editor-dialog .source-policy-section-head { flex-wrap: wrap; }
 
 }

@@ -10,7 +10,8 @@ import MultiNodeScopeField from "../shared/MultiNodeScopeField.vue";
 import NullableNumberInput from "../shared/NullableNumberInput.vue";
 import OptionalTextInput from "../shared/OptionalTextInput.vue";
 import { credentialSafeSummary, SECRET_PLACEHOLDER } from "@birdbox/contracts/credential-fields";
-import { api, ApiError } from "../shared/api-client";
+import { api } from "../shared/api-client";
+import { useEditorRecovery } from "./editor-recovery";
 import { deploymentSummary } from "../shared/deployment";
 import { dispatchToast } from "../shared/events";
 import { clearFormValidation, presentFormError, validateForm } from "../shared/form-validation";
@@ -128,7 +129,7 @@ function changeTransport(): void {
 function open(resource: RpkiSource | null, replace = false): void {
   if (pending.value || (!replace && !canSwitch())) return;
   invalidate(); contextGeneration++;
-  contextPending.value = false; revision.value = null; conflict.value = false; comparison.value = null; editorError.value = "";
+  contextPending.value = false; revision.value = null; recovery.clear(); editorError.value = "";
   initial.value = resource ? JSON.parse(JSON.stringify(resource)) as RpkiSource : null;
   editingId.value = resource?.id ?? null;
   Object.assign(draft, {
@@ -226,8 +227,10 @@ function payload(): Record<string, unknown> {
 const ipv4 = ref(true), ipv6 = ref(true), baseline = ref("");
 const signature = computed(() => JSON.stringify({ draft, password: password.value, ipv4: ipv4.value, ipv6: ipv6.value }));
 const dirty = computed(() => signature.value !== baseline.value);
-const revision = ref<number | null>(null), contextPending = ref(false), previewPending = ref(false), editorError = ref(""), conflict = ref(false);
-const preview = ref<RpkiPreviewResponse | null>(null), comparison = ref<RpkiEditorContext | null>(null), initial = ref<RpkiSource | null>(null);
+const revision = ref<number | null>(null), contextPending = ref(false), previewPending = ref(false), editorError = ref("");
+const recovery = useEditorRecovery<RpkiEditorContext>(() => "rpki", editingId);
+const { comparison, conflict, status: recoveryStatus } = recovery;
+const preview = ref<RpkiPreviewResponse | null>(null), initial = ref<RpkiSource | null>(null);
 const references = ref<RpkiEditorContext["references"]>([]);
 const affectedIds = computed(() => [...new Set([...(initial.value ? initial.value.nodeIds ?? nodes.value.map(n => n.id) : []), ...(draft.nodeIds ?? nodes.value.map(n => n.id))])]);
 let previewGeneration = 0, contextGeneration = 0;
@@ -238,10 +241,10 @@ function canSwitch() { return !pending.value && !(dialog.value?.open && dirty.va
 async function loadContext(compare = false) {
   const request = ++contextGeneration; contextPending.value = true; editorError.value = "";
   try {
-    const result = await api<RpkiEditorContext>(`/api/rpki/editor-context${editingId.value ? `?id=${encodeURIComponent(editingId.value)}` : ""}`);
+    const result = await recovery.read();
     if (request !== contextGeneration || !dialog.value?.open) return;
     references.value = result.references;
-    if (compare || JSON.stringify(result.resource) !== JSON.stringify(initial.value)) { comparison.value = result; conflict.value = true; editorError.value = "服务端配置已变化，请对比后继续。本地内容已保留。"; }
+    if (compare || JSON.stringify(result.resource) !== JSON.stringify(initial.value)) { recovery.compare(result); editorError.value = "服务端配置已变化，请对比后继续。本地内容已保留。"; }
     else revision.value = result.inventoryRevision;
   } catch (error) { if (request === contextGeneration) editorError.value = error instanceof Error ? error.message : "读取编辑版本失败"; }
   finally { if (request === contextGeneration) contextPending.value = false; }
@@ -251,13 +254,15 @@ function resolveConflict(keep: boolean) {
   if (!keep && latest.resource) { open(latest.resource, true); return; }
   revision.value = latest.inventoryRevision;
   initial.value = latest.resource;
+  editingId.value = latest.resource?.id ?? null;
+  existingPassword.value = latest.resource?.sourceType === "server" && Boolean(latest.resource.password);
+  baseline.value = "";
   if (!latest.resource) {
-    editingId.value = null; baseline.value = ""; existingPassword.value = false;
     // Deleted resources no longer have server-side credentials to restore.
     if (draft.birdPrivateKey === SECRET_PLACEHOLDER) draft.birdPrivateKey = null;
     if (draft.remotePublicKey === SECRET_PLACEHOLDER) draft.remotePublicKey = null;
   }
-  conflict.value = false; comparison.value = null; editorError.value = ""; invalidate();
+  recovery.clear(); editorError.value = ""; invalidate();
 }
 function validate(): boolean {
   scopeError.value = draft.nodeIds !== null && draft.nodeIds.length === 0;
@@ -277,15 +282,20 @@ async function inspect() {
   } catch (error) { if (request === previewGeneration && !signal.aborted) showError(error); }
   finally { if (request === previewGeneration) previewPending.value = false; }
 }
-function showError(error: unknown) {
+function showError(error: unknown, candidateId?: string) {
   editorError.value = error instanceof Error ? error.message : "操作失败，草稿已保留";
-  if (error instanceof ApiError && error.code === "STATE_CONFLICT") conflict.value = true;
+  recovery.record(error, candidateId);
+  if (conflict.value) {
+    invalidate();
+    dialog.value?.querySelector(".rpki-editor-content")?.scrollTo({ top: 0 });
+  }
   if (form.value) presentFormError(form.value, error, fieldMappings);
 }
 async function save(): Promise<void> {
   if (pending.value || previewPending.value || contextPending.value || conflict.value || revision.value === null) return;
   if (!preview.value?.valid) { await inspect(); return; }
   if (!window.confirm(`确认将 RPKI 变更应用到 ${preview.value.configs.length} 个节点？`)) return;
+  const candidateId = preview.value.resource.id;
   pending.value = true;
   try {
     const result = await api<ResourceMutationResponse<RpkiSource>>(editingId.value ? `/api/rpki/${encodeURIComponent(editingId.value)}` : "/api/rpki", {
@@ -294,13 +304,13 @@ async function save(): Promise<void> {
     await loadDashboard(draft.nodeIds?.[0] ?? dashboard.value?.node?.id ?? null, dashboard.value?.selectedPeer?.id ?? null).catch(() => dispatchToast("应用成功，请刷新资源列表", "error"));
     dialog.value?.close(); contextGeneration++; invalidate();
     dispatchToast(`RPKI 已保存，${deploymentSummary(result.deployment)}`, "success");
-  } catch (error) { invalidate(); showError(error); }
+  } catch (error) { invalidate(); showError(error, candidateId); }
   finally { pending.value = false; }
 }
 async function remove(): Promise<void> {
-  if (pending.value || !editingId.value || revision.value === null || conflict.value) return;
-  if (!window.confirm(`删除 RPKI ${draft.name}？将从关联节点移除此来源，未保存修改会被放弃。`)) return;
-  pending.value = true;
+  if (pending.value || contextPending.value || !editingId.value || !initial.value || revision.value === null || conflict.value) return;
+  if (!window.confirm(`删除 RPKI ${initial.value.name}？将从关联节点移除此来源，未保存修改会被放弃。`)) return;
+  invalidate(); pending.value = true;
   try {
     await api(`/api/rpki/${encodeURIComponent(editingId.value)}`, { method: "DELETE", body: JSON.stringify({ inventoryRevision: revision.value }) });
     await loadDashboard(dashboard.value?.node?.id ?? null, dashboard.value?.selectedPeer?.id ?? null).catch(() => dispatchToast("删除成功，请刷新资源列表", "error"));
@@ -342,6 +352,7 @@ onBeforeUnmount(() => {
       <div class="form-body rpki-editor-content">
         <p v-if="contextPending" role="status">正在加载最新编辑版本…</p>
         <p v-if="editorError" class="protocol-notice protocol-error" role="alert">{{ editorError }}</p>
+        <p v-if="recoveryStatus" class="protocol-notice" role="status">{{ recoveryStatus }}</p>
         <section v-if="conflict || (revision === null && !contextPending)" class="protocol-notice" aria-label="RPKI 库存冲突对比"><h3>草稿已保留</h3><button type="button" class="secondary-button" :disabled="contextPending || pending" @click="loadContext(true)">加载最新版本并对比</button><template v-if="comparison"><details><summary>打开时的配置</summary><pre>{{ credentialSafeSummary(initial) }}</pre></details><details open><summary>服务端最新配置</summary><pre>{{ comparison.resource ? credentialSafeSummary(comparison.resource) : '资源已被删除' }}</pre></details><details><summary>本地草稿</summary><pre>{{ credentialSafeSummary(payload()) }}</pre></details><button v-if="comparison.resource" class="secondary-button" type="button" @click="resolveConflict(false)">使用最新配置</button><button class="secondary-button" type="button" @click="resolveConflict(true)">{{ comparison.resource ? '保留草稿，重新预检' : '保留草稿，作为新资源预检' }}</button></template></section>
         <fieldset class="rpki-fields" :disabled="pending || contextPending || revision === null || conflict">
           <section class="protocol-section"><div class="protocol-section-title"><span>1</span><div><h3>来源与下发节点</h3><p>从 RPKI-RTR 或本地文件加载 ROA，供 Filter 的 roa_check() 使用。仅添加来源不会过滤 BGP 路由。</p></div></div><div class="dialog-grid">

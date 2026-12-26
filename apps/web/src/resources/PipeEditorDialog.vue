@@ -1,7 +1,8 @@
 <script setup lang="ts">
 import FormHeader from "../shared/FormHeader.vue";
+import { useTableCatalog } from "./table-catalog";
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from "vue";
-import type { AddressFamily, ChannelPolicy, PipeProtocol } from "@birdbox/contracts/inventory";
+import type { ChannelPolicy, PipeProtocol } from "@birdbox/contracts/inventory";
 import type { PipePreviewResponse } from "@birdbox/contracts/api";
 import { resourceScopeContains } from "@birdbox/contracts/resource-scope";
 import { loadDashboard, useDashboardStore } from "../dashboard/dashboard-store";
@@ -25,11 +26,18 @@ const functions = computed(() => dashboard.value?.inventory.functions.filter(f =
 const filters = computed(() => dashboard.value?.inventory.filters.filter(f => f.enabled && resourceScopeContains(f, { nodeIds: scopeAll.value ? null : draft.nodeIds })) ?? []);
 const nodeSearch = ref("");
 const visibleNodes = computed(() => nodes.value.filter(n => `${n.name} ${n.id} ${n.routerId}`.toLocaleLowerCase().includes(nodeSearch.value.toLocaleLowerCase())));
-const catalog = ref<Array<{ nodeId: string; name: string; family: AddressFamily }>>([]);
-const suggestions = computed(() => [...new Set(catalog.value.filter(t => t.family === draft.family && targetIds.value.every(id => catalog.value.some(other => other.nodeId === id && other.name === t.name && other.family === t.family))).map(t => t.name))]);
+const { suggestions, notice: tableNotice, load: loadTables, clear: clearTables } = useTableCatalog(() => targetIds.value);
+const savedIds = ref<string[]>([]);
+const impact = computed(() => preview.value
+  ? preview.value.configs.map(item => item.nodeId)
+  : [...new Set([...savedIds.value, ...targetIds.value])]);
+
+function rememberScope(resource?: PipeProtocol | null) {
+  savedIds.value = resource ? [...resource.nodeIds ?? nodes.value.map(node => node.id)] : [];
+}
+
 const body = (): Omit<PipeProtocol, "id"> => ({ ...(JSON.parse(JSON.stringify(draft)) as Omit<PipeProtocol, "id">), nodeIds: scopeAll.value ? null : [...draft.nodeIds ?? []] });
 const signature = computed(() => JSON.stringify([draft, scopeAll.value]));
-let catalogGeneration = 0;
 let savedSignature = "", generation = 0, controller: AbortController | null = null;
 function invalidate() { generation++; controller?.abort(); controller = null; previewPending.value = false; preview.value = null; }
 watch(scopeAll, value => { if (!value && draft.nodeIds === null) draft.nodeIds = []; });
@@ -37,21 +45,20 @@ watch(signature, invalidate, { flush: "sync" });
 function close() {
   if (pending.value) return;
   if (signature.value !== savedSignature && !window.confirm("放弃尚未保存的 Pipe 修改？")) return;
-  catalogGeneration++; invalidate(); dialog.value?.close();
+  clearTables(); invalidate(); dialog.value?.close();
 }
 async function open(resource?: PipeProtocol) {
   if (pending.value) return;
   review.begin(resource);
+  rememberScope(resource);
   invalidate(); editingId.value = resource?.id ?? null;
   Object.assign(draft, resource ? (({ id: _id, ...rest }) => rest)(structuredClone(resource)) : { label: "", name: "birdbox_pipe", nodeIds: [dashboard.value?.node?.id ?? nodes.value[0]?.id].filter(Boolean), family: "ipv4", table: { name: "master4", source: "existing" }, peerTable: { name: "", source: "managed" }, importPolicy: policy("none"), exportPolicy: policy("all"), enabled: true });
   scopeAll.value = resource?.nodeIds === null;
-  savedSignature = signature.value; error.value = ""; catalog.value = []; nodeSearch.value = "";
+  savedSignature = signature.value; error.value = ""; clearTables(); nodeSearch.value = "";
   dialog.value?.querySelectorAll("details[open]").forEach(element => element.removeAttribute("open"));
   dialog.value?.showModal();
   await nextTick(); dialog.value?.querySelector(".pipe-content")?.scrollTo({ top: 0 });
-  const request = ++catalogGeneration;
-  try { const result = await api<{ tables: typeof catalog.value }>("/api/pipes/tables"); if (request === catalogGeneration && dialog.value?.open) catalog.value = result.tables; }
-  catch { /* Manual entry remains available offline. */ }
+  if (dialog.value?.open) void loadTables();
 }
 function changeFamily() { if (["master4", "master6"].includes(draft.table.name)) draft.table.name = draft.family === "ipv4" ? "master4" : "master6"; }
 function validate() {
@@ -59,7 +66,9 @@ function validate() {
   if (!targetIds.value.length) throw new Error("请至少选择一个下发节点");
 }
 function resolveConflict(saved: boolean) {
+  const latest = conflict.value?.latest;
   review.accept(saved, open, id => {
+    rememberScope(latest);
     editingId.value = id;
     invalidate();
     error.value = "";
@@ -89,7 +98,7 @@ async function inspect() {
 async function mutate(remove = false) {
   if (pending.value || previewPending.value || conflict.value) return;
   try { if (!remove) validate(); } catch (e) { error.value = (e as Error).message; return; }
-  if (remove && !window.confirm(`删除此 Pipe 并应用到 ${targetIds.value.length} 个节点？最后一个管理引用删除后，相关表声明也会移除。`)) return;
+  if (remove && !window.confirm(`删除此 Pipe 并应用到已保存范围内的 ${savedIds.value.length} 个节点？最后一个管理引用删除后，相关表声明也会移除。`)) return;
   if (!remove && !preview.value?.valid) await inspect();
   const reviewed = preview.value;
   if (!remove && !reviewed?.valid) return;
@@ -103,7 +112,7 @@ async function mutate(remove = false) {
     await api(editingId.value ? `/api/pipes/${encodeURIComponent(editingId.value)}` : "/api/pipes", {
       method: remove ? "DELETE" : editingId.value ? "PUT" : "POST", body: JSON.stringify(payload),
     });
-    savedSignature = signature.value; dialog.value?.close();
+    savedSignature = signature.value; clearTables(); dialog.value?.close();
     dispatchToast(remove ? "Pipe 已删除并应用" : "Pipe 已保存并应用", "success");
     try { await loadDashboard(dashboard.value?.node?.id ?? null, dashboard.value?.selectedPeer?.id ?? null); }
     catch { dispatchToast("操作已成功，请刷新资源列表", "error"); }
@@ -116,7 +125,7 @@ async function mutate(remove = false) {
 function create(e: CustomEvent<{ kind: ResourceEditKind }>) { if (e.detail.kind === "pipes") void open(); }
 function edit(e: CustomEvent<{ kind: ResourceEditKind; id: string }>) { if (e.detail.kind === "pipes") { const resource = dashboard.value?.inventory.pipeProtocols?.find(p => p.id === e.detail.id); if (resource) void open(resource); } }
 onMounted(() => { window.addEventListener("birdbox:resource-create", create); window.addEventListener("birdbox:resource-edit", edit); });
-onBeforeUnmount(() => { catalogGeneration++; invalidate(); window.removeEventListener("birdbox:resource-create", create); window.removeEventListener("birdbox:resource-edit", edit); });
+onBeforeUnmount(() => { clearTables(); invalidate(); window.removeEventListener("birdbox:resource-create", create); window.removeEventListener("birdbox:resource-edit", edit); });
 const summary = (p: ChannelPolicy) => p.mode === "custom" ? "自定义 Filter" : p.mode === "combined" ? "Function 组合策略" : p.formAction === "all" ? "允许全部" : "禁止全部";
 </script>
 <template>
@@ -143,7 +152,8 @@ const summary = (p: ChannelPolicy) => p.mode === "custom" ? "自定义 Filter" :
           <section class="protocol-section" aria-labelledby="pipeTablesTitle">
             <div class="protocol-section-title"><span>3</span><div><h3 id="pipeTablesTitle">路由表与传递方向</h3><p>默认允许主表到对端表，反向默认禁止。</p></div></div>
             <div class="pipe-tables"><section v-for="(side, i) in [draft.table, draft.peerTable]" :key="i"><h4>{{ i === 0 ? '主表' : '对端表' }}</h4><label class="protocol-form-field">表来源<select v-model="side.source" :aria-label="`${i === 0 ? '主表' : '对端表'}来源`"><option value="existing">引用已有表</option><option value="managed">由 Birdbox 创建</option></select></label><label class="protocol-form-field">表名<input v-model="side.name" :id="i === 0 ? 'pipeTable' : 'pipePeerTable'" :list="side.source === 'existing' ? 'pipeKnownTables' : undefined" required placeholder="选择或手动输入表名"></label><p class="protocol-help">{{ side.source === 'managed' ? '由 Birdbox 创建并维护；停用协议时保留表。' : '支持手动输入，由节点预检确认表是否可用。' }}</p></section></div>
-            <datalist id="pipeKnownTables"><option v-for="name in suggestions" :key="name" :value="name" /></datalist>
+            <p v-if="tableNotice" role="status" class="protocol-help">{{ tableNotice }}</p>
+            <datalist id="pipeKnownTables"><option v-for="name in suggestions[draft.family]" :key="name" :value="name" /></datalist>
             <details class="pipe-policy protocol-disclosure"><summary><span>主表 → 对端表（Export）</span><span class="protocol-policy-summary">{{ summary(draft.exportPolicy) }}</span></summary><p class="protocol-help">{{ draft.table.name || '主表' }} → {{ draft.peerTable.name || '对端表' }}</p><PolicyEditor :family="draft.family" direction="export" :policy="draft.exportPolicy" :export-define-id="null" :functions="functions" :filters="filters" :defines="[]" :disabled="pending" :show-policy-action="false" :allow-export-cidr="false" @update:policy="draft.exportPolicy = $event" /></details>
             <details class="pipe-policy protocol-disclosure"><summary><span>对端表 → 主表（Import）</span><span class="protocol-policy-summary">{{ summary(draft.importPolicy) }}</span></summary><p class="protocol-help">{{ draft.peerTable.name || '对端表' }} → {{ draft.table.name || '主表' }}</p><PolicyEditor :family="draft.family" direction="import" :policy="draft.importPolicy" :export-define-id="null" :functions="functions" :filters="filters" :defines="[]" :disabled="pending" :show-policy-action="false" :allow-export-cidr="false" @update:policy="draft.importPolicy = $event" /></details>
           </section>
@@ -151,7 +161,7 @@ const summary = (p: ChannelPolicy) => p.mode === "custom" ? "自定义 Filter" :
         <p v-if="error" role="alert" class="protocol-notice protocol-error">{{ error }}</p>
         <section v-if="preview" id="pipePreview" class="protocol-preview"><h3>{{ preview.valid ? '预检通过' : '预检未通过' }}</h3><details v-for="item in preview.configs" :key="item.nodeId"><summary>{{ nodes.find(n => n.id === item.nodeId)?.name ?? item.nodeId }} · {{ item.validation.ok ? '通过' : '失败' }}</summary><pre>{{ item.validation.stdout }}{{ item.validation.stderr }}</pre><pre>{{ item.config }}</pre></details></section>
       </div>
-      <footer class="dialog-actions form-footer pipe-actions protocol-editor-actions"><button v-if="editingId" type="button" class="text-danger-button" :disabled="pending || !!conflict" @click="mutate(true)">删除 Pipe</button><span class="protocol-save-hint">{{ pending ? '正在下发配置，请稍候' : `将应用到 ${targetIds.length} 个节点` }}</span><button type="button" class="secondary-button" :disabled="pending" @click="close">取消</button><button type="button" class="secondary-button" :disabled="pending || previewPending || !!conflict" @click="inspect">{{ previewPending ? '预检中…' : '预检配置' }}</button><button class="primary-button" type="submit" :disabled="pending || previewPending || !!conflict">{{ pending ? '正在应用…' : '保存并应用' }}</button></footer>
+      <footer class="dialog-actions form-footer pipe-actions protocol-editor-actions"><button v-if="editingId" type="button" class="text-danger-button" :disabled="pending || !!conflict" @click="mutate(true)">删除 Pipe</button><span class="protocol-save-hint">{{ pending ? '正在下发配置，请稍候' : `将应用到 ${impact.length} 个节点` }}</span><button type="button" class="secondary-button" :disabled="pending" @click="close">取消</button><button type="button" class="secondary-button" :disabled="pending || previewPending || !!conflict" @click="inspect">{{ previewPending ? '预检中…' : '预检配置' }}</button><button class="primary-button" type="submit" :disabled="pending || previewPending || !!conflict">{{ pending ? '正在应用…' : '保存并应用' }}</button></footer>
     </form>
   </dialog>
 </template>
