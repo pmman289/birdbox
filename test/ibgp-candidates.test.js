@@ -125,3 +125,42 @@ test("iBGP rejects malformed layout writes before any merge and keeps the live r
   assert.equal(h.store.revisionOf(await h.store.read()), h.store.revisionOf(before));
   assert.deepEqual(h.calls, []);
 });
+
+test("iBGP renders explicit sources and ports as the opposite neighbor, including after reversal", async (t) => {
+  const h = await setupResourceApi(t);
+  const sessionUpdates = [
+    { id: "left", localAddress: "192.0.2.21", localPort: 2179 },
+    { id: "right", localAddress: "192.0.2.22", localPort: 3179 },
+  ];
+  const plan = await preview(h, { ...candidate(), sessionUpdates });
+  const check = (p) => {
+    const left = p.sides.find(s => s.nodeId === "one");
+    const right = p.sides.find(s => s.nodeId === "two");
+    assert.match(left.config, /local 192\.0\.2\.21 port 2179/);
+    assert.match(right.config, /neighbor 192\.0\.2\.21 port 2179/);
+    assert.match(right.config, /local 192\.0\.2\.22 port 3179/);
+    assert.match(left.config, /neighbor 192\.0\.2\.22 port 3179/);
+  };
+  check(plan);
+  const saved = await h.request("POST", "/api/ibgp-domains", accepted(plan));
+  assert.equal(saved.statusCode, 201, saved.body);
+  const reversed = await preview(h, { ...plan.domain, adjacencies: [{ leftNodeId: "two", rightNodeId: "one" }] });
+  check(reversed);
+  assert.deepEqual(reversed.affectedNodeIds, []);
+});
+
+test("iBGP link-local peer scope belongs to the local host even with different interface names", async (t) => {
+  const h = await setupResourceApi(t);
+  const body = candidate();
+  body.members[0].address = "fe80::1%eth0";
+  body.members[1].address = "fe80::2%ens5";
+  const sessionUpdates = [
+    { id: "left", localAddress: "fe80::11%eth0", bgp: { connectionMode: "direct" } },
+    { id: "right", localAddress: "fe80::12%ens5", bgp: { connectionMode: "direct" } },
+  ];
+  const plan = await preview(h, { ...body, sessionUpdates });
+  assert.match(plan.sides.find(s => s.nodeId === "one").config, /neighbor fe80::12%eth0 port/);
+  assert.match(plan.sides.find(s => s.nodeId === "two").config, /neighbor fe80::11%ens5 port/);
+  const result = await h.request("POST", "/api/ibgp-domains", accepted(plan));
+  assert.equal(result.statusCode, 201, result.body);
+});

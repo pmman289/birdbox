@@ -180,3 +180,27 @@ test("structured OSPF rejects duplicate areas, unattached virtual links and unkn
   const trimmed = normalizeOspfDomain({ ...input, areas: [{ ...area, id: ` ${area.id}`, area: `${area.area} ` }] });
   assert.deepEqual(trimmed.areas, input.areas);
 });
+
+test("a compact two-node link never installs its inferred area on an unrelated third member on round-trip", async (t) => {
+  const h = await setupResourceApi(t);
+  await h.store.mutate((state) => {
+    state.nodes.push({ ...state.nodes[1], id: "three", name: "Three", routerId: "192.0.2.3" });
+  });
+  const source = candidate();
+  source.nodeConfigs.push({ nodeId: "three", versions: ["ospfv2"] });
+  const plan = await preview(h, source);
+  const unused = plan.configs.find(item => item.nodeId === "three");
+  assert.equal(unused.checked, false);
+  assert.doesNotMatch(unused.config, /protocol ospf/);
+  h.calls.length = 0;
+  const applied = await h.request("POST", "/api/ospf", accepted(plan));
+  assert.equal(applied.statusCode, 201, applied.body);
+  assert.deepEqual(applied.json().deployment.nodeIds, ["one", "two"]);
+  assert.equal(h.calls.some(call => call.nodeId === "three"), false);
+  const saved = (await h.store.read()).ospfDomains[0];
+  assert.deepEqual(saved.nodeConfigs.map(item => item.areaOptions), [{}, {}, {}]);
+  const next = await preview(h, applied.json().domain);
+  assert.deepEqual(next.configs.map(item => item.config), plan.configs.map(item => item.config));
+  assert.ok(next.configs.every(item => !item.checked));
+  assert.equal(next.candidateHash, plan.candidateHash);
+});

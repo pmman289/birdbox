@@ -62,6 +62,10 @@ export function adaptStructuredDomain(input: RecordValue, previousConfigs: OspfN
   const previousById = new Map(previousConfigs.map(config => [config.nodeId, config]));
   const previousAreas = toOspfDomainModel({ id: "", name: "", nodeConfigs: previousConfigs, links: [], layout: {} }).areas ?? [];
   const previousByArea = new Map(previousAreas.map(area => [area.area, area]));
+  // A compact link contributes an Area to the editor even if no node has
+  // explicit options. The flat projection keeps the original Area name.
+  // Treat its unchanged, empty settings as inferred, never domain-wide.
+  const linkedAreas = new Set((Array.isArray(input.links) ? input.links : []).map(link => link?.area));
   const areaById = new Map<string, string>();
   const areaNames = new Set<string>();
   const memberIds = new Set(rawMembers.map((raw, index) =>
@@ -90,7 +94,9 @@ export function adaptStructuredDomain(input: RecordValue, previousConfigs: OspfN
       memberVirtualLinks.set(nodeId, list);
     }
     const previous = previousByArea.get(areaName);
-    const unchanged = previous && isDeepStrictEqual(areaSettings(area), areaSettings(previous));
+    const unchanged = previous
+      ? isDeepStrictEqual(areaSettings(area), areaSettings(previous))
+      : linkedAreas.has(areaName) && isDeepStrictEqual(areaSettings(area), { type: "normal", options: {}, prefixes: [] });
     return { areaName, unchanged, options: structuredAreaOptions(area), model: { ...area, id, area: areaName, type } };
   });
   const nodeConfigs = rawMembers.map((raw, index) => {

@@ -70,7 +70,10 @@ export function createOspfApplicationService(operations: DomainOperations): Oper
     label: "OSPF", staleCode: "OSPF_PREVIEW_STALE", capacity: 100,
   });
   function ospfCandidateHash(domain: OspfDomain): string {
-    return topologyHash(normalizeOspfDomain(toOspfDomainModel(domain)));
+    // Bind the actual per-node renderer inputs as well as the presentation
+    // model. A lossy editor projection must never authorize extra nodes.
+    const projection = normalizeOspfDomain(toOspfDomainModel(domain));
+    return topologyHash({ ...projection, nodeConfigs: domain.nodeConfigs });
   }
   async function saveOspfDraft(body: Record<string, unknown>, domainId?: string) {
     return withDeploymentLock(async () => {

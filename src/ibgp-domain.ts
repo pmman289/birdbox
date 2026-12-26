@@ -11,11 +11,13 @@ import type {
 import {
   assertValidation,
   ipFamily,
+  isLinkLocalIPv6,
   normalizeAsn,
   normalizeId,
   normalizeIPAddress,
   normalizeLabel,
   normalizePort,
+  splitScopedIPAddress,
 } from "./bird-normalize-common.js";
 import { normalizeSession } from "./bird-session.js";
 
@@ -106,6 +108,15 @@ function peerName(domain: IbgpDomain, nodeId: string): string {
   return `iBGP ${domain.name} · ${nodeId}`.slice(0, 80);
 }
 
+function neighborAddress(remote: string, local: string, localInterface?: string | null): string {
+  if (!isLinkLocalIPv6(remote)) return remote;
+  // A zone names a device on the router doing the lookup. The remote
+  // router's interface may have a completely different name.
+  const { base } = splitScopedIPAddress(remote);
+  const zone = splitScopedIPAddress(local).zone ?? localInterface;
+  return zone ? `${base}%${zone}` : base;
+}
+
 export function expandIbgpDomain(
   domain: IbgpDomain,
   nodes: readonly ManagedNode[],
@@ -135,11 +146,12 @@ export function expandIbgpDomain(
       assertValidation(remoteNode, "iBGP 对端节点不存在");
       const remoteSession = item.side === "left" ? oldRight : oldLeft;
       const old = existing.get(item.sessionId);
+      const localAddress = old?.localAddress ?? item.local.address;
       const peer = {
         id: old?.peerId ?? derivedIbgpId(adjacency.id, `_peer_${item.side}`),
         nodeId: item.local.nodeId,
         name: peerName(domain, item.remote.nodeId),
-        address: item.remote.address,
+        address: neighborAddress(remoteSession?.localAddress ?? item.remote.address, localAddress, old?.bgp.interface),
         asn: domain.asn,
         port: normalizePort(remoteSession?.localPort ?? remoteNode.listenPort, "远端 BGP 端口", 179),
         managedBy: { kind: "ibgp-domain" as const, domainId: domain.id, adjacencyId: adjacency.id },
@@ -162,7 +174,7 @@ export function expandIbgpDomain(
         nodeId: item.local.nodeId,
         peerId: peer.id,
         protocolName: name,
-        localAddress: old?.localAddress ?? item.local.address,
+        localAddress,
         localAsn: domain.asn,
         localPort: old?.localPort ?? localNode.listenPort,
         sessionType: "ibgp",
