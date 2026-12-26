@@ -1,0 +1,8 @@
+# 跨模块契约
+
+- HTTP 基址保持 /api，浏览器使用 HttpOnly 会话，Agent 单独验证。JSON 管理响应统一走 admin-json，脚本交付和 Agent 任务专有契约。错误保持 error、code、可选 events 和 deployment。非 JSON 脚本不进入日志。
+- 写操作的 inventoryRevision、previewId 和 candidateHash 按已有用例传递；前端冲突保留草稿，未知回执先只读核对。预检或运行查询传 AbortSignal，提交阶段断开浏览器不取消部署。
+- DashboardResponse 保持 inventory、selection、health、runtime、events 和配置字段。eBGP 不纳入 iBGP 托管的 Peer。保持 /api/session 旧别名及独立节点运行读取。
+- 新增 GET /api/audit/page，保留 /api/audit/events。参数及返回类型在 packages/contracts/src/audit.ts。按 id 倒序、排他 before 游标、十进制字符串 ID；全文搜索仅限路径与请求号。管理员、匿名和系统类别独立于成功或失败。
+- Agent 维持 URL、凭据和 v1 响应语义，新增能力必须双向兼容。部署服务独占远端写入、日志及撤销，数据库层独占版本升级和跨键事务。
+- 浏览器工作区保留关键 id、birdbox:* 事件、回执与草稿方法。SessionEditor 接受 active；隐藏工作区停止后台预检。共享颜色、间距、缩放和焦点样式以 CSS 变量统一。
