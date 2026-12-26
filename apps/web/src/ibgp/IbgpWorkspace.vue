@@ -365,7 +365,10 @@ function makeSession(
     nodeId,
     peerId,
     protocolName: uniqueBirdName(
-      currentInventory.value ?? {
+      currentInventory.value ? {
+        ...currentInventory.value,
+        sessions: [...currentInventory.value.sessions, ...Object.values(sessionDrafts.value).filter(session => session.nodeId === nodeId)],
+      } : {
         version: 31,
         nodes: [],
         peers: [],

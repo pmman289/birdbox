@@ -97,7 +97,7 @@ async function save(confirmed: boolean): Promise<void> {
   const snapshot = dashboard.value;
   const revision = review.revision.value;
   const peer = snapshot?.inventory.peers.find(item => item.id === id && item.nodeId === nodeId.value);
-  if (id && (!peer || revision === null || snapshot?.inventoryRevision !== revision)) {
+  if ((id && !peer) || revision == null || snapshot?.inventoryRevision !== revision) {
     cancelApply();
     review.recordConflict(new ApiError("Peer 库存已变化", { code: "STATE_CONFLICT" }));
     return;
@@ -139,7 +139,7 @@ async function save(confirmed: boolean): Promise<void> {
 }
 
 async function remove(): Promise<void> {
-  if (pending.value || conflict.value || approval.value) return;
+  if (pending.value || conflict.value || approval.value || review.revision.value == null) return;
   const peer = dashboard.value?.inventory.peers.find((item) => item.id === editingId.value);
   if (!peer || !window.confirm(`删除 Peer ${peer.name}？`)) return;
   pending.value = true;
@@ -197,9 +197,9 @@ onBeforeUnmount(() => {
         <InventoryConflict v-if="conflict" direct-edit :conflict="conflict" @compare="review.compare" @accept="resolveConflict" />
       </div>
       <div class="dialog-actions form-footer">
-        <button v-if="editing" id="deletePeerButton" class="text-danger-button" type="button" :disabled="pending || !!conflict" @click="remove">删除 Peer</button>
+        <button v-if="editing" id="deletePeerButton" class="text-danger-button" type="button" :disabled="pending || !!conflict || review.revision.value == null" @click="remove">删除 Peer</button>
         <button class="secondary-button" type="button" data-close="peerDialog" :disabled="pending" @click="close">取消</button>
-        <button id="savePeerButton" class="primary-button" type="submit" :disabled="pending || !!conflict">{{ pending ? (editing ? "正在更新 Peer" : "正在添加 Peer") : "保存 Peer" }}</button>
+        <button id="savePeerButton" class="primary-button" type="submit" :disabled="pending || !!conflict || review.revision.value == null">{{ pending ? (editing ? "正在更新 Peer" : "正在添加 Peer") : "保存 Peer" }}</button>
       </div>
     </form>
   </dialog>

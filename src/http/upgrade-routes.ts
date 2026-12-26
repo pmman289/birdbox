@@ -85,6 +85,9 @@ export const upgradeRoutes: FastifyPluginAsync<UpgradeRouteOptions> = async (app
       fail(409, "Agent 当前未连接，无法下发升级任务", "AGENT_OFFLINE");
     }
     jsonBody(request);
+    if (options.appVersion && target.status.agentVersion === options.appVersion) {
+      fail(409, "Agent 已运行目标版本，无需重复升级。如需重装，请使用重新安装脚本。", "AGENT_ALREADY_CURRENT");
+    }
     if (!options.agentBroker.beginSingleUpgrade()) {
       fail(409, "已有 Agent 升级任务正在执行，请等待完成", "AGENT_UPGRADE_RUNNING");
     }

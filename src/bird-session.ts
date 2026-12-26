@@ -308,7 +308,6 @@ function normalizeChannelOptions(family: AddressFamily, input: UnknownRecord): O
   const maxLongLivedStaleTime = normalizeOptionalInteger(input.maxLongLivedStaleTime, "Channel 最大 LLGR Stale 时间", 0, MAX_LONG_LIVED_STALE_TIME);
   assertValidation(minLongLivedStaleTime === null || maxLongLivedStaleTime === null || minLongLivedStaleTime <= maxLongLivedStaleTime, "Channel LLGR Stale 时间范围必须从小到大");
   const table = normalizeOptionalName(input.table, `${label} 路由表名称`);
-  if (table) assertTableFamily(table, family, label);
   return {
     table,
     preference: normalizeOptionalInteger(input.preference, "Channel Preference"),
@@ -357,12 +356,15 @@ function normalizeChannel(family: AddressFamily, inputValue: unknown, defaultEna
     formAction: exportPolicyInput.formAction ?? (exportDefineId === null ? "none" : "cidr"),
   }, `${family === "ipv4" ? "IPv4" : "IPv6"} 导出策略`, "export");
   assertValidation(exportPolicy.formAction !== "cidr" || exportDefineId !== null, "导出指定 CIDR 模式必须选择 CIDR Define");
+  const enabled = input.enabled === undefined ? defaultEnabled : input.enabled === true;
+  const options = normalizeChannelOptions(family, input);
+  if (enabled && options.table) assertTableFamily(options.table, family, family === "ipv4" ? "IPv4" : "IPv6");
   return {
-    enabled: input.enabled === undefined ? defaultEnabled : input.enabled === true,
+    enabled,
     importPolicy,
     exportPolicy,
     exportDefineId,
-    ...normalizeChannelOptions(family, input),
+    ...options,
   };
 }
 

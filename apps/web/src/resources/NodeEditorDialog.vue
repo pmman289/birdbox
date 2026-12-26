@@ -118,7 +118,7 @@ const confirmedAgent = computed(() => {
     || checkAgentTarget(target, current) !== "confirmed") return null;
   return current.inventory.nodes.find(node => node.id === target.id) ?? null;
 });
-const saveDisabled = computed(() => pending.value || !!conflict.value || !!agentReview.value
+const saveDisabled = computed(() => (editing.value && review.revision.value == null) || pending.value || !!conflict.value || !!agentReview.value
   || (readingTasks.value && ruleChanges.value.length > 0) || (!editing.value && !verified.value));
 const globalRpkiResources = computed(() => (
   dashboard.value?.inventory.rpki.filter((resource) => resource.enabled && resource.nodeIds === null) ?? []
@@ -557,15 +557,21 @@ async function verifyAgent(): Promise<void> {
 }
 
 async function save(): Promise<void> {
-  if (conflict.value || pending.value || agentReview.value || !form.value || !validateForm(form.value)) return;
+  if (saveDisabled.value || !form.value || !validateForm(form.value)) return;
   expireVerification();
   if (!editing.value && (!verified.value || !onboardingAgentId.value || !onboardingPreviewId.value)) {
     dispatchToast("请先完成节点连接测试", "error");
     return;
   }
   if (readingTasks.value && ruleChanges.value.length) return;
+  const original = review.saved();
+  const warnings: string[] = [];
+  if (original?.transport === "ssh" && (draft.sshHost !== original.sshHost || Number(draft.sshPort) !== original.sshPort)) {
+    warnings.push(`原地址 ${original.sshHost}:${original.sshPort}\n新地址 ${draft.sshHost}:${draft.sshPort}\n预检通过后将向新地址重新下发配置，原主机的配置不会自动清理。`);
+  }
   const ruleChange = ruleSummary.value && ruleChanges.value.length ? ruleChanges.value.join("\n") : "";
-  if (ruleChange && !window.confirm(`保存节点 ${editingId.value} 的变更？\n${ruleSummary.value}\n${ruleChange}\n保存后请查看手工规则任务。`)) return;
+  if (ruleChange) warnings.push(`${ruleSummary.value}\n${ruleChange}\n保存后请查看手工规则任务。`);
+  if (warnings.length && !window.confirm(`保存节点 ${editingId.value} 的变更？\n${warnings.join("\n")}`)) return;
   pending.value = true;
   const id = editingId.value;
   const submitted = onboardingPayload();
@@ -621,7 +627,7 @@ function nodeTarget(node: ManagedNode): string {
 }
 
 async function retire(force: boolean): Promise<void> {
-  if (pending.value || readingTasks.value || conflict.value || agentReview.value) return;
+  if (pending.value || readingTasks.value || conflict.value || agentReview.value || review.revision.value == null) return;
   const node = dashboard.value?.inventory.nodes.find((item) => item.id === editingId.value);
   if (!node || pending.value) return;
   const rules = ruleSummary.value
@@ -832,8 +838,8 @@ onBeforeUnmount(() => {
       </div>
       <div class="dialog-actions form-footer">
         <div v-if="editing && !agentReview" id="nodeRetireActions" class="node-retire-actions">
-          <button id="deleteNodeButton" class="text-danger-button" type="button" :disabled="pending || readingTasks || !!conflict" @click="retire(false)">删除节点</button>
-          <details><summary>节点无法连接时删除</summary><button id="forceDeleteNodeButton" class="text-danger-button" type="button" :disabled="pending || readingTasks || !!conflict" @click="retire(true)">强制删除</button></details>
+          <button id="deleteNodeButton" class="text-danger-button" type="button" :disabled="pending || readingTasks || !!conflict || review.revision.value == null" @click="retire(false)">删除节点</button>
+          <details><summary>节点无法连接时删除</summary><button id="forceDeleteNodeButton" class="text-danger-button" type="button" :disabled="pending || readingTasks || !!conflict || review.revision.value == null" @click="retire(true)">强制删除</button></details>
         </div>
         <span v-else-if="agentReview?.operation === 'promote'" class="protocol-save-hint">核对仅查询库存</span>
         <span v-else-if="agentReview" class="protocol-save-hint">添加结果待核对</span>

@@ -347,3 +347,19 @@ test("共享 SSH 实例阻止切换时引导核对所有实例和旧服务", asy
   await expect(warning).toContainText("勿直接卸载共享服务");
   await expect(warning.getByRole("button", { name: "查看手工规则任务" })).toBeVisible();
 });
+
+test("SSH 换机没有手工任务也要确认新旧地址，取消后不下发", async ({ page }) => {
+  await openSsh(page);
+  const dialog = page.locator("#nodeDialog");
+  await dialog.locator("#nodeEditorSshHost").fill("second.example");
+  let writes = 0;
+  await page.route("**/api/nodes/edge", route => { writes++; return route.abort(); });
+  let message = "";
+  page.once("dialog", prompt => { message = prompt.message(); return prompt.dismiss(); });
+  await dialog.locator("#saveNodeButton").click();
+  expect(message).toContain("192.0.2.22:22");
+  expect(message).toContain("second.example:22");
+  expect(message).toContain("重新下发");
+  expect(writes).toBe(0);
+  await expect(dialog).toBeVisible();
+});

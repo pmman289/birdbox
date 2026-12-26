@@ -78,7 +78,8 @@ export class NodeRoutingTables {
     for (const session of sessions) {
       for (const family of FAMILIES) {
         const channel = session.channels[family];
-        if (channel.table) this.reference(channel.table, family);
+        // Disabled channels retain dormant operator choices but emit no table reference.
+        if (channel.enabled && channel.table) this.reference(channel.table, family);
         // BGP IGP tables resolve next hops. An IPv4 channel can use IPv6
         // reachability, so its IGP table does not establish a channel family.
       }

@@ -67,6 +67,10 @@ test("a single 202 acknowledges replacement only, then shows the actual re-regis
   assert.equal(failed.runningVersion, "old");
   assert.match(failed.error, /old.*new/);
   assert.equal(upgradeItem(failed), true);
+  await broker.register(node("edge", token, "new"));
+  const repeated = await app.inject({ method: "POST", url: "/api/agent/nodes/edge/upgrade", payload: {} });
+  assert.equal(repeated.statusCode, 409);
+  assert.equal(broker.pendingTasks().length, 0);
   assert.equal(broker.beginSingleUpgrade(), true);
 });
 

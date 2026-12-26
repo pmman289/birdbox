@@ -26,6 +26,7 @@ const manuallyDisabled = computed(() => peer.value?.protocol?.disabled === true)
 const label = computed(() => manuallyDisabled.value ? "启动当前会话" : "停止当前会话");
 const unavailable = computed(() => {
   if (pending.value || loading.value) return "正在处理，请稍候";
+  if (dashboard.value?.inventoryRevision == null) return "未取得库存版本，请刷新后再试";
   if (inventoryChanged.value) return "库存已更新，请刷新后再试";
   if (!session.value) return "请先配置会话";
   if (session.value.enabled === false) return "请先启用配置并应用变更";
