@@ -22,3 +22,9 @@ SSH 默认身份禁用控制套接字复用。托管身份初始化时在私有�
 ## MySQL 连接身份
 
 依据 [mysql2 的 TLS 连接实现](https://github.com/sidorares/node-mysql2/blob/master/lib/base/connection.js)、[Node 身份检查](https://nodejs.org/api/tls.html#tlscheckserveridentityhostname-cert)，结合所安装 3.27.0 驱动与 Node 24.24.0 的 TLS、net 实现核对。开启 TLS 时显式设置 rejectUnauthorized 与 verifyIdentity。驱动在 IP 字面量路径不传 servername，Node 可能使用 localhost 作为后备身份，因此只接受与证书匹配的主机名，保留原生 IPv4 和 IPv6 解析。拒绝拼写错误和 URL 内未解析的 TLS 设置。单元测试读取真实连接池配置，未验证外部 TLS 握手。
+
+## 合并前的状态核对
+
+OSPF 写入回执只能证明本次请求得到确认。域列表可能已被另一窗口修改。界面以通过版本核验的读回结果更新编辑基线，读回失败时继续保护未保存的修改。每次请求冲突对比均清空旧快照，防止重试失败后误选过时配置。
+
+控制器将自身提供的 Agent 目标版本单独放在状态响应的顶层。最近的升级记录可能来自其他节点或旧版本控制器，不能用它决定当前节点是否需要升级。

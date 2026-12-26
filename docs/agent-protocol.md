@@ -66,7 +66,7 @@ Go Agent 保持一个长轮询，最多同时处理两个任务。轮询线程�
 
 | 请求 | 返回值与判定 |
 | --- | --- |
-| `GET /api/agent/status` | `agents` 为各注册实例的状态，`versions` 为版本摘要，`tasks` 汇总当前控制器的队列和计数，`upgrade` 返回最近的单节点操作，`upgradeWarning` 提示存储异常 |
+| `GET /api/agent/status` | `agents` 为各注册实例的状态，`targetVersion` 为当前控制器提供的目标版本，`versions` 为版本摘要，`tasks` 汇总当前控制器的队列和计数，`upgrade` 返回最近的单节点操作，`upgradeWarning` 提示存储异常 |
 | `POST /api/agent/nodes/:nodeId/upgrade` | 主控根据注册架构生成升级参数。替换文件后返回 202 和 `stage: "replaced"`，等待同一安装实例重新注册。已是目标版本返回 409，任务失败返回 502 |
 | `POST /api/agent/upgrades/batch` | `nodes` 提供 1 至 100 个带 `nodeId` 的对象，按 ID 去重并顺序处理。202 和 `job` 表示已受理 |
 | `GET /api/agent/upgrades/batch` | `job` 为最近一次任务或 `null`。`completed` 表示队列已处理完，逐项查看 `success`、`failed`、`unconfirmed` 或 `skipped` |
