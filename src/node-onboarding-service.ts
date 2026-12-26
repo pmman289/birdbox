@@ -92,6 +92,10 @@ export class NodeOnboardingService {
       return this.#options.deploymentService.runWithNodeLocks([node.id], async () => {
         const inventory = await this.#options.store.read();
         const existing = inventory.nodes.find(item => item.id === node.id);
+        if (body.rotateCredential === true && body.inventoryRevision !== undefined) {
+          assertInventoryRevision(body, this.#options.store.revisionOf(inventory), "节点");
+          if (existing?.transport !== "agent") fail(409, "原 Agent 节点已变化，请刷新列表", "STATE_CONFLICT");
+        }
         if (existing?.transport === "local") fail(409, "本地节点不能申请 Agent 凭据");
         if (existing?.deploymentMode === "legacy") {
           fail(409, existing.transport === "ssh"

@@ -81,6 +81,22 @@ test("the old setup link stops working when the replacement installer activates"
   assert.equal(await h.service.getSetupScript(ticket(reinstall)), reinstall.script);
 });
 
+test("credential reset rejects a stale inventory or wrong node before revoking the working installation", async t => {
+  const h = await fixture(t);
+  const { request, registration } = await h.prepare();
+  await h.service.create(request);
+  const current = await h.store.read();
+  const inventoryRevision = h.store.revisionOf(current);
+  const rotate = { ...node, rotateCredential: true, inventoryRevision };
+  const conflict = { status: 409, code: "STATE_CONFLICT" };
+  await assert.rejects(h.service.createSetupScript({ ...rotate, id: "missing" }), conflict);
+  await assert.rejects(h.service.createSetupScript({ ...rotate, inventoryRevision: inventoryRevision - 1 }), conflict);
+  assert.equal(h.broker.authenticate(node.id, registration.token), true);
+  const { payload } = await h.service.createSetupScript(rotate);
+  assert.equal(h.broker.authenticate(node.id, registration.token), false);
+  assert.equal(h.broker.canRegister(node.id, payload.agentToken), true);
+});
+
 test("a deleted SSH node loses its setup ticket even when both commit and readback replies are lost", async t => {
   const h = await fixture(t);
   const { payload } = await h.service.createReinstallScript(sshNode.id);

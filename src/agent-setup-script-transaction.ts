@@ -78,7 +78,12 @@ cleanup() {
       restore_file /usr/local/bin/birdbox-agent "$OLD_PROGRAM" "$TMP"
     fi
     if [ -n "\${MAIN_BACKUP:-}" ]; then restore_main_config || RESTORE_FAILED=1; fi
-    if [ "$CONTROLLING" -eq 1 ]; then resume_agent_service; fi
+    if [ "$CONTROLLING" -eq 1 ]; then
+      resume_agent_service
+      if [ "$WAS_RUNNING" -eq 1 ]; then
+        echo "请核对旧 Agent 的注册状态。若新凭据已经激活，需从控制器重新生成重装脚本才能回迁。" >&2
+      fi
+    fi
   fi
   for STAGED in "$TMP" "$CHECKSUM_TMP" "$ENV_TMP" "$SERVICE_TMP"; do
     if [ -n "$STAGED" ]; then rm -f "$STAGED"; fi

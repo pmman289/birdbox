@@ -20,6 +20,7 @@ import { deploymentSummary } from "../shared/deployment";
 import { dispatchToast } from "../shared/events";
 import { clearFormValidation, presentFormError, validateForm } from "../shared/form-validation";
 import InventoryConflict from "./InventoryConflict.vue";
+import AgentCredentialReset from "./AgentCredentialReset.vue";
 import { useInventoryReview } from "./use-inventory-review";
 import { useAgentUpgrade } from "./use-agent-upgrade";
 
@@ -91,6 +92,9 @@ const draft = reactive<NodeDraft>({
 const editing = computed(() => editingId.value !== null);
 const isSsh = computed(() => draft.transport === "ssh");
 const isAgent = computed(() => draft.transport === "agent");
+const legacy = computed(() => draft.deploymentMode === "legacy");
+const canReinstall = computed(() => !legacy.value && (isAgent.value || (isSsh.value && draft.sshIdentity === "managed")));
+const opened = ref(false);
 const saveDisabled = computed(() => pending.value || !!conflict.value || (!editing.value && !verified.value));
 const globalRpkiResources = computed(() => (
   dashboard.value?.inventory.rpki.filter((resource) => resource.enabled && resource.nodeIds === null) ?? []
@@ -178,6 +182,7 @@ function applySystemPreset(preset: NodeSystemPreset): void {
 
 function open(node: ManagedNode | null): void {
   resetDraft(node);
+  opened.value = true;
   if (!dialog.value?.open) dialog.value?.showModal();
   void nextTick(() => {
     if (pathSettings.value) {
@@ -190,6 +195,7 @@ function open(node: ManagedNode | null): void {
 }
 
 function closeEditor(): void {
+  opened.value = false;
   conflict.value = null;
   resetAgentView();
   setup.value = null;
@@ -248,12 +254,23 @@ function resolveConflict(useSaved: boolean): void {
   });
 }
 
-async function generateScript(kind: "setup" | "upgrade" | "reinstall"): Promise<void> {
+async function generateScript(kind: "setup" | "upgrade" | "reinstall" | "rotate"): Promise<void> {
   const nodeId = editingId.value;
   if (!form.value || pending.value || (kind === "setup" ? !validateForm(form.value) : !nodeId)) return;
-  const title = { setup: "脚本", upgrade: "Agent 升级脚本", reinstall: "重新安装脚本" }[kind];
+  let body: string | undefined;
+  if (kind === "setup") body = JSON.stringify(onboardingPayload());
+  if (kind === "rotate") {
+    const saved = dashboard.value?.inventory.nodes.find(item => item.id === nodeId);
+    if (!saved || saved.transport !== "agent" || review.revision.value == null || conflict.value) {
+      dispatchToast("请先刷新列表，核对节点后再重置凭据", "error");
+      return;
+    }
+    // Never install an unreviewed path from the open editor.
+    body = JSON.stringify({ ...saved, inventoryRevision: review.revision.value, rotateCredential: true });
+  }
+  const title = { setup: "脚本", upgrade: "Agent 升级脚本", reinstall: "重新安装脚本", rotate: "新凭据脚本" }[kind];
   const suffix = kind === "upgrade" ? "agent-upgrade-script" : "reinstall-script";
-  const url = kind === "setup" ? "/api/nodes/setup-script" : `/api/nodes/${encodeURIComponent(nodeId!)}/${suffix}`;
+  const url = body ? "/api/nodes/setup-script" : `/api/nodes/${encodeURIComponent(nodeId!)}/${suffix}`;
   pending.value = true;
   setup.value = null;
   // Generating another setup token invalidates the previously tested Agent.
@@ -262,22 +279,29 @@ async function generateScript(kind: "setup" | "upgrade" | "reinstall"): Promise<
   onboardingStatus.value = "正在生成";
   onboardingState.value = "";
   try {
-    const result = await api<NodeSetupScriptResponse>(url, {
-      method: "POST",
-      ...(kind === "setup" ? { body: JSON.stringify(onboardingPayload()) } : {}),
-    });
+    const result = await api<NodeSetupScriptResponse>(url, { method: "POST", body });
     setup.value = {
       script: result.script,
       setupScriptUrl: result.setupScriptUrl,
-      includeLine: kind === "upgrade" ? "Agent 将复用现有 BIRD 配置路径" : result.includeLine,
+      includeLine: result.includeLine,
     };
     if (kind === "setup") onboardingAgentId.value = result.nodeId ?? onboardingAgentId.value;
     onboardingStatus.value = title + "已生成";
     if (kind === "reinstall") dispatchToast("重新安装脚本已生成，请在目标节点以 root 执行", "success");
+    if (kind === "rotate") {
+      resetAgentView(nodeId ?? undefined);
+      dispatchToast("旧凭据已撤销，请在目标节点安装新脚本", "success");
+    }
   } catch (error) {
     onboardingStatus.value = "生成失败";
     onboardingState.value = "error";
-    if (kind === "reinstall") dispatchToast(error instanceof Error ? error.message : "生成重新安装脚本失败", "error");
+    if (kind === "rotate") {
+      review.recordConflict(error);
+      const uncertain = error instanceof ApiError && (error.unknownOutcome || !error.status || error.code === "INVALID_RESPONSE");
+      if (uncertain) onboardingStatus.value = "重置结果未确认，请核对 Agent 状态";
+      dispatchToast(uncertain ? "旧凭据可能已失效。请刷新并核对节点状态，必要时重新生成安装脚本。" :
+        error instanceof Error ? error.message : "凭据重置失败", "error");
+    } else if (kind === "reinstall") dispatchToast(error instanceof Error ? error.message : "生成重新安装脚本失败", "error");
     else presentFormError(form.value, error, fieldMappings);
   } finally {
     pending.value = false;
@@ -515,15 +539,17 @@ onBeforeUnmount(() => {
             <ul><li v-for="resource in globalSourcePolicies" :key="resource.id"><strong>{{ resource.label }}</strong><div><span>规模</span><code>{{ resource.groups.length }} 个出口组 · {{ resource.groups.reduce((count, group) => count + group.sources.length, 0) }} 条源 CIDR</code></div><p class="node-rpki-action"><span>处理</span>不适用于该节点时，请先把映射集作用域改为指定节点。</p></li></ul>
           </section>
           <section v-if="!editing || isAgent || isSsh" id="nodeOnboardingPanel" class="node-onboarding full-width">
-            <div class="node-onboarding-head"><strong>{{ editing ? "重新安装" : "节点接入" }}</strong><span :class="onboardingState" role="status">{{ onboardingStatus }}</span></div>
+            <div class="node-onboarding-head"><strong>{{ editing && canReinstall ? "重新安装" : "节点接入" }}</strong><span :class="onboardingState" role="status">{{ onboardingStatus }}</span></div>
             <p v-if="!editing" class="dialog-note">在目标节点以 root 执行接入脚本，等待 Agent 注册后测试连接。BIRD 和候选配置检查通过后，请在 5 分钟内保存节点，届时将下发适用的全局配置和系统规则。</p>
-            <template v-if="editing">
-              <p class="dialog-note">① 生成脚本，在重装或迁移后的节点以 root 执行。脚本沿用已保存的节点身份和 BIRD 路径；请先安装并启动 BIRD 2。</p>
-              <p v-if="isAgent" class="dialog-note">可以随时重新获取脚本，原 Agent 凭据继续有效。迁移时请停止旧主机上的 Agent，避免两台主机同时使用同一节点身份。</p>
-              <p class="dialog-note">② 执行成功后测试连接。③ 点击“保存节点”，预检并重新下发已有配置。节点、会话、策略及 OSPF 配置均会保留；生成脚本不会自动下发这些配置。</p>
-              <p v-if="isSsh" class="dialog-note">迁移后可修改上方 SSH 地址和端口，再测试连接并保存；会话地址和 IGP 地址需自行核对。</p>
+            <template v-else-if="canReinstall">
+              <p class="dialog-note">先安装并启动 BIRD 2，再以 root 执行脚本。脚本沿用已保存的节点身份和路径，节点、会话、策略及 OSPF 配置均会保留。</p>
+              <p v-if="isAgent" class="dialog-note">生成脚本不会中断原 Agent。新凭据注册后，旧凭据只能完成已接收的任务。迁移时请停止旧主机的 Agent，回迁需重新生成脚本。</p>
+              <p v-if="isSsh" class="dialog-note">迁移后可修改 SSH 地址和端口，请核对会话地址和 IGP 地址。</p>
+              <p class="dialog-note">执行成功后测试连接，再点“保存节点”预检并重新下发已有配置。</p>
             </template>
-            <div class="node-onboarding-actions">
+            <p v-else-if="isAgent" class="dialog-note">旧版整文件模式无法确认运行实例已加载配置。请按节点运维指南迁移到使用 Include 的 BIRD 2 实例，再接入 Agent。</p>
+            <p v-else class="dialog-note">该 SSH 节点未使用托管密钥和 Include。请使用下方的“升级为 Agent 管理”恢复接入。</p>
+            <div v-if="!editing || canReinstall" class="node-onboarding-actions">
               <button v-if="editing" id="reinstallNodeButton" class="secondary-button" type="button" :disabled="pending" @click="generateScript('reinstall')">生成重新安装脚本</button>
               <button v-else id="generateNodeSetupButton" class="secondary-button" type="button" :disabled="pending" @click="generateScript('setup')">{{ pending && onboardingStatus === "正在生成" ? "正在生成" : "生成准备脚本" }}</button>
               <button id="testNodeConnectionButton" class="secondary-button" type="button" :disabled="pending" @click="testConnection">测试连接</button>
@@ -532,12 +558,15 @@ onBeforeUnmount(() => {
               <div class="setup-command"><div class="setup-guide-heading"><span>直接粘贴到目标节点 Shell（URL 15 分钟内有效，最多下载 3 次）</span><button id="copyNodeSetupCommandButton" class="secondary-button compact-command" type="button" @click="copyDirectSetupCommand">复制执行命令</button></div><code id="nodeSetupCommand">{{ directSetupCommand }}</code></div>
               <div class="setup-guide-heading"><span>完整脚本（可手动复制到节点）</span><button id="copyNodeSetupButton" class="secondary-button compact-command" type="button" @click="copyScript">复制完整脚本</button></div>
               <pre id="nodeSetupScript">{{ setup.script }}</pre>
-              <div class="setup-include"><span>脚本将自动写入主配置</span><code id="nodeIncludeLine">{{ setup.includeLine }}</code></div>
+              <div class="setup-include"><span>{{ legacy ? "需事先拆分并启用的 Include" : "主配置中的 Include" }}</span><code id="nodeIncludeLine">{{ setup.includeLine }}</code></div>
             </div>
+            <AgentCredentialReset v-if="opened && editingId && isAgent && canReinstall" :key="editingId" :node-id="editingId"
+              :disabled="pending || !!conflict || review.revision.value == null" @reset="generateScript('rotate')" />
           </section>
           <section v-if="editing && isSsh" id="nodeAgentUpgradePanel" class="node-onboarding full-width">
             <div class="node-onboarding-head"><strong>升级为 Agent 管理</strong><span :class="onboardingState">{{ onboardingStatus }}</span></div>
-            <p class="dialog-note">先生成并在节点上执行升级脚本，确认 Agent 已连接后，再点击切换。旧 SSH 配置在切换前不会改变。</p>
+            <p v-if="legacy" class="dialog-note">升级前先按节点运维指南备份并拆分运行中的主配置。将受管协议放入同路径的 .agent.conf 片段，核对主配置中的 Include、device 协议和控制套接字。迁移期间请暂停 SSH 下发。</p>
+            <p class="dialog-note">在目标节点执行升级脚本，确认 Agent 已连接后再切换。控制器会检查 BIRD 2 实例并重新下发配置。</p>
             <div class="node-onboarding-actions"><button class="secondary-button" type="button" :disabled="pending" @click="generateScript('upgrade')">生成升级脚本</button><button class="primary-button" type="button" :disabled="pending" @click="promoteToAgent">切换为 Agent</button></div>
           </section>
           <section v-if="editing && isAgent" id="nodeAgentSelfUpgradePanel" class="node-onboarding full-width">
