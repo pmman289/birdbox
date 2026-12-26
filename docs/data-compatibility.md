@@ -9,12 +9,19 @@ Birdbox 的迁移必须原位兼容现有用户数据。禁止要求用户清空
 | 库存 | MySQL `birdbox_state:inventory` | 31 | `InventoryStore` |
 | 认证 | MySQL `birdbox_state:auth` | 2 | `AuthStore` |
 | Agent 凭据 | MySQL `birdbox_state:agent_credentials` | 按节点保存令牌摘要 | `AgentBroker` |
-| 数据库结构 | `birdbox_schema_migrations` | 1 | `MySqlDatabase` |
-| 部署恢复日志 | MySQL `birdbox_state:deployment_journal` | 1 | deployment service |
+| 数据库结构 | `birdbox_schema_migrations` | 2 | `MySqlDatabase` |
+| 部署恢复日志 | MySQL `birdbox_state:deployment_journal` | 1 | `DeploymentRecords` |
+| 无节点标记时的回滚进度 | MySQL `birdbox_state:deployment_cursor` | 1 | `deployment-progress.ts` |
+| 原库存归档 | MySQL `birdbox_state:inventory_before_v31_rN` | 保留原始版本 | 与升级同一事务写入 |
+| 持久审计 | MySQL `birdbox_audit_events` | 结构 v2 | `/api/audit/events` 和 `/api/audit/page` |
 | 拓扑坐标 | MySQL `birdbox_state:inventory_ibgp_layouts` 和 `inventory_ospf_layouts` | 按域合并 | `InventoryStore` |
 | OSPF 未应用草稿 | MySQL `birdbox_state:inventory_ospf_drafts` | 按域保存 | `InventoryStore` |
 | 旧库存文件 | `/var/lib/birdbox/inventory.json` | 多版本 | 首次数据库初始化 |
 | 旧认证文件 | `/var/lib/birdbox/auth.json` | 1/2 | 一次性导入标记 |
+
+升级、原始文档核对、连接超时、恢复故障和审计分页详见[存储与恢复](storage.md)。
+原始文档归档可能包含路由凭据，权限及备份级别应与生效库存一致。控制器不经 HTTP 提供归档。
+最早的单会话文件必须有可匹配节点和明确的通告前缀。缺失时保留原文件并中止导入，防止生成示例路由。
 
 创建尚无凭据的 Agent 节点时，库存和首个令牌摘要在一次事务中保存。若已从准备脚本完成
 注册，保存节点沿用已有凭据。轮换或撤销遇到数据库回执丢失时先等待写事务结束再核对摘要。
@@ -41,6 +48,10 @@ Birdbox 的迁移必须原位兼容现有用户数据。禁止要求用户清空
 部署日志保留 v1 格式，支持旧版只含主配置文本的目标。新部署先记录回滚方向，随后在
 同一个数据库事务中校验库存与日志的 revision、写入新库存并把日志切换到提交方向。
 任一记录发生冲突，整笔事务回滚。恢复时对照新旧库存快照，拒绝覆盖第三种状态。
+
+新事务用可选的 `beforeRevision` 绑定部署前库存版本。提交方向要求库存精确前进一版，回滚方向要求仍为原版。
+没有本地标记的目标还会记录 `rollbackCursorRevision`，按下发前的进度记录缩小恢复范围。旧 v1 日志仍按快照恢复。
+有未完成日志时，降级前必须先用能理解该记录的版本恢复，避免老版本忽略新字段。
 
 日志里的可选字段 `rollbackPreparedNodeIds` 记录了哪些节点已确认本次部署标记，`resync`
 记录本次是否要求重新同步。部分节点回滚失败时，`pendingRollbackNodeIds` 记录后续仍需

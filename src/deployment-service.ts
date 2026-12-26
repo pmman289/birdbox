@@ -1,6 +1,8 @@
 import type { WithDeploymentLock, WithNodeLock } from "./deployment-coordinator.js";
-import { randomUUID } from "node:crypto";
-import { isDeepStrictEqual } from "node:util";
+import { deploymentPlan, planLockKeys, withOrderedLocks, type DeploymentRenderer } from "./deployment-plan.js";
+import { DeploymentRecords } from "./deployment-records.js";
+import { sameStoredValue } from "./state-confirmation.js";
+import { prepareDeploymentProgress, rollbackScope } from "./deployment-progress.js";
 
 import type { NodeCommandResult } from "./node-executor.js";
 import type { DeploymentReport } from "../packages/contracts/src/api.js";
@@ -21,11 +23,10 @@ import { deploymentSteps, replayForward, replayRollback, type DeploymentStep } f
 import { deploySourcePolicyRules } from "./source-policy-deployment.js";
 
 import {
-  readDeploymentJournal, removedNodeIds,
+  removedNodeIds,
   type ActiveDeploymentJournal,
   type DeploymentDirection,
   type DeploymentJournal,
-  type DeploymentTarget,
 } from "./deployment-journal.js";
 
 export type { ActiveDeploymentJournal } from "./deployment-journal.js";
@@ -45,22 +46,17 @@ export interface DeploymentHooks {
   applyFailureStatus?: 500 | 502;
 }
 
-interface DeploymentServiceOptions {
+interface DeploymentServiceOptions extends DeploymentRenderer {
   database: StateDatabase;
   store: InventoryStore;
   withDeploymentLock: WithDeploymentLock;
   withNodeOperationLock?: WithNodeLock;
   withPreviewLock?: WithNodeLock;
-  configForNode(inventory: Inventory, node: ManagedNode): NodeConfigBundle;
-  emptyConfigForNode(node: ManagedNode): NodeConfigBundle;
   validationError(config: string, diagnostic: unknown, fallback: string): string;
   addEvent(level: string, message: unknown, nodeId?: string | null): unknown;
-  fail(status: number, message: string, code?: string): never;
   revokeAgent?(nodeId: string): Promise<void>;
 }
 
-const DEPLOYMENT_JOURNAL_KEY = "deployment_journal";
-const EMPTY_DEPLOYMENT_JOURNAL: DeploymentJournal = Object.freeze({ version: 1, active: null });
 const INVENTORY_COMMIT_RETRIES = 3;
 
 function taskFailureCode(result: { code?: string | number; stderr?: string; stdout?: string }): string | null {
@@ -87,22 +83,6 @@ function errorCode(cause: unknown): string | null {
   return typeof code === "string" || typeof code === "number" ? String(code) : null;
 }
 
-// Keep transport keys local. The journal and deployment reports contain
-// durable node IDs only. Replay derives keys from the same two node snapshots.
-function planLockKeys(plan: ActiveDeploymentJournal): string[] {
-  const targets = [...plan.forwardTargets, ...plan.rollbackTargets];
-  return uniqueNodeIds(plan.lockedNodeIds ?? [], targets.map(({ node }) => node.id), targets.flatMap(({ node, config }) => sshFileLocks(node, config)));
-}
-
-function withOrderedLocks<Result>(lock: WithNodeLock | undefined, keys: string[], operation: () => Promise<Result>): Promise<Result> {
-  if (!lock || !keys.length) return operation();
-  const sorted = uniqueNodeIds(keys).sort();
-  const acquire = (index: number): Promise<Result> => index < sorted.length
-    ? lock(sorted[index]!, () => acquire(index + 1))
-    : operation();
-  return acquire(0);
-}
-
 export class DeploymentValidationError extends Error {
   readonly status = 422;
   readonly code?: string;
@@ -114,19 +94,20 @@ export class DeploymentValidationError extends Error {
 
 export class DeploymentService {
   readonly #options: DeploymentServiceOptions;
+  readonly #records: DeploymentRecords;
   readonly #retryable = new WeakSet<Error>();
 
   constructor(options: DeploymentServiceOptions) {
     this.#options = options;
+    this.#records = new DeploymentRecords(options.database);
   }
 
-  async initialize(): Promise<void> {
-    await this.#options.database.createState(DEPLOYMENT_JOURNAL_KEY, EMPTY_DEPLOYMENT_JOURNAL);
+  initialize(): Promise<void> {
+    return this.#records.initialize();
   }
 
-  async readJournal(waitForWriter = false): Promise<DeploymentJournal> {
-    const record = await this.#options.database.readState<unknown>(DEPLOYMENT_JOURNAL_KEY, { waitForWriter });
-    return readDeploymentJournal(record?.value ?? EMPTY_DEPLOYMENT_JOURNAL);
+  readJournal(waitForWriter = false): Promise<DeploymentJournal> {
+    return this.#records.read(waitForWriter);
   }
 
   async beginJournal(
@@ -136,52 +117,17 @@ export class DeploymentService {
     fallbackNodes: ManagedNode[] = [],
     lockedNodeIds: string[] = nodeIds,
   ): Promise<ActiveDeploymentJournal> {
-    const active = this.#plan(before, after, nodeIds, fallbackNodes, lockedNodeIds);
-    await this.#persistJournal(active);
+    const active = deploymentPlan(this.#options, before, after, nodeIds, fallbackNodes, lockedNodeIds);
+    await this.#records.begin(active);
     return active;
   }
 
-  #plan(before: Inventory, after: Inventory, nodeIds: string[], fallbackNodes: ManagedNode[] = [], lockedNodeIds: string[] = nodeIds): ActiveDeploymentJournal {
-    const forwardTargets = this.#targets(after, nodeIds, [...before.nodes, ...fallbackNodes]);
-    const rollbackTargets = this.#targets(before, nodeIds, [...after.nodes, ...fallbackNodes]);
-    this.#markRemovedResources(forwardTargets, rollbackTargets);
-    this.#markRemovedResources(rollbackTargets, forwardTargets);
-    return {
-      id: `deployment_${randomUUID()}`,
-      direction: "forward",
-      before,
-      after,
-      forwardTargets,
-      rollbackTargets,
-      lockedNodeIds: uniqueNodeIds(lockedNodeIds, nodeIds, removedNodeIds(before, after)).sort(),
-    };
+  setJournalDirection(active: ActiveDeploymentJournal, direction: DeploymentDirection): Promise<void> {
+    return this.#records.setLegacyDirection(active.id, direction);
   }
 
-  async #persistJournal(active: ActiveDeploymentJournal): Promise<number> {
-    const { forwardTargets } = active;
-    const { revision } = await this.#options.database.mutateState<DeploymentJournal, void>(DEPLOYMENT_JOURNAL_KEY, EMPTY_DEPLOYMENT_JOURNAL, (current) => {
-      const journal = readDeploymentJournal(current);
-      if (journal.active) this.#options.fail(503, "存在尚未完成的部署恢复任务，请等待恢复完成");
-      return { value: { version: 1, active } };
-    });
-    logger.info("已创建部署恢复记录", { deploymentId: active.id, nodeCount: forwardTargets.length, nodeIds: forwardTargets.map((target) => target.node.id).join(",") });
-    return revision;
-  }
-
-  async setJournalDirection(active: ActiveDeploymentJournal, direction: DeploymentDirection): Promise<void> {
-    await this.#options.database.mutateState<DeploymentJournal, void>(DEPLOYMENT_JOURNAL_KEY, EMPTY_DEPLOYMENT_JOURNAL, (current) => {
-      const journal = readDeploymentJournal(current);
-      if (journal.active?.id !== active.id) throw new Error("部署恢复日志已被意外替换");
-      return { value: { version: 1, active: { ...journal.active, direction } } };
-    });
-  }
-
-  async clearJournal(active: ActiveDeploymentJournal): Promise<void> {
-    await this.#options.database.mutateState<DeploymentJournal, void>(DEPLOYMENT_JOURNAL_KEY, EMPTY_DEPLOYMENT_JOURNAL, (current) => {
-      const journal = readDeploymentJournal(current);
-      if (journal.active?.id !== active.id) throw new Error("部署恢复日志已被意外替换");
-      return { value: { version: 1, active: null } };
-    });
+  clearJournal(active: ActiveDeploymentJournal): Promise<void> {
+    return this.#records.clear(active);
   }
 
   async recover(): Promise<void> {
@@ -194,39 +140,34 @@ export class DeploymentService {
         const actual = await this.#options.store.read();
         const desired = active.direction === "forward" ? active.after : active.before;
         const opposite = active.direction === "forward" ? active.before : active.after;
-        if (!isDeepStrictEqual(actual, desired) && !isDeepStrictEqual(actual, opposite)) {
+        const matches = sameStoredValue(actual, desired);
+        if (active.beforeRevision !== undefined) {
+          // A live CAS commits inventory and journal direction atomically. An
+          // unexpected revision, even with identical contents, is not ours.
+          const expected = active.beforeRevision + Number(active.direction === "forward");
+          if (this.#options.store.revisionOf(actual) !== expected || !matches) {
+            this.#options.fail(503, "库存版本与未完成部署日志不匹配，拒绝自动覆盖", "DEPLOYMENT_RECOVERY_CONFLICT");
+          }
+        } else if (!matches && !sameStoredValue(actual, opposite)) {
           throw new Error("库存与未完成部署日志均不匹配；拒绝自动覆盖，请从备份恢复");
         }
         if (active.direction === "rollback") {
-          const failures = await replayRollback(active);
+          const scope = await rollbackScope(this.#options.database, active);
+          const failures = await replayRollback(active, scope);
           if (failures.size) {
-            await this.#rememberPending(active, [...failures.keys()]);
+            await this.#records.rememberPending(active, [...failures.keys()]);
             throw new Error([...failures].map(([id, message]) => `${id} 回滚失败，${message}`).join("。"));
           }
-        } else if (!isDeepStrictEqual(actual, desired)) {
+        } else if (!matches) {
           await replayForward(active);
         }
-        if (!isDeepStrictEqual(actual, desired)) await this.#options.store.replace(actual, desired);
+        if (!matches) await this.#options.store.replace(actual, desired);
         if (active.direction === "forward") await this.#revokeRemovedNodes(active);
         await this.clearJournal(active);
         this.#options.addEvent("warning", `已完成中断部署 ${active.id} 的${active.direction === "forward" ? "提交" : "回滚"}恢复`);
         logger.info("未完成部署恢复完成", { deploymentId: active.id, direction: active.direction });
       });
     }, { allowPendingJournal: true });
-  }
-
-  async #rememberPending(plan: ActiveDeploymentJournal, pending: string[]): Promise<void> {
-    if (!pending.length || pending.length === (plan.pendingRollbackNodeIds ?? plan.rollbackTargets).length) return;
-    try {
-      await this.#options.database.mutateState<DeploymentJournal, void>(DEPLOYMENT_JOURNAL_KEY, EMPTY_DEPLOYMENT_JOURNAL, current => {
-        const { active } = readDeploymentJournal(current);
-        if (active?.id !== plan.id || active.direction !== "rollback") throw new Error("部署恢复日志已被替换");
-        return { value: { version: 1, active: { ...active, pendingRollbackNodeIds: pending } } };
-      });
-    } catch (error) {
-      // The original rollback journal is still safe to execute in full.
-      logger.error("记录回滚进度失败", { deploymentId: plan.id, ...errorContext(error) });
-    }
   }
 
   async runWithNodeLocks<Result>(nodeIds: string[], operation: () => Promise<Result>): Promise<Result> {
@@ -271,7 +212,7 @@ export class DeploymentService {
 
   /** The caller already owns the inventory commit lock and has validated the draft. */
   async applyPrepared(before: Inventory, after: Inventory, nodeIds: string[], hooks: DeploymentHooks = {}) {
-    const plan = this.#plan(before, after, uniqueNodeIds(nodeIds));
+    const plan = deploymentPlan(this.#options, before, after, nodeIds);
     if (hooks.resync) plan.resync = true;
     const steps = deploymentSteps(plan, "forward", hooks.onlyChanges);
     const targets = new SshTargets(after, before);
@@ -284,6 +225,12 @@ export class DeploymentService {
       plan.lockedNodeIds = uniqueNodeIds(ids, removedNodeIds(before, after)).sort();
     }
     const lockedIds = plan.lockedNodeIds ?? ids;
+    // Do not even stage files if this snapshot was not read from our store.
+    if (lockedIds.length) {
+      const revision = this.#options.store.revisionOf(before);
+      if (revision === null) this.#options.fail(409, "无法确认部署前库存版本，请重新预检", "STATE_CONFLICT");
+      plan.beforeRevision = revision;
+    }
     const related = await hooks.prepareState?.();
     return this.runWithNodeLocks(planLockKeys(plan), async () => {
       const report: DeploymentReport = {
@@ -298,6 +245,7 @@ export class DeploymentService {
       const results = new Map(report.nodeResults!.map(item => [item.nodeId, item]));
       const attempted: Attempt[] = [];
       let journalRevision: number | undefined;
+      let progress: Awaited<ReturnType<typeof prepareDeploymentProgress>>;
       let committing = false;
       let currentNode: NodeResult | undefined;
       try {
@@ -320,13 +268,18 @@ export class DeploymentService {
         if (lockedIds.length) {
           // A crash during remote changes must restore the previous inventory.
           // Only the inventory CAS can authorize forward recovery.
-          journalRevision = await this.#persistJournal({ ...plan, direction: "rollback" });
+          progress = await prepareDeploymentProgress(this.#options.database, plan);
+          journalRevision = await this.#records.begin({
+            ...plan, direction: "rollback",
+            ...(progress && { rollbackCursorRevision: progress.revision }),
+          });
         }
         for (const step of steps) {
           const { node, config, bird, rules } = step;
           currentNode = results.get(node.id)!;
           currentNode.phase = "apply";
           const attempt: Attempt = { step, rulesStarted: false, hookStarted: false };
+          await progress?.mark(node.id);
           attempted.push(attempt);
           if (bird) {
             const applied = await applyStagedConfig(node, config, { deploymentId: plan.id });
@@ -352,11 +305,7 @@ export class DeploymentService {
 
         committing = true;
         const changes: StateReplacement[] = [];
-        if (journalRevision !== undefined) changes.push({
-          key: DEPLOYMENT_JOURNAL_KEY,
-          expectedRevision: journalRevision,
-          value: { version: 1, active: plan } satisfies DeploymentJournal,
-        });
+        if (journalRevision !== undefined) changes.push(this.#records.forward(plan, journalRevision));
         if (related) changes.push(related);
         const state = await this.#options.store.replace(before, after, ...changes);
         report.applied = true;
@@ -396,10 +345,10 @@ export class DeploymentService {
           report.rollback = await this.#rollback(plan, attempted, results, hooks);
           if (!report.rollback.succeeded) {
             const pending = [...results.values()].filter(result => result.status === "unknown").map(result => result.nodeId);
-            await this.#rememberPending(plan, pending);
+            await this.#records.rememberPending(plan, pending);
           } else {
             try {
-              await this.clearJournal(plan);
+              await this.clearJournal({ ...plan, direction: "rollback" });
               journalRevision = undefined;
             } catch (journalError) {
               logger.error("部署恢复记录清理失败", errorContext(journalError));
@@ -466,28 +415,5 @@ export class DeploymentService {
   async #revokeRemovedNodes(plan: ActiveDeploymentJournal): Promise<void> {
     if (!this.#options.revokeAgent) return;
     for (const nodeId of removedNodeIds(plan.before, plan.after)) await this.#options.revokeAgent(nodeId);
-  }
-
-  #targets(inventory: Inventory, nodeIds: string[], fallbackNodes: ManagedNode[]): DeploymentTarget[] {
-    const fallbackById = new Map(fallbackNodes.map((node) => [node.id, node]));
-    return uniqueNodeIds(nodeIds).map((nodeId) => {
-      const inventoryNode = inventory.nodes.find((node) => node.id === nodeId);
-      const node = inventoryNode ?? fallbackById.get(nodeId);
-      if (!node) this.#options.fail(500, `部署日志无法解析节点 ${nodeId}`);
-      return {
-        node,
-        config: inventoryNode ? this.#options.configForNode(inventory, inventoryNode) : this.#options.emptyConfigForNode(node),
-      };
-    });
-  }
-
-  #markRemovedResources(targets: DeploymentTarget[], previousTargets: DeploymentTarget[]): void {
-    const previousByNode = new Map(previousTargets.map((target) => [target.node.id, target]));
-    for (const target of targets) {
-      const current = new Set(target.config.resources.map((resource) => resource.relativePath));
-      target.config.removedResources = (previousByNode.get(target.node.id)?.config.resources ?? [])
-        .map((resource) => resource.relativePath)
-        .filter((relativePath) => !current.has(relativePath));
-    }
   }
 }

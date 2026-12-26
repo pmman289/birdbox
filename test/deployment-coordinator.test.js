@@ -65,3 +65,13 @@ test("only recovery can acquire the commit lock while a journal is pending", asy
   coordinator.recoveryState = "idle";
   assert.equal(await coordinator.withRuntimeLock("one", () => 7), 7);
 });
+
+test("the coordinator publishes its writer gate before a synchronous recovery callback can reenter", async () => {
+  const database = { withLock: async (_name, run) => run() };
+  const coordinator = new DeploymentCoordinator(database, async () => false);
+  await coordinator.withDeploymentLock(async () => {
+    assert.equal(coordinator.locked, true);
+    await assert.rejects(coordinator.withDeploymentLock(() => assert.fail("reentered")), { status: 409 });
+  }, { allowPendingJournal: true });
+  assert.equal(coordinator.locked, false);
+});

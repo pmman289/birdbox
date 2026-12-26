@@ -46,20 +46,26 @@ export async function replayForward(plan: ActiveDeploymentJournal): Promise<void
 
 /** Each rollback is independent. An offline node must not keep healthy nodes
  * on the uncommitted configuration. Return the failures for durable retry. */
-export async function replayRollback(plan: ActiveDeploymentJournal): Promise<Map<string, string>> {
+export async function replayRollback(plan: ActiveDeploymentJournal, scope?: ReadonlySet<string>): Promise<Map<string, string>> {
   const failures = new Map<string, string>();
   const prepared = new Set(plan.rollbackPreparedNodeIds);
   const pending = plan.pendingRollbackNodeIds && new Set(plan.pendingRollbackNodeIds);
   const original = new Map(plan.forwardTargets.map(target => [target.node.id, target]));
   const previous = new Set(plan.before.nodes.map(node => node.id));
   const owners = new SshTargets(plan.before, plan.after);
-  const targets = deploymentSteps(plan, "rollback").reverse().filter(target => !pending || pending.has(target.node.id));
+  const targets = deploymentSteps(plan, "rollback").reverse().filter(({ node }) =>
+    (!scope || scope.has(node.id)) && (!pending || pending.has(node.id)));
   // Check every legacy candidate before switching any. Independent backup
   // restores need no stage, which would replace their transaction markers.
   for (const target of targets) {
     const id = target.node.id;
-    if (!target.bird || prepared.has(id)) continue;
+    if (!target.bird) continue;
     try {
+      if (prepared.has(id)) {
+        const snapshot = original.get(id)!;
+        owners.check(snapshot.node, snapshot.config);
+        continue;
+      }
       if (!previous.has(id)) throw new Error("首次接入中断，缺少本次部署的备份标记，已保留现场，拒绝写入空配置");
       owners.check(target.node, target.config);
       await stage(target, plan.id);

@@ -137,3 +137,20 @@ test("replays remote rollback even when the uncommitted inventory already equals
   ]);
   assert.equal((await service.readJournal()).active, null);
 });
+
+test("change events redact before truncation and keep the last hundred complete, immutable messages", async () => {
+  const { ChangeEventLog } = await import("../src/change-event-log.js");
+  const log = new ChangeEventLog();
+  for (let i = 0; i < 100; i++) log.add("info", String(i));
+  log.add("error", 'password "private-test-value"; ' + "🚦".repeat(5000));
+  const entries = log.list();
+  assert.equal(entries.length, 100);
+  assert.equal(entries[0].message, "1");
+  const message = entries.at(-1).message;
+  assert.doesNotMatch(message, /private-test-value/);
+  assert.match(message, /已截断$/);
+  assert.ok(message.isWellFormed());
+  assert.ok(message.length <= 8192);
+  entries[0].message = "modified";
+  assert.equal(log.list()[0].message, "1");
+});

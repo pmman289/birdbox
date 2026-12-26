@@ -1,0 +1,86 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { MemoryDatabase, MySqlDatabase } from "../src/database.js";
+
+function event(id, changes = {}) {
+  return {
+    occurredAt: "2026-12-25T00:00:00.000Z", requestId: `request-${id}`,
+    actor: "admin", method: "POST", path: "/api/nodes", status: 201, outcome: "success",
+    remoteAddress: null, userAgent: null, detail: null, ...changes,
+  };
+}
+
+test("audit uses exclusive cursors independent of timestamps, subsequent arrivals and filter misses", async () => {
+  const database = new MemoryDatabase();
+  for (let id = 1; id <= 10; id++) {
+    await database.appendAuditEvent(event(id, {
+      actor: id === 3 ? "anonymous" : "admin",
+      outcome: id % 2 ? "error" : "success",
+      path: id === 1 ? "/api/other" : "/api/Segment_75%!\\",
+      requestId: id === 1 ? "R-segment_75%!\\" : `request-${id}`,
+    }));
+  }
+  const query = { actor: "admin", outcome: "error", search: "SEGMENT_75%!\\", limit: 2 };
+  const first = await database.listAuditPage(query);
+  assert.deepEqual(first.events.map(item => item.id), ["9", "7"]);
+  assert.equal(first.nextBefore, "7");
+  first.events[0].requestId = "changed";
+  await database.appendAuditEvent(event("new", { outcome: "error", path: "/api/segment_75%!\\" }));
+  const next = await database.listAuditPage({ ...query, before: first.nextBefore });
+  assert.deepEqual(next.events.map(item => item.id), ["5", "1"]);
+  assert.equal(next.nextBefore, null);
+  assert.equal((await database.listAuditPage({ limit: 1, before: "10" })).events[0].requestId, "request-9");
+  assert.equal((await database.listAuditPage({ limit: 1, before: "18446744073709551615" })).events[0].id, "11");
+  assert.deepEqual((await database.listAuditPage({ limit: 25, search: "segment_%" })).events, []);
+  assert.deepEqual(await database.listAuditPage({ limit: 25, before: "1" }), { events: [], nextBefore: null });
+  assert.equal((await database.listAuditEvents())[0].id, 11);
+});
+
+test("audit validates cursors, paging limits and search strings at the persistence boundary", async () => {
+  const database = new MemoryDatabase();
+  for (const query of [
+    { limit: 0 }, { limit: 101 }, { limit: 3.5 }, { before: "01" }, { before: "0" },
+    { before: "18446744073709551616" }, { before: "1 OR 1=1" }, { search: "a\nb" },
+    { actor: "user" }, { outcome: "ok" }, { search: "a".repeat(121) },
+  ]) {
+    await assert.rejects(database.listAuditPage({ limit: 10, ...query }), { status: 400 });
+  }
+});
+
+test("audit retention wraps without exposing discarded records or reusing their sequence numbers", async () => {
+  const database = new MemoryDatabase();
+  const input = event(1);
+  for (let index = 0; index < 50_003; index++) await database.appendAuditEvent(input);
+  assert.deepEqual((await database.listAuditEvents(3)).map(item => item.id), [50_003, 50_002, 50_001]);
+  const tail = await database.listAuditPage({ limit: 5, before: "7" });
+  assert.deepEqual(tail.events.map(item => item.id), ["6", "5", "4"]);
+  assert.equal(tail.nextBefore, null);
+});
+
+test("MySQL audit keeps large identifiers exact and treats LIKE metacharacters as data", async t => {
+  const database = new MySqlDatabase({});
+  t.after(() => database.close());
+  const calls = [];
+  t.mock.method(database.pool, "getConnection", async () => ({
+    async execute(sql, parameters) {
+      calls.push({ sql, parameters });
+      const rows = ["18446744073709551614", "18446744073709551613", "18446744073709551612"].map(id => ({
+        id, occurred_at: new Date("2026-12-25T00:00:00Z"), request_id: "abc",
+        actor: "system", method: "PUT", path: "/api/foo", status: 403, outcome: "error",
+        remote_address: null, user_agent: null, detail: '{"message":"denied"}',
+      }));
+      return [rows];
+    },
+    release() {},
+  }));
+  const before = "18446744073709551615";
+  const page = await database.listAuditPage({ before, limit: 2, actor: "system", outcome: "error", search: "X%!_ OR 1=1" });
+  const [{ sql, parameters }] = calls;
+  assert.match(sql, /id < CAST\(\? AS UNSIGNED\)/);
+  assert.doesNotMatch(sql, /OR 1=1/);
+  assert.match(sql, /ORDER BY birdbox_audit_events.id DESC LIMIT 3/);
+  assert.deepEqual(parameters, [before, "error", "system", "%x!%!!!_ or 1=1%", "%x!%!!!_ or 1=1%"]);
+  assert.deepEqual(page.events.map(item => item.id), ["18446744073709551614", "18446744073709551613"]);
+  assert.equal(page.nextBefore, "18446744073709551613");
+  assert.equal(page.events[0].detail, "denied");
+});

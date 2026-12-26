@@ -18,6 +18,7 @@ import { ensureAgentControllerUrl } from "../src/agent-setup-script.js";
 import { setupCommand } from "../packages/contracts/src/setup-command.js";
 import { DeploymentService } from "../src/deployment-service.js";
 import { MemoryDatabase } from "../src/database.js";
+import { InventoryStore } from "../src/store.js";
 
 const globalFileRpki = {
   id: "rpki_global_files",
@@ -481,14 +482,22 @@ test("rejects onboarding before SSH when a global policy depends on scoped RPKI"
   );
 });
 
-function offlineRemovalService(inventory) {
-  const store = { read: async () => inventory, revisionOf: () => 1, replace: async (_current, next) => { inventory = next; return next; } };
+async function offlineRemovalService(inventory) {
+  // Forced removal still commits the recovery direction with the inventory.
+  // Use the same multi-row CAS as production, even without any remote target.
+  const database = new MemoryDatabase();
+  await database.createState("inventory", inventory);
+  const store = new InventoryStore({
+    database, dataDir: "/unused", nodesPath: "/unused/nodes.json", legacySessionPath: "/unused/session.json",
+  });
+  await store.initialize();
   const deploymentService = new DeploymentService({
-    store, database: new MemoryDatabase(),
+    store, database,
     withNodeOperationLock: async (_id, operation) => operation(),
     configForNode: () => assert.fail("offline removal must have no remote targets"),
     emptyConfigForNode: () => assert.fail("offline removal must have no remote targets"),
   });
+  await deploymentService.initialize();
   return new NodeOnboardingService({ store, deploymentService, withDeploymentLock: async operation => operation() });
 }
 
@@ -522,7 +531,7 @@ test("force-forgetting a node narrows multi-node Filter and RPKI scopes", async 
     sessions: [],
     ibgpDomains: [],
   });
-  const service = offlineRemovalService(inventory);
+  const service = await offlineRemovalService(inventory);
   const result = await service.decommission("left", true);
 
   assert.deepEqual(result.state.nodes.map((node) => node.id), ["right"]);
@@ -586,7 +595,7 @@ test("force-forgetting an OSPF node removes virtual links targeting it", async (
     staticProtocols: [], directProtocols: [], kernelProtocols: [], sourcePolicies: [], sessions: [],
     ibgpDomains: [], ospfDomains: [ospf], ospfLayout: {},
   });
-  const service = offlineRemovalService(inventory);
+  const service = await offlineRemovalService(inventory);
   const result = await service.decommission("offline", true);
   assert.equal(result.state.ospfDomains[0]?.nodeConfigs[0]?.virtualLinks?.length, 0);
 });
@@ -608,7 +617,8 @@ test("forced removal keeps structured OSPF members and virtual links consistent 
   }));
   const other = normalizeOspfDomain({ id: "independent", name: "Independent", nodeConfigs: [left], links: [] });
   const inventory = validateInventory({ nodes, ospfDomains: [domain, other] });
-  const result = await offlineRemovalService(inventory).decommission("offline", true);
+  const service = await offlineRemovalService(inventory);
+  const result = await service.decommission("offline", true);
   const [updated, unchanged] = validateInventory(result.state).ospfDomains;
   assert.deepEqual(updated.members.map(member => member.nodeId), ["left"]);
   assert.deepEqual(updated.nodeConfigs.map(member => member.nodeId), ["left"]);
@@ -635,7 +645,7 @@ test("force-forgetting an offline iBGP member detaches its domain resources atom
     staticProtocols: [], directProtocols: [], kernelProtocols: [], sourcePolicies: [], sessions: expanded.sessions,
     ibgpDomains: [domain], ospfDomains: [], ospfLayout: {},
   });
-  const service = offlineRemovalService(inventory);
+  const service = await offlineRemovalService(inventory);
   const result = await service.decommission("offline", true);
 
   assert.equal(result.forced, true);

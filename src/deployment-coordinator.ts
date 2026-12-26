@@ -34,7 +34,7 @@ export class DeploymentCoordinator {
     if (!allowPendingJournal && this.recoveryState !== "idle") {
       fail(503, this.recoveryState === "failed"
         ? "未完成部署恢复失败，系统正在重试，恢复完成前暂不接受变更"
-        : "存在尚未完成的部署恢复任务，恢复完成前暂不接受变更");
+        : "存在尚未完成的部署恢复任务，恢复完成前暂不接受变更", "DEPLOYMENT_RECOVERY_PENDING");
     }
   }
 
@@ -48,13 +48,15 @@ export class DeploymentCoordinator {
     }
     if (this.#active) fail(409, "另一个部署正在进行");
     let needsRecovery = false;
-    const work = this.database.withLock("deployment", async () => {
+    // Publish the writer gate before invoking a callback, even for an
+    // immediately available in-memory or embedded database adapter.
+    const work = Promise.resolve().then(() => this.database.withLock("deployment", async () => {
       if (!options.allowPendingJournal && await this.hasPendingJournal()) {
         needsRecovery = true;
         fail(503, "存在尚未完成的部署恢复任务，请等待恢复完成", "DEPLOYMENT_RECOVERY_PENDING");
       }
       return operation();
-    }).catch(async error => {
+    })).catch(async error => {
       // Inspect after releasing the database lock, while the local writer gate
       // still excludes other commits. An unreachable database can hide a journal.
       if (!options.allowPendingJournal && this.onRecoveryNeeded && !needsRecovery) {

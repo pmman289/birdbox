@@ -282,3 +282,82 @@ test("MySQL HTTP deployment rolls back a node failure and confirms a lost commit
   assert.equal((await save()).statusCode, 409);
   assert.equal(h.calls.length, 0);
 });
+
+test("MySQL audit keyset pagination is literal and precise above Number.MAX_SAFE_INTEGER", {
+  skip: !mysqlUrl,
+}, async t => {
+  const { appendAuditEvent, listAuditPage } = await import("../src/mysql-audit.js");
+  const db = await openDatabase(t);
+  // Shadow the table only on this connection. The test never writes to or
+  // advances the auto-increment counter of the ordinary audit table.
+  const connection = await db.pool.getConnection();
+  try {
+    const [[definition]] = await connection.query("SHOW CREATE TABLE birdbox_audit_events");
+    assert.match(definition["Create Table"], /^CREATE TABLE /);
+    await connection.query(definition["Create Table"].replace(/^CREATE TABLE /, "CREATE TEMPORARY TABLE "));
+    await connection.query("ALTER TABLE birdbox_audit_events AUTO_INCREMENT = 9007199254740993");
+    const write = (requestId, path, actor = "admin") => appendAuditEvent(connection, {
+      occurredAt: "2026-12-25T00:00:00.000Z", requestId, actor, method: "POST", path, status: 200, outcome: "success",
+      remoteAddress: null, userAgent: null, detail: "done",
+    });
+    await write("req-1", "/api/edge_%!");
+    await write("req-2", "/api/edgeXabc!");
+    await write("req-3", "/api/edge_%!", "anonymous");
+    await write("req-Edge_%!", "/api/other");
+    const query = { limit: 1, actor: "admin", outcome: "success", search: "EDGE_%!" };
+    const first = await listAuditPage(connection, query);
+    assert.deepEqual(first.events.map(item => item.id), ["9007199254740996"]);
+    assert.equal(first.events[0].detail, "done");
+    assert.equal(first.nextBefore, "9007199254740996");
+    await write("req-4", "/api/edge_%!");
+    const second = await listAuditPage(connection, { ...query, before: first.nextBefore });
+    assert.deepEqual(second.events.map(item => item.id), ["9007199254740993"]);
+    assert.equal(second.nextBefore, null);
+    assert.deepEqual(await listAuditPage(connection, { ...query, before: "9007199254740993" }), { events: [], nextBefore: null });
+  } finally {
+    connection.destroy(); // Releases only this session's temporary table.
+  }
+});
+
+test("MySQL concurrent initializers archive the original revision atomically and reject a reused backup key", {
+  skip: !mysqlUrl,
+}, async t => {
+  const { migrationArchiveKey } = await import("../src/inventory-migrations.js");
+  const database = await openDatabase(t);
+  const key = `it_upgrade_${process.pid}_${Date.now()}`;
+  const conflicting = key + "_alt";
+  const archive = migrationArchiveKey(key, 1);
+  const occupied = migrationArchiveKey(conflicting, 1);
+  const scalar = key + "_scalar";
+  const keys = [key, conflicting, archive, occupied, scalar];
+  const createStore = stateKey => new InventoryStore({
+    database, dataDir: "/unused", nodesPath: "/unused/nodes.json", legacySessionPath: "/unused/session.json", stateKey,
+  });
+  const original = {
+    version: 28,
+    nodes: [{ id: "old", name: "路由器", routerId: "192.0.2.4", transport: "agent", deploymentMode: "include" }],
+    peers: [], sessions: [], defines: [], directProtocols: [], kernelProtocols: [],
+  };
+  try {
+    await database.createState(key, original);
+    const states = await Promise.all(Array.from({ length: 4 }, () => createStore(key).read()));
+    assert.ok(states.every(state => state.version === 31 && state.nodes[0].name === "路由器"));
+    assert.deepEqual(await database.readState(archive), { revision: 1, value: original });
+    assert.equal((await database.readState(key)).revision, 2);
+    await createStore(key).initialize();
+    assert.equal((await database.readState(key)).revision, 2);
+
+    // The archive sorts after the primary row. A duplicate insert must undo
+    // the preceding UPDATE and leave both existing records byte-for-byte intact.
+    await database.createState(conflicting, original);
+    const saved = await database.createState(occupied, { preserved: true });
+    await assert.rejects(createStore(conflicting).initialize(), { code: "INVENTORY_ARCHIVE_CONFLICT" });
+    assert.deepEqual(await database.readState(conflicting), { revision: 1, value: original });
+    assert.deepEqual(await database.readState(occupied), saved);
+
+    // A JSON string is a valid scalar, not another document to parse.
+    assert.deepEqual(await database.createState(scalar, "not a JSON object"), { revision: 1, value: "not a JSON object" });
+  } finally {
+    await database.pool.execute("DELETE FROM birdbox_state WHERE state_key IN (?, ?, ?, ?, ?)", keys);
+  }
+});
