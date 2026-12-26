@@ -19,6 +19,9 @@ interface ScheduleOptions {
 /** A slow registry must not start overlapping scans or queue work behind
  * recovery. Shutdown cancels outstanding lookups and drains any active write. */
 export function startIrrScheduler({ intervalMs, available, read, sync }: ScheduleOptions) {
+  if (!Number.isSafeInteger(intervalMs) || intervalMs < 1 || intervalMs > 2_147_483_647) {
+    throw new RangeError("IRR 调度周期必须是正整数毫秒数");
+  }
   const controller = new AbortController();
   const { signal } = controller;
   let active: Promise<void> | null = null;
@@ -39,7 +42,13 @@ export function startIrrScheduler({ intervalMs, available, read, sync }: Schedul
 
   function run(): Promise<void> {
     if (active) return active;
-    if (signal.aborted || !available()) return Promise.resolve();
+    if (signal.aborted) return Promise.resolve();
+    try {
+      if (!available()) return Promise.resolve();
+    } catch (error) {
+      logger.error("AS-SET 调度状态检查失败，等待下一个周期", errorContext(error));
+      return Promise.resolve();
+    }
     active = scan().catch(error => {
       if (!signal.aborted) logger.error("AS-SET 调度读取库存失败，等待下一个周期", errorContext(error));
     }).finally(() => { active = null; });

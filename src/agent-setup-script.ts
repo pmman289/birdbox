@@ -2,7 +2,8 @@ import type { NodeOnboardingRpkiRequirement } from "../packages/contracts/src/ap
 import type { ManagedNode } from "../packages/contracts/src/inventory.js";
 import { parsePublicUrl } from "./controller-settings.js";
 import { fail } from "./errors.js";
-import { applyBirdInclude, setupPreamble, shellSingleQuote } from "./setup-script-common.js";
+import { birdIncludeTransaction, setupPreamble, shellSingleQuote } from "./setup-script-common.js";
+import { backupAgent, installGuard } from "./agent-setup-script-transaction.js";
 
 export function ensureAgentControllerUrl(value: string, env: NodeJS.ProcessEnv = process.env): void {
   let loopback: boolean;
@@ -62,28 +63,22 @@ AGENT_ARCH=$(detect_agent_arch)
 function verifiedDownload(baseUrl: string): string {
   return `download() {
   if command -v curl >/dev/null 2>&1; then
-    curl -fsSL --retry 3 "$1" -o "$2"
+    curl -fsSL --connect-timeout 10 --max-time 120 --retry 3 --proto-redir '${baseUrl.startsWith("https://") ? "=https" : "=http,https"}' "$1" -o "$2"
   elif command -v wget >/dev/null 2>&1; then
-    wget -q -O "$2" "$1"
+    wget -q -T 120 -O "$2" "$1"
   else
     echo '缺少 curl 或 wget' >&2; exit 1
   fi
 }
 AGENT_URL=${shellSingleQuote(`${baseUrl}/api/agent/releases/latest/download`)}"?arch=$AGENT_ARCH"
 CHECKSUM_URL=${shellSingleQuote(`${baseUrl}/api/agent/releases/latest/checksum`)}"?arch=$AGENT_ARCH"
+${installGuard}
 TMP=$(mktemp /usr/local/bin/.birdbox-agent.XXXXXX)
-CHECKSUM_TMP=$TMP.sha256
-ENV_TMP=''
-SERVICE_TMP=''
-cleanup() {
-  rm -f "$TMP" "$CHECKSUM_TMP"
-  if [ -n "$ENV_TMP" ]; then rm -f "$ENV_TMP"; fi
-  if [ -n "$SERVICE_TMP" ]; then rm -f "$SERVICE_TMP"; fi
-}
-trap 'cleanup' 0
-trap 'exit 1' 1 2 15
+CHECKSUM_TMP=$(mktemp /usr/local/bin/.birdbox-checksum.XXXXXX)
 download "$AGENT_URL" "$TMP"
 download "$CHECKSUM_URL" "$CHECKSUM_TMP"
+test -s "$TMP" || { echo 'Agent 下载文件为空' >&2; exit 1; }
+[ "$(wc -c < "$CHECKSUM_TMP")" -le 1024 ] || { echo 'Agent 校验摘要过长' >&2; exit 1; }
 EXPECTED=$(sed 's/[[:space:]]//g' < "$CHECKSUM_TMP")
 case "$EXPECTED" in ''|*[!0-9a-fA-F]*) echo 'Agent 校验摘要格式错误' >&2; exit 1;; esac
 [ "\${#EXPECTED}" -eq 64 ] || { echo 'Agent 校验摘要长度错误' >&2; exit 1; }
@@ -163,9 +158,11 @@ BIRDBOX_PROCD
   chmod 0755 "$SERVICE_TMP"
 fi`;
 
-const startService = `mv -f "$TMP" /usr/local/bin/birdbox-agent
+const startService = `REPLACING=1
+mv -f "$TMP" /usr/local/bin/birdbox-agent
 mv -f "$ENV_TMP" "$ENV_FILE"
 mv -f "$SERVICE_TMP" "$SERVICE"
+CONTROLLING=1
 if [ "$INIT" = systemd ]; then
   systemctl daemon-reload
   systemctl enable birdbox-agent
@@ -185,17 +182,24 @@ else
     sleep 1
   done
 fi
+COMMITTED=1
 echo 'Birdbox Agent 已启动，等待主控注册'`;
 
 export function agentSetupScript(
   node: ManagedNode, controllerUrl: string, token: string, requirements: readonly NodeOnboardingRpkiRequirement[],
 ) {
+  return prepareAgentSetup(node, controllerUrl, requirements)(token);
+}
+
+export function prepareAgentSetup(
+  node: ManagedNode, controllerUrl: string, requirements: readonly NodeOnboardingRpkiRequirement[],
+) {
   const { includeLine, script } = setupPreamble(node, requirements);
   const baseUrl = controllerUrl.replace(/\/+$/, "");
-  return {
+  return (token: string) => ({
     includeLine,
     script: `${script}
-for REQUIRED_COMMAND in birdc awk sed tr mktemp chmod cp mv ln ls chgrp mkdir rm; do
+for REQUIRED_COMMAND in birdc awk sed tr mktemp chmod cp mv ln ls chgrp mkdir rm wc; do
   command -v "$REQUIRED_COMMAND" >/dev/null 2>&1 || { echo "缺少 $REQUIRED_COMMAND 命令" >&2; exit 1; }
 done
 if [ "$IS_OPENWRT" -eq 1 ] && [ -r /etc/rc.common ]; then
@@ -242,9 +246,11 @@ BIRDBOX_AGENT_ENV
 chmod 0600 "$ENV_TMP"
 ${serviceFiles}
 
-${applyBirdInclude}
+${backupAgent}
+${birdIncludeTransaction}
+apply_bird_include
 
 ${startService}
 `,
-  };
+  });
 }

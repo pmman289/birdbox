@@ -1,11 +1,8 @@
 import assert from "node:assert/strict";
-import { chmod, mkdtemp, rm, writeFile } from "node:fs/promises";
-import os from "node:os";
-import path from "node:path";
 import test from "node:test";
 
 import { normalizeDefine, renderBirdConfigBundle } from "../src/bird.js";
-import { parseBgpq4Json } from "../src/irr-as-set.js";
+import { createIrrResolver, parseBgpq4Json } from "../src/irr-as-set.js";
 import { isIrrAsSetName, normalizeIrrAsSetName } from "../src/irr-name.js";
 import { createResourceApplicationService } from "../src/resource-application-service.js";
 
@@ -64,12 +61,11 @@ test("normalizes legacy manual Defines and renders dynamic Defines as standalone
   assert.match(legacyBundle.main, new RegExp(`include "${process.env.BIRDBOX_RUNTIME_DIR ?? "/var/lib/birdbox-demo"}/resources/define_irr_cloud\\.conf";`));
 });
 
-test("backs off after a successful AS-SET expansion cannot be deployed", async (context) => {
-  const root = await mkdtemp(path.join(os.tmpdir(), "birdbox-irr-backoff-"));
-  context.after(() => rm(root, { recursive: true, force: true }));
-  const bin = path.join(root, "bgpq4");
-  await writeFile(bin, "#!/bin/sh\nprintf '%s\\n' '{\"birdbox_prefixes\":[{\"prefix\":\"192.0.2.0/24\",\"exact\":true}]}'\n", { mode: 0o755 });
-  await chmod(bin, 0o755);
+test("backs off after a successful AS-SET expansion cannot be deployed", async () => {
+  const resolveIrr = createIrrResolver(async args => {
+    assert.deepEqual(args, ["-h", "rr.example", "-4", "-j", "-l", "birdbox_prefixes", "AS-EXAMPLE"]);
+    return JSON.stringify({ birdbox_prefixes: [{ prefix: "192.0.2.0/24", exact: true }] });
+  });
   const state = {
     version: 28, nodes: [], peers: [], functions: [], filters: [], rpki: [], staticProtocols: [], sourcePolicies: [], sessions: [], ibgpDomains: [], ospfDomains: [], ospfLayout: {},
     defines: [normalizeDefine({
@@ -80,6 +76,7 @@ test("backs off after a successful AS-SET expansion cannot be deployed", async (
   };
   let calls = 0;
   const service = createResourceApplicationService({
+    resolveIrr,
     store: { read: async () => state, revisionOf: () => 1 },
     deploymentService: {
       mutateAndApply: async (mutator) => {
@@ -94,13 +91,7 @@ test("backs off after a successful AS-SET expansion cannot be deployed", async (
     nodeOnboarding: {}, sessions: {}, withDeploymentLock: async (operation) => operation(),
     makeId: (prefix) => `${prefix}_test`, addEvent: () => ({}), getEvents: () => [],
   });
-  const oldPath = process.env.PATH;
-  process.env.PATH = `${root}:${oldPath ?? ""}`;
-  try {
-    await assert.rejects(() => service.syncIrrDefine("irr_backoff"), /node unavailable/);
-  } finally {
-    process.env.PATH = oldPath;
-  }
+  await assert.rejects(() => service.syncIrrDefine("irr_backoff"), /node unavailable/);
   assert.equal(calls, 2);
   assert.equal(state.defines[0].sync.status, "error");
   assert.match(state.defines[0].sync.error, /部署失败：node unavailable/);

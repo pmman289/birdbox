@@ -192,3 +192,30 @@ test("a transient inventory read or per-Define error cannot disable the next IRR
   await scheduler.run();
   assert.deepEqual(seen, ["dynamic", "good"]);
 });
+
+test("a busy resolver leaves the scheduled snapshot due for the next scan", async t => {
+  const h = await fixture(t);
+  const before = await h.store.read();
+  const work = h.scheduled("dynamic", Date.now(), new AbortController().signal);
+  await h.entered.promise;
+  h.lookup.reject(Object.assign(new Error("busy"), { code: "IRR_BUSY", status: 503 }));
+  await assert.rejects(work, { code: "IRR_BUSY" });
+  assert.equal(h.store.revisionOf(await h.store.read()), h.store.revisionOf(before));
+  assert.deepEqual(h.events, []);
+  assert.deepEqual(h.calls, []);
+});
+
+test("an unavailable scheduler dependency cannot crash the timer and shutdown is idempotent", async t => {
+  let attempts = 0;
+  const read = t.mock.fn(async () => ({ defines: [] }));
+  const options = {
+    available() { if (attempts++ === 0) throw new Error("initializing"); return true; },
+    read, sync: async () => assert.fail("no Define"),
+  };
+  assert.throws(() => startIrrScheduler({ ...options, intervalMs: 0 }), RangeError);
+  const scheduler = startIrrScheduler({ ...options, intervalMs: 60_000 });
+  await scheduler.run();
+  await Promise.all([scheduler.stop(), scheduler.stop()]);
+  await scheduler.run();
+  assert.equal(read.mock.callCount(), 1);
+});

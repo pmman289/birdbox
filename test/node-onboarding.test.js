@@ -17,6 +17,7 @@ import { AgentBroker } from "../src/agent-broker.js";
 import { ensureAgentControllerUrl } from "../src/agent-setup-script.js";
 import { setupCommand } from "../packages/contracts/src/setup-command.js";
 import { DeploymentService } from "../src/deployment-service.js";
+import { nodeProcess } from "../src/node-process.js";
 import { MemoryDatabase } from "../src/database.js";
 import { InventoryStore } from "../src/store.js";
 
@@ -446,7 +447,8 @@ test("maps a missing global RPKI file validation error to its resource and remed
   assert.equal(onboardingValidationError(requirements, "unrelated failure"), "unrelated failure");
 });
 
-test("rejects onboarding before SSH when a global policy depends on scoped RPKI", async () => {
+test("rejects onboarding before SSH when a global policy depends on scoped RPKI", async t => {
+  const run = t.mock.method(nodeProcess, "run", async () => assert.fail("unexpected SSH process"));
   const inventory = validateInventory({
     nodes: [{ id: "existing", name: "Existing", transport: "ssh", sshHost: "existing.example", routerId: "192.0.2.1" }],
     peers: [],
@@ -480,6 +482,7 @@ test("rejects onboarding before SSH when a global policy depends on scoped RPKI"
     (error) => /作用域不兼容的 RPKI dn42_roa/.test(error.message)
       && /Function function_rpki -> RPKI dn42_roa/.test(error.message),
   );
+  assert.equal(run.mock.callCount(), 0);
 });
 
 async function offlineRemovalService(inventory) {
@@ -888,4 +891,21 @@ test("a stale node editor cannot force deletion after the inventory changes", as
   assert.equal((await h.store.read()).nodes[0].name, "Another operator");
   assert.equal((await h.deploymentService.readJournal()).active, null);
   assert.deepEqual(h.calls, []);
+});
+
+test("Agent preview expiry is checked after a delayed inventory read and before committing", async t => {
+  const h = await agentOnboarding(t);
+  const { node } = await registerNewAgent(h);
+  const { onboardingPreviewId } = (await h.service.test(node)).payload;
+  t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
+  const read = h.store.read.bind(h.store);
+  const latest = await read();
+  t.mock.method(h.store, "read", async () => {
+    t.mock.timers.tick(5 * 60_000 + 1);
+    return latest;
+  });
+  t.mock.method(h.broker, "status", () => ({ connected: true }));
+  const apply = t.mock.method(h.deploymentService, "applyPrepared", async () => assert.fail("expired preview"));
+  await assert.rejects(h.service.create({ ...node, onboardingPreviewId }), { code: "ONBOARDING_PREVIEW_STALE" });
+  assert.equal(apply.mock.callCount(), 0);
 });

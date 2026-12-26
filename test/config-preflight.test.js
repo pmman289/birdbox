@@ -63,3 +63,34 @@ test("cancellation reaches all active node previews and prevents queued transfer
   assert.deepEqual(started, ids.slice(0, 8));
   assert.deepEqual(aborted, started);
 });
+
+test("a fatal inventory error drains active checks and never starts the queued nodes", async () => {
+  const started = [];
+  const released = [];
+  const { run, ids } = scenario(async (node, _bundle, signal) => {
+    started.push(node.id);
+    await new Promise(resolve => signal.addEventListener("abort", resolve, { once: true }));
+    await new Promise(resolve => setImmediate(resolve));
+    released.push(node.id);
+    signal.throwIfAborted();
+  });
+  await assert.rejects(run([ids[0], "missing", ...ids.slice(1)]), { status: 404 });
+  assert.deepEqual(started, ids.slice(0, 7));
+  assert.deepEqual(released, started);
+});
+
+test("per-node failures retain usable diagnostics without reflecting credentials or internal exceptions", async () => {
+  const { run, ids } = scenario(async node => {
+    if (node.id === "edge_0") throw new Error("internal implementation detail");
+    if (node.id === "edge_1") throw Object.assign(new Error("SSH unset token=fixture-value"), { status: 409, code: "TASK_BUSY" });
+    if (node.id === "edge_2") return { ok: false, stdout: 'password "fixture-value"', stderr: "line 5 /api/nodes/setup-script/fixture-value" };
+    return { ok: true, stdout: "", stderr: "" };
+  });
+  const results = (await run(ids.slice(0, 4))).map(item => item.validation);
+  assert.deepEqual(results.map(item => item.ok), [false, false, false, true]);
+  assert.equal(results[0].code, "NODE_PREFLIGHT_ERROR");
+  assert.equal(results[1].code, "TASK_BUSY");
+  assert.match(results[1].stderr, /SSH unset/);
+  assert.match(results[2].stderr, /line 5/);
+  assert.doesNotMatch(JSON.stringify(results), /fixture-value|implementation detail/);
+});
