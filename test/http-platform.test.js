@@ -88,6 +88,45 @@ test("readiness distinguishes recovery, storage failures and graceful shutdown f
   assert.equal((await get("/api/health")).statusCode, 503);
 });
 
+test("a session control checks the latest revision and protocol identity inside the node lock", async t => {
+  const session = { id: "peer", nodeId: "one", protocolName: "bgp_before", enabled: true };
+  let locked = false;
+  let afterLock = session;
+  let checks = 0, acquisitions = 0;
+  const { app, headers } = await fixture(t, {
+    store: {
+      read: async () => ({ revision: locked ? 15 : 14, sessions: [locked ? afterLock : session], nodes: [] }),
+      revisionOf(state) {
+        assert.ok(locked);
+        checks++;
+        return state.revision;
+      },
+    },
+    withNodeOperationLock: async (nodeId, operation) => {
+      assert.equal(nodeId, "one");
+      acquisitions++;
+      locked = true;
+      try { return await operation(); } finally { locked = false; }
+    },
+  });
+  const control = payload => app.inject({ method: "POST", url: "/api/sessions/peer/control", headers, payload });
+  for (const inventoryRevision of [14, "15", null, 15.1]) {
+    const stale = await control({ action: "enable", inventoryRevision });
+    assert.equal(stale.statusCode, 409);
+    assert.equal(stale.json().code, "STATE_CONFLICT");
+  }
+  assert.equal(acquisitions, 4);
+  assert.equal(checks, 1, "only the integer request reaches the revision comparison");
+  afterLock = { ...session, protocolName: "bgp_after" };
+  const changed = await control({ action: "disable" });
+  assert.equal(changed.statusCode, 409);
+  assert.equal(changed.json().code, "STATE_CONFLICT");
+  afterLock = { ...session, enabled: false };
+  const disabled = await control({ action: "enable" });
+  assert.equal(disabled.statusCode, 409);
+  assert.match(disabled.json().error, /配置已停用/);
+});
+
 test("JSON parsing, query validation and origin checks precede application actions", async t => {
   let calls = 0;
   const { app, headers, get } = await fixture(t, {

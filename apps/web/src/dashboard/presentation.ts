@@ -11,6 +11,7 @@ export function protocolPresentation(dashboard: DashboardResponse | null, peer: 
   if (peer.session.enabled === false) return { label: "已停用", className: "disabled" };
   if (peer.protocol?.disabled) return { label: "手动停止", className: "disabled" };
   if (!dashboard?.runtime.reachable) return { label: "节点不可达", className: "down" };
+  if (dashboard.runtime.bird2 === false) return { label: "BIRD 不可用", className: "down" };
   if (peer.protocol?.established) return { label: "Established", className: "established" };
   if (peer.protocol?.state) return { label: peer.protocol.state, className: "down" };
   if (peer.protocol?.configured === false) return { label: "未加载", className: "unknown" };
@@ -38,6 +39,7 @@ export function routesAvailable(peer: DashboardPeer, dashboard: DashboardRespons
     peer.session?.enabled !== false
       && enabledFamilies(peer).length
       && dashboard?.runtime.reachable
+      && dashboard.runtime.bird2 !== false
       && peer.protocol?.configured !== false,
   );
 }

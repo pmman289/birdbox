@@ -6,7 +6,7 @@ import { fail } from "../errors.js";
 import { findNode } from "../inventory-domain.js";
 import { inspectProtocolDetails, inspectProtocolRoutes, setProtocolState, type inspectOspfRuntime } from "../bird.js";
 import { RUNTIME_READ_TIMEOUT_MS } from "../runtime-query.js";
-import { jsonBody, jsonReply, readSignal } from "./admin-json.js";
+import { jsonBody, jsonReply, readSignal, validId } from "./admin-json.js";
 import { nodeRuntimeRoutes } from "./node-runtime-routes.js";
 import { protocolRuntimeRoutes } from "./protocol-runtime-routes.js";
 import { requireAuthentication, type SessionOptions } from "./request-session.js";
@@ -39,7 +39,7 @@ export const sessionRuntimeRoutes: FastifyPluginAsync<SessionRuntimeRoutesOption
     Params: { sessionId: string };
     Querystring: { family?: string; direction?: string; page?: string; pageSize?: string };
   }>("/api/sessions/:sessionId/routes", async (request, reply) => {
-    if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(request.params.sessionId)) fail(404, "接口不存在");
+    const sessionId = validId(request.params.sessionId);
     const family = String(request.query.family ?? "").toLowerCase();
     const direction = String(request.query.direction ?? "").toLowerCase();
     if (family !== "ipv4" && family !== "ipv6") fail(400, "路由地址族必须是 ipv4 或 ipv6");
@@ -52,7 +52,7 @@ export const sessionRuntimeRoutes: FastifyPluginAsync<SessionRuntimeRoutesOption
     const offset = (page - 1) * pageSize;
     if (!Number.isSafeInteger(offset) || offset > 1_000_000) fail(400, "路由页码超出可查询范围");
     const state = await options.store.read();
-    const session = state.sessions.find(item => item.id === request.params.sessionId);
+    const session = state.sessions.find(item => item.id === sessionId);
     if (!session) fail(404, "会话不存在");
     if (!session.enabled) fail(409, "会话配置已停用，无法读取路由明细");
     const channel = session.channels[family];
@@ -80,9 +80,9 @@ export const sessionRuntimeRoutes: FastifyPluginAsync<SessionRuntimeRoutesOption
   });
 
   app.get<{ Params: { sessionId: string } }>("/api/sessions/:sessionId/protocol", async (request, reply) => {
-    if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(request.params.sessionId)) fail(404, "接口不存在");
+    const sessionId = validId(request.params.sessionId);
     const state = await options.store.read();
-    const session = state.sessions.find(item => item.id === request.params.sessionId);
+    const session = state.sessions.find(item => item.id === sessionId);
     if (!session) fail(404, "会话不存在");
     if (!session.enabled)
       return jsonReply(reply, 200, {
@@ -106,19 +106,22 @@ export const sessionRuntimeRoutes: FastifyPluginAsync<SessionRuntimeRoutesOption
     Params: { sessionId: string };
     Body: unknown;
   }>("/api/sessions/:sessionId/control", async (request, reply) => {
-    if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(request.params.sessionId)) fail(404, "接口不存在");
-    const input = jsonBody(request).action;
+    const sessionId = validId(request.params.sessionId);
+    const { action: input, inventoryRevision } = jsonBody(request);
     const action = typeof input === "string" ? input.trim().toLowerCase() : "";
     if (action !== "enable" && action !== "disable") fail(400, "BGP 协议动作只能是 enable 或 disable");
     const stateForLock = await options.store.read();
-    const sessionForLock = stateForLock.sessions.find(item => item.id === request.params.sessionId);
+    const sessionForLock = stateForLock.sessions.find(item => item.id === sessionId);
     if (!sessionForLock) fail(404, "会话不存在");
     const control = await options.withNodeOperationLock(sessionForLock.nodeId, async () => {
       const state = await options.store.read();
-      const session = state.sessions.find(item => item.id === request.params.sessionId);
+      const session = state.sessions.find(item => item.id === sessionId);
       if (!session) fail(404, "会话不存在");
       if (session.nodeId !== sessionForLock.nodeId || session.protocolName !== sessionForLock.protocolName) {
         fail(409, "会话归属或协议名已变化，请刷新后重试", "STATE_CONFLICT");
+      }
+      if (inventoryRevision !== undefined && (!Number.isSafeInteger(inventoryRevision) || inventoryRevision !== options.store.revisionOf(state))) {
+        fail(409, "库存已变化，请刷新并核对会话后重试", "STATE_CONFLICT");
       }
       if (!session.enabled) fail(409, "会话配置已停用，请先应用启用会话");
       const node = findNode(state, session.nodeId);

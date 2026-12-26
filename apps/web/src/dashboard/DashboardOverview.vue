@@ -1,81 +1,35 @@
 <script setup lang="ts">
 import { computed, nextTick, ref, watch } from "vue";
-import type { DashboardPeer } from "@birdbox/contracts/api";
 import type { ResourceWorkspaceTarget } from "../shared/events";
 import { scrollBehavior } from "../shared/motion";
 import UiIcon from "../shared/UiIcon.vue";
 import { useDashboardStore } from "./dashboard-store";
-import { isEbgpDashboardPeer } from "./peer-kind";
-import { enabledFamilies, familyLabel, protocolPresentation, routeCount, routesAvailable } from "./presentation";
+import { usePeerDirectory } from "./peer-directory";
+import PeerDirectoryRow from "./PeerDirectoryRow.vue";
+import { routesAvailable } from "./presentation";
 import PeerSessionDetail from "./PeerSessionDetail.vue";
 
 const props = defineProps<{ select: (nodeId: string | null, peerId: string | null) => Promise<boolean> }>();
 const { dashboard, loading, updatedAt } = useDashboardStore();
-type PeerStatus = "established" | "waiting" | "unconfigured" | "disabled" | "error";
-type StatusFilter = "all" | "attention" | PeerStatus;
-type ConfigFilter = "all" | "configured" | "unconfigured";
-const searchTerm = ref("");
-const statusFilter = ref<StatusFilter>("all");
-const configFilter = ref<ConfigFilter>("all");
 const mobileDetailVisible = ref(false);
 const detail = ref<HTMLElement>();
 const peerList = ref<HTMLElement>();
 const nodes = computed(() => dashboard.value?.inventory.nodes ?? []);
-const peers = computed(() => (dashboard.value?.peers ?? []).filter(isEbgpDashboardPeer));
 const node = computed(() => dashboard.value?.node ?? null);
 const selectedPeerId = computed(() => dashboard.value?.selection.peerId ?? "");
-const currentPeer = computed(() => peers.value.find(peer => peer.id === selectedPeerId.value));
+const currentPeer = computed(() => dashboard.value?.selectedPeer);
+const {
+  searchTerm, statusFilter, configFilter, order, peers, sumByStatus, filtersActive,
+  filteredPeers, selectedPeer, selectedPage, visible, pages, page, clearFilters,
+  movePage, moveFocus, revealSelection,
+} = usePeerDirectory(dashboard, selectedPeerId);
 const updatedAtLabel = computed(() => updatedAt.value === null
   ? "尚未刷新"
   : "更新于 " + new Date(updatedAt.value).toLocaleTimeString("zh-CN", { hour12: false }));
 
-function statusGroup(peer: DashboardPeer): PeerStatus {
-  const status = protocolPresentation(dashboard.value, peer);
-  if (status.className === "unknown") return "waiting";
-  return status.className === "down" ? "error" : status.className;
-}
-
-function needsAttention(state: PeerStatus): boolean {
-  return state === "error" || state === "waiting";
-}
-
-const sumByStatus = computed(() => {
-  const totals = { established: 0, attention: 0 };
-  for (const peer of peers.value) {
-    const state = statusGroup(peer);
-    if (state === "established") totals.established++;
-    if (needsAttention(state)) totals.attention++;
-  }
-  return totals;
-});
-const priority = { error: 0, established: 1, waiting: 2, disabled: 3, unconfigured: 3 };
-const filtersActive = computed(() => Boolean(searchTerm.value.trim()) || statusFilter.value !== "all" || configFilter.value !== "all");
-const filteredPeers = computed(() => {
-  const term = searchTerm.value.trim().toLocaleLowerCase();
-  return peers.value
-    .filter(peer => {
-      const searchable = [peer.name, peer.address, "AS" + peer.asn, peer.session?.protocolName ?? ""].join(" ").toLocaleLowerCase();
-      if (term && !searchable.includes(term)) return false;
-      if (statusFilter.value !== "all") {
-        const state = statusGroup(peer);
-        if (statusFilter.value === "attention" ? !needsAttention(state) : state !== statusFilter.value) return false;
-      }
-      if (configFilter.value === "configured" && !peer.session) return false;
-      if (configFilter.value === "unconfigured" && peer.session) return false;
-      return true;
-    })
-    .sort((a, b) => priority[statusGroup(a)] - priority[statusGroup(b)] || a.name.localeCompare(b.name, "zh-CN"));
-});
-const selectedPeer = computed(() => filteredPeers.value.find(peer => peer.id === selectedPeerId.value));
-
-function clearFilters() {
-  searchTerm.value = "";
-  statusFilter.value = "all";
-  configFilter.value = "all";
-}
-
 watch(() => node.value?.id, () => {
   clearFilters();
+  revealSelection();
   mobileDetailVisible.value = false;
 });
 
@@ -97,6 +51,7 @@ async function choose(nodeId: string, peerId: string | null, action: "list" | "d
   await nextTick();
   if (node.value?.id !== nodeId || (peerId && peerId !== selectedPeerId.value)) return;
   if (reset) clearFilters();
+  revealSelection();
   mobileDetailVisible.value = action !== "list" && narrow();
   await nextTick();
   if (action === "edit") focusEditor();
@@ -136,8 +91,22 @@ async function backToList() {
 }
 
 function focusPeer(index: number) {
-  const rows = peerList.value?.querySelectorAll<HTMLButtonElement>(".peer-pick");
-  if (rows?.length) rows[(index + rows.length) % rows.length]?.focus();
+  const local = moveFocus(index);
+  void nextTick(() => peerList.value?.querySelectorAll<HTMLButtonElement>(".peer-pick")[local]?.focus());
+}
+
+function turnPage(target: number) {
+  movePage(target);
+  void nextTick(() => {
+    const list = peerList.value;
+    if (list) list.scrollTop = 0;
+  });
+}
+
+function locatePeer() {
+  clearFilters();
+  revealSelection();
+  void backToList();
 }
 
 function openResource(target: ResourceWorkspaceTarget) {
@@ -192,6 +161,14 @@ defineExpose({ jumpTo });
       </div>
     </div>
 
+    <div v-if="node && dashboard && (!dashboard.runtime.reachable || !dashboard.runtime.bird2)" class="node-diagnostic" role="status">
+      <UiIcon name="warning" :size="17" />
+      <div>
+        <strong>{{ node.name }} {{ dashboard.runtime.reachable ? '未检测到 BIRD 2' : '不可达' }}</strong>
+        <span>{{ dashboard.runtime.error || '请检查节点和 BIRD 服务。' }}</span>
+      </div>
+      <button type="button" class="secondary-button" @click="openResource('nodes')">管理节点</button>
+    </div>
     <div v-if="!dashboard && loading" class="overview-skeleton" role="status">
       <span class="visually-hidden">正在加载会话状态…</span>
     </div>
@@ -218,7 +195,7 @@ defineExpose({ jumpTo });
         <div class="ebgp-list-toolbar">
           <label class="ebgp-search-field" for="ebgpPeerSearch">
             <span class="visually-hidden">搜索 Peer</span><UiIcon name="search" :size="17" />
-            <input id="ebgpPeerSearch" v-model="searchTerm" type="search" placeholder="搜索名称、地址、ASN 或协议名">
+            <input id="ebgpPeerSearch" v-model="searchTerm" type="search" placeholder="搜索名称、地址、ASN 或协议名" maxlength="180">
           </label>
           <div class="ebgp-filter-row">
             <label for="ebgpStatusFilter" class="visually-hidden">状态</label>
@@ -229,6 +206,11 @@ defineExpose({ jumpTo });
             </select>
             <label for="ebgpConfigFilter" class="visually-hidden">配置</label>
             <select id="ebgpConfigFilter" v-model="configFilter"><option value="all">全部配置</option><option value="configured">已配置</option><option value="unconfigured">未配置</option></select>
+            <select v-if="peers.length > 1" v-model="order" id="ebgpSort" aria-label="Peer 排序方式">
+              <option value="priority">异常优先</option>
+              <option value="name">名称排序</option>
+              <option value="asn">ASN 排序</option>
+            </select>
           </div>
           <div v-if="filtersActive" class="ebgp-filter-summary">
             <span role="status">匹配 {{ filteredPeers.length }} / {{ peers.length }} 个 Peer</span>
@@ -241,30 +223,18 @@ defineExpose({ jumpTo });
           <button class="secondary-button compact-command" type="button" @click="clearFilters">清除筛选</button>
         </div>
         <ul v-else ref="peerList" class="ebgp-peer-list" aria-label="eBGP Peer">
-          <li v-for="(peer,index) in filteredPeers" :key="peer.id" class="ebgp-peer-row" :class="{ selected: peer.id === selectedPeerId }">
-            <button type="button" class="peer-pick" :aria-pressed="peer.id === selectedPeerId" :disabled="loading"
-              @click="choose(peer.nodeId, peer.id, 'detail')" @keydown.down.prevent="focusPeer(index + 1)" @keydown.up.prevent="focusPeer(index - 1)">
-              <span class="ebgp-peer-row-main">
-                <strong>{{ peer.name }}</strong>
-                <span class="status-pill" :class="protocolPresentation(dashboard, peer).className">{{ protocolPresentation(dashboard, peer).label }}</span>
-              </span>
-              <span class="ebgp-peer-row-meta"><code>{{ peer.address }}</code><span>AS{{ peer.asn }}</span></span>
-              <span class="ebgp-peer-row-routes">
-                <span v-for="family in enabledFamilies(peer)" :key="family">
-                  {{ familyLabel(family) }}
-                  <UiIcon name="inbound" :size="13" /><span class="visually-hidden">导入</span>{{ routeCount(peer, family, "imported") ?? "—" }}
-                  <UiIcon name="outbound" :size="13" /><span class="visually-hidden">导出</span>{{ routeCount(peer, family, "exported") ?? "—" }}
-                </span>
-                <span v-if="!enabledFamilies(peer).length">{{ peer.session ? "未启用 Channel" : "未配置协议" }}</span>
-              </span>
-            </button>
-            <div class="ebgp-peer-row-actions">
-              <button type="button" :disabled="!routesAvailable(peer, dashboard)" @click="openRoutes(peer.id)">路由</button>
-              <button type="button" :disabled="!peer.session" @click="openDetails(peer.id)">协议详情</button>
-              <button type="button" :disabled="loading" @click="choose(peer.nodeId, peer.id, 'edit')">编辑配置</button>
-            </div>
-          </li>
+          <PeerDirectoryRow v-for="({ peer, presentation }, index) in visible" :key="peer.id"
+            :peer="peer" :presentation="presentation" :loading="loading" :selected="peer.id === selectedPeerId"
+            :routes="routesAvailable(peer, dashboard)"
+            @select="choose(peer.nodeId, peer.id, 'detail')" @edit="choose(peer.nodeId, peer.id, 'edit')"
+            @move="step => focusPeer(index + step)" @routes="openRoutes(peer.id)" @details="openDetails(peer.id)" />
         </ul>
+        <div v-if="pages > 1" class="peer-pagination" role="group" aria-label="Peer 列表分页">
+          <span role="status">第 {{ page }} / {{ pages }} 页</span>
+          <button v-if="selectedPage && selectedPage !== page" type="button" class="locate-peer" @click="locatePeer">定位当前</button>
+          <button type="button" class="compact-icon" aria-label="上一页 Peer" :disabled="page <= 1" @click="turnPage(page - 1)"><UiIcon name="back" :size="15" /></button>
+          <button type="button" class="compact-icon" aria-label="下一页 Peer" :disabled="page >= pages" @click="turnPage(page + 1)"><UiIcon name="forward" :size="15" /></button>
+        </div>
       </section>
 
       <aside ref="detail" class="ebgp-peer-detail-panel" tabindex="-1" aria-label="Peer 会话详情">
@@ -275,7 +245,7 @@ defineExpose({ jumpTo });
           <UiIcon name="filter" :size="26" />
           <strong>{{ currentPeer ? "当前 Peer 被筛选隐藏" : "请选择一个 Peer" }}</strong>
           <span>{{ currentPeer ? "清除筛选后可继续查看该会话。" : "从列表选择一个 Peer 查看会话详情。" }}</span>
-          <button v-if="mobileDetailVisible && narrow()" class="secondary-button" type="button" @click="clearFilters(); backToList()">清除筛选并返回</button>
+          <button v-if="currentPeer" class="secondary-button" type="button" @click="locatePeer">定位当前会话</button>
         </div>
       </aside>
     </div>

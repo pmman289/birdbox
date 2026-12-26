@@ -3,6 +3,8 @@ import { computed, onBeforeUnmount, onMounted, ref } from "vue";
 
 import type { DashboardPeer, ProtocolDetailsResponse } from "@birdbox/contracts/api";
 
+import UiIcon from "../shared/UiIcon.vue";
+import { useLatestRead } from "../shared/use-latest-read";
 import { api } from "../shared/api-client";
 import { useDashboardStore } from "./dashboard-store";
 import { protocolPresentation } from "./presentation";
@@ -10,71 +12,44 @@ import { protocolPresentation } from "./presentation";
 const { dashboard } = useDashboardStore();
 const dialog = ref<HTMLDialogElement | null>(null);
 const peerId = ref<string | null>(null);
-const result = ref<ProtocolDetailsResponse | null>(null);
-const pending = ref(false);
-const errorMessage = ref("");
-let requestId = 0;
-let controller: AbortController | null = null;
-
 const peer = computed<DashboardPeer | null>(() => dashboard.value?.peers.find((item) => item.id === peerId.value) ?? null);
 const statusLabel = computed(() => peer.value ? protocolPresentation(dashboard.value, peer.value).label : "");
 const subtitle = computed(() => peer.value?.session
   ? `${dashboard.value?.node?.name ?? "节点"} · ${peer.value.session.protocolName} · ${peer.value.address}`
   : "");
 
-async function load(): Promise<void> {
-  const selectedPeer = peer.value;
-  if (!selectedPeer?.session) return;
-  controller?.abort();
-  controller = new AbortController();
-  const currentRequest = ++requestId;
-  pending.value = true;
-  errorMessage.value = "";
-  result.value = null;
-  try {
-    const response = await api<ProtocolDetailsResponse>(
-      `/api/sessions/${encodeURIComponent(selectedPeer.session.id)}/protocol`,
-      { signal: controller.signal, timeoutMs: 30_000 },
-    );
-    if (currentRequest !== requestId) return;
-    result.value = response;
-    if (!response.ok && response.error) errorMessage.value = response.error;
-  } catch (error) {
-    if (controller?.signal.aborted || currentRequest !== requestId) return;
-    errorMessage.value = error instanceof Error ? error.message : "读取 BIRD 协议详情失败";
-  } finally {
-    if (currentRequest === requestId) {
-      pending.value = false;
-      controller = null;
-    }
+const { data: result, loading: pending, error: errorMessage, refresh, reset } = useLatestRead(async signal => {
+  const session = peer.value?.session;
+  if (!session) throw new Error("会话不存在，请刷新节点。");
+  const response = await api<ProtocolDetailsResponse>(
+    `/api/sessions/${encodeURIComponent(session.id)}/protocol`, { signal, timeoutMs: 30_000 },
+  );
+  if (response?.session?.id !== session.id || response.session.protocolName !== session.protocolName) {
+    throw new Error("返回的协议与当前会话不一致，请刷新。");
   }
+  if (!response.ok) throw new Error(response.error || "无法读取 BIRD 协议详情");
+  return response;
+});
+function load(): void {
+  reset();
+  void refresh();
 }
-
 function open(event: CustomEvent<{ peerId: string }>): void {
-  const selectedPeer = dashboard.value?.peers.find((item) => item.id === event.detail.peerId);
+  const selectedPeer = dashboard.value?.peers.find(item => item.id === event.detail.peerId);
   if (!selectedPeer?.session) return;
-  controller?.abort();
-  requestId += 1;
   peerId.value = selectedPeer.id;
-  result.value = null;
-  errorMessage.value = "";
-  pending.value = false;
   dialog.value?.showModal();
-  void load();
+  load();
 }
-
 function close(): void {
-  controller?.abort();
-  controller = null;
-  requestId += 1;
-  pending.value = false;
+  reset();
+  peerId.value = null;
   dialog.value?.close();
 }
 
 onMounted(() => window.addEventListener("birdbox:protocol-details-open", open));
 onBeforeUnmount(() => {
   window.removeEventListener("birdbox:protocol-details-open", open);
-  controller?.abort();
 });
 </script>
 
@@ -83,11 +58,10 @@ onBeforeUnmount(() => {
     <div class="route-dialog-shell">
       <header class="route-dialog-head">
         <div>
-          <p class="eyebrow">BIRD PROTOCOL</p>
           <h2 id="protocolDetailsDialogTitle">{{ peer?.name ?? "会话" }} 连接详情</h2>
           <span>{{ subtitle }}</span>
         </div>
-        <button class="icon-button" type="button" title="关闭" aria-label="关闭协议详情" @click="close">×</button>
+        <button class="icon-button" type="button" title="关闭" aria-label="关闭协议详情" @click="close"><UiIcon name="close" /></button>
       </header>
       <div class="protocol-details-summary">
         <span>当前状态</span>

@@ -655,7 +655,7 @@ tbody tr:last-child :is(th, td) { border-bottom: 0; }
 @keyframes wire-in { from { transform: scaleX(.6); transform-origin: left center; opacity: .35; } to { transform: scaleX(1); opacity: 1; } }
 @keyframes dialog-in { from { transform: translateY(7px) scale(.985); opacity: 0; } to { transform: translateY(0) scale(1); opacity: 1; } }
 
-dialog { width: min(460px, calc(100vw - 32px)); padding: 0; color: var(--ink); background: var(--surface); border: 1px solid var(--line); border-radius: 16px; box-shadow: 0 24px 72px rgb(4 17 41 / 24%); }
+dialog { width: min(460px, calc(100vw - 32px)); padding: 0; color: var(--ink); background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius); box-shadow: 0 24px 72px rgb(4 17 41 / 24%); }
 dialog[open] { animation: dialog-in var(--motion-base) var(--ease); }
 dialog.editor-dialog { width: min(580px, calc(100vw - 32px)); }
 dialog.editor-dialog { max-height: calc(100vh - 32px); overflow: auto; }
@@ -723,14 +723,14 @@ dialog form { padding: 22px; }
 .route-dialog-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 18px; }
 .route-dialog-head h2 { margin: 2px 0 0; font-size: 19px; letter-spacing: 0; }
 .route-dialog-head > div { min-width: 0; }
-.route-dialog-head > div > span { display: block; margin-top: 4px; overflow-wrap: anywhere; color: var(--muted); font-size: 11px; }
+.route-dialog-head > div > span { display: block; margin-top: 4px; overflow-wrap: anywhere; color: var(--muted); font-size: 13px; }
 .route-dialog-toolbar { display: flex; align-items: center; justify-content: space-between; gap: 14px; margin-top: 20px; }
 .route-segmented { display: inline-grid; grid-auto-flow: column; grid-auto-columns: minmax(84px, 1fr); padding: 3px; background: var(--surface-soft); border: 1px solid var(--line); border-radius: 6px; }
 .route-segmented button { min-height: 32px; padding: 5px 12px; color: var(--muted); background: transparent; border: 0; border-radius: 4px; font-size: 11px; font-weight: 700; }
 .route-segmented button:hover:not(:disabled) { color: var(--ink); background: var(--surface-hover); }
 .route-segmented button.active { color: var(--accent-dark); background: var(--surface); box-shadow: 0 1px 4px rgba(15, 25, 19, .1); }
 .route-segmented button:disabled { display: none; }
-.route-dialog-meta { min-height: 36px; display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-top: 12px; padding: 0 4px; color: var(--muted); font-size: 10px; }
+.route-dialog-meta { min-height: 36px; display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-top: 12px; padding: 0 4px; color: var(--muted); font-size: 12px; }
 .route-dialog-meta span:last-child { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; }
 .route-dialog-pagination { display: flex; align-items: center; justify-content: center; gap: 12px; margin: 2px 0 12px; color: var(--muted); font-size: 11px; }
 .route-dialog-pagination .secondary-button { min-height: 30px; padding: 5px 12px; font-size: 10px; }
