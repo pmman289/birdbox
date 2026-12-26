@@ -12,6 +12,7 @@ services:
       - --collation-server=utf8mb4_unicode_ci
     volumes:
       - birdbox_mysql:/var/lib/mysql
+      - birdbox_mysql_run:/var/run/mysqld
     logging:
       driver: json-file
       options:
@@ -36,6 +37,7 @@ services:
       BIRDBOX_DATA_DIR: /var/lib/birdbox
       BIRDBOX_DB_HOST: db
       BIRDBOX_DB_PORT: 3306
+      BIRDBOX_DB_SOCKET_PATH: ${BIRDBOX_DB_SOCKET_PATH-/run/birdbox-mysql/mysqld.sock}
       BIRDBOX_DB_NAME: ${MYSQL_DATABASE:-birdbox}
       BIRDBOX_DB_USER: ${MYSQL_USER:-birdbox}
       BIRDBOX_DB_PASSWORD: ${MYSQL_PASSWORD:?MYSQL_PASSWORD must be set}
@@ -54,6 +56,7 @@ services:
       - "${BIRDBOX_BIND_ADDRESS:-127.0.0.1}:${BIRDBOX_PORT:-3000}:3000"
     volumes:
       - birdbox_data:/var/lib/birdbox
+      - birdbox_mysql_run:/run/birdbox-mysql:ro
     read_only: true
     cap_drop:
       - ALL
@@ -70,4 +73,5 @@ services:
 
 volumes:
   birdbox_mysql:
+  birdbox_mysql_run:
   birdbox_data:

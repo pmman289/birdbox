@@ -191,6 +191,22 @@ test("MySQL sockets are explicit, decoded once and never fall back to a network 
   }
 });
 
+test("Compose socket uses the configured account and never silently falls back to TCP", () => {
+  const env = {
+    BIRDBOX_DB_SOCKET_PATH: "/run/birdbox-mysql/mysqld.sock", BIRDBOX_DB_HOST: "db",
+    BIRDBOX_DB_USER: "test", BIRDBOX_DB_PASSWORD: "fixture:@/", BIRDBOX_DB_NAME: "custom",
+  };
+  assert.deepEqual(mysqlConfiguration(env), {
+    socketPath: env.BIRDBOX_DB_SOCKET_PATH, user: "test", password: "fixture:@/", database: "custom",
+  });
+  for (const path of ["/", "relative", "/run/", "/run/mysql\0.sock"]) {
+    assert.throws(() => mysqlConfiguration({ ...env, BIRDBOX_DB_SOCKET_PATH: path }), /socketPath/);
+  }
+  assert.throws(() => createDatabaseFromEnvironment({ ...env, BIRDBOX_DB_SSL: "true" }), /BIRDBOX_DB_SSL/);
+  assert.equal(mysqlConfiguration({ ...env, BIRDBOX_DB_SOCKET_PATH: "" }).host, "db");
+  assert.equal(mysqlConfiguration({ ...env, BIRDBOX_DATABASE_URL: "mysql://db.example.test/custom" }).host, "db.example.test");
+});
+
 test("malformed database URLs never retain credentials in startup diagnostics", () => {
   for (const input of ["mysql://root:fixture-key@[broken/db", "mysql://root:fixture-key%zz@db/test"]) {
     assert.throws(() => mysqlConfiguration({ BIRDBOX_DATABASE_URL: input }), error => {

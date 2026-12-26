@@ -204,6 +204,7 @@ fi
 COMPOSE_FILE="$ROOT_DIR/docker-compose.yml"
 ENV_FILE="$ROOT_DIR/.env.example"
 SMOKE_MYSQL_VOLUME="${SMOKE_PROJECT}_birdbox_mysql"
+SMOKE_SOCKET_VOLUME="${SMOKE_PROJECT}_birdbox_mysql_run"
 SMOKE_DATA_VOLUME="${SMOKE_PROJECT}_birdbox_data"
 SMOKE_TMP=''
 SMOKE_CLEANUP=0
@@ -211,6 +212,7 @@ SMOKE_PASSWORD=$(node -e 'process.stdout.write(require("crypto").randomBytes(24)
 SMOKE_ROOT_PASSWORD=$(node -e 'process.stdout.write(require("crypto").randomBytes(24).toString("hex"))')
 SMOKE_SETUP_TOKEN=$(node -e 'process.stdout.write(require("crypto").randomBytes(24).toString("hex"))')
 SMOKE_ENV=(
+  "BIRDBOX_DB_SOCKET_PATH=/run/birdbox-mysql/mysqld.sock"
   "BIRDBOX_SETUP_TOKEN=$SMOKE_SETUP_TOKEN"
   'BIRDBOX_METRICS_TOKEN='
   'BIRDBOX_DB_SSL=false'
@@ -272,7 +274,7 @@ if ((SKIP_SMOKE == 0)); then
   compose config --quiet
   existing_containers=$(docker ps -aq --filter "label=com.docker.compose.project=$SMOKE_PROJECT")
   [[ -z "$existing_containers" ]] || die "smoke Compose project already has containers: $SMOKE_PROJECT"
-  if docker volume inspect "$SMOKE_MYSQL_VOLUME" >/dev/null 2>&1 || docker volume inspect "$SMOKE_DATA_VOLUME" >/dev/null 2>&1; then
+  if docker volume inspect "$SMOKE_MYSQL_VOLUME" >/dev/null 2>&1 || docker volume inspect "$SMOKE_DATA_VOLUME" >/dev/null 2>&1 || docker volume inspect "$SMOKE_SOCKET_VOLUME" >/dev/null 2>&1; then
     die "smoke volume already exists for project $SMOKE_PROJECT; choose another RELEASE_SMOKE_PROJECT"
   fi
   if docker network inspect "${SMOKE_PROJECT}_default" >/dev/null 2>&1; then

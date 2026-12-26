@@ -1,6 +1,6 @@
 # Docker Compose 部署流程
 
-当前源码为 **`0.39.0-alpha.1`，尚未发布**。要使用本次改动，选择[本地构建](#本地构建)。Docker Hub 部署请选择已发布版本，配套使用该版本的配置和说明。`latest` 可能指向预发布版本，也不会自动包含工作树中的代码。
+当前源码为 **`0.39.0-alpha.1`**。要使用本次改动，选择[本地构建](#本地构建)。Docker Hub 部署请选择已发布版本，配套使用该版本的配置和说明。`latest` 可能指向预发布版本，也不会自动包含工作树中的代码。
 
 ## 前置条件
 
@@ -8,12 +8,12 @@
 
 - **每个环境只运行一个控制器。** Agent 任务队列、长轮询、待下载的脚本、部分锁和事件保存在进程内。MySQL 锁无法共享这些状态。升级先停止旧控制器，禁止滚动重叠。
 - 控制器以 `10001:10001` 运行，根文件系统只读，移除全部 Linux capabilities，`/tmp` 使用 64 MiB 的 noexec 临时文件系统。`birdbox_data` 挂载到 `/var/lib/birdbox`。镜像没有本机 BIRD 服务。
-- MySQL 8.4 使用 `birdbox_mysql` 卷和 Compose 私网内的 `db:3306`，默认不发布数据库端口。卷名带项目名前缀。两个服务都配置了日志轮转。
+- MySQL 8.4 在 `birdbox_mysql` 保存数据，通过 `birdbox_mysql_run` 共享 Unix Socket，控制器只读挂载该运行目录。默认不发布数据库端口。运行目录无需备份。卷名带项目名前缀。两个服务都配置了日志轮转。
 - 新节点优先用 Agent。节点主动回连控制器，不需要给 Agent 映射入站端口。已有 SSH 节点及待恢复的 SSH 目标仍需要控制器能连接目标的 SSH 端口。
 
 ## 首次部署
 
-以下步骤用于新环境。构建本次未发布版本时，请进入已核验的完整交付工作树根目录，确认包含本次改动、`Dockerfile`、`docker-compose.yml` 和 `compose.build.yml`。直接克隆远端默认分支无法保证取得这些改动。部署已发布版本时，使用对应标签的部署文件。只在没有 `.env` 时创建，已有部署按[升级和回滚](#升级和回滚)操作。
+以下步骤用于新环境。从源码构建时，请进入已核验的完整交付工作树根目录，确认包含本次改动、`Dockerfile`、`docker-compose.yml` 和 `compose.build.yml`。直接克隆远端默认分支无法保证取得这些改动。部署已发布版本时，使用对应标签的部署文件。只在没有 `.env` 时创建，已有部署按[升级和回滚](#升级和回滚)操作。
 
 ```bash
 (
@@ -42,7 +42,7 @@
 
 ### 数据库 TLS
 
-内置数据库仅在私有网络连接，`BIRDBOX_DB_SSL` 未设时默认 `false`。显式赋值只接受小写 `true` 或 `false`，不要留空。跨主机部署先配置服务端证书与受信任的 DNS 名，再设 `BIRDBOX_DB_SSL=true`。控制器同时验证证书链和主机名。内置 Compose 使用的名称是 `db`，直接启用开关而未配置匹配证书会连接失败。
+内置 MySQL 使用 `/run/birdbox-mysql/mysqld.sock`，保持 `BIRDBOX_DB_SSL=false`。使用外部 MySQL 时，在 Compose 配置中清空 `BIRDBOX_DB_SOCKET_PATH` 并设置真实主机名和端口。显式赋值只接受小写 `true` 或 `false`，不要留空。跨主机部署先配置服务端证书与受信任的 DNS 名，再设 `BIRDBOX_DB_SSL=true`。控制器同时验证证书链和主机名。TLS 与 Unix Socket 不能同时启用。
 
 私有 CA 需要通过 Compose 覆盖文件只读挂入控制器，并在该服务的 `environment` 中提供 `NODE_EXTRA_CA_CERTS` 容器内路径。更换数据库地址也要显式修改服务配置。TLS 模式拒绝直接写 IP 或 Unix 套接字，连接 URL 中不能混用 SSL 或 TLS 参数。详见[连接与审计](storage.md#连接与审计)。
 
@@ -282,7 +282,7 @@ birdbox_check_new_project() (
   networks=$(docker network ls --format '{{.Name}}')
   while IFS= read -r name; do
     case "$name" in
-      "${COMPOSE_PROJECT_NAME}_birdbox_mysql"|"${COMPOSE_PROJECT_NAME}_birdbox_data"|"${COMPOSE_PROJECT_NAME}_default")
+      "${COMPOSE_PROJECT_NAME}_birdbox_mysql"|"${COMPOSE_PROJECT_NAME}_birdbox_mysql_run"|"${COMPOSE_PROJECT_NAME}_birdbox_data"|"${COMPOSE_PROJECT_NAME}_default")
         exit 1 ;;
     esac
   done <<< "$volumes"$'\n'"$networks"
@@ -333,7 +333,7 @@ birdbox_check_new_project() (
 
 ### 在原项目建立恢复点
 
-阅读[数据兼容说明](data-compatibility.md)，先在隔离副本演练升级、重启和恢复。以下步骤适用于仓库默认的两个命名卷和内置 MySQL。使用自定义卷、额外挂载或外部数据库时，先按实际部署调整备份和卷名检查，并在演练中确认映射正确。
+阅读[数据兼容说明](data-compatibility.md)，先在隔离副本演练升级、重启和恢复。以下步骤适用于仓库默认的两个持久数据卷和内置 MySQL。使用自定义卷、额外挂载或外部数据库时，先按实际部署调整备份和卷名检查，并在演练中确认映射正确。
 
 锁定变更窗口，在**旧目录、原 Docker 上下文和原 Compose 参数**下，先[查询运行中容器](https://docs.docker.com/reference/cli/docker/compose/ps/)。按顺序记录控制器与数据库的完整容器 ID、[项目标签](https://docs.docker.com/reference/compose-file/container-spec/#labels)中的项目名、镜像 ID 和卷名。
 
@@ -348,7 +348,7 @@ docker inspect --format '{{.Id}} {{index .Config.Labels "com.docker.compose.proj
 
 在目标版本的独立目录使用原 `.env` 的受保护副本，权限保持 `0600`。保留数据库名、用户、密码及现有入口设置，对照新版 `.env.example` 补齐缺项。**旧版 `.env` 可能没有 `COMPOSE_FILE`。** 仅加载 `docker-compose.yml` 时，`birdbox` 没有构建配置，`docker compose build birdbox` 可能跳过构建。
 
-本次未发布工作树使用以下设置。将 `birdbox-prod` 改成刚记录的项目名，选择从未使用过的本地标签。每个键只保留一行。
+本地源码构建可使用以下设置。将 `birdbox-prod` 改成刚记录的项目名，选择从未使用过的本地标签。每个键只保留一行。
 
 ```dotenv
 COMPOSE_PROJECT_NAME=birdbox-prod
@@ -358,11 +358,13 @@ BIRDBOX_LOCAL_TAG=0.39.0-alpha.1-local2
 
 升级到已发布镜像时同样固定原项目名，改用 `COMPOSE_FILE=docker-compose.yml` 和已核实的 `BIRDBOX_IMAGE_TAG`。检查 Shell 变量、`-p` 与 `-f` 参数没有覆盖所选配置。始终使用同一 Docker 上下文，不要用 `source .env` 导入配置。
 
-### 只替换控制器
+### 核对数据库挂载并替换控制器
+
+从未共享 Socket 的旧版升级时，需在停机窗口内使用新 Compose 文件重建数据库容器，沿用原数据库镜像和数据卷。先核实数据库镜像一致，版本不同时单独演练数据库升级。保持原项目名。只替换旧控制器镜像可能在首次认证或 MySQL 重启后遇到 `PUBLIC_KEY_RETRIEVAL_NOT_ALLOWED`。
 
 在当前 Bash 中把 `OLD_APP_ID`、`OLD_DB_ID` 分别设为刚记录的完整容器 ID。按预定目标设置 `EXPECTED_IMAGE`，上述本地示例使用 `EXPECTED_IMAGE=birdbox-local:0.39.0-alpha.1-local2`，已发布版填入完整的 `pmman/birdbox:版本标签@sha256:清单摘要`。不要从检查命令的结果反填预期值。
 
-以下命令先确认原容器、卷和目标镜像名，再[只更新控制器](https://docs.docker.com/reference/cli/docker/compose/up/)。保留[目标镜像 ID](https://docs.docker.com/reference/cli/docker/image/inspect/)和[运行中容器的 ID 与镜像 ID](https://docs.docker.com/reference/cli/docker/inspect/)，用容器的 `.Image` 核对本地镜像的 `.Id`。
+以下命令先确认原容器、卷和目标镜像名，再[按需更新数据库挂载和控制器](https://docs.docker.com/reference/cli/docker/compose/up/)。保留[目标镜像 ID](https://docs.docker.com/reference/cli/docker/image/inspect/)和[运行中容器的 ID 与镜像 ID](https://docs.docker.com/reference/cli/docker/inspect/)，用容器的 `.Image` 核对本地镜像的 `.Id`。
 
 ```bash
 (
@@ -380,7 +382,8 @@ BIRDBOX_LOCAL_TAG=0.39.0-alpha.1-local2
   test "$(docker inspect --format '{{.State.Health.Status}}' "$db")" = healthy
   project=$(docker inspect --format '{{index .Config.Labels "com.docker.compose.project"}}' "$app")
   test -n "$project"
-  volume='{{range .Mounts}}{{if eq .Type "volume"}}{{.Destination}}={{.Name}}{{end}}{{end}}'
+  volume='{{range .Mounts}}{{if or (eq .Destination "/var/lib/mysql") (eq .Destination "/var/lib/birdbox")}}{{.Destination}}={{.Name}}{{end}}{{end}}'
+  socket='{{range .Mounts}}{{if eq .Destination "/var/run/mysqld"}}{{.Name}}{{end}}{{end}}'
   test "$(docker inspect --format "$volume" "$app")" = "/var/lib/birdbox=${project}_birdbox_data"
   test "$(docker inspect --format "$volume" "$db")" = "/var/lib/mysql=${project}_birdbox_mysql"
   case "$EXPECTED_IMAGE" in
@@ -391,7 +394,15 @@ BIRDBOX_LOCAL_TAG=0.39.0-alpha.1-local2
   image_id=$(docker image inspect --format '{{.Id}}' "$EXPECTED_IMAGE")
   test -n "$image_id"
   printf '目标镜像 ID %s\n' "$image_id"
-  docker compose up -d --no-deps --no-build --pull never birdbox
+  if test -z "$(docker inspect --format "$socket" "$db")"; then
+    db_image=$(docker compose config --images db)
+    test "$(docker image inspect --format '{{.Id}}' "$db_image")" = "$(docker inspect --format '{{.Image}}' "$db")"
+    docker compose up -d --no-deps --no-build --pull never --wait --wait-timeout 180 db
+    db=$(docker compose ps -q db)
+  fi
+  test "$(docker inspect --format "$socket" "$db")" = "${project}_birdbox_mysql_run"
+  test "$(docker inspect --format "$volume" "$db")" = "/var/lib/mysql=${project}_birdbox_mysql"
+  docker compose up -d --no-deps --no-build --pull never --wait --wait-timeout 180 birdbox
   running=$(docker compose ps -q birdbox)
   docker inspect --format '控制器 ID {{.Id}} 使用镜像 ID {{.Image}}' "$running"
   test "$(docker inspect --format '{{.Image}}' "$running")" = "$image_id"

@@ -1,6 +1,6 @@
 # Docker Hub 发布流程
 
-本页供发布维护者使用。当前源码版本 `0.39.0-alpha.1` 尚未发布。验证这份源码可用下文的 `--verify-only`。长期运行私有构建请按[部署流程](docker-deployment.md#选择镜像)使用 `compose.build.yml`。使用 Docker Hub 的环境应选择已发布、已验证的版本和摘要。
+本页供发布维护者使用。当前源码版本为 `0.39.0-alpha.1`。验证这份源码可用下文的 `--verify-only`。长期运行私有构建请按[部署流程](docker-deployment.md#选择镜像)使用 `compose.build.yml`。使用 Docker Hub 的环境应选择已发布、已验证的版本和摘要。
 
 ## 发布约定
 

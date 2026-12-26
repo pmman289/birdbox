@@ -12,7 +12,7 @@ Birdbox 在一个控制台中管理多台 BIRD 2 节点。第一次使用时，�
 
 ## 登录并找到工作区
 
-**部署前请确认版本。** 当前源码 `0.39.0-alpha.1` 尚未发布，使用本版请按 [Docker Compose 部署流程](docker-deployment.md) 选择本地源码构建。每个环境运行一个控制器。新建 `.env` 时，模板中的 `MYSQL_PASSWORD` 和 `MYSQL_ROOT_PASSWORD` 默认留空，请分别设置不同的随机密码，并单独设置 `BIRDBOX_SETUP_TOKEN`。已有环境升级时保留现有数据库凭据。
+**部署前请确认版本。** 使用 `0.39.0-alpha.1` 请按 [Docker Compose 部署流程](docker-deployment.md) 选择对应的镜像或本地源码构建，并同步更新 Compose 文件。每个环境运行一个控制器。新建 `.env` 时，模板中的 `MYSQL_PASSWORD` 和 `MYSQL_ROOT_PASSWORD` 默认留空，请分别设置不同的随机密码，并单独设置 `BIRDBOX_SETUP_TOKEN`。已有环境升级时保留现有数据库凭据。
 
 1. 在受信任网络中打开管理员提供的 HTTPS 地址。首次使用会显示「设置管理密码」。固定管理账户为 `admin`，请设置独立的 10 到 128 个字符的密码，按提示填入初始化令牌，点击「设置并进入」。
 2. 已初始化的实例显示「登录 Birdbox」。输入管理密码并「登录」。若熟悉的实例突然要求重新初始化，先停止写入，核对访问地址、数据库和挂载卷。

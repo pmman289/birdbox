@@ -88,7 +88,12 @@ exit 0
 
   const state = validateInventory({
     version: 17,
-    nodes: [{ id: "local", name: "Test node", transport: "local", routerId: "192.0.2.1", listenPort: 11790 }],
+    // The parent normalizes the inventory before the child receives its
+    // isolated runtime. Bind both to the same legacy instance explicitly.
+    nodes: [{
+      id: "local", name: "Test node", transport: "local", routerId: "192.0.2.1", listenPort: 11790,
+      generatedConfigPath: path.join(runtimeDir, "bird.conf"), socketPath: path.join(runtimeDir, "bird.ctl"),
+    }],
     peers: [{ id: "peer", nodeId: "local", name: "Test peer", address: "192.0.2.2", asn: 65002, port: 179 }],
     defines: [{
       id: "define_test", nodeId: null, label: "Test exports", name: "TEST_EXPORTS",
@@ -171,7 +176,7 @@ exit 0
   };
   const ospfDomainPayload = (id, name) => ({ id, name, nodeConfigs: [ospfNodeConfig], links: [], layout: { local: { x: 10, y: 20 } } });
   const createdOspfA = await authenticatedRequest("/api/ospf", { method: "POST", body: JSON.stringify(ospfDomainPayload("ospf_a", "OSPF A")) });
-  assert.equal(createdOspfA.status, 201);
+  assert.equal(createdOspfA.status, 201, createdOspfA.body.code ?? createdOspfA.body.error);
   assert.equal(createdOspfA.body.domain.nodeConfigs[0].exportPolicies.ospfv2.formAction, "none");
   const previewPayload = ospfDomainPayload("ospf_preview", "OSPF Preview");
   previewPayload.nodeConfigs[0].exportPolicies.ospfv2.formAction = "all";

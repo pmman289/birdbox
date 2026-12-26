@@ -25,8 +25,8 @@ jobs:
           MYSQL_USER: birdbox_test
           MYSQL_PASSWORD: test-${{ github.run_id }}-${{ github.run_attempt }}
           MYSQL_RANDOM_ROOT_PASSWORD: "yes"
-        ports:
-          - 3306/tcp
+        volumes:
+          - /tmp/birdbox-ci-mysql:/var/run/mysqld
         options: >-
           --health-cmd="mysqladmin ping -h127.0.0.1 --silent"
           --health-interval=5s --health-timeout=5s --health-retries=30
@@ -67,7 +67,7 @@ jobs:
           shellcheck -x ./*.sh fixtures/*.bash
       - name: Run controller and database tests
         env:
-          BIRDBOX_TEST_MYSQL_URL: mysql://birdbox_test:test-${{ github.run_id }}-${{ github.run_attempt }}@127.0.0.1:${{ job.services.mysql.ports['3306'] }}/birdbox_test
+          BIRDBOX_TEST_MYSQL_URL: mysql://birdbox_test:test-${{ github.run_id }}-${{ github.run_attempt }}@localhost/birdbox_test?socketPath=/tmp/birdbox-ci-mysql/mysqld.sock
         run: |
           set +e
           NODE_OPTIONS=--import=tsx node --test --test-reporter=tap --test-concurrency=1 test/*.test.js > "$RUNNER_TEMP/birdbox-tests.tap" 2>&1

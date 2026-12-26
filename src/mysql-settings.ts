@@ -23,6 +23,13 @@ function hostName(value: string): string {
   return value.startsWith("[") && value.endsWith("]") && isIPv6(host) ? host : value;
 }
 
+function mysqlSocket(path: string): string {
+  if (!path.startsWith("/") || path.endsWith("/") || path.includes("\0")) {
+    throw new Error("MySQL socketPath 必须是单个绝对文件路径");
+  }
+  return path;
+}
+
 function databaseUrl(input: string): PoolOptions {
   let url: URL;
   let database: string, user: string, password: string;
@@ -43,11 +50,8 @@ function databaseUrl(input: string): PoolOptions {
   }
   const sockets = url.searchParams.getAll("socketPath");
   if (sockets.length) {
-    const socketPath = sockets[0]!;
-    if (sockets.length !== 1 || !socketPath.startsWith("/") || socketPath.endsWith("/") || socketPath.includes("\0")) {
-      throw new Error("BIRDBOX_DATABASE_URL 的 socketPath 必须是单个绝对文件路径");
-    }
-    return { socketPath, user, password, database };
+    if (sockets.length !== 1) throw new Error("BIRDBOX_DATABASE_URL 的 socketPath 不可重复");
+    return { socketPath: mysqlSocket(sockets[0]!), user, password, database };
   }
   return {
     host: hostName(url.hostname),
@@ -76,11 +80,15 @@ export function mysqlTlsOptions(configuration: PoolOptions, enabled = false): Po
 
 export function mysqlConfiguration(env: NodeJS.ProcessEnv): PoolOptions {
   if (env.BIRDBOX_DATABASE_URL) return databaseUrl(env.BIRDBOX_DATABASE_URL);
-  return {
-    host: hostName(env.BIRDBOX_DB_HOST ?? "127.0.0.1"),
-    port: positiveInteger(env.BIRDBOX_DB_PORT ?? 3306, "MySQL 端口", { maximum: 65535 }),
+  const account = {
     user: env.BIRDBOX_DB_USER ?? "birdbox",
     password: env.BIRDBOX_DB_PASSWORD ?? "",
     database: env.BIRDBOX_DB_NAME ?? "birdbox",
+  };
+  if (env.BIRDBOX_DB_SOCKET_PATH) return { ...account, socketPath: mysqlSocket(env.BIRDBOX_DB_SOCKET_PATH) };
+  return {
+    ...account,
+    host: hostName(env.BIRDBOX_DB_HOST ?? "127.0.0.1"),
+    port: positiveInteger(env.BIRDBOX_DB_PORT ?? 3306, "MySQL 端口", { maximum: 65535 }),
   };
 }
