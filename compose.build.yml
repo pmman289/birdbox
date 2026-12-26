@@ -1,0 +1,11 @@
+# Apply on top of docker-compose.yml for a private build of the checked-out tree.
+# Keep local images separate from the public repository and its release tags.
+services:
+  birdbox:
+    image: birdbox-local:${BIRDBOX_LOCAL_TAG:-source}
+    pull_policy: never
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        VCS_REF: ${BIRDBOX_VCS_REF:-local}

@@ -1,8 +1,8 @@
 {
   "name": "birdbox",
-  "version": "0.38.0-alpha.21",
+  "version": "0.39.0-alpha.1",
   "private": true,
-  "description": "A BIRD 2 node, peer, and BGP session management controller",
+  "description": "A BIRD 2 controller for routing policy, eBGP, iBGP, OSPF and managed Linux nodes",
   "type": "module",
   "scripts": {
     "build": "npm run build:server && npm run typecheck:web && npm run build:web",
@@ -17,14 +17,18 @@
     "typecheck:server": "tsc -p tsconfig.server.json --noEmit",
     "typecheck:web": "vue-tsc --noEmit -p apps/web/tsconfig.json",
     "demo:ospf": "npm run build:web && tsx scripts/ospf-demo.ts",
-    "demo:static": "npm run build:web && tsx scripts/static-demo.ts"
+    "demo:static": "npm run build:web && tsx scripts/static-demo.ts",
+    "typecheck:e2e": "tsc -p test/tsconfig.json",
+    "typecheck": "npm run typecheck:server && npm run typecheck:web && npm run typecheck:demos && npm run typecheck:e2e",
+    "test:isolated": "node --import tsx --import ./test/helpers/isolated.js --test --test-concurrency=1 --test-reporter=tap --test-skip-pattern=\"^(rejects an invalid listen port before startup|serializes remote validation and deploys global resources through node lifecycle|resource PUT applies to existing sessions|real BIRD ipv[46]:|Actual BIRD loads dual-stack|streams node command input|filters informational OpenSSH warnings|reuses a persistent OpenSSH master|requires an active BIRD include)\" test/*.test.js",
+    "test:soak": "BIRDBOX_RUN_LONG_E2E=1 playwright test --workers=1 test/e2e/ospf-topology-pressure.spec.ts --grep 一小时"
   },
   "engines": {
     "node": ">=24"
   },
   "dependencies": {
     "fastify": "5.12.7",
-    "mysql2": "3.24.6"
+    "mysql2": "3.27.0"
   },
   "devDependencies": {
     "@playwright/test": "1.64.1",
