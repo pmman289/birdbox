@@ -9,3 +9,7 @@
 - HTTP 正文默认上限为 128 KiB。会话、Kernel 和 Pipe 的预检与写入取 1 MiB，Static 取 4 MiB，Define、OSPF、iBGP 含布局取 8 MiB，Agent 任务回执取 20 MiB。代理要放行对应大小。安装凭据下载只允许 GET，HEAD 一律返回 405 且不占用次数。
 - 新建 Peer 可提供 candidateId，格式为 peer_ 加 24 位小写十六进制字符串。网络中断后先核对该标识下的已保存对象，再决定是否以相同标识重试。轮换凭据必须收到可用的准备脚本才可展示交付完成。
 - MySQL 的 BIRDBOX_DB_SSL 仅允许显式 true 或 false。开启时要求 DNS 名称，强制检查 CA 和主机身份。错误配置必须中止启动。
+
+## 同版本资源操作
+
+资源 editor-context 一次性返回库存版本、已保存资源和 scopeNodes（仅 id、name、routerId、transport）。只有原 ID 或显式 null 才能作为重新核对结果。删除使用快照内已保存范围。成功预检以非空票据和候选摘要、当前版本、匹配资源编号、有效的逐节点结果为准。写入凭据和状态回传在缺少必要字段时不得清空草稿。
