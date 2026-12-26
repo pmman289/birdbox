@@ -9,9 +9,10 @@ import type {
   NodeSetupScriptResponse,
   NodeTestResponse,
   ResourceDeleteResponse,
+  SourcePolicyTaskList,
 } from "@birdbox/contracts/api";
-import type { ManagedNode, RpkiSource } from "@birdbox/contracts/inventory";
-import { resourceExplicitlyScopesNode } from "@birdbox/contracts/resource-scope";
+import type { ManagedNode, RpkiSource, SourcePolicyEgress } from "@birdbox/contracts/inventory";
+import { resourceAppliesToNode, resourceExplicitlyScopesNode } from "@birdbox/contracts/resource-scope";
 import { setupCommand } from "@birdbox/contracts/setup-command";
 
 import { adoptDashboardSnapshot, loadDashboard, readDashboardSnapshot, useDashboardStore } from "../dashboard/dashboard-store";
@@ -21,15 +22,18 @@ import { copyText } from "../shared/copy-text";
 import { deploymentSummary } from "../shared/deployment";
 import { dispatchToast } from "../shared/events";
 import { clearFormValidation, presentFormError, validateForm } from "../shared/form-validation";
+import { useLatestRead } from "../shared/use-latest-read";
 import InventoryConflict from "./InventoryConflict.vue";
 import AgentCredentialReset from "./AgentCredentialReset.vue";
 import { useInventoryReview } from "./use-inventory-review";
 import { useAgentUpgrade } from "./use-agent-upgrade";
-import { checkAgentTarget, promotionTarget, type AgentTarget } from "./node-editor-review";
+import { checkAgentTarget, nodeRuleChanges, promotionTarget, type AgentTarget } from "./node-editor-review";
+import { assertTaskList } from "./source-policy-tasks";
 
 interface NodeDraft extends NodeMutationRequest {}
 type NodeSystemPreset = "linux" | "openwrt";
 
+const emit = defineEmits<{ tasks: [] }>();
 const dialog = ref<HTMLDialogElement | null>(null);
 const cleanupDialog = ref<HTMLDialogElement | null>(null);
 const form = ref<HTMLFormElement | null>(null);
@@ -73,6 +77,7 @@ const {
   agentStatus, agentUpgradeStatus, reading, upgrading, waiting, resetAgentView, loadAgentStatus, upgradeAgent,
 } = useAgentUpgrade(pending);
 const cleanupNode = ref<ManagedNode | null>(null);
+const cleanupRules = ref("");
 type CleanupStatus = "manual" | "cleared" | "pending";
 const cleanupStatus = ref<CleanupStatus>("pending");
 const systemPreset = ref<NodeSystemPreset>("linux");
@@ -113,13 +118,73 @@ const confirmedAgent = computed(() => {
     || checkAgentTarget(target, current) !== "confirmed") return null;
   return current.inventory.nodes.find(node => node.id === target.id) ?? null;
 });
-const saveDisabled = computed(() => pending.value || !!conflict.value || !!agentReview.value || (!editing.value && !verified.value));
+const saveDisabled = computed(() => pending.value || !!conflict.value || !!agentReview.value
+  || (readingTasks.value && ruleChanges.value.length > 0) || (!editing.value && !verified.value));
 const globalRpkiResources = computed(() => (
   dashboard.value?.inventory.rpki.filter((resource) => resource.enabled && resource.nodeIds === null) ?? []
 ));
 const globalSourcePolicies = computed(() => (
   dashboard.value?.inventory.sourcePolicies.filter((resource) => resource.enabled && resource.nodeIds === null) ?? []
 ));
+
+// A removed mapping can still have work on its original device. Read once per
+// reviewed SSH/local snapshot, independently of keystrokes and connection tests.
+const manualTarget = shallowRef<{ node: ManagedNode; policies: SourcePolicyEgress[]; revision: number | null } | null>(null);
+const taskProblem = ref("");
+const taskPanel = ref<HTMLElement>();
+const { data: taskCount, loading: readingTasks, error: taskError, refresh: readTasks, reset: clearTasks } =
+  useLatestRead(async signal => {
+    const target = manualTarget.value;
+    if (!target) return 0;
+    const list = await api<SourcePolicyTaskList>("/api/source-policy-tasks", { signal, timeoutMs: 5000 });
+    assertTaskList(list, target.revision ?? 0);
+    if (list.inventoryRevision !== target.revision) throw new Error("任务与节点库存版本不同");
+    return list.tasks.filter(task => task.nodeId === target.node.id).length;
+  });
+
+function reviewRules(node: ManagedNode | null): void {
+  clearTasks();
+  taskProblem.value = "";
+  manualTarget.value = null;
+  if (!node || node.transport === "agent") return;
+  const policies = (dashboard.value?.inventory.sourcePolicies ?? []).filter(item =>
+    resourceAppliesToNode(item, node.id) && (item.enabled || node.mainConfigPath !== "/etc/bird.conf"));
+  manualTarget.value = { node, policies, revision: review.revision.value };
+  void readTasks();
+}
+
+const ruleChanges = computed(() => {
+  const target = manualTarget.value;
+  return target ? nodeRuleChanges(target.node, draft, target.policies) : [];
+});
+const ruleSummary = computed(() => {
+  const target = manualTarget.value;
+  if (!target) return "";
+  const { policies } = target;
+  const parts: string[] = [];
+  if (policies.length) {
+    const labels = policies.slice(0, 3).map(item =>
+      `${item.label}（${item.nodeIds === null ? "全节点" : "指定节点"}${item.enabled ? "" : "，已停用"}）`);
+    parts.push(`涉及 ${policies.length} 个源地址出口映射，含 ${labels.join("、")}${policies.length > 3 ? "等" : ""}。`);
+  }
+  if (taskError.value) parts.push("暂时无法核实该版本的手工待办，请查阅最新任务。");
+  else if (taskCount.value) parts.push(`打开时节点 ${target.node.id} 有 ${taskCount.value} 项手工待办，可能包含原设备的历史任务。`);
+  if (taskProblem.value) parts.push(taskProblem.value);
+  return parts.join("");
+});
+
+function recordTaskConflict(error: unknown): boolean {
+  if (!manualTarget.value || !(error instanceof ApiError)) return false;
+  if (error.code === "SOURCE_POLICY_TASK_PENDING") {
+    taskProblem.value = "上次切换时，同一 SSH 端点仍有手工待办。请按原目标查找，任务可能登记在其他节点 ID 下。处理并确认后再切换。";
+  } else if (error.code === "SOURCE_POLICY_TARGET_BLOCKED") {
+    taskProblem.value = "多个 BIRD 实例共用同一主机。请先核对所有实例，移除同一端点上的源地址出口映射并处理历史待办。勿直接卸载共享服务。";
+  } else if (error.code === "SOURCE_POLICY_TASK_LIMIT") {
+    taskProblem.value = "手工任务已达上限。请先处理并确认队列中的待办，再重试。";
+  } else return false;
+  void nextTick(() => taskPanel.value?.focus());
+  return true;
+}
 
 const fieldMappings = [
   [/节点名称/, "nodeEditorName"],
@@ -136,6 +201,7 @@ const fieldMappings = [
 
 function resetDraft(node: ManagedNode | null): void {
   review.begin(node);
+  reviewRules(node);
   agentReview.value = null;
   unconfirmedRemoval.value = false;
   editingId.value = node?.id ?? null;
@@ -216,6 +282,7 @@ function open(node: ManagedNode | null): void {
 
 function closeEditor(): void {
   opened.value = false;
+  reviewRules(null);
   agentReview.value = null;
   unconfirmedRemoval.value = false;
   conflict.value = null;
@@ -272,6 +339,7 @@ function changed(): void {
 function resolveConflict(useSaved: boolean): void {
   review.accept(useSaved, resetDraft, () => {
     unconfirmedRemoval.value = false;
+    reviewRules(review.saved());
     changed();
     if (form.value) clearFormValidation(form.value);
   });
@@ -341,7 +409,7 @@ async function generateScript(kind: "setup" | "upgrade" | "reinstall" | "rotate"
 
 async function promoteToAgent(): Promise<void> {
   const nodeId = editingId.value;
-  if (!nodeId || pending.value || conflict.value || agentReview.value || unconfirmedRemoval.value) return;
+  if (!nodeId || pending.value || readingTasks.value || conflict.value || agentReview.value || unconfirmedRemoval.value) return;
   const snapshot = dashboard.value;
   const saved = snapshot?.inventory.nodes.find(node => node.id === nodeId);
   if (!saved || saved.transport !== "ssh" || review.revision.value == null || snapshot?.inventoryRevision !== review.revision.value) {
@@ -350,10 +418,19 @@ async function promoteToAgent(): Promise<void> {
   }
   // Promotion always uses the controller's saved paths, never an unsaved draft.
   const target = promotionTarget(saved, review.revision.value);
+  if (!window.confirm(
+    `将 ${saved.name}（${saved.id}，SSH ${saved.sshHost}:${saved.sshPort}）切换为 Agent 管理？\n`
+    + `控制器会按已保存的库存版本 ${target.revision} 重新下发配置。未保存的编辑不会提交。\n`
+    + `主配置 ${target.submitted.mainConfigPath}\n受管配置 ${target.submitted.generatedConfigPath}\n控制套接字 ${target.submitted.socketPath}\n`
+    + ruleSummary.value
+    + "切换前请处理并确认同一 SSH 端点的手工规则任务。即使队列已清空，也要核对 systemd 等开机恢复服务。确认不影响共享实例后，停用旧规则服务，防止重启时覆盖 Agent 规则。",
+  )) return;
   pending.value = true;
   reviewedPost = `/api/nodes/${encodeURIComponent(nodeId)}/promote-agent`;
   try {
-    const result = await api<NodeMutationResponse>(reviewedPost, { method: "POST" });
+    const result = await api<NodeMutationResponse>(reviewedPost, {
+      method: "POST", body: JSON.stringify({ inventoryRevision: target.revision }),
+    });
     if (result.node.transport !== "agent" || checkAgentTarget(target, {
       inventoryRevision: result.inventoryRevision ?? null, inventory: result.inventory,
     }) !== "confirmed") {
@@ -366,6 +443,7 @@ async function promoteToAgent(): Promise<void> {
       await reviewAgentResult(target, error.committed);
       return;
     }
+    if (recordTaskConflict(error)) return;
     review.recordConflict(error);
     dispatchToast(error instanceof Error ? error.message : "切换 Agent 失败", "error");
   } finally {
@@ -475,6 +553,9 @@ async function save(): Promise<void> {
     dispatchToast("请先完成节点连接测试", "error");
     return;
   }
+  if (readingTasks.value && ruleChanges.value.length) return;
+  const ruleChange = ruleSummary.value && ruleChanges.value.length ? ruleChanges.value.join("\n") : "";
+  if (ruleChange && !window.confirm(`保存节点 ${editingId.value} 的变更？\n${ruleSummary.value}\n${ruleChange}\n保存后请查看手工规则任务。`)) return;
   pending.value = true;
   const id = editingId.value;
   const submitted = onboardingPayload();
@@ -491,7 +572,7 @@ async function save(): Promise<void> {
     });
     const message = id ? `节点已更新，${deploymentSummary(result.deployment)}`
       : result.deployment?.nodeIds?.length ? "节点已添加并下发全局配置" : "节点已添加";
-    await refreshAfterWrite(message, result.node.id);
+    await refreshAfterWrite(message + (ruleChange ? "。请在源地址出口映射中核对手工规则任务。" : ""), result.node.id);
   } catch (error) {
     if (!id && agentId && error instanceof ApiError && error.unknownOutcome) {
       await reviewAgentResult({ operation: "create", id: agentId, submitted, revision: review.revision.value });
@@ -502,6 +583,7 @@ async function save(): Promise<void> {
       dispatchToast(error.message, "error");
       return;
     }
+    if (recordTaskConflict(error)) return;
     if (editing.value) review.recordConflict(error);
     if (error instanceof ApiError && error.code === "ONBOARDING_PREVIEW_STALE") {
       clearVerification();
@@ -518,6 +600,7 @@ async function save(): Promise<void> {
 function showCleanup(node: ManagedNode, status: CleanupStatus): void {
   cleanupNode.value = node;
   cleanupStatus.value = status;
+  cleanupRules.value = ruleSummary.value;
   cleanupDialog.value?.showModal();
 }
 
@@ -528,11 +611,13 @@ function nodeTarget(node: ManagedNode): string {
 }
 
 async function retire(force: boolean): Promise<void> {
-  if (pending.value || conflict.value || agentReview.value) return;
+  if (pending.value || readingTasks.value || conflict.value || agentReview.value) return;
   const node = dashboard.value?.inventory.nodes.find((item) => item.id === editingId.value);
   if (!node || pending.value) return;
+  const rules = ruleSummary.value
+    ? `\n${ruleSummary.value}删除不会自动清理该设备的系统规则和旧开机服务。请保留原目标信息，核对手工规则任务。` : "";
   if (!force) {
-    if (!window.confirm(`删除节点 ${node.name}（${nodeTarget(node)}）？Birdbox 会先清空受管配置。删除完成后，请按页面提示清理节点上的接入设置。`)) return;
+    if (!window.confirm(`删除节点 ${node.name}（${nodeTarget(node)}）？Birdbox 会先清空受管配置。删除完成后，请按页面提示清理节点上的接入设置。${rules}`)) return;
   } else {
     const inventory = dashboard.value?.inventory;
     if (!inventory) return;
@@ -545,13 +630,13 @@ async function retire(force: boolean): Promise<void> {
       ["Functions", inventory.functions.filter((item) => resourceExplicitlyScopesNode(item, node.id)).length],
       ["Filters", inventory.filters.filter((item) => resourceExplicitlyScopesNode(item, node.id)).length],
       ["RPKI", inventory.rpki.filter((item) => resourceExplicitlyScopesNode(item, node.id)).length],
-      ["源地址出口", (inventory.sourcePolicies ?? []).filter((item) => resourceExplicitlyScopesNode(item, node.id)).length],
+      ["指定节点的源地址出口", (inventory.sourcePolicies ?? []).filter((item) => resourceExplicitlyScopesNode(item, node.id)).length],
       ["Static", inventory.staticProtocols.filter((item) => item.nodeId === node.id).length],
       ["Direct", inventory.directProtocols.filter((item) => item.nodeId === node.id).length],
       ["Kernel", inventory.kernelProtocols.filter((item) => resourceExplicitlyScopesNode(item, node.id)).length],
       ["Pipe", (inventory.pipeProtocols ?? []).filter((item) => resourceExplicitlyScopesNode(item, node.id)).length],
     ].map(([label, count]) => `${label} ${count}`).join("、");
-    if (!window.confirm(`强制删除 ${node.name}（${nodeTarget(node)}）？关联资源包括 ${counts}。多节点资源会移除此节点，关联邻接也会从库存移除。此操作不会下发或清理远端配置。`)) return;
+    if (!window.confirm(`强制删除 ${node.name}（${nodeTarget(node)}）？关联资源包括 ${counts}。多节点资源会移除此节点，关联邻接也会从库存移除。此操作不会下发或清理远端配置。${rules}`)) return;
     const confirmation = `强制删除 ${node.id}`;
     if (window.prompt(`请输入“${confirmation}”以确认：`) !== confirmation) return;
   }
@@ -564,11 +649,12 @@ async function retire(force: boolean): Promise<void> {
     await refreshAfterWrite(result.cleanupRequired ? "节点已强制删除" : "节点已删除");
   } catch (error) {
     if (error instanceof ApiError && error.committed) {
-      closeEditor();
       // A committed error reports inventory persistence but omits the
       // cleanupRequired receipt. Never infer remote cleanup from the URL.
       showCleanup(node, "pending");
+      closeEditor();
     } else {
+      if (recordTaskConflict(error)) return;
       review.recordConflict(error);
       if (error instanceof ApiError && error.unknownOutcome) {
         unconfirmedRemoval.value = true;
@@ -671,6 +757,17 @@ onBeforeUnmount(() => {
               <div class="field"><label for="nodeEditorSocketPath">控制 Socket</label><input id="nodeEditorSocketPath" v-model.trim="draft.socketPath" required :disabled="editing"></div>
             </div>
           </details>
+          <p v-if="!agentReview && readingTasks" class="dialog-note full-width" role="status">正在核对手工规则任务…</p>
+          <section v-if="!agentReview && ruleSummary" ref="taskPanel" class="node-onboarding node-rule-impact full-width"
+            aria-label="源地址出口规则影响" tabindex="-1">
+            <div class="node-onboarding-head"><strong>源地址出口规则需手工核对</strong></div>
+            <p class="dialog-note" :role="taskProblem ? 'alert' : 'status'">{{ ruleSummary }}</p>
+            <p v-for="change in ruleChanges" :key="change" class="dialog-note">{{ change }}</p>
+            <p class="dialog-note">本机或 SSH 节点只自动更新 BIRD 配置。迁移、切换或删除前，请按原目标核对系统规则和旧开机服务。</p>
+            <div class="node-onboarding-actions">
+              <button type="button" class="secondary-button" @click="emit('tasks')">查看手工规则任务</button>
+            </div>
+          </section>
           <section v-if="!editing && globalRpkiResources.length" id="nodeGlobalRpkiWarning" class="node-rpki-warning full-width" role="status" aria-live="polite">
             <div class="node-rpki-warning-head"><strong>全节点 RPKI 前置条件</strong><span>{{ globalRpkiResources.length }} 个资源</span></div>
             <p>这些资源会自动应用到新节点。请在测试连接前完成对应处理；不适用于该节点时，请先到 RPKI 资源中把作用域改为指定节点。</p>
@@ -710,7 +807,7 @@ onBeforeUnmount(() => {
             <div class="node-onboarding-head"><strong>升级为 Agent 管理</strong><span :class="onboardingState">{{ onboardingStatus }}</span></div>
             <p v-if="legacy" class="dialog-note">升级前先按节点运维指南备份并拆分运行中的主配置。将受管协议放入同路径的 .agent.conf 片段，核对主配置中的 Include、device 协议和控制套接字。迁移期间请暂停 SSH 下发。</p>
             <p class="dialog-note">在目标节点执行升级脚本，确认 Agent 已连接后再切换。控制器会检查 BIRD 2 实例并重新下发配置。</p>
-            <div class="node-onboarding-actions"><button class="secondary-button" type="button" :disabled="pending" @click="generateScript('upgrade')">生成升级脚本</button><button class="primary-button" type="button" :disabled="pending" @click="promoteToAgent">切换为 Agent</button></div>
+            <div class="node-onboarding-actions"><button class="secondary-button" type="button" :disabled="pending" @click="generateScript('upgrade')">生成升级脚本</button><button class="primary-button" type="button" :disabled="pending || readingTasks" @click="promoteToAgent">切换为 Agent</button></div>
           </section>
           <section v-if="editing && isAgent" id="nodeAgentSelfUpgradePanel" class="node-onboarding full-width">
             <div class="node-onboarding-head"><strong>Agent 版本</strong><span :class="agentStatus?.connected ? 'ready' : 'error'">{{ agentStatus?.connected ? `在线 · ${agentStatus.agentVersion}` : "未连接" }}</span></div>
@@ -725,8 +822,8 @@ onBeforeUnmount(() => {
       </div>
       <div class="dialog-actions form-footer">
         <div v-if="editing && !agentReview" id="nodeRetireActions" class="node-retire-actions">
-          <button id="deleteNodeButton" class="text-danger-button" type="button" :disabled="pending || !!conflict" @click="retire(false)">删除节点</button>
-          <details><summary>节点无法连接时删除</summary><button id="forceDeleteNodeButton" class="text-danger-button" type="button" :disabled="pending || !!conflict" @click="retire(true)">强制删除</button></details>
+          <button id="deleteNodeButton" class="text-danger-button" type="button" :disabled="pending || readingTasks || !!conflict" @click="retire(false)">删除节点</button>
+          <details><summary>节点无法连接时删除</summary><button id="forceDeleteNodeButton" class="text-danger-button" type="button" :disabled="pending || readingTasks || !!conflict" @click="retire(true)">强制删除</button></details>
         </div>
         <span v-else-if="agentReview?.operation === 'promote'" class="protocol-save-hint">核对仅查询库存</span>
         <span v-else-if="agentReview" class="protocol-save-hint">添加结果待核对</span>
@@ -749,6 +846,14 @@ onBeforeUnmount(() => {
       <p v-if="cleanupStatus === 'pending'" class="dialog-note" role="alert">
         回执未确认受管配置是否已清空。先保留服务和授权，等待恢复完成。核对最新库存、操作审计和实际路由后，再按下列清单处理残留。
       </p>
+      <section v-if="cleanupRules" class="node-onboarding node-rule-impact" aria-label="原设备手工规则清理">
+        <div class="node-onboarding-head"><strong>原设备仍需核对系统规则</strong></div>
+        <p class="dialog-note">{{ cleanupRules }}</p>
+        <p class="dialog-note">即使已清空 BIRD 配置，旧 ip rule 和开机服务仍可能改变流量出口。请按原目标和历史规则人工核对，保留其他映射仍需的规则。</p>
+        <div class="node-onboarding-actions">
+          <button type="button" class="secondary-button" @click="emit('tasks')">查看手工规则任务</button>
+        </div>
+      </section>
       <ul v-if="cleanupNode" class="cleanup-list">
         <li v-if="cleanupStatus === 'manual'">强制删除只更新库存，未清空节点配置。请核对相关节点的邻接配置和系统路由规则。</li>
         <li v-else-if="cleanupStatus === 'cleared'">已确认清空受管配置。请继续核对主机上的接入设置。</li>
@@ -764,6 +869,7 @@ onBeforeUnmount(() => {
 </template>
 
 <style scoped>
+.node-rule-impact { overflow-wrap: anywhere; }
 .promotion-review { overflow-wrap: anywhere; line-height: 1.6; }
 .promotion-review dl {
   display: grid;

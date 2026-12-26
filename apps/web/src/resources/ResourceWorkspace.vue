@@ -15,6 +15,7 @@ import StaticRuntimeDrawer from "./StaticRuntimeDrawer.vue";
 import StaticEditorDialog from "./StaticEditorDialog.vue";
 import RpkiEditorDialog from "./RpkiEditorDialog.vue";
 import RpkiRuntimeDrawer from "./RpkiRuntimeDrawer.vue";
+import SourcePolicyTasks from "./SourcePolicyTasks.vue";
 import SourcePolicyEditorDialog from "./SourcePolicyEditorDialog.vue";
 import SourcePolicyRuntimeDrawer from "./SourcePolicyRuntimeDrawer.vue";
 import PipeEditorDialog from "./PipeEditorDialog.vue";
@@ -50,6 +51,7 @@ const orientation = new ResizeObserver(entries => {
 const columnLabels = computed(() => Object.fromEntries(
   active.value.columns.map((label, i) => ["--column-" + (i + 1), JSON.stringify(label)]),
 ));
+const sourceTasks = ref<InstanceType<typeof SourcePolicyTasks> | null>(null);
 const movePending = ref(false);
 const tableWrap = ref<HTMLElement | null>(null);
 const reorderDisabled = computed(() => Boolean(filterCount.value || query.value.sort !== "inventory" || movePending.value || loading.value));
@@ -241,6 +243,7 @@ onBeforeUnmount(() => {
         </button>
       </div>
     </div>
+    <SourcePolicyTasks ref="sourceTasks" :active="active.id === 'sourcePolicies'" :inventory-revision="dashboard?.inventoryRevision ?? 0" />
     <div class="resource-list-card">
       <ResourceListFilters v-model="queries[active.id]" :kind="active.id" :nodes="nodes"
         :selected-only="active.id === 'nodes' && selectedOnly" @reset="resetFilters" />
@@ -309,7 +312,7 @@ onBeforeUnmount(() => {
       <ResourceListPagination :key="active.id" :page="page.page" :page-size="page.pageSize" :page-count="page.pageCount" :total="page.total" :start="page.start" :end="page.end" @page="changePage" @size="query.pageSize = $event; revealPage()" />
     </div>
   </section>
-  <NodeEditorDialog />
+  <NodeEditorDialog @tasks="sourceTasks?.open()" />
   <PeerEditorDialog />
   <PolicyResourceDialog />
   <StaticEditorDialog />
@@ -317,7 +320,7 @@ onBeforeUnmount(() => {
   <SystemProtocolRuntimeDrawer />
   <RpkiEditorDialog />
   <RpkiRuntimeDrawer />
-  <SourcePolicyEditorDialog />
+  <SourcePolicyEditorDialog @tasks="sourceTasks?.open($event)" @committed="sourceTasks?.refresh($event)" />
   <SourcePolicyRuntimeDrawer />
   <SystemProtocolEditorDialog />
   <PipeEditorDialog />

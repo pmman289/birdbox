@@ -3,8 +3,8 @@ import { computed } from "vue";
 import type { SourcePolicyManualPlan } from "@birdbox/contracts/api";
 import type { PlanField } from "./source-policy-plans";
 
-// A candidate supplies only birdConfig. The parent supplies a plan once it
-// has matched an applied receipt or the latest inventory for this node.
+// Sketches and mutation receipts supply only birdConfig. Executable
+// plans require an explicit read against a current task or saved resource.
 const props = defineProps<{ birdConfig?: string; plan: SourcePolicyManualPlan | null }>();
 const emit = defineEmits<{ copy: [plan: SourcePolicyManualPlan, field: PlanField] }>();
 const manual = computed(() => props.plan?.management === "agent" ? null : props.plan);
@@ -27,15 +27,15 @@ const lists = computed(() => {
       <div class="source-policy-code-head">BIRD 配置片段</div>
       <pre>{{ birdConfig || "此节点无需生成 BIRD 片段" }}</pre>
     </div>
-    <div v-if="linux">
+    <div v-if="linux && linux[script] && (!cleanup || linux.removeManagedRules.length)">
       <div class="source-policy-code-head">
         <span>{{ cleanup ? "Linux 清理脚本" : "Linux root 脚本" }}</span>
         <button class="secondary-button compact-command" type="button" :disabled="!linux[script]"
           @click="emit('copy', linux, script)">{{ cleanup ? "复制清理脚本" : "复制脚本" }}</button>
       </div>
-      <pre>{{ linux[script] || "无需手工执行规则" }}</pre>
+      <pre>{{ linux[script] }}</pre>
     </div>
-    <div v-else-if="manual" class="source-policy-openwrt">
+    <div v-else-if="manual?.platform === 'openwrt'" class="source-policy-openwrt">
       <template v-for="list in lists" :key="list.title">
         <div class="source-policy-code-head">{{ list.title }}</div>
         <ol>
@@ -72,7 +72,7 @@ const lists = computed(() => {
       </div>
     </div>
   </section>
-  <ul v-if="manual?.instructions.length && manual.operation !== 'delete'" class="source-policy-instructions">
+  <ul v-if="manual?.instructions.length && manual.operation !== 'delete' && (!linux || !cleanup)" class="source-policy-instructions">
     <li v-for="instruction in manual.instructions" :key="instruction">{{ instruction }}</li>
   </ul>
 </template>

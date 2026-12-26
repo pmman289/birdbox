@@ -1,3 +1,4 @@
+import { manualTask, ruleChanges, scopeNodes } from "./review-fixtures";
 import { expect, test, type Page, type Route } from "@playwright/test";
 import type { DashboardResponse, NodeMutationResponse, ResourceDeleteResponse, SourcePolicyManualPlan } from "../../packages/contracts/src/api";
 import type { Inventory, ManagedNode, SourcePolicyEgress } from "../../packages/contracts/src/inventory";
@@ -17,7 +18,7 @@ async function inventoryFixture(page: Page, revision = 1, prepare?: (inventory: 
         .map(({ id, nodeId, protocolName }) => ({ id, nodeId, protocolName }));
       return {
         inventory, inventoryRevision: ++state.revision, events: [],
-        deployment: { applied: nodeIds.length > 0, nodeIds, nodes, sessions },
+        deployment: { applied: true, nodeIds, nodes, sessions },
       };
     },
     saveNode(route: Route) {
@@ -119,13 +120,13 @@ test("源地址出口保存后继续编辑保留分配，删除结果不被旧�
     rules: [], removeRules: [], gatewayRules: [], removeGatewayRules: [],
     managedRules: [], removeManagedRules: [], applyScript: null, cleanupScript: birdConfig,
     systemdUnit: null, systemdInstallScript: null, instructions: [],
-    management: "manual", upgradeRequired: false, warning: null,
+    management: "local", upgradeRequired: false, warning: null,
   });
   await page.route(/\/api\/source-policies(?:\/[^?]*)?(?:\?.*)?$/, async (route) => {
     const { revision } = state;
     const path = new URL(route.request().url()).pathname;
     const method = route.request().method();
-    if (path.endsWith('/editor-context')) return route.fulfill({ json: { resource, inventoryRevision: revision } });
+    if (path.endsWith('/editor-context')) return route.fulfill({ json: { scopeNodes, resource, inventoryRevision: revision } });
     if (path.endsWith("/preview")) {
       if (holdPreview) {
         heldPreviews += 1;
@@ -134,7 +135,7 @@ test("源地址出口保存后继续编辑保留分配，删除结果不被旧�
       const body = route.request().postDataJSON();
       const candidate = { ...body, id: 'e2e_saved_source_policy', rulePriorityBase: 10000, groups: body.groups.map((g: any) => ({ ...g, id: 'e2e_saved_gateway', kernelTable: 50001, ruleSlot: 0 })) };
       await route.fulfill({ json: {
-        resource: candidate, inventoryRevision: revision, manualPlans: [plan("旧草稿预览", body.id ? "update" : "create")],
+        resource: candidate, ruleChanges: ruleChanges(candidate.id), inventoryRevision: revision, manualPlans: [plan("旧草稿预览", body.id ? "update" : "create")],
         ...(body.mode === 'plan' ? {} : { valid: true, previewId: 'reviewed', candidateHash: 'candidate', configs: [
           { nodeId: 'local', config: 'candidate', diff: '+ candidate', validation: { ok: true, stdout: '', stderr: '' } },
         ] }),
@@ -146,7 +147,8 @@ test("源地址出口保存后继续编辑保留分配，删除结果不被旧�
     if (method === "DELETE") {
       resource = null;
       state.inventory.sourcePolicies = [];
-      await route.fulfill({ json: { ...state.commit(["local"]), manualPlans: [plan("已删除后的规则清理", "delete")] } });
+      await route.fulfill({ json: { ...state.commit(["local"]), manualPlans: [plan("已删除后的规则清理", "delete")],
+        manualTasks: [manualTask("e2e_saved_source_policy", "E2E 更新出口", "delete", state.revision)] } });
       return;
     }
     resource = {
@@ -157,7 +159,9 @@ test("源地址出口保存后继续编辑保留分配，删除结果不被旧�
     } as SourcePolicyEgress;
     state.inventory.sourcePolicies = [resource];
     await route.fulfill({ json: {
-      resource, ...state.commit(["local"]), manualPlans: [plan("已保存的配置", method === "POST" ? "create" : "update")],
+      resource, ...state.commit(["local"]),
+      manualTasks: [manualTask(resource.id, resource.label, method === "POST" ? "create" : "update", state.revision)],
+      manualPlans: [plan("已保存的配置", method === "POST" ? "create" : "update")],
     } });
   });
   try {
@@ -197,7 +201,10 @@ test("源地址出口保存后继续编辑保留分配，删除结果不被旧�
     await dialog.getByRole("button", { name: "删除映射集" }).click();
     await expect(page.locator("#sourcePolicyDialogTitle")).toHaveText("系统规则清理");
     releasePreview();
-    await expect(dialog).toContainText("已删除后的规则清理");
+    await expect(dialog).toContainText("提交时有 1 项待手工处理");
+    await expect(dialog).toContainText("请核对手工清理和持久化配置");
+    await expect(dialog.getByRole("button", { name: "查看手工规则任务" })).toBeVisible();
+    await expect(dialog).not.toContainText("已删除后的规则清理");
     await expect(dialog).not.toContainText("旧草稿预览");
   } finally {
     releasePreview();

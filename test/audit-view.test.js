@@ -41,6 +41,7 @@ test("audit shows action intent and operational guidance separately from the HTT
     ["rotate_credential", "nodes/setup-script", "轮换 Agent 凭据并生成脚本"],
     ["save_ospf_draft", "ospf", "保存 OSPF 草稿"], ["apply_ospf", "ospf", "应用 OSPF 配置"],
     ["source_policy_plan", "source-policies/preview", "预览源地址出口计划"],
+    [undefined, "source-policy-tasks/task_1/confirm", "确认已手工处理源地址规则"],
     ["enable_session", "sessions/a/control", "启动 BGP 会话"],
     ["disable_session", "sessions/a/control", "停止 BGP 会话"],
   ]) assert.equal(operationLabel({ method: "POST", path: "/api/" + path, action }), label);

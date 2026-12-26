@@ -1,5 +1,5 @@
 import type { DashboardResponse, NodeMutationRequest, PeerMutationRequest } from "@birdbox/contracts/api";
-import type { Inventory, ManagedNode, Peer } from "@birdbox/contracts/inventory";
+import type { Inventory, ManagedNode, Peer, SourcePolicyEgress } from "@birdbox/contracts/inventory";
 
 export interface AgentTarget {
   id: string;
@@ -44,6 +44,34 @@ export function checkAgentTarget(attempt: AgentTarget, snapshot: Pick<DashboardR
     || saved.mainConfigPath !== submitted.mainConfigPath || saved.generatedConfigPath !== submitted.generatedConfigPath
     || saved.socketPath !== submitted.socketPath) return "different";
   return "confirmed";
+}
+
+function sshAddress(node: Pick<NodeMutationRequest, "sshHost" | "sshPort">) {
+  const host = node.sshHost ?? "";
+  return `${host.includes(":") ? "[" + host + "]" : host}:${node.sshPort}`;
+}
+
+/** The kernel rules live on the machine, independently of the BIRD files.
+ * Explain the draft against the saved target, never the selected dashboard node. */
+export function nodeRuleChanges(saved: ManagedNode, draft: NodeMutationRequest, policies: readonly SourcePolicyEgress[]) {
+  const changes: string[] = [];
+  if (saved.transport === "agent") return changes;
+  if (saved.transport === "ssh" && sshAddress(saved) !== sshAddress(draft)) {
+    changes.push(`SSH ${sshAddress(saved)} → ${sshAddress(draft)}。目标变化时请核对原设备的清理任务，再检查新目标是否需要应用规则。勿在新设备上执行旧计划。`);
+  }
+  if (saved.mainConfigPath !== draft.mainConfigPath || saved.generatedConfigPath !== draft.generatedConfigPath
+    || saved.socketPath !== draft.socketPath) {
+    changes.push("BIRD 路径已变化。请核对实际运行实例和原主机上的持久化规则。");
+  }
+  const nextIgp = draft.igpAddress || null;
+  if (saved.igpAddress !== nextIgp) {
+    const affected = policies.filter(policy => policy.enabled && policy.groups.some(group =>
+      group.egressAddress === saved.igpAddress || group.egressAddress === nextIgp));
+    if (affected.length) {
+      changes.push(`IGP ${saved.igpAddress || "未设置"} → ${nextIgp || "未设置"}。${affected.length} 个映射的本机出口会变化，需按新地址核对跳过的出口组和系统规则。`);
+    }
+  }
+  return changes;
 }
 
 type PeerEndpoint = Pick<Peer, "address" | "asn" | "port">;

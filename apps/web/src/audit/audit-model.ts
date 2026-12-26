@@ -53,6 +53,7 @@ export function operationLabel({ method, path, action: intent }: Pick<AuditEntry
   if (intent) return actionLabels[intent];
   const action = operations.get(path);
   if (action) return action;
+  if (method === "POST" && /^\/api\/source-policy-tasks\/[^/]+\/confirm$/.test(path)) return "确认已手工处理源地址规则";
   if (path.startsWith("/api/auth/sessions/")) return "注销登录会话";
   if (/^\/api\/agent\/nodes\/[^/]+\/upgrade$/.test(path)) return "升级 Agent";
   if (/^\/api\/nodes\/[^/]+\/peers$/.test(path)) return "添加 Peer";

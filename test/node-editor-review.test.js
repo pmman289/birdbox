@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { checkAgentTarget, peerDeploymentImpact, promotionTarget } from "../apps/web/src/resources/node-editor-review.ts";
+import { checkAgentTarget, nodeRuleChanges, peerDeploymentImpact, promotionTarget } from "../apps/web/src/resources/node-editor-review.ts";
 
 const submitted = {
   id: "agent_one", name: "Edge", transport: "agent", sshIdentity: "managed", routerId: "192.0.2.1",
@@ -52,6 +52,36 @@ test("legacy promotion tracks the old running file, prepared Include and origina
   assert.equal(checkAgentTarget(target, snapshot([{ ...migrated, mainConfigPath: legacy.mainConfigPath }])), "different");
   assert.equal(checkAgentTarget(target, snapshot([{ ...migrated, socketPath: "/run/new.ctl" }])), "different");
   assert.equal(checkAgentTarget(target, snapshot([saved])), "different");
+});
+
+test("SSH rule review retains the old endpoint and distinguishes path changes from name edits", () => {
+  const ssh = { ...saved, transport: "ssh", sshHost: "192.0.2.9", sshPort: 22 };
+  assert.deepEqual(nodeRuleChanges(ssh, { ...ssh, name: "New name" }, []), []);
+  const [move] = nodeRuleChanges(ssh, { ...ssh, sshHost: "2001:db8::9", sshPort: 2222 }, []);
+  assert.match(move, /192\.0\.2\.9:22 → \[2001:db8::9\]:2222/);
+  assert.match(nodeRuleChanges(ssh, { ...ssh, sshPort: 2222 }, [])[0], /192\.0\.2\.9:2222/);
+  for (const field of ["mainConfigPath", "generatedConfigPath", "socketPath"]) {
+    assert.match(nodeRuleChanges(ssh, { ...ssh, [field]: "/new" }, [])[0], /运行实例/);
+    assert.deepEqual(nodeRuleChanges(saved, { ...saved, [field]: "/new" }, []), []);
+  }
+});
+
+test("local and SSH rule review counts changed gateway exclusions once per enabled mapping", () => {
+  const policies = [
+    { enabled: true, groups: [{ egressAddress: "192.0.2.10" }, { egressAddress: "192.0.2.11" }] },
+    { enabled: false, groups: [{ egressAddress: "192.0.2.11" }] },
+    { enabled: true, groups: [{ egressAddress: "192.0.2.12" }] },
+  ];
+  for (const transport of ["ssh", "local"]) {
+    const node = { ...saved, transport, igpAddress: "192.0.2.10" };
+    const next = { ...node, igpAddress: "192.0.2.11" };
+    assert.match(nodeRuleChanges(node, next, policies)[0], /1 个映射的本机出口/);
+    assert.match(nodeRuleChanges(node, { ...node, igpAddress: null }, policies)[0], /192\.0\.2\.10 → 未设置/);
+    assert.match(nodeRuleChanges(node, { ...node, igpAddress: "192.0.2.12" }, policies)[0], /2 个映射的本机出口/);
+    assert.deepEqual(nodeRuleChanges(node, node, policies), []);
+    assert.deepEqual(nodeRuleChanges({ ...node, igpAddress: "192.0.2.13" }, { ...node, igpAddress: "" }, policies), []);
+    assert.deepEqual(nodeRuleChanges(node, next, policies.slice(1)), []);
+  }
 });
 
 const peer = { id: "neighbor", nodeId: saved.id, name: "External", address: "192.0.2.22", asn: 64522, port: 179 };

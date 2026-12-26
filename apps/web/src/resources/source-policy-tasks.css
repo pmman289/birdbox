@@ -1,0 +1,48 @@
+.source-task-strip, .source-task-row, .source-task-filter {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px 14px;
+}
+.source-task-strip {
+  min-width: 0;
+  margin-block: 0 14px;
+  padding: 12px 14px;
+  background: var(--surface-soft);
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  font-size: 13px;
+  line-height: 1.5;
+}
+.source-task-strip > div, .source-task-row > div { min-width: 0; flex: 1 1 220px; }
+.source-task-strip p, .source-task-body p { margin: 4px 0; color: var(--muted); }
+.source-task-strip p { font-size: 12px; }
+.source-task-strip.warning { background: color-mix(in srgb, var(--amber) 5%, var(--surface)); border-color: color-mix(in srgb, var(--amber) 32%, var(--line)); }
+.source-task-strip.warning > .ui-icon, .source-task-strip.warning strong, .source-task-body .source-task-caution { color: var(--amber); }
+.source-task-strip button, .source-task-dialog button { min-height: 36px; }
+.source-task-dialog { --form-width: 820px; }
+.source-task-panel { display: flex; flex-direction: column; min-height: 0; }
+.source-task-body { font-size: 13px; line-height: 1.65; overflow-wrap: anywhere; }
+.source-task-body .field-error { color: var(--red); }
+.source-task-body .source-task-note { margin: 0 0 12px; }
+.source-task-body h3 { margin: 0; font-size: 15px; }
+.source-task-body small { color: var(--muted); font-size: 12px; }
+.source-task-search { display: flex; align-items: center; gap: 12px; margin-block: 10px; }
+.source-task-search input { flex: 1 1 auto; min-width: 0; }
+.source-task-search small { flex-shrink: 0; }
+.source-task-row { border-top: 1px solid var(--line); padding-block: 14px; }
+.source-task-filter, .source-task-detail { margin-block: 10px; }
+.source-task-detail summary { padding: 8px 0; cursor: pointer; }
+.source-task-detail .source-task-note { margin-top: 16px; color: var(--ink); }
+.source-task-dialog .source-policy-code-head, .source-task-dialog .source-policy-code-grid pre { font-size: 12px; }
+.source-task-dialog .source-policy-code-head { margin-bottom: 6px; flex-wrap: wrap; }
+.source-task-dialog .source-policy-code-grid pre { white-space: pre-wrap; overflow-wrap: anywhere; }
+.source-task-dialog .form-footer button:first-child { margin-right: auto; }
+@media (max-width: 570px) {
+  .source-task-strip { align-items: start; }
+  .source-task-strip > div { flex-basis: calc(100% - 34px); }
+  .source-task-strip button, .source-task-row > button { width: 100%; }
+  .source-task-dialog .form-footer > .primary-button { flex: 1 1 100%; }
+  .source-task-dialog .source-policy-code-grid { grid-template-columns: minmax(0, 1fr); }
+}
