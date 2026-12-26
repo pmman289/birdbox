@@ -612,7 +612,10 @@ export interface IbgpDomainPreviewResponse {
   inventoryRevision?: number | null;
   previewId?: string;
   candidateHash?: string;
+  /** Targets requiring remote validation. */
   affectedNodeIds: string[];
+  /** Other members of the saved or candidate domain whose bundles matched. */
+  unchangedNodeIds?: string[];
   configs?: Array<{ nodeId: string; nodeName: string; config: string; previousConfig: string; diff: string; checked: boolean; validation: NodeCommandResponse }>;
   valid: boolean;
   domain: IbgpDomain;

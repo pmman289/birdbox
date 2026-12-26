@@ -127,7 +127,13 @@ export function createIbgpApplicationService(operations: DomainOperations): Oper
       const valid = passedPreflight(candidate.scope, previews);
       const candidateHash = ibgpHash(candidate.domain, candidate.sessions);
       const ticket = ibgpPreviews.issue(valid, candidate.domain.id, revision, candidateHash, candidate.sessions, candidate.domain.id);
-      return { status: 200, payload: { ...ticket, domain: candidate.domain, sessions: candidate.sessions, affectedNodeIds: configs.map(item => item.nodeId), sides, configs } };
+      // Keep the original affected list limited to nodes with work. Account
+      // for every other member without repeating unchanged configurations.
+      const unchangedNodeIds = previews.filter(item => !item.checked).map(item => item.nodeId);
+      return { status: 200, payload: {
+        ...ticket, domain: candidate.domain, sessions: candidate.sessions,
+        affectedNodeIds: configs.map(item => item.nodeId), unchangedNodeIds, sides, configs,
+      } };
     },
 
     createIbgpDomain(body) {
