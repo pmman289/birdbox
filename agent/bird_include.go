@@ -3,7 +3,6 @@ package main
 import (
 	"bytes"
 	"fmt"
-	"os"
 	"regexp"
 	"strings"
 )
@@ -163,7 +162,7 @@ func rewriteBirdIncludes(source []byte, replacements map[string]string) ([]byte,
 // Recheck the actual main file before each include deployment. It may have
 // changed since staging, and a detached generated file can still parse.
 func requireIncludeConfig(mainConfig, generated string) error {
-	data, err := os.ReadFile(mainConfig)
+	data, err := readBirdFile(mainConfig, true)
 	if err != nil {
 		return err
 	}

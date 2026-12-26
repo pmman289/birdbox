@@ -15,34 +15,88 @@ import (
 func (c *Client) serve(ctx context.Context, version string, wait func(context.Context, time.Duration) bool) {
 	registered := false
 	backoff := time.Second
-	poll := func(ctx context.Context) (*task, error) {
-		t, err := c.pollTask(ctx)
-		if err == nil {
-			backoff = time.Second
+	retry := func(err error) bool {
+		if ctx.Err() != nil {
+			return false
 		}
-		return t, err
+		if errors.Is(err, ErrUnauthorized) || errors.Is(err, errRegistrationRequired) {
+			registered = false
+		}
+		delay := backoff
+		var rejected *controllerError
+		if errors.As(err, &rejected) {
+			delay = max(delay, rejected.retryAfter)
+		}
+		log.Printf("controller request failed registered=%t retry_in=%s error=%v", registered, delay, err)
+		backoff = min(2*backoff, 30*time.Second)
+		return wait(ctx, delay)
 	}
-	for ctx.Err() == nil {
-		var err error
-		if !registered {
-			err = c.Register(ctx, version)
-			registered = err == nil
-		}
-		if registered {
-			err = runPolling(ctx, poll, c.runTask)
-			if errors.Is(err, ErrUnauthorized) || errors.Is(err, errRegistrationRequired) {
-				registered = false
+	// Keep outstanding reads running through a proxy failure. A slow reader
+	// must not delay the next successful poll or a queued rollback.
+	poll := func(ctx context.Context) (*task, error) {
+		for ctx.Err() == nil {
+			var err error
+			if !registered {
+				err = c.Register(ctx, version)
+				registered = err == nil
+			}
+			if registered {
+				var t *task
+				started := time.Now()
+				t, err = c.pollTask(ctx)
+				if err == nil {
+					backoff = time.Second
+					// Crash loops and misconfigured proxies can send immediate idle
+					// responses. Preserve the usual long-poll latency in the good case.
+					if remaining := 250*time.Millisecond - time.Since(started); t == nil && remaining > 0 {
+						sleepContext(ctx, remaining)
+					}
+					return t, nil
+				}
+			}
+			if !retry(err) {
+				return nil, err
 			}
 		}
-		if ctx.Err() != nil || err == nil {
-			return
-		}
-		log.Printf("controller request failed registered=%t retry_in=%s error=%v", registered, backoff, err)
-		if !wait(ctx, backoff) {
-			return
-		}
-		backoff = min(2*backoff, 30*time.Second)
+		return nil, ctx.Err()
 	}
+	run := func(ctx context.Context, t *task) error {
+		taskCtx, stop := executionContext(ctx, t.Method, 8*time.Second)
+		defer stop()
+		err := c.runTask(taskCtx, t)
+		// Only the poll goroutine owns registration and retry state. Read-only
+		// work may be concurrent and never changes these variables.
+		if err != nil && !readOnlyTask(t.Method) && retry(err) {
+			return nil
+		}
+		return err
+	}
+	if err := runPolling(ctx, poll, run); err != nil && ctx.Err() == nil {
+		log.Printf("agent polling stopped error=%v", err)
+	}
+}
+
+// Let a file or rule switch already in progress finish on SIGTERM. Deadlines
+// from the controller and parent remain hard bounds. Disposable work and
+// downloads are cancelled immediately.
+func executionContext(parent context.Context, method string, grace time.Duration) (context.Context, context.CancelFunc) {
+	if parent.Err() != nil || (method != "bird.apply" && method != "bird.rollback" && method != "network.ip_rules") {
+		return context.WithCancel(parent)
+	}
+	base := context.WithoutCancel(parent)
+	var ctx context.Context
+	var cancel context.CancelFunc
+	if deadline, ok := parent.Deadline(); ok {
+		ctx, cancel = context.WithDeadline(base, deadline)
+	} else {
+		ctx, cancel = context.WithCancel(base)
+	}
+	stop := context.AfterFunc(parent, func() {
+		if sleepContext(ctx, grace) {
+			cancel()
+		}
+	})
+	return ctx, func() { stop(); cancel() }
 }
 
 // One long poll per Agent. A slow read (including its result upload) may
@@ -63,6 +117,9 @@ func runPolling(ctx context.Context, poll func(context.Context) (*task, error), 
 		next, err := poll(ctx)
 		if err != nil {
 			return err
+		}
+		if ctx.Err() != nil {
+			return nil
 		}
 		if next == nil || !readOnlyTask(next.Method) {
 			<-slots
@@ -111,7 +168,13 @@ func (c *Client) taskHeartbeats(ctx context.Context, t *task, cancel context.Can
 			var heartbeat struct {
 				Cancelled bool `json:"cancelled"`
 			}
-			err := c.request(ctx, http.MethodPost, "/api/agent/heartbeat", payload, &heartbeat)
+			requestCtx, stop := context.WithTimeout(ctx, 3*time.Second)
+			err := c.request(requestCtx, http.MethodPost, "/api/agent/heartbeat", payload, &heartbeat)
+			stop()
+			if cancellable && errors.Is(err, ErrUnauthorized) {
+				cancel(errTaskNotNeeded)
+				return
+			}
 			if err != nil {
 				if ctx.Err() == nil {
 					log.Printf("agent heartbeat failed while running task node_id=%s error=%v", c.cfg.NodeID, err)

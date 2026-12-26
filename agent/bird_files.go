@@ -1,9 +1,13 @@
 package main
 
 import (
+	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -20,7 +24,7 @@ type pathState struct {
 }
 
 func absoluteSafePath(value string) bool {
-	if value == "" || strings.IndexByte(value, 0) >= 0 || !filepath.IsAbs(value) {
+	if value == "" || strings.ContainsAny(value, "\x00\n\r") || !filepath.IsAbs(value) {
 		return false
 	}
 	clean := filepath.Clean(value)
@@ -33,6 +37,33 @@ func absoluteSafePath(value string) bool {
 		}
 	}
 	return len(value) <= 4096
+}
+
+// Operator-owned main configs can be symlinks. Version files and journals
+// must be regular files themselves. O_NONBLOCK also keeps a FIFO from
+// trapping the worker between the metadata check and the open.
+func readBirdFile(path string, allowLink bool) ([]byte, error) {
+	flags := os.O_RDONLY | syscall.O_NONBLOCK
+	if !allowLink {
+		flags |= syscall.O_NOFOLLOW
+	}
+	file, err := os.OpenFile(path, flags, 0)
+	if err != nil {
+		return nil, err
+	}
+	defer file.Close()
+	info, err := file.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() || info.Size() > maxBirdConfig {
+		return nil, fmt.Errorf("invalid or oversized BIRD file: %s", path)
+	}
+	data, err := io.ReadAll(io.LimitReader(file, maxBirdConfig+1))
+	if len(data) > maxBirdConfig {
+		return nil, fmt.Errorf("BIRD file exceeds size limit: %s", path)
+	}
+	return data, err
 }
 
 func capturePath(path string) (pathState, error) {
@@ -53,7 +84,7 @@ func capturePath(path string) (pathState, error) {
 	if !info.Mode().IsRegular() {
 		return pathState{}, fmt.Errorf("managed path is not a regular file")
 	}
-	data, readErr := os.ReadFile(path)
+	data, readErr := readBirdFile(path, false)
 	if readErr != nil {
 		return pathState{}, readErr
 	}
@@ -61,11 +92,15 @@ func capturePath(path string) (pathState, error) {
 }
 
 func removePath(path string) error {
-	err := os.Remove(path)
+	// Unlink cannot accidentally remove an empty operator directory.
+	err := syscall.Unlink(path)
 	if os.IsNotExist(err) {
 		return nil
 	}
-	return err
+	if err != nil {
+		return fmt.Errorf("unlink %s: %w", path, err)
+	}
+	return syncDirectory(filepath.Dir(path))
 }
 
 func restorePath(path string, state pathState, gid int) error {
@@ -93,8 +128,9 @@ func replaceSymlink(path, target string) error {
 		return err
 	}
 	tmpPath := tmp.Name()
-	_ = tmp.Close()
-	_ = os.Remove(tmpPath)
+	if err := errors.Join(tmp.Close(), os.Remove(tmpPath)); err != nil {
+		return err
+	}
 	if err := os.Symlink(target, tmpPath); err != nil {
 		return err
 	}
@@ -127,7 +163,13 @@ func atomicWrite(path string, data []byte, mode os.FileMode, gid int) error {
 	}
 	tmpPath := tmp.Name()
 	defer os.Remove(tmpPath)
-	if err = tmp.Chmod(mode); err == nil {
+	if gid >= 0 {
+		err = tmp.Chown(-1, gid)
+	}
+	if err == nil {
+		err = tmp.Chmod(mode)
+	}
+	if err == nil {
 		_, err = tmp.Write(data)
 	}
 	if err == nil {
@@ -139,13 +181,32 @@ func atomicWrite(path string, data []byte, mode os.FileMode, gid int) error {
 	if err != nil {
 		return err
 	}
-	if gid >= 0 {
-		_ = os.Chown(tmpPath, 0, gid)
-	}
 	if err := os.Rename(tmpPath, path); err != nil {
 		return err
 	}
 	return syncDirectory(filepath.Dir(path))
+}
+
+// The pinned base may itself be a bind mount or alias. The directories
+// created below it for versions/resources must not redirect writes or chown.
+func ensureBirdDirectory(path string, gid int) error {
+	if err := os.MkdirAll(path, 0750); err != nil {
+		return err
+	}
+	dir, err := os.OpenFile(path, os.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW, 0)
+	if err != nil {
+		return err
+	}
+	defer dir.Close()
+	if gid >= 0 {
+		if err := dir.Chown(os.Geteuid(), gid); err != nil {
+			return err
+		}
+		if err := dir.Chmod(0750); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func socketGID(socket string) int {
@@ -174,25 +235,64 @@ func resourceVersion(content string, relative string) (string, error) {
 	return strings.TrimSuffix(relative, ".conf") + "." + hex.EncodeToString(hash[:])[:16] + ".conf", nil
 }
 
+// A manual edit through the active symlink can change a version's contents.
+// Never overwrite such a file during a preview. The next 16 hex digits
+// provide another managed filename with the same cleanup and pinning rules.
+func alternateVersion(name, content string) string {
+	digest := sha256.Sum256([]byte(content))
+	old := "." + hex.EncodeToString(digest[:8]) + ".conf"
+	return strings.TrimSuffix(name, old) + "." + hex.EncodeToString(digest[8:16]) + ".conf"
+}
+
+func matchesVersion(actual, expected, content string) bool {
+	return actual == expected || actual == alternateVersion(expected, content)
+}
+
+func writeBirdVersion(directory, name, content string, gid int) (string, error) {
+	for _, candidate := range []string{name, alternateVersion(name, content)} {
+		path := filepath.Join(directory, candidate)
+		state, err := capturePath(path)
+		if err != nil {
+			return "", err
+		}
+		switch state.kind {
+		case "missing":
+			return candidate, atomicWrite(path, []byte(content), 0640, gid)
+		case "file":
+			if bytes.Equal(state.data, []byte(content)) {
+				return candidate, nil
+			}
+		}
+	}
+	return "", fmt.Errorf("both managed versions have been modified: %s", name)
+}
+
 func stageResources(bundle birdBundle, base string, gid int) error {
-	resourceDir := filepath.Join(base, "resources")
-	versionDir := filepath.Join(resourceDir, "versions")
-	if err := os.MkdirAll(versionDir, 0750); err != nil {
+	return stageResourcesContext(context.Background(), bundle, base, gid)
+}
+
+func stageResourcesContext(ctx context.Context, bundle birdBundle, base string, gid int) error {
+	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if gid >= 0 {
-		_ = os.Chown(resourceDir, 0, gid)
-		_ = os.Chown(versionDir, 0, gid)
-		_ = os.Chmod(resourceDir, 0750)
-		_ = os.Chmod(versionDir, 0750)
+	resourceDir := filepath.Join(base, "resources")
+	versionDir := filepath.Join(resourceDir, "versions")
+	if err := ensureBirdDirectory(resourceDir, gid); err != nil {
+		return err
+	}
+	if err := ensureBirdDirectory(versionDir, gid); err != nil {
+		return err
 	}
 	for _, resource := range bundle.Resources {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		versionName, err := resourceVersion(resource.Content, resource.RelativePath)
 		if err != nil {
 			return err
 		}
-		versionPath := filepath.Join(versionDir, versionName)
-		if err := atomicWrite(versionPath, []byte(resource.Content), 0640, gid); err != nil {
+		versionName, err = writeBirdVersion(versionDir, versionName, resource.Content, gid)
+		if err != nil {
 			return err
 		}
 		active := filepath.Join(resourceDir, resource.RelativePath)
@@ -208,14 +308,11 @@ func stageMain(bundle birdBundle, generated, mode string, gid int) (string, erro
 		base := filepath.Dir(generated)
 		versionName := filepath.Base(generated) + "." + hashPrefix(bundle.Main) + ".conf"
 		versionPath := filepath.Join(base, "versions", versionName)
-		if err := os.MkdirAll(filepath.Dir(versionPath), 0750); err != nil {
+		if err := ensureBirdDirectory(filepath.Dir(versionPath), gid); err != nil {
 			return "", err
 		}
-		if gid >= 0 {
-			_ = os.Chown(filepath.Dir(versionPath), 0, gid)
-			_ = os.Chmod(filepath.Dir(versionPath), 0750)
-		}
-		if err := atomicWrite(versionPath, []byte(bundle.Main), 0640, gid); err != nil {
+		versionName, err := writeBirdVersion(filepath.Dir(versionPath), versionName, bundle.Main, gid)
+		if err != nil {
 			return "", err
 		}
 		candidate := filepath.Join("versions", versionName)

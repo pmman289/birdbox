@@ -3,9 +3,8 @@ package main
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
-	"encoding/json"
 	"fmt"
+	"log"
 	"os"
 	"path/filepath"
 	"strings"
@@ -17,45 +16,6 @@ type birdFileChange struct {
 	path   string
 	before pathState
 	after  pathState
-}
-
-type rollbackRecord struct {
-	DeploymentID string            `json:"deploymentId"`
-	Staged       bool              `json:"staged,omitempty"`
-	Kinds        map[string]string `json:"kinds"`
-	Digests      map[string]string `json:"digests,omitempty"`
-}
-
-// A matching kind alone cannot detect an overwritten backup. Hash the link
-// itself, without reading through an operator-controlled symlink.
-func rollbackDigest(state pathState) string {
-	h := sha256.New()
-	fmt.Fprintf(h, "%s\x00%o\x00%s\x00", state.kind, state.mode.Perm(), state.target)
-	h.Write(state.data)
-	return fmt.Sprintf("%x", h.Sum(nil))
-}
-
-// Only a deployment prepares a marker. Previews must leave the previous
-// deployment's backup intact, even while the controller is recovering.
-func writeRollbackRecord(generated string, record rollbackRecord) error {
-	data, err := json.Marshal(record)
-	if err != nil {
-		return err
-	}
-	return atomicWrite(generated+".rollback.json", data, 0600, -1)
-}
-
-func markBirdStaged(generated, deploymentID string, r result) result {
-	if !r.OK || deploymentID == "" {
-		return r
-	}
-	record := rollbackRecord{DeploymentID: deploymentID, Staged: true, Kinds: map[string]string{}}
-	if err := writeRollbackRecord(generated, record); err != nil {
-		r.OK, r.Code, r.Stderr = false, "STAGE_FAILED", err.Error()
-		return r
-	}
-	r.Result = map[string]any{"rollbackPrepared": deploymentID}
-	return r
 }
 
 func candidateState(active, expected, expectedLink string) (pathState, error) {
@@ -70,10 +30,10 @@ func candidateState(active, expected, expectedLink string) (pathState, error) {
 		}
 		return state, nil
 	}
-	if state.kind != "symlink" || state.target != expectedLink {
+	if state.kind != "symlink" || !matchesVersion(state.target, expectedLink, expected) {
 		return pathState{}, fmt.Errorf("missing or changed candidate link for %s", active)
 	}
-	version, err := capturePath(filepath.Join(filepath.Dir(active), expectedLink))
+	version, err := capturePath(filepath.Join(filepath.Dir(active), state.target))
 	if err != nil || version.kind != "file" || !bytes.Equal(version.data, []byte(expected)) {
 		return pathState{}, fmt.Errorf("missing or changed candidate content for %s", active)
 	}
@@ -145,35 +105,13 @@ func prepareBirdApply(bundle birdBundle, mode, generated, base string) ([]birdFi
 	return changes, nil
 }
 
-// Write the marker last. A rollback for a different (or incompletely saved)
-// deployment must never consume a previous deployment's rollback files.
-func saveBirdRollback(generated, deploymentID string, changes []birdFileChange, gid int) error {
-	record := rollbackRecord{
-		DeploymentID: deploymentID,
-		Kinds:        make(map[string]string, len(changes)),
-		Digests:      make(map[string]string, len(changes)),
-	}
-	for _, change := range changes {
-		if err := restorePath(change.path+".rollback", change.before, gid); err != nil {
-			return fmt.Errorf("save rollback for %s: %w", change.path, err)
-		}
-		record.Kinds[change.path] = change.before.kind
-		record.Digests[change.path] = rollbackDigest(change.before)
-	}
-	return writeRollbackRecord(generated, record)
-}
-
 func prepareBirdRollback(bundle birdBundle, generated, base, deploymentID string) ([]birdFileChange, error) {
-	var record rollbackRecord
-	data, err := os.ReadFile(generated + ".rollback.json")
+	record, err := readRollbackRecord(generated)
 	if err == nil {
-		if err = json.Unmarshal(data, &record); err != nil || record.Kinds == nil || record.DeploymentID != deploymentID {
+		if record.DeploymentID != deploymentID {
 			return nil, fmt.Errorf("rollback record does not match the deployment")
 		}
 		if record.Staged {
-			if deploymentID == "" || len(record.Kinds) != 0 || len(record.Digests) != 0 {
-				return nil, fmt.Errorf("invalid staged deployment record")
-			}
 			// The full backup replaces this record before the first switch.
 			return nil, nil
 		}
@@ -239,7 +177,13 @@ func switchBirdFiles(ctx context.Context, changes []birdFileChange, gid int, con
 			return restore(changes[:i+1], commandResult{stderr: err.Error(), code: "SWITCH_FAILED"})
 		}
 	}
+	if err := ctx.Err(); err != nil {
+		return restore(changes, commandResult{stderr: err.Error(), code: "TIMEOUT"})
+	}
 	check := configure()
+	if err := ctx.Err(); err != nil && check.ok {
+		check = commandResult{stderr: err.Error(), code: "TIMEOUT"}
+	}
 	if !check.ok {
 		return restore(changes, check)
 	}
@@ -260,9 +204,10 @@ func (commands birdConfigCommands) change(parent context.Context, params map[str
 	if rollback {
 		operation = "ROLLBACK"
 	}
+	ownsBackup := false
 	fail := func(err error) result {
 		r.Stderr, r.Code = err.Error(), operation+"_FAILED"
-		if !rollback {
+		if !rollback && !ownsBackup {
 			// No active file was changed and this attempt owns no backup.
 			r.Code = "APPLY_NOT_STARTED"
 		}
@@ -279,29 +224,60 @@ func (commands birdConfigCommands) change(parent context.Context, params map[str
 		return r
 	}
 	deploymentID, _ := params["deploymentId"].(string)
-	gid := socketGID(socket)
+	if err := parent.Err(); err != nil {
+		return fail(err)
+	}
+	var record rollbackRecord
+	if deploymentID != "" {
+		record, err = readRollbackRecord(generated)
+		if err != nil {
+			return fail(err)
+		}
+		if record.DeploymentID != deploymentID {
+			return fail(fmt.Errorf("staged deployment ID does not match request"))
+		}
+		ownsBackup = !record.Staged && !record.Restored
+		if record.Fingerprint != "" && record.Fingerprint != bundleFingerprint(bundle) {
+			return fail(fmt.Errorf("reviewed deployment contents changed"))
+		}
+		if !rollback && record.Restored {
+			return fail(fmt.Errorf("cannot apply a rolled-back deployment"))
+		}
+	}
 	var changes []birdFileChange
 	if rollback {
 		changes, err = prepareBirdRollback(bundle, generated, base, deploymentID)
+		if err == nil && len(changes) == 0 {
+			r.OK, r.Code = true, "APPLY_NOT_STARTED"
+			return r
+		}
 	} else {
 		if mode == "include" {
 			if err := requireIncludeConfig(main, generated); err != nil {
 				return fail(err)
 			}
 		}
-		changes, err = prepareBirdApply(bundle, mode, generated, base)
-		if err == nil {
-			err = saveBirdRollback(generated, deploymentID, changes, gid)
+		if ownsBackup {
+			if _, err := prepareBirdRollback(bundle, generated, base, deploymentID); err != nil {
+				return fail(err)
+			}
+			if record.Applied && activeBirdBundle(bundle, mode, generated, base) {
+				r.OK = true
+				return r
+			}
 		}
+		changes, err = prepareBirdApply(bundle, mode, generated, base)
 	}
 	if err != nil {
 		return fail(err)
 	}
-	if rollback && len(changes) == 0 {
-		r.OK, r.Code = true, "APPLY_NOT_STARTED"
-		return r
+	gid := socketGID(socket)
+	if !rollback && !ownsBackup {
+		record, err = saveBirdSnapshot(parent, generated, deploymentID, record.Fingerprint, changes, gid)
+		if err != nil {
+			return fail(err)
+		}
 	}
-
 	reloadAttempted := false
 	check := switchBirdFiles(parent, changes, gid, func() commandResult {
 		check := commands.check(parent, mode, generated, socket)
@@ -319,10 +295,18 @@ func (commands birdConfigCommands) change(parent context.Context, params map[str
 			check.stderr = strings.TrimSpace(check.stderr + "\nrestoring running configuration failed: " + restored.stderr)
 		}
 	}
-	if !rollback {
-		_ = removePath(generated + ".candidate")
+	if check.ok && deploymentID != "" {
+		record.Applied, record.Restored = !rollback, rollback
+		if err := writeRollbackRecord(generated, record); err != nil {
+			check.ok, check.code, check.stderr = false, operation+"_FAILED", "record completed switch: "+err.Error()
+		}
 	}
-	if check.ok && mode == "include" {
+	if !rollback {
+		if err := removePath(generated + ".candidate"); err != nil {
+			log.Printf("cleanup of generated candidate failed: %v", err)
+		}
+	}
+	if check.ok && mode == "include" && parent.Err() == nil {
 		gcBirdVersions(generated, base)
 	}
 	r.Stdout, r.Stderr, r.OK, r.Code = check.stdout, check.stderr, check.ok, check.code

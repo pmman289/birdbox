@@ -31,10 +31,10 @@ func parseIPRule(value any) (ipRuleInput, error) {
 	if !pok || !tok || p != float64(int64(p)) || t != float64(int64(t)) {
 		return ipRuleInput{}, fmt.Errorf("invalid rule fields")
 	}
-	if sourceOK == destinationOK || (!sourceOK && !destinationOK) {
+	if sourceOK == destinationOK || raw["source"] != nil && !sourceOK || raw["destination"] != nil && !destinationOK {
 		return ipRuleInput{}, fmt.Errorf("exactly one rule selector is required")
 	}
-	if kindOK && ((kind != "source" && kind != "gateway") || (kind == "source" && !sourceOK) || (kind == "gateway" && !destinationOK)) {
+	if raw["kind"] != nil && !kindOK || kindOK && ((kind != "source" && kind != "gateway") || (kind == "source" && !sourceOK) || (kind == "gateway" && !destinationOK)) {
 		return ipRuleInput{}, fmt.Errorf("rule kind does not match selector")
 	}
 	priority, table := int64(p), int64(t)
@@ -105,8 +105,12 @@ func networkIPRulesTask(parent context.Context, params map[string]any, r result)
 		return r
 	}
 	manager := newIPRuleManager(r.NodeID)
-	ipRulesMutex.Lock()
-	defer ipRulesMutex.Unlock()
+	unlock, err := lockIPRules(parent)
+	if err != nil {
+		r.Stderr, r.Code = err.Error(), "TIMEOUT"
+		return r
+	}
+	defer unlock()
 	if err := manager.apply(parent, remove, rules); err != nil {
 		r.Stderr, r.Code = err.Error(), "IP_RULES_FAILED"
 		return r

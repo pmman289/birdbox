@@ -278,6 +278,8 @@ func TestIncludeApplyAndRollback(t *testing.T) {
 				return string(data)
 			}
 			include := "include \"" + generated + "\";\n"
+			// Keep the fixture independent of the host's BIRD group database.
+			write(socket, "")
 			write(main, "protocol device { }\n"+include)
 			write(generated, "preinstalled")
 			write(generated+".rollback", "last good")
