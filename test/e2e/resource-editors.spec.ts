@@ -573,3 +573,97 @@ test("Peer 冲突时能采用最新配置，删除已完成后列表刷新失败
   await expect(page.locator("#toastRegion")).toContainText("Peer 已删除。列表刷新失败");
   expect(writes).toEqual([["PUT", 11], ["DELETE", 12]]);
 });
+
+test("新 Agent 的接入凭据过期后保留表单并要求重新测试", async ({ page }) => {
+  let checks = 0;
+  const saves: string[] = [];
+  await page.route("**/api/nodes/setup-script", route => route.fulfill({ json: {
+    script: "# isolated installer", nodeId: "expiring", includeLine: 'include "/etc/birdbox/generated.conf";',
+  } }));
+  await page.route("**/api/nodes/test", route => route.fulfill({ json: {
+    ok: true, runtime: { bird2: true, version: "BIRD version 2" }, onboardingPreviewId: "ticket_" + ++checks,
+  } }));
+  await page.route("**/api/nodes", route => {
+    saves.push(route.request().postDataJSON().onboardingPreviewId);
+    return route.fulfill({ status: 201, json: { node: { id: "expiring" } } });
+  });
+  await page.clock.install();
+  await authenticate(page);
+  await page.locator("#resourceWorkspaceTab").click();
+  await page.locator("#resource-nodes .primary-button").click();
+  await page.locator("#nodeEditorName").fill("Temporary Check");
+  await page.locator("#nodeEditorRouterId").fill("192.0.2.52");
+  await page.locator("#generateNodeSetupButton").click();
+  const check = page.locator("#testNodeConnectionButton");
+  const save = page.locator("#saveNodeButton");
+  await check.click();
+  await expect(save).toBeEnabled();
+  await page.clock.fastForward(301_000);
+  await expect(save).toBeDisabled();
+  await expect(page.locator("#nodeOnboardingPanel")).toContainText("连接测试已过期");
+  await expect(page.locator("#nodeEditorName")).toHaveValue("Temporary Check");
+  expect(saves).toEqual([]);
+  await check.click();
+  await save.click();
+  await expect(page.locator("#nodeDialog")).toBeHidden();
+  expect(saves).toEqual(["ticket_2"]);
+});
+
+test("资源懒加载后十一种编辑器都能打开，关闭不提交，暗色窄屏可操作", async ({ page }, testInfo) => {
+  const errors: string[] = [];
+  const writes: string[] = [];
+  page.on("pageerror", error => errors.push(error.message));
+  page.on("dialog", dialog => dialog.accept());
+  await page.emulateMedia({ colorScheme: "dark", reducedMotion: "reduce" });
+  await authenticate(page);
+  await expect(page.locator("html")).toHaveAttribute("data-theme", "dark");
+  page.on("request", request => {
+    const path = new URL(request.url()).pathname;
+    if (request.method() !== "GET" && /^\/api\/(nodes|peers|defines|functions|filters|rpki|source-policies|statics|directs|kernels|pipes)$/.test(path)) {
+      writes.push(path);
+    }
+  });
+  const tab = page.locator("#resourceWorkspaceTab");
+  await tab.click();
+  await expect(page.locator("#resource-nodes")).toBeVisible();
+  await page.locator("#sessionWorkspaceTab").click();
+  await tab.click();
+  await expect(page.locator("#resourceTypes [role=tab]")).toHaveCount(11);
+  if (testInfo.project.name === "mobile") await page.setViewportSize({ width: 320, height: 660 });
+  else await page.setViewportSize({ width: 1200, height: 740 });
+  const kinds = {
+    nodes: "nodeDialog", peers: "peerDialog", defines: "policyResourceDialog", statics: "staticDialog",
+    directs: "systemProtocolDialog", pipes: "pipeDialog", kernels: "systemProtocolDialog",
+    functions: "policyResourceDialog", filters: "policyResourceDialog", rpki: "rpkiDialog", sourcePolicies: "sourcePolicyDialog",
+  };
+  for (const [kind, id] of Object.entries(kinds)) {
+    await test.step(kind, async () => {
+      await page.locator(`[data-resource-tab="${kind}"]`).click();
+      const panel = page.locator("#resource-" + kind);
+      await expect(panel).toBeVisible();
+      await panel.locator(".resource-heading-actions .primary-button").click();
+      const dialog = page.locator("#" + id);
+      await expect(dialog).toBeVisible();
+      await expect(page.locator("dialog[open]")).toHaveCount(1);
+      await expect(dialog.locator(".form-footer")).toBeVisible();
+      const sizes = await dialog.evaluate(element => {
+        const body = element.querySelector<HTMLElement>(".form-body")!;
+        const footer = element.querySelector<HTMLElement>(".form-footer")!;
+        const box = element.getBoundingClientRect();
+        return {
+          bodyOverflow: body.scrollWidth - body.clientWidth,
+          footerOverflow: footer.scrollWidth - footer.clientWidth,
+          dialogOverflow: Math.max(-box.left, box.right - innerWidth, box.bottom - innerHeight),
+        };
+      });
+      expect.soft(sizes.bodyOverflow, kind + " editor body").toBeLessThanOrEqual(1);
+      expect.soft(sizes.footerOverflow, kind + " footer").toBeLessThanOrEqual(1);
+      expect.soft(sizes.dialogOverflow, kind + " bounds").toBeLessThanOrEqual(1);
+      if (kind === "sourcePolicies" || kind === "nodes") await page.screenshot({ path: testInfo.outputPath(kind + "-dark.png") });
+      await page.keyboard.press("Escape");
+      await expect(dialog).toBeHidden();
+    });
+  }
+  expect(writes).toHaveLength(0);
+  expect(errors).toHaveLength(0);
+});

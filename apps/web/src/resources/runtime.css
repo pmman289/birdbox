@@ -1,0 +1,42 @@
+.protocol-runtime .protocol-runtime-toolbar { align-items: end; }
+.protocol-runtime .protocol-runtime-toolbar > button:last-child { margin-left: auto; }
+.protocol-runtime .runtime-message { padding: 10px 24px; margin: 0; font-size: 13px; overflow-wrap: anywhere; }
+.protocol-runtime .runtime-message[role=alert] { max-height: 18dvh; overflow: auto; }
+.protocol-runtime-content {
+  min-height: 0; min-width: 0; padding: 18px 24px; overscroll-behavior: contain;
+  overflow: auto; scrollbar-gutter: stable; overflow-wrap: anywhere; container-type: inline-size;
+}
+.protocol-runtime-content :is(h3,h4) { font-size: 14px; line-height: 1.6; margin: 0 0 6px; }
+.protocol-runtime-content p { font-size: 13px; line-height: 1.6; margin: 5px 0; }
+.protocol-runtime-content :is(.protocol-runtime-card, .protocol-runtime-route) { background: var(--surface); margin-bottom: 8px; }
+.protocol-runtime-content .protocol-runtime-card { border-left: 3px solid var(--line-strong); }
+.protocol-runtime-content .protocol-runtime-card:has([role=alert]) { border-left-color: var(--red); }
+.protocol-runtime-content .protocol-runtime-card details { margin-top: 8px; }
+.protocol-runtime-content summary { font-size: 13px; color: var(--ink-soft); }
+.protocol-runtime-content article + article { border-top: 1px solid var(--line); margin-top: 12px; padding-top: 12px; }
+.protocol-runtime-content pre {
+  max-height: min(360px, 36dvh); overflow: auto;
+  font: 12px/1.6 var(--font-mono); white-space: pre-wrap; overflow-wrap: anywhere;
+}
+.protocol-runtime-content .protocol-route-query, .runtime-result-summary {
+  display: flex; align-items: end; gap: 10px; flex-wrap: wrap; margin: 14px 0;
+}
+.protocol-runtime-content .protocol-route-query label { display: grid; gap: 6px; flex: 1 1 128px; min-width: 0; color: var(--ink-soft); font-size: 12px; font-weight: 600; }
+.protocol-runtime-content .protocol-route-query :is(input, select) { min-width: 0; max-width: 100%; }
+.runtime-result-summary { align-items: center; justify-content: space-between; color: var(--muted); }
+.runtime-result-summary input { width: min(100%, 236px); min-width: 0; height: 34px; font-size: 12px; }
+@container (max-width: 500px) {
+  .protocol-runtime-content .protocol-route-query { display: grid; grid-template-columns: minmax(0, 1fr); }
+  .runtime-result-summary { gap: 4px; }
+  .runtime-result-summary input { width: 100%; }
+}
+@media (max-width: 600px) {
+  .protocol-runtime-content { padding: 14px; }
+  .protocol-runtime .runtime-message { padding: 8px 14px; }
+}
+@media (max-height: 510px) {
+  dialog.protocol-runtime[open] { display: block; overflow: auto; overscroll-behavior: contain; }
+  .protocol-runtime .protocol-dialog-head { position: sticky; top: 0; z-index: 1; padding-block: 8px; }
+  .protocol-runtime .protocol-description { display: none; }
+  .protocol-runtime-content { overflow: visible; }
+}

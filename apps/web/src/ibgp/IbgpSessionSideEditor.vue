@@ -11,7 +11,10 @@ import type {
 } from "@birdbox/contracts/inventory";
 import { resourceAppliesToNode } from "@birdbox/contracts/resource-scope";
 
+import { firstInvalidControl, revealSessionField, sessionControl } from "../sessions/session-fields";
+import { firstSessionProblem } from "../sessions/session-validation";
 import BgpOptionsEditor from "../sessions/BgpOptionsEditor.vue";
+import AddressFamilyTabs from "../sessions/AddressFamilyTabs.vue";
 import ChannelEditor from "../sessions/ChannelEditor.vue";
 
 const props = defineProps<{
@@ -38,21 +41,35 @@ const localAddress = computed({
   set: (value: string) => { model.value = { ...model.value, localAddress: value }; },
 });
 const activeFamily = ref<AddressFamily>("ipv4");
+const editor = ref<HTMLElement | null>(null);
+
+function firstProblem() {
+  if (!editor.value) return null;
+  const invalid = firstInvalidControl(editor.value);
+  const problem = invalid ? null : firstSessionProblem(model.value, props.peer);
+  if (!invalid && !problem) return null;
+  const target = problem ? sessionControl(editor.value, problem.field, problem.family) : invalid;
+  return {
+    message: props.nodeName + " · " + (problem?.message || invalid?.validationMessage || "请检查输入"),
+    reveal: () => revealSessionField(target, activeFamily),
+  };
+}
+defineExpose({ firstProblem });
 const formId = useId();
 const families = ["ipv4", "ipv6"] as const satisfies readonly AddressFamily[];
 const clusterInputId = computed(
   () => `ibgpCluster_${model.value.nodeId}_${model.value.id}`,
 );
 
-const visibleDefines = computed(() => {
-  const type = activeFamily.value === "ipv4" ? "cidr4" : "cidr6";
+function visibleDefines(family: AddressFamily) {
+  const type = family === "ipv4" ? "cidr4" : "cidr6";
   return props.defines.filter(
     (resource) =>
       resource.enabled &&
       resource.type === type &&
       resourceAppliesToNode(resource, model.value.nodeId),
   );
-});
+}
 
 const visibleFunctions = computed(() =>
   props.functions.filter(
@@ -73,7 +90,7 @@ const visibleFilters = computed(() =>
 </script>
 
 <template>
-  <section class="ibgp-side-editor" :data-node-id="model.nodeId" @input="emit('dirty')" @change="emit('dirty')">
+  <section ref="editor" class="ibgp-side-editor" :data-node-id="model.nodeId" @input="emit('dirty')" @change="emit('dirty')">
     <div class="subsection-head ibgp-side-heading">
       <div>
         <div class="ibgp-side-title"><span class="ibgp-side-label">{{ side === "left" ? "端点 A" : "端点 B" }}</span><h3>{{ nodeName }}</h3></div>
@@ -89,6 +106,7 @@ const visibleFilters = computed(() =>
           :id="`${formId}-protocol`"
           v-model.trim="model.protocolName"
           pattern="[A-Za-z_][A-Za-z0-9_]*"
+          required
           maxlength="48"
         />
       </div>
@@ -101,6 +119,7 @@ const visibleFilters = computed(() =>
           inputmode="numeric"
           min="1"
           max="65535"
+          required
         />
       </div>
       <div class="field full-width ibgp-transport-field">
@@ -132,25 +151,8 @@ const visibleFilters = computed(() =>
 
     <BgpOptionsEditor v-model="model.bgp" session-type="ibgp" />
 
-    <div class="channel-editors ibgp-channel-editors">
-      <nav class="afi-tabs" role="tablist" :aria-label="`${nodeName} Address Family`">
-        <button
-          v-for="family in families"
-          :key="family"
-          class="afi-tab"
-          :class="{
-            active: activeFamily === family,
-            disabled: !model.channels[family].enabled,
-          }"
-          type="button"
-          role="tab"
-          :aria-selected="activeFamily === family"
-          @click="activeFamily = family"
-        >
-          {{ family === "ipv4" ? "IPv4" : "IPv6" }}
-          <span>{{ model.channels[family].enabled ? "开启" : "关闭" }}</span>
-        </button>
-      </nav>
+    <div class="channel-editors ibgp-channel-editors" data-field="channels" tabindex="-1">
+      <AddressFamilyTabs v-model="activeFamily" :id-prefix="formId" :channels="model.channels" :label="nodeName + ' Address Family'" />
       <ChannelEditor
         v-for="family in families"
         :key="family"
@@ -160,7 +162,8 @@ const visibleFilters = computed(() =>
         :bgp="model.bgp"
         :functions="visibleFunctions"
         :filters="visibleFilters"
-        :defines="visibleDefines"
+        :defines="visibleDefines(family)"
+        :id-prefix="formId"
         :active="activeFamily === family"
         compact-policies
         @open-policy-action="

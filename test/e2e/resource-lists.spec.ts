@@ -238,3 +238,31 @@ test("closing a loading batch dialog cannot start background status polls from a
   await dialog.getByRole("button", { name: "关闭，后台继续" }).click();
   expect(h.errors).toEqual([]);
 });
+
+test('keyboard directory clears one filter at a time and reviews selected Agents across pages', async ({ page }) => {
+  const h = await fixture(page);
+  await page.locator('#resourceNodesTab').focus();
+  await page.keyboard.press('ArrowDown');
+  await expect(page.locator('#resourcePeersTab')).toBeFocused();
+  await page.keyboard.press('ArrowRight');
+  await page.keyboard.press('ArrowRight');
+  await expect(page.locator('#resourceStaticsTab')).toBeFocused();
+  await page.locator('#resourceFamilyFilter').selectOption('ipv6');
+  await page.locator('#resourceStatusFilter').selectOption('disabled');
+  await page.getByRole('button', { name: '清除地址族筛选 IPv6', exact: true }).click();
+  await expect(page.locator('#resourceFamilyFilter')).toBeFocused();
+  await expect(page.locator('#resourceFamilyFilter')).toHaveValue('');
+  await expect(page.locator('#resourceStatusFilter')).toHaveValue('disabled');
+  await page.locator('#resourceNodesTab').click();
+  await page.locator('#managementNodeRows input[type=checkbox]').first().check();
+  await page.getByRole('button', { name: '下一页', exact: true }).click();
+  await page.locator('#managementNodeRows input[type=checkbox]').first().check();
+  await page.getByRole('button', { name: '仅看已选', exact: true }).click();
+  await expect(page.locator('#managementNodeRows > tr')).toHaveCount(2);
+  await expect(page.locator('#managementNodeRows input:checked')).toHaveCount(2);
+  await page.getByRole('button', { name: '清除选择', exact: true }).click();
+  await expect(page.locator('#managementNodeRows > tr')).toHaveCount(20);
+  await expect(page.getByRole('button', { name: '批量升级 Agent', exact: true })).toBeDisabled();
+  expect(h.errors).toEqual([]);
+  expect(h.writes).toHaveLength(0);
+});

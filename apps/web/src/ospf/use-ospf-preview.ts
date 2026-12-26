@@ -1,27 +1,20 @@
 import { computed, onBeforeUnmount, ref, shallowRef, watch } from "vue";
 import type { OspfPreviewResponse } from "@birdbox/contracts/api";
 import { api } from "../shared/api-client";
+import { projectOspfReview, type NodeDiff } from "./preview-state";
 
 type PreviewTicket = Pick<OspfPreviewResponse, "previewId" | "candidateHash">;
-type NodeDiff = {
-  checked: boolean;
-  changed: boolean;
-  added: number;
-  removed: number;
-  valid: boolean;
-  error: string;
-};
-
 interface OspfPreviewOptions {
   active: () => boolean;
   ready: () => boolean;
   pending: () => boolean;
+  revision: () => number | null;
   serialize: () => string;
 }
 
 // Rendering is a debounced read. Validation is explicit and can take longer.
 // They share one request slot, so a delayed render can never replace a review.
-export function useOspfPreview({ active, ready, pending, serialize }: OspfPreviewOptions) {
+export function useOspfPreview({ active, ready, pending, serialize, revision }: OspfPreviewOptions) {
   const draft = computed(serialize);
   const configs = shallowRef<Record<string, string>>({});
   const previewDiffByNode = shallowRef<Record<string, NodeDiff>>({});
@@ -91,20 +84,11 @@ export function useOspfPreview({ active, ready, pending, serialize }: OspfPrevie
         method: "POST", body, mutationWait: false, signal: controller.signal,
       });
       if (controller.signal.aborted || body !== draft.value || !active()) return null;
-      const items = result.configs ?? [];
-      configs.value = Object.fromEntries(items.filter(item => typeof item.config === "string").map(item => [item.nodeId, item.config]));
-      previewDiffByNode.value = Object.fromEntries(items.map(item => [item.nodeId, {
-        checked: item.checked !== false,
-        changed: item.diff?.changed === true,
-        added: item.diff?.added ?? 0,
-        removed: item.diff?.removed ?? 0,
-        valid: item.validation?.ok !== false,
-        error: item.validation?.stderr?.trim() || item.validation?.stdout?.trim() || "",
-      }]));
-      const { valid, previewId, candidateHash } = result;
-      if (!valid) previewError.value = "部分节点预检失败，请查看逐节点结果并修正后重新预检。";
-      else if (!previewId || !candidateHash) previewError.value = "服务端预检未返回应用凭证，请重新预检";
-      else ticket.value = { body, value: { previewId, candidateHash } };
+      const next = projectOspfReview(result, revision());
+      configs.value = next.configs;
+      previewDiffByNode.value = next.diffs;
+      previewError.value = next.error;
+      if (!next.error) ticket.value = { body, value: { previewId: result.previewId, candidateHash: result.candidateHash } };
       return result;
     } catch (error) {
       if (controller.signal.aborted) return null;

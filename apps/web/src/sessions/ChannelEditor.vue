@@ -15,11 +15,13 @@ import type {
 import NullableNumberInput from "../shared/NullableNumberInput.vue";
 import OptionalTextInput from "../shared/OptionalTextInput.vue";
 import PolicyEditor from "./PolicyEditor.vue";
+import { policySummary as summarizePolicy } from "./channel-policy";
 import { channelRequiresExtendedNextHop } from "./session-draft";
 
 const fieldId = useId();
 const props = withDefaults(defineProps<{
   family: AddressFamily;
+  idPrefix: string;
   peer: Peer;
   bgp: BgpOptions;
   functions: PolicyFunction[];
@@ -41,15 +43,16 @@ const multihop = computed(() => props.bgp.connectionMode === "multihop");
 const automaticExtendedNextHop = computed(() => model.value.enabled && channelRequiresExtendedNextHop(props.peer, props.family));
 const extendedNextHopLabel = computed(() => automaticExtendedNextHop.value ? "Extended Next Hop · 自动" : "Extended Next Hop");
 function policySummary(policy: ChannelPolicy, direction: "import" | "export"): string {
-  if (policy.mode === "custom") return `Filter · ${props.filters.find(f => f.id === policy.filterId)?.name ?? '尚未选择'}`;
-  const count = policy.steps.filter(s => s.type === "function").length;
-  const action = policy.formAction === "none" ? (direction === "import" ? "禁止接收" : "禁止发布") : policy.formAction === "cidr" ? `指定前缀 · ${props.defines.find(d => d.id === model.value.exportDefineId)?.name ?? '尚未选择'}` : (direction === "import" ? "接收全部" : "发布全部");
-  return count ? `${count} 个 Function · ${action}` : action;
+  return summarizePolicy(policy, direction, props.defines, model.value.exportDefineId, props.filters);
 }
 
 watch(automaticExtendedNextHop, (automatic) => {
   if (automatic) model.value.extendedNextHop = true;
 }, { immediate: true });
+
+watch(capabilitiesEnabled, enabled => {
+  if (!enabled) model.value.mandatory = false;
+});
 
 watch([capabilitiesEnabled, () => model.value.extendedNextHop], ([capabilities, extended]) => {
   if (!capabilities || !extended) model.value.requireExtendedNextHop = false;
@@ -69,7 +72,7 @@ watch(() => props.bgp.disableAfterError, (disabledAfterError) => {
 </script>
 
 <template>
-  <section class="afi-channel-panel" :class="{ active }" :data-family="family" role="tabpanel" :hidden="!active">
+  <section :id="idPrefix + '-' + family" :aria-labelledby="idPrefix + '-' + family + '-tab'" class="afi-channel-panel" :class="{ active }" :data-family="family" role="tabpanel" :hidden="!active">
     <div class="channel-enable-row">
       <div><span>{{ label }}</span><h3>{{ label }} Channel</h3></div>
       <label class="compact-toggle"><span>启用</span><input v-model="model.enabled" type="checkbox" :aria-label="`启用 ${label} Channel`"><i aria-hidden="true"></i></label>
@@ -162,7 +165,7 @@ watch(() => props.bgp.disableAfterError, (disabledAfterError) => {
             <h3>通道选项</h3>
             <div class="option-grid">
               <label class="compact-toggle"><span>Keep Filtered</span><input v-model="model.importKeepFiltered" type="checkbox" :disabled="disabled"><i aria-hidden="true"></i></label>
-              <label class="compact-toggle"><span>Mandatory</span><input v-model="model.mandatory" type="checkbox" :disabled="disabled"><i aria-hidden="true"></i></label>
+              <label class="compact-toggle"><span>Mandatory</span><input v-model="model.mandatory" type="checkbox" :disabled="disabled || !capabilitiesEnabled"><i aria-hidden="true"></i></label>
               <label class="compact-toggle"><span>Import Table</span><input v-model="model.importTable" type="checkbox" :disabled="disabled"><i aria-hidden="true"></i></label>
               <label class="compact-toggle"><span>Export Table</span><input v-model="model.exportTable" type="checkbox" :disabled="disabled"><i aria-hidden="true"></i></label>
               <label class="compact-toggle"><span>Secondary</span><input v-model="model.secondary" type="checkbox" :disabled="disabled"><i aria-hidden="true"></i></label>

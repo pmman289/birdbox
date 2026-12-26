@@ -34,6 +34,24 @@ const editingId = ref<string | null>(null);
 const pending = ref(false);
 const verified = ref(false);
 const onboardingPreviewId = ref<string>();
+const verificationLifetimeMs = 5 * 60_000;
+let expiryTimer: number | undefined;
+let expiresAt: number | null = null;
+
+function clearVerification(): void {
+  if (expiryTimer !== undefined) window.clearTimeout(expiryTimer);
+  expiryTimer = undefined;
+  expiresAt = null;
+  verified.value = false;
+  onboardingPreviewId.value = undefined;
+}
+
+function expireVerification(): void {
+  if (expiresAt === null || Date.now() < expiresAt) return;
+  clearVerification();
+  onboardingState.value = "error";
+  onboardingStatus.value = "连接测试已过期，请重新测试连接";
+}
 const onboardingStatus = ref("等待连接测试");
 const onboardingState = ref("");
 const setup = ref<Pick<NodeSetupScriptResponse, "script" | "setupScriptUrl" | "includeLine"> | null>(null);
@@ -115,8 +133,7 @@ function resetDraft(node: ManagedNode | null): void {
     directProtocol: structuredClone(node?.directProtocol ?? { enabled: true, name: "birdbox_direct", ipv4: true, ipv6: true, interfaces: [] }),
     kernelProtocol: structuredClone(node?.kernelProtocol ?? { enabled: true, name: "birdbox_kernel", ipv4: true, ipv6: true, import: "none", export: "all", table: null, scanTime: 60, persist: false }),
   });
-  verified.value = false;
-  onboardingPreviewId.value = undefined;
+  clearVerification();
   onboardingStatus.value = node ? "已接入" : "等待连接测试";
   onboardingState.value = node ? "ready" : "";
   setup.value = null;
@@ -176,7 +193,7 @@ function closeEditor(): void {
   conflict.value = null;
   resetAgentView();
   setup.value = null;
-  onboardingPreviewId.value = undefined;
+  clearVerification();
   dialog.value?.close();
 }
 
@@ -218,8 +235,7 @@ function onboardingPayload(): NodeMutationRequest {
 
 function changed(): void {
   if (editing.value && !verified.value) return;
-  verified.value = false;
-  onboardingPreviewId.value = undefined;
+  clearVerification();
   onboardingStatus.value = "等待连接测试";
   onboardingState.value = "";
   if (!editing.value) setup.value = null;
@@ -242,7 +258,7 @@ async function generateScript(kind: "setup" | "upgrade" | "reinstall"): Promise<
   setup.value = null;
   // Generating another setup token invalidates the previously tested Agent.
   if (kind === "setup") changed();
-  else verified.value = false;
+  else clearVerification();
   onboardingStatus.value = "正在生成";
   onboardingState.value = "";
   try {
@@ -285,6 +301,7 @@ async function promoteToAgent(): Promise<void> {
 async function testConnection(): Promise<void> {
   if (pending.value || !form.value || !validateForm(form.value)) return;
   pending.value = true;
+  clearVerification();
   onboardingStatus.value = isAgent.value ? "正在检查 Agent 注册与 BIRD" : "正在检查 SSH、Include 与 BIRD";
   onboardingState.value = "";
   try {
@@ -292,14 +309,19 @@ async function testConnection(): Promise<void> {
       method: "POST",
       body: JSON.stringify(onboardingPayload()),
     });
-    onboardingPreviewId.value = result.onboardingPreviewId;
+    if (!result.ok || !result.runtime?.bird2) throw new Error("节点未确认正在运行 BIRD 2，请重新测试连接");
+    if (isAgent.value && !editing.value) {
+      if (!result.onboardingPreviewId) throw new Error("缺少 Agent 接入检查凭据，请重新测试连接");
+      onboardingPreviewId.value = result.onboardingPreviewId;
+      expiresAt = Date.now() + verificationLifetimeMs;
+      expiryTimer = window.setTimeout(expireVerification, verificationLifetimeMs);
+    }
     verified.value = true;
     onboardingStatus.value = `${result.runtime.version ?? "BIRD 2"} · 检查通过${editing.value ? "，保存时将重新同步配置" : ""}`;
     onboardingState.value = "ready";
     dispatchToast("节点接入检查通过", "success");
   } catch (error) {
-    verified.value = false;
-    onboardingPreviewId.value = undefined;
+    clearVerification();
     onboardingStatus.value = "检查失败";
     onboardingState.value = "error";
     presentFormError(form.value, error, fieldMappings);
@@ -329,6 +351,7 @@ async function copyDirectSetupCommand(): Promise<void> {
 
 async function save(): Promise<void> {
   if (conflict.value || pending.value || !form.value || !validateForm(form.value)) return;
+  expireVerification();
   if (!editing.value && !verified.value) {
     dispatchToast("请先完成节点连接测试", "error");
     return;
@@ -355,8 +378,7 @@ async function save(): Promise<void> {
     }
     if (editing.value) review.recordConflict(error);
     if (error instanceof ApiError && error.code === "ONBOARDING_PREVIEW_STALE") {
-      verified.value = false;
-      onboardingPreviewId.value = undefined;
+      clearVerification();
       onboardingStatus.value = "请重新测试连接";
       onboardingState.value = "error";
     }
@@ -439,6 +461,7 @@ onMounted(() => {
   window.addEventListener("birdbox:resource-edit", handleEdit);
 });
 onBeforeUnmount(() => {
+  clearVerification();
   window.removeEventListener("birdbox:resource-create", handleCreate);
   window.removeEventListener("birdbox:resource-edit", handleEdit);
 });
@@ -532,7 +555,7 @@ onBeforeUnmount(() => {
           <button id="deleteNodeButton" class="text-danger-button" type="button" :disabled="pending || !!conflict" @click="retire(false)">删除节点</button>
           <details><summary>节点无法连接时删除</summary><button id="forceDeleteNodeButton" class="text-danger-button" type="button" :disabled="pending || !!conflict" @click="retire(true)">强制删除</button></details>
         </div>
-        <span v-else class="protocol-save-hint">{{ verified ? '连接测试已通过，请在 5 分钟内保存' : '通过连接测试后即可保存' }}</span>
+        <span v-else class="protocol-save-hint">{{ verified ? (onboardingPreviewId ? '连接测试已通过，请在 5 分钟内保存' : '连接测试已通过') : '通过连接测试后即可保存' }}</span>
         <button class="secondary-button" type="button" data-close="nodeDialog" :disabled="pending" @click="close">取消</button>
         <button id="saveNodeButton" class="primary-button" type="submit" :disabled="saveDisabled">{{ pending ? (editing ? "正在更新节点" : "正在添加节点") : "保存节点" }}</button>
       </div>

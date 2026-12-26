@@ -1,5 +1,5 @@
 import { computed, ref, watch, type Ref } from "vue";
-import { fitTopology, TOPOLOGY_HEIGHT, TOPOLOGY_WIDTH, worldPoint, zoomAt, type Point } from "./geometry";
+import { fitTopology, MIN_TOPOLOGY_SCALE, TOPOLOGY_HEIGHT, TOPOLOGY_WIDTH, worldPoint, zoomAt, type Point } from "./geometry";
 
 export function useTopologyViewport(
   canvas: Readonly<Ref<HTMLElement | null>>,
@@ -7,6 +7,7 @@ export function useTopologyViewport(
   breakpoint = 700,
 ) {
   const scale = ref(1);
+  const minimum = ref(MIN_TOPOLOGY_SCALE);
   const pan = ref({ x: 0, y: 0 });
   const compact = ref(false);
   const projected = computed(() => points(compact.value));
@@ -22,6 +23,7 @@ export function useTopologyViewport(
     if (!el?.clientWidth || !el.clientHeight) return;
     compact.value = el.clientWidth < breakpoint;
     const view = fitTopology([...projected.value.values()], el.clientWidth, el.clientHeight);
+    minimum.value = Math.min(MIN_TOPOLOGY_SCALE, view.scale);
     scale.value = view.scale;
     pan.value = view.pan;
   }
@@ -30,15 +32,17 @@ export function useTopologyViewport(
     if (!element) return;
     const observer = new ResizeObserver(center);
     observer.observe(element);
+    window.addEventListener("blur", cancelPan);
     onCleanup(() => {
       observer.disconnect();
-      panning = null;
+      window.removeEventListener("blur", cancelPan);
+      cancelPan();
     });
     center();
   }, { flush: "post" });
 
   function zoom(delta: number, anchor = { x: 0, y: 0 }): void {
-    const view = zoomAt(scale.value, pan.value, delta, anchor);
+    const view = zoomAt(scale.value, pan.value, delta, anchor, minimum.value);
     scale.value = view.scale;
     pan.value = view.pan;
   }
@@ -59,6 +63,35 @@ export function useTopologyViewport(
     pan.value = { x: TOPOLOGY_WIDTH / 2 - point.x, y: TOPOLOGY_HEIGHT / 2 - point.y - 20 };
   }
 
+  function keydown(event: KeyboardEvent): void {
+    if (event.target !== canvas.value || event.altKey || event.ctrlKey || event.metaKey) return;
+    const step = event.shiftKey ? 120 : 40;
+    switch (event.key) {
+      case "+": case "=": zoom(0.1); break;
+      case "-": case "_": zoom(-0.1); break;
+      case "0": case "Home": center(); break;
+      case "ArrowLeft": pan.value.x += step; break;
+      case "ArrowRight": pan.value.x -= step; break;
+      case "ArrowUp": pan.value.y += step; break;
+      case "ArrowDown": pan.value.y -= step; break;
+      case "Escape": cancelPan(); break;
+      default: return;
+    }
+    event.preventDefault();
+  }
+
+  function revealFocusedNode(event: FocusEvent): void {
+    const element = event.target;
+    const surface = canvas.value;
+    if (!surface || !(element instanceof HTMLElement) || !element.matches("[data-topology-node]:focus-visible")) return;
+    const id = element.dataset.topologyNode;
+    if (!id) return;
+    const card = element.getBoundingClientRect();
+    const bounds = surface.getBoundingClientRect();
+    if (scale.value < 0.65 || card.top < bounds.top || card.left < bounds.left ||
+      card.right > bounds.right || card.bottom > bounds.bottom - 52) focusPoint(position(id));
+  }
+
   function wheel(event: WheelEvent): void {
     // Plain scrolling must be able to leave a tall topology on a laptop or phone.
     if (!(event.ctrlKey || event.metaKey) || !event.deltaY) return;
@@ -73,6 +106,7 @@ export function useTopologyViewport(
     if (!el || event.button !== 0 || !event.isPrimary || panning) return;
     if ((event.target as Element).closest("button, input, select, [data-edge], .topology-zoom")) return;
     event.preventDefault();
+    el.focus({ preventScroll: true });
     panning = { pointerId: event.pointerId, x: event.clientX, y: event.clientY };
     el.setPointerCapture(event.pointerId);
   }
@@ -86,13 +120,19 @@ export function useTopologyViewport(
 
   function stopPan(event: PointerEvent): void {
     if (event.pointerId !== panning?.pointerId) return;
+    cancelPan();
+  }
+
+  function cancelPan(): void {
+    if (!panning) return;
+    const { pointerId } = panning;
     panning = null;
-    if (canvas.value?.hasPointerCapture(event.pointerId)) canvas.value.releasePointerCapture(event.pointerId);
+    if (canvas.value?.hasPointerCapture(pointerId)) canvas.value.releasePointerCapture(pointerId);
   }
 
   const viewportEvents = {
-    wheel, pointerdown: startPan, pointermove: movePan, pointerup: stopPan,
+    wheel, keydown, focusin: revealFocusedNode, pointerdown: startPan, pointermove: movePan, pointerup: stopPan,
     pointercancel: stopPan, lostpointercapture: stopPan,
   };
-  return { scale, position, center, zoom, compact, viewportEvents, pointAt, worldStyle, focusPoint };
+  return { scale, minimum, position, center, zoom, compact, viewportEvents, pointAt, worldStyle, focusPoint };
 }

@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { scrollBehavior } from "../shared/motion";
-import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from "vue";
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
 
 import type { ResourceEditKind, ResourceWorkspaceTarget } from "../shared/events";
 import { loadDashboard, useDashboardStore } from "../dashboard/dashboard-store";
@@ -23,46 +23,37 @@ import SystemProtocolEditorDialog from "./SystemProtocolEditorDialog.vue";
 import BatchAgentUpgradeDialog from "./BatchAgentUpgradeDialog.vue";
 import ResourceListFilters from "./ResourceListFilters.vue";
 import ResourceListPagination from "./ResourceListPagination.vue";
-import { activeResourceFilters, defaultResourceQuery, filterResourceItems, paginateResourceItems, resourceListItems, type ResourceListQuery } from "../shared/resource-list";
+import { useResourceDirectory } from "./use-resource-directory";
 
 import UiIcon from "../shared/UiIcon.vue";
 import { resourceTabs as tabs } from "./resource-tabs";
 
-const { dashboard, loading } = useDashboardStore();
-const activeTab = ref<ResourceWorkspaceTarget>("nodes");
-const active = computed(() => tabs.find((tab) => tab.id === activeTab.value) ?? tabs[0]!);
+const props = defineProps<{ selection?: { target: ResourceWorkspaceTarget } | null }>();
+const { dashboard, loading, loadGeneration } = useDashboardStore();
+const {
+  active, activeTab, agents, nodes, queries, query, ordered, listItems, filteredItems, filterCount, page, visibleIds,
+  selectedOnly, selectedNodeIds, offPageSelectionCount, matchingAgentIds, pageAgentIds, somePageAgentsSelected,
+  allPageAgentsSelected, resetFilters, toggleNode, togglePageAgents, selectAllAgents, clearSelectedNodes,
+} = useResourceDirectory(dashboard);
 const needsNode = computed(() => ["peers", "statics", "directs", "kernels", "pipes", "rpki", "sourcePolicies"].includes(activeTab.value));
-const nodesAvailable = computed(() => Boolean(dashboard.value?.inventory.nodes.length));
 const allTypes = ref(false);
-const verticalQuery = window.matchMedia("(min-width: 1120px)");
-const vertical = ref(verticalQuery.matches);
-function updateOrientation() {
-  vertical.value = verticalQuery.matches;
+const vertical = ref(false);
+const directory = ref<HTMLElement>();
+const sectionHeading = ref<HTMLElement>();
+const orientation = new ResizeObserver(entries => {
+  const width = entries[0]?.contentRect.width;
+  if (!width || vertical.value === (width >= 1060)) return;
+  vertical.value = width >= 1060;
   allTypes.value = false;
-}
+});
 // Keep the table headings available on each row in the narrow layout.
 const columnLabels = computed(() => Object.fromEntries(
   active.value.columns.map((label, i) => ["--column-" + (i + 1), JSON.stringify(label)]),
 ));
 const movePending = ref(false);
 const tableWrap = ref<HTMLElement | null>(null);
-const selectedNodeIds = ref<string[]>([]);
-const agentNodeIds = computed(() => (dashboard.value?.inventory.nodes ?? []).filter((node) => node.transport === "agent").map((node) => node.id));
-const queries = reactive(Object.fromEntries(tabs.map(tab => [tab.id, defaultResourceQuery()])) as Record<ResourceWorkspaceTarget, ResourceListQuery>);
-const query = computed(() => queries[activeTab.value]);
-const listItems = computed(() => resourceListItems(dashboard.value?.inventory ?? null, activeTab.value, dashboard.value?.health.nodeStatuses));
-const filteredItems = computed(() => filterResourceItems(listItems.value, query.value));
-const page = computed(() => paginateResourceItems(filteredItems.value, query.value.page, query.value.pageSize));
-const visibleIds = computed(() => page.value.items.map(item => item.id));
-const filterCount = computed(() => activeResourceFilters(query.value));
-const ordered = computed(() => ['defines', 'functions'].includes(activeTab.value));
-const reorderDisabled = computed(() => Boolean(filterCount.value || query.value.sort !== 'inventory' || movePending.value));
-const matchingAgentIds = computed(() => {
-  const agents = new Set(agentNodeIds.value);
-  return filteredItems.value.filter(item => agents.has(item.id)).map(item => item.id);
-});
-const pageAgentIds = computed(() => visibleIds.value.filter(id => agentNodeIds.value.includes(id)));
-const offPageSelectionCount = computed(() => selectedNodeIds.value.filter(id => !visibleIds.value.includes(id)).length);
+const reorderDisabled = computed(() => Boolean(filterCount.value || query.value.sort !== "inventory" || movePending.value || loading.value));
+const refreshError = ref("");
 const resourceCounts = computed(() => {
   const inventory = dashboard.value?.inventory;
   return {
@@ -74,29 +65,8 @@ const resourceCounts = computed(() => {
   };
 });
 const emptyTitle = computed(() => ({ nodes: '尚无受管节点', peers: '尚无 eBGP 远端', defines: '尚无 Define', statics: '尚无 Static 资源', directs: '尚无 Direct 资源', kernels: '尚无 Kernel 资源', pipes: '尚无 Pipe 资源', functions: '尚无 Function', filters: '尚无 Filter', rpki: '尚无 RPKI 来源', sourcePolicies: '尚无源地址出口映射' })[activeTab.value]);
-const allPageAgentsSelected = computed(() => pageAgentIds.value.length > 0 && pageAgentIds.value.every(id => selectedNodeIds.value.includes(id)));
-const somePageAgentsSelected = computed(() => !allPageAgentsSelected.value && pageAgentIds.value.some(id => selectedNodeIds.value.includes(id)));
-
-// Each tab owns its query and page; changing filters only resets that tab.
-for (const tab of tabs) watch(() => {
-  const q = queries[tab.id]; return [q.keyword, q.nodeId, q.status, q.family, q.type, q.sort, q.pageSize];
-}, () => { queries[tab.id].page = 1; }, { flush: 'sync' });
-watch(() => page.value.page, value => { query.value.page = value; }, { flush: 'sync' });
-watch(agentNodeIds, ids => { selectedNodeIds.value = selectedNodeIds.value.filter(id => ids.includes(id)); });
-watch(() => visibleIds.value.join(','), () => tableWrap.value?.scrollTo({ top: 0 }), { flush: 'post' });
-watch(() => [activeTab.value, listItems.value, Boolean(dashboard.value)] as const, ([kind, items], [previousKind, previous, previouslyLoaded]) => {
-  if (kind !== previousKind || !previouslyLoaded) return;
-  const previousIds = new Set(previous.map(item => item.id));
-  const added = items.filter(item => !previousIds.has(item.id));
-  if (added.length !== 1) return;
-  const index = filteredItems.value.findIndex(item => item.id === added[0]!.id);
-  if (index >= 0) query.value.page = Math.floor(index / page.value.pageSize) + 1;
-  else dispatchToast('新资源已保存，当前筛选条件下不可见；可重置筛选查看。');
-}, { flush: 'post' });
-
-function resetFilters(): void {
-  Object.assign(query.value, defaultResourceQuery(), { pageSize: query.value.pageSize });
-}
+watch(() => visibleIds.value.join(","), () => tableWrap.value?.scrollTo({ top: 0 }), { flush: "post" });
+watch(loadGeneration, () => { refreshError.value = ""; });
 function changePage(value: number): void {
   const next = Math.min(page.value.pageCount, Math.max(1, value));
   if (query.value.page === next) return;
@@ -111,34 +81,19 @@ function revealPage(): void {
     }
   });
 }
-function togglePageAgents(): void {
-  if (allPageAgentsSelected.value) selectedNodeIds.value = selectedNodeIds.value.filter(id => !pageAgentIds.value.includes(id));
-  else selectedNodeIds.value = [...new Set([...selectedNodeIds.value, ...pageAgentIds.value])];
-}
 async function refresh(): Promise<void> {
-  try { await loadDashboard(dashboard.value?.node?.id ?? null, dashboard.value?.selectedPeer?.id ?? null); }
-  catch (error) { dispatchToast(error instanceof Error ? error.message : '资源列表刷新失败', 'error'); }
-}
-
-function toggleNode(nodeId: string): void {
-  selectedNodeIds.value = selectedNodeIds.value.includes(nodeId)
-    ? selectedNodeIds.value.filter((id) => id !== nodeId)
-    : [...selectedNodeIds.value, nodeId];
+  if (loading.value) return;
+  refreshError.value = "";
+  try {
+    await loadDashboard(dashboard.value?.node?.id, dashboard.value?.selectedPeer?.id);
+  } catch (error) {
+    refreshError.value = error instanceof Error ? error.message : "资源列表刷新失败";
+  }
 }
 
 function openBatchUpgrade(): void {
-  const validIds = new Set(agentNodeIds.value);
-  selectedNodeIds.value = selectedNodeIds.value.filter((id) => validIds.has(id));
-  if (!selectedNodeIds.value.length) return;
-  window.dispatchEvent(new CustomEvent("birdbox:agent-batch-upgrade", { detail: { nodeIds: [...selectedNodeIds.value] } }));
-}
-
-function selectAllAgents(): void {
-  selectedNodeIds.value = [...new Set([...selectedNodeIds.value, ...matchingAgentIds.value])];
-}
-
-function clearSelectedNodes(): void {
-  selectedNodeIds.value = [];
+  const nodeIds = selectedNodeIds.value.filter(id => agents.value.has(id));
+  if (nodeIds.length) window.dispatchEvent(new CustomEvent("birdbox:agent-batch-upgrade", { detail: { nodeIds } }));
 }
 
 function selectTab(target: ResourceWorkspaceTarget, focus = false): void {
@@ -155,8 +110,28 @@ function selectTab(target: ResourceWorkspaceTarget, focus = false): void {
   });
 }
 
+// A command may arrive before this lazily loaded workspace has mounted.
+// Keep the requested tab as a prop so the first navigation cannot be lost.
+const highlighted = ref(false);
+let highlightTimer: number | undefined;
+async function openResourceTab(target: ResourceWorkspaceTarget): Promise<void> {
+  highlighted.value = false;
+  if (highlightTimer !== undefined) window.clearTimeout(highlightTimer);
+  selectTab(target);
+  await nextTick();
+  if (!directory.value || activeTab.value !== target) return;
+  const heading = sectionHeading.value;
+  if (!heading?.getClientRects().length) return;
+  heading.focus({ preventScroll: true });
+  highlighted.value = true;
+  highlightTimer = window.setTimeout(() => { highlighted.value = false; }, 750);
+}
+watch(() => props.selection, selection => {
+  if (selection) void openResourceTab(selection.target);
+}, { immediate: true });
+
 function handleTabSelect(event: CustomEvent<{ target: ResourceWorkspaceTarget }>): void {
-  selectTab(event.detail.target);
+  void openResourceTab(event.detail.target);
 }
 
 function create(kind: ResourceEditKind): void {
@@ -174,7 +149,9 @@ async function handleMove(collection: "defines" | "functions", id: string, direc
       body: JSON.stringify({ direction, inventoryRevision }),
     });
     applied = true;
-    await loadDashboard(dashboard.value?.node?.id ?? null, dashboard.value?.selectedPeer?.id ?? null);
+    const latest = await loadDashboard(dashboard.value?.node?.id, dashboard.value?.selectedPeer?.id);
+    const index = latest?.inventory[collection].findIndex(item => item.id === id) ?? -1;
+    if (index >= 0) dispatchToast(`已移至声明顺序第 ${index + 1} 位。`, "success");
   } catch (error) {
     if (applied) {
       dispatchToast("声明顺序已调整。列表刷新失败，请刷新后核对。", "error");
@@ -222,17 +199,18 @@ function moveTab(event: KeyboardEvent, index: number): void {
 }
 
 onMounted(() => {
-  verticalQuery.addEventListener("change", updateOrientation);
+  if (directory.value?.parentElement) orientation.observe(directory.value.parentElement);
   window.addEventListener("birdbox:resource-tab-select", handleTabSelect);
 });
 onBeforeUnmount(() => {
-  verticalQuery.removeEventListener("change", updateOrientation);
+  orientation.disconnect();
+  if (highlightTimer !== undefined) window.clearTimeout(highlightTimer);
   window.removeEventListener("birdbox:resource-tab-select", handleTabSelect);
 });
 </script>
 
 <template>
-  <div class="resource-directory">
+  <div ref="directory" class="resource-directory">
     <div class="resource-header">
       <h2>资源管理</h2>
       <button v-if="!vertical" type="button" class="type-switch" :aria-expanded="allTypes"
@@ -250,24 +228,55 @@ onBeforeUnmount(() => {
       </button>
     </nav>
   </div>
-  <section :id="`resource-${active.id}`" class="resource-section resource-panel" role="tabpanel" :aria-labelledby="tabDomId(active.id)">
+  <section :id="`resource-${active.id}`" class="resource-section resource-panel" :class="{ 'resource-highlight': highlighted }" role="tabpanel" :aria-labelledby="tabDomId(active.id)">
     <div class="section-heading compact">
-      <h3 tabindex="-1">{{ active.title }} <span class="protocol-count">{{ listItems.length }}</span></h3>
+      <h3 ref="sectionHeading" tabindex="-1">{{ active.title }} <span class="protocol-count">{{ listItems.length }}</span></h3>
       <div class="resource-heading-actions">
         <button class="secondary-button" type="button" title="刷新列表" aria-label="刷新列表" :disabled="loading" @click="refresh">
           <UiIcon name="refresh" :size="16" /><span>{{ loading ? '刷新中…' : '刷新列表' }}</span>
         </button>
         <button class="primary-button" type="button" :aria-label="'+ ' + active.addLabel"
-          :disabled="(loading && !dashboard) || (needsNode && !nodesAvailable)" @click="create(active.id)">
+          :disabled="!dashboard || (needsNode && !nodes.length)" @click="create(active.id)">
           <UiIcon name="plus" :size="16" />{{ active.addLabel }}
         </button>
       </div>
     </div>
     <div class="resource-list-card">
-      <ResourceListFilters v-model="queries[active.id]" :kind="active.id" :nodes="dashboard?.inventory.nodes ?? []" @reset="resetFilters" />
-      <div class="resource-results-toolbar"><p role="status" aria-live="polite">{{ filterCount ? `筛选结果 ${filteredItems.length} 项 / 全部 ${listItems.length} 项` : `全部 ${listItems.length} 项` }}<span v-if="filterCount" class="resource-filter-count">{{ filterCount }} 个筛选条件</span></p><label for="resourceSort">排序<select id="resourceSort" v-model="query.sort"><option value="inventory">{{ ordered ? '声明顺序' : '默认顺序' }}</option><option value="name-asc">名称升序</option><option value="name-desc">名称降序</option></select></label></div>
-      <p v-if="ordered" class="resource-order-hint">序号为真实声明顺序。{{ reorderDisabled && !movePending ? '清除筛选并选择“声明顺序”后，可使用上移、下移调整。' : '上移、下移会调整全局声明顺序，支持跨页移动。' }}</p>
-      <div v-if="active.id === 'nodes' && agentNodeIds.length" class="resource-selection-toolbar"><label class="resource-page-selection"><input type="checkbox" :checked="allPageAgentsSelected" :indeterminate="somePageAgentsSelected" :disabled="!pageAgentIds.length" @change="togglePageAgents">选择本页 Agent</label><button class="secondary-button compact-command" type="button" :disabled="!matchingAgentIds.length" @click="selectAllAgents">选择全部筛选结果（{{ matchingAgentIds.length }} 个 Agent）</button><span class="selection-count">已选 {{ selectedNodeIds.length }} 个<span v-if="selectedNodeIds.length"> · 跨页保留<span v-if="offPageSelectionCount">（{{ offPageSelectionCount }} 个不在本页）</span></span></span><button v-if="selectedNodeIds.length" class="secondary-button compact-command" type="button" @click="clearSelectedNodes">清除选择</button><button class="secondary-button compact-command" type="button" :disabled="!selectedNodeIds.length" @click="openBatchUpgrade">批量升级 Agent</button></div>
+      <ResourceListFilters v-model="queries[active.id]" :kind="active.id" :nodes="nodes"
+        :selected-only="active.id === 'nodes' && selectedOnly" @reset="resetFilters" />
+      <div v-if="refreshError" class="resource-error" role="alert">
+        <UiIcon name="warning" :size="16" /><span>{{ refreshError }}{{ dashboard ? '。保留上次读取的列表。' : '' }}</span>
+        <button class="secondary-button compact-command" type="button" :disabled="loading" @click="refresh">重试</button>
+      </div>
+      <div class="resource-results-toolbar">
+        <p role="status">
+          {{ filterCount ? `筛选结果 ${filteredItems.length} 项 / 全部 ${listItems.length} 项` : `全部 ${listItems.length} 项` }}
+          <span v-if="filterCount" class="resource-filter-count">{{ filterCount }} 个筛选条件</span>
+        </p>
+        <label for="resourceSort">排序
+          <select id="resourceSort" v-model="query.sort">
+            <option value="inventory">{{ ordered ? '声明顺序' : '默认顺序' }}</option>
+            <option value="name-asc">名称升序</option>
+            <option value="name-desc">名称降序</option>
+          </select>
+        </label>
+      </div>
+      <p v-if="ordered" class="resource-order-hint">
+        序号为真实声明顺序。{{ filterCount || query.sort !== 'inventory' ? '清除筛选并选择“声明顺序”后，可使用上移、下移调整。' : '上移、下移会调整全局声明顺序，支持跨页移动。' }}
+      </p>
+      <div v-if="active.id === 'nodes' && agents.size" class="resource-selection-toolbar">
+        <label class="resource-page-selection">
+          <input type="checkbox" :checked="allPageAgentsSelected" :indeterminate="somePageAgentsSelected"
+            :disabled="!pageAgentIds.length" @change="togglePageAgents">选择本页 Agent
+        </label>
+        <button class="secondary-button compact-command" type="button" :disabled="!matchingAgentIds.length || selectedOnly"
+          @click="selectAllAgents">选择全部筛选结果（{{ matchingAgentIds.length }} 个 Agent）</button>
+        <span class="selection-count" role="status">已选 {{ selectedNodeIds.length }} 个<span v-if="selectedNodeIds.length"> · 跨页保留<span v-if="offPageSelectionCount">（{{ offPageSelectionCount }} 个不在本页）</span></span></span>
+        <button v-if="selectedNodeIds.length" class="secondary-button compact-command" type="button" :aria-pressed="selectedOnly"
+          @click="selectedOnly = !selectedOnly">仅看已选</button>
+        <button v-if="selectedNodeIds.length" class="secondary-button compact-command" type="button" @click="clearSelectedNodes">清除选择</button>
+        <button class="secondary-button compact-command" type="button" :disabled="!selectedNodeIds.length" @click="openBatchUpgrade">批量升级 Agent</button>
+      </div>
       <div ref="tableWrap" class="resource-table-wrap" :class="{ 'is-empty': !page.total }"
         :aria-busy="loading || movePending" tabindex="0" aria-label="可滚动的资源列表">
         <table :class="active.tableClass" :style="columnLabels" :aria-label="`${active.label}资源列表`">
@@ -277,13 +286,14 @@ onBeforeUnmount(() => {
               <td :colspan="active.columns.length" class="resource-empty-cell">
                 <div data-testid="resource-list-empty">
                   <UiIcon :name="listItems.length ? 'search' : active.icon" :size="26" />
-                  <strong>{{ loading && !dashboard ? '正在加载资源…' : listItems.length ? '未找到匹配的资源' : emptyTitle }}</strong>
+                  <strong>{{ !dashboard ? loading ? '正在加载资源…' : '尚未取得资源列表' : listItems.length ? '未找到匹配的资源' : emptyTitle }}</strong>
                   <p v-if="loading && !dashboard">请稍候，正在获取资源列表。</p>
+                  <p v-else-if="!dashboard">请检查控制器连接并刷新列表。</p>
                   <template v-else-if="listItems.length">
                     <p>尝试调整关键词或筛选条件。</p>
                     <button class="secondary-button compact-command" type="button" @click="resetFilters">清除全部筛选</button>
                   </template>
-                  <template v-else-if="needsNode && !nodesAvailable">
+                  <template v-else-if="needsNode && !nodes.length">
                     <p>请先添加受管节点，再配置{{ active.label }}。</p>
                     <button class="secondary-button" type="button" @click="selectTab('nodes')">前往受管节点</button>
                   </template>
@@ -319,5 +329,5 @@ onBeforeUnmount(() => {
 
 <style scoped>
 .resource-heading-actions { display: flex; align-items: center; justify-content: flex-end; flex-wrap: wrap; gap: 8px; }
-.selection-count { color: var(--muted); font-size: .9rem; white-space: nowrap; }
+.selection-count { color: var(--muted); font-size: .9rem; overflow-wrap: anywhere; }
 </style>

@@ -7,7 +7,7 @@ import ConnectionBar from "../topology/ConnectionBar.vue";
 import TopologyConnector from "../topology/TopologyConnector.vue";
 import TopologyControls from "../topology/TopologyControls.vue";
 import { SECRET_PLACEHOLDER } from "@birdbox/contracts/credential-fields";
-import { useWorkspaceRuntime } from "../shared/use-workspace-runtime";
+import { useIbgpRuntime } from "./use-ibgp-runtime";
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, useTemplateRef, watch } from "vue";
 
 import type {
@@ -20,7 +20,6 @@ import type {
 import type {
   AddressFamily,
   BgpSession,
-  ChannelPolicy,
   IbgpAdjacency,
   IbgpDomain,
   Inventory,
@@ -28,7 +27,6 @@ import type {
   Peer,
   PolicyFunction,
 } from "@birdbox/contracts/inventory";
-import type { NodeRuntime } from "@birdbox/contracts/api";
 
 import { useDashboardStore } from "../dashboard/dashboard-store";
 import { api, ApiError } from "../shared/api-client";
@@ -40,6 +38,7 @@ import { canvasMembers, configuredDomain, memberLayout, setMemberAddress } from 
 import { useIbgpCanvas } from "./use-ibgp-canvas";
 import IbgpCandidatePreview from "./IbgpCandidatePreview.vue";
 import ProtocolWorkflow from "../shared/ProtocolWorkflow.vue";
+import { insertFunction } from "../sessions/channel-policy";
 import PolicyActionDialog from "../sessions/PolicyActionDialog.vue";
 import { defaultBgpOptions, defaultChannel } from "../sessions/session-draft";
 import IbgpSessionSideEditor from "./IbgpSessionSideEditor.vue";
@@ -49,6 +48,8 @@ const domains = ref<IbgpDomain[]>([]);
 const selectedDomainId = ref<string | null>(null);
 const selectedNodeId = ref<string | null>(null);
 const selectedAdjacencyId = ref<string | null>(null);
+const leftEditor = useTemplateRef<InstanceType<typeof IbgpSessionSideEditor>>("leftEditor");
+const rightEditor = useTemplateRef<InstanceType<typeof IbgpSessionSideEditor>>("rightEditor");
 const endpointView = ref<"left" | "right" | "both">("left");
 const workspace = ref<HTMLElement | null>(null);
 const reviewDialog = ref<HTMLDialogElement | null>(null);
@@ -72,7 +73,6 @@ let comparisonController: AbortController | null = null;
 const deploymentResult = ref<DeploymentReport | null>(null);
 const reviewOpen = ref(false);
 const inventorySnapshot = ref<Inventory | null>(null);
-const runtimeByNodeId = ref<Record<string, NodeRuntime>>({});
 const draftDirty = ref(false);
 const leftSideColumn = ref<HTMLElement | null>(null);
 const rightSideColumn = ref<HTMLElement | null>(null);
@@ -123,12 +123,9 @@ watch([() => props.active, reloadKey], ([active], _, onCleanup) => {
   void loadDomains(controller.signal);
 }, { immediate: true });
 
-useWorkspaceRuntime(
-  () => props.active && !loading.value && !!selectedAdjacency.value,
-  10_000,
-  readIbgpRuntimes,
-  () => selectedAdjacency.value,
-);
+const { refresh: refreshEndpoints, status: endpointStatus, pending: endpointsPending, failures: endpointFailures } =
+  useIbgpRuntime(() => props.active && !loading.value, selectedAdjacency);
+
 const selectedPairSessions = computed(() => {
   const adjacency = selectedAdjacency.value;
   if (!adjacency) return { left: null, right: null };
@@ -185,47 +182,6 @@ const selectedPreviewSides = computed(() =>
   ),
 );
 
-function protocolRuntime(session: BgpSession | null): NodeRuntime["protocols"][number] | null {
-  if (!session) return null;
-  return runtimeByNodeId.value[session.nodeId]?.protocols.find(
-    (protocol) => protocol.name === session.protocolName,
-  ) ?? null;
-}
-
-function sessionStatus(session: BgpSession | null): string {
-  if (session && !session.enabled) return "已停用";
-  const protocol = protocolRuntime(session);
-  if (!protocol) return "未获取";
-  if (protocol.established) return "已建立";
-  if (protocol.state) return protocol.state;
-  return protocol.configured ? "未连接" : "未配置";
-}
-
-function sessionStatusClass(session: BgpSession | null): string {
-  const protocol = protocolRuntime(session);
-  if (protocol?.established) return "status-established";
-  if (protocol?.state?.toLowerCase() === "idle" || protocol?.state?.toLowerCase() === "active") return "status-warning";
-  return "status-unknown";
-}
-
-async function readIbgpRuntimes(signal: AbortSignal): Promise<void> {
-  const pair = selectedAdjacency.value;
-  if (!pair) return;
-  const nodeIds = [pair.leftNodeId, pair.rightNodeId];
-  const results = await Promise.allSettled(
-    nodeIds.map((nodeId) => api<{ runtime: NodeRuntime }>(`/api/nodes/${encodeURIComponent(nodeId)}/runtime`, { signal })),
-  );
-  const next: Record<string, NodeRuntime> = {};
-  results.forEach((result, index) => {
-    if (result.status === "fulfilled" && result.value.runtime) {
-      const nodeId = nodeIds[index];
-      if (nodeId) next[nodeId] = result.value.runtime;
-    }
-  });
-  if (signal.aborted || selectedAdjacency.value !== pair) return;
-  runtimeByNodeId.value = next;
-}
-
 function previewForSession(sessionId: string): IbgpPreviewSide | null {
   return selectedPreviewSides.value.find((item) => item.session.id === sessionId) ?? null;
 }
@@ -260,7 +216,7 @@ async function focusPairSide(side: "left" | "right"): Promise<void> {
   target?.scrollTo({ top: 0 });
   const panel = target?.closest<HTMLElement>(".ibgp-pair-workspace");
   panel?.scrollTo({ top: 0 });
-  if (window.matchMedia("(max-width: 1099px)").matches) panel?.scrollIntoView({ block: "start" });
+  if ((workspace.value?.clientWidth ?? 0) < 1100) panel?.scrollIntoView({ block: "start" });
 }
 
 const configuredMemberCount = computed(() => {
@@ -290,7 +246,7 @@ function clone<T>(value: T): T {
 const canvas = useTemplateRef<HTMLElement>("canvas");
 const {
   canvasNodes, layoutForId, startDrag, dragNode, stopDrag, shouldSelect, dragging,
-  position, center, zoom, scale, viewportEvents, worldStyle, focusPoint,
+  position, center, zoom, scale, viewportEvents, minimum: minimumScale, worldStyle, focusPoint,
 } = useIbgpCanvas(canvas, draft, nodes,
   () => !props.active || saving.value || layoutSaving.value || choosing.value,
   nodeId => void saveLayout(nodeId),
@@ -433,12 +389,12 @@ function selectDomain(domainId: string, reload = false): void {
   if (domain.id === selectedDomainId.value && !reload) return;
   if (!confirmDiscardDraft()) return;
   resetReview();
-  runtimeByNodeId.value = {};
   selectedDomainId.value = domainId;
   draft.value = clone(domain);
   draft.value.members = canvasMembers(nodes.value, storedDomain(domain.id)?.members ?? domain.members);
-  selectedNodeId.value = draft.value.members[0]?.nodeId ?? null;
-  selectedAdjacencyId.value = domain.adjacencies[0]?.id ?? null;
+  const initial = domain.adjacencies[0];
+  selectedNodeId.value = initial?.leftNodeId ?? draft.value.members[0]?.nodeId ?? null;
+  selectedAdjacencyId.value = initial?.id ?? null;
   const authoritativeSessions = inventorySnapshot.value?.sessions
     ?? dashboard.value?.inventory.sessions
     ?? [];
@@ -461,7 +417,6 @@ function selectDomain(domainId: string, reload = false): void {
 function newDomain(): void {
   if (!confirmDiscardDraft()) return;
   resetReview();
-  runtimeByNodeId.value = {};
   selectedDomainId.value = null;
   draft.value = makeDraft();
   selectedNodeId.value = draft.value.members[0]?.nodeId ?? null;
@@ -473,7 +428,6 @@ function newDomain(): void {
   previewSides.value = [];
   previewValid.value = null;
   draftDirty.value = false;
-  runtimeByNodeId.value = {};
 }
 
 function resetReview(): void {
@@ -547,6 +501,17 @@ function rebaseDraft(useLatest: boolean): void {
 
 async function openReview(): Promise<void> {
   if (!draft.value || saving.value || conflict.value || layoutSaving.value) return;
+  for (const [side, editor] of [["left", leftEditor.value], ["right", rightEditor.value]] as const) {
+    const problem = editor?.firstProblem();
+    if (!problem) continue;
+    invalidateReview();
+    error.value = problem.message;
+    dispatchToast(problem.message, "error");
+    if (endpointView.value !== "both") await focusPairSide(side);
+    await problem.reveal();
+    return;
+  }
+  error.value = "";
   reviewOpen.value = true;
   await nextTick();
   if (!reviewDialog.value?.open) reviewDialog.value?.showModal();
@@ -691,7 +656,7 @@ function revealPair(): void {
     const panel = workspace.value?.querySelector<HTMLElement>(".ibgp-pair-workspace");
     if (!panel) return;
     panel.scrollTop = 0;
-    if (endpointView.value === "both" || window.matchMedia("(max-width: 1099px)").matches) {
+    if (endpointView.value === "both" || (workspace.value?.clientWidth ?? 0) < 1100) {
       panel.scrollIntoView({ block: "start", behavior: scrollBehavior() });
     }
     panel.focus({ preventScroll: true });
@@ -794,29 +759,20 @@ function openPolicyAction(
   policyActionDialog.value?.open(family, direction);
 }
 
-function insertPolicyFunction(resource: PolicyFunction): void {
+function insertPolicyFunction(resource: PolicyFunction, revision: number | null): void {
   const context = policyActionContext.value;
   const session = context ? sessionDrafts.value[context.sessionId] : null;
   if (!session || !context) return;
   const { family, direction } = context;
   const channel = session.channels[family];
   const policyKey = direction === "import" ? "importPolicy" : "exportPolicy";
-  const policy: ChannelPolicy = channel[policyKey];
-  if (
-    policy.steps.some(
-      (step) => step.type === "function" && step.functionId === resource.id,
-    )
-  )
-    return;
-  const steps = [...policy.steps];
-  const formIndex = steps.findIndex((step) => step.type === "form");
-  steps.splice(formIndex < 0 ? steps.length : formIndex, 0, {
-    type: "function",
-    functionId: resource.id,
-    action: "execute",
-  });
-  if (!steps.some((step) => step.type === "form")) steps.push({ type: "form" });
-  channel[policyKey] = { ...policy, mode: "combined", steps, filterId: null, inlineFilterSource: null };
+  channel[policyKey] = insertFunction(channel[policyKey], resource.id);
+  if (revision != null) inventoryRevision.value = revision;
+  if (inventorySnapshot.value) {
+    const functions = inventorySnapshot.value.functions.filter(item => item.id !== resource.id);
+    inventorySnapshot.value = { ...inventorySnapshot.value, functions: [...functions, resource] };
+  }
+  if (revision == null) conflict.value = true;
   policyActionContext.value = null;
 }
 
@@ -855,6 +811,11 @@ async function runPreview(): Promise<void> {
     });
     if (!mounted || controller.signal.aborted || previewAbort !== controller) return;
     if (signature !== previewSignature.value || domainId !== selectedDomainId.value || revision !== inventoryRevision.value) return;
+    if (response.valid && (response.inventoryRevision !== revision || !response.previewId || !response.candidateHash
+      || response.affectedNodeIds.some(id => !response.configs?.some(item => item.nodeId === id && item.validation.ok))
+      || response.configs?.some(item => !item.validation.ok))) {
+      throw new Error("缺少当前域的完整预检凭据或受影响节点检查结果，请重新预检。");
+    }
     // Keep typed credentials and unsaved fields. The normalized candidate lives only in the reviewed snapshot.
     reviewed.value = { signature, response };
     previewSides.value = response.sides;
@@ -886,7 +847,6 @@ function confirmLeave(logout = false): boolean {
 defineExpose({ confirmLeave });
 
 watch(previewSignature, invalidateReview);
-watch(selectedAdjacency, () => { runtimeByNodeId.value = {}; });
 watch([selectedAdjacencyId, selectedNodeId], () => { endpointView.value = selectedAdjacency.value?.rightNodeId === selectedNodeId.value ? "right" : "left"; });
 watch(
   sessionDrafts,
@@ -986,7 +946,11 @@ onBeforeUnmount(() => {
             <details v-for="item in reviewed.response.configs" :key="item.nodeId">
               <summary>{{ item.nodeName }} · {{ item.validation.ok ? '预检通过' : '预检失败' }}</summary>
               <p v-if="!item.validation.ok" class="form-error">{{ item.validation.stderr || item.validation.stdout }}</p>
-              <pre>{{ item.diff }}</pre>
+              <pre>{{ item.diff || "配置无变化" }}</pre>
+              <details v-if="item.config">
+                <summary>查看节点候选配置</summary>
+                <pre>{{ item.config }}</pre>
+              </details>
             </details>
           </div>
         </template>
@@ -1066,7 +1030,10 @@ onBeforeUnmount(() => {
             </template>
           </div>
         </div>
-        <div ref="canvas" class="ibgp-canvas topology-surface" :class="{ 'choosing-endpoint': choosing, zoomed: scale > 1 }" v-on="viewportEvents">
+        <div ref="canvas" class="ibgp-canvas topology-surface" :class="{ 'choosing-endpoint': choosing, zoomed: scale > 1 }" v-on="viewportEvents"
+          tabindex="0" role="group" aria-label="iBGP 拓扑画布" aria-describedby="ibgp-canvas-help"
+          aria-keyshortcuts="ArrowLeft ArrowRight ArrowUp ArrowDown Home 0 - =">
+          <span id="ibgp-canvas-help" class="topology-key-help">方向键平移，按住 Shift 加快。加减键缩放，0 或 Home 显示全部节点，Tab 选择节点与操作。</span>
           <div class="topology-world" :style="worldStyle">
             <svg class="ibgp-edges" aria-hidden="true">
               <g v-for="edge in draft.adjacencies" :key="edge.id" data-edge
@@ -1098,7 +1065,7 @@ onBeforeUnmount(() => {
             <TopologyConnector :nodes="canvasNodes" :position="position" :offset="72" :half-height="34" :from="choosing ? firstNode : null"
               :disabled="!active || saving || !!dragging" @choose="connection.port" @connect="connection.connect" />
           </div>
-          <TopologyControls protocol="ibgp" :scale="scale" :nodes="canvasNodes" :choosing="choosing" :first="firstNode" :links="linkChoices"
+          <TopologyControls :minimum="minimumScale" protocol="ibgp" :scale="scale" :nodes="canvasNodes" :choosing="choosing" :first="firstNode" :links="linkChoices"
             @zoom="zoom" @center="center" @locate="locateNode" @edit="selectEdge" />
         </div>
       </section>
@@ -1114,9 +1081,17 @@ onBeforeUnmount(() => {
             <button class="text-danger-button" type="button" @click="removeConnection(selectedAdjacency)">移除连接</button>
           </div>
           <div class="ibgp-pair-status">
-            <span :class="['ibgp-status', sessionStatusClass(leftSession)]"><i />{{ leftNode?.name }}：{{ sessionStatus(leftSession) }}</span>
-            <span :class="['ibgp-status', sessionStatusClass(rightSession)]"><i />{{ rightNode?.name }}：{{ sessionStatus(rightSession) }}</span>
+            <span :class="['ibgp-status', endpointStatus(leftSession).tone]"><i />{{ leftNode?.name }}：{{ endpointStatus(leftSession).label }}</span>
+            <span :class="['ibgp-status', endpointStatus(rightSession).tone]"><i />{{ rightNode?.name }}：{{ endpointStatus(rightSession).label }}</span>
+            <button class="secondary-button compact-button" type="button" :disabled="endpointsPending" @click="refreshEndpoints">
+              {{ endpointsPending ? "正在读取" : "刷新双端状态" }}
+            </button>
           </div>
+          <ul v-if="endpointFailures.length" class="ibgp-runtime-errors" aria-label="双端读取失败" role="status">
+            <li v-for="item in endpointFailures" :key="item.nodeId">
+              {{ nodes.find(node => node.id === item.nodeId)?.name ?? item.nodeId }} · {{ item.error }}
+            </li>
+          </ul>
           <div class="ibgp-pair-jump" role="group" aria-label="选择编辑端点">
             <button class="secondary-button compact-button" type="button" :aria-pressed="endpointView === 'left'" @click="focusPairSide('left')">编辑 {{ leftNode?.name }}</button>
             <button class="secondary-button compact-button" type="button" :aria-pressed="endpointView === 'right'" @click="focusPairSide('right')">编辑 {{ rightNode?.name }}</button>
@@ -1144,7 +1119,7 @@ onBeforeUnmount(() => {
         <p class="protocol-help">切换端点会保留草稿。导入为从对端接收，导出为向对端发布。</p>
         <div class="ibgp-session-grid" :class="{ 'single-side': endpointView !== 'both' }">
           <div v-if="leftSession && leftPeer && leftNode" v-show="endpointView !== 'right'" ref="leftSideColumn" class="ibgp-side-column">
-            <IbgpSessionSideEditor
+            <IbgpSessionSideEditor ref="leftEditor" :key="leftSession.id"
               :model-value="leftSession"
               side="left"
               :node-name="leftNode.name"
@@ -1166,7 +1141,7 @@ onBeforeUnmount(() => {
           </div>
 
           <div v-if="rightSession && rightPeer && rightNode" v-show="endpointView !== 'left'" ref="rightSideColumn" class="ibgp-side-column">
-            <IbgpSessionSideEditor
+            <IbgpSessionSideEditor ref="rightEditor" :key="rightSession.id"
               :model-value="rightSession"
               side="right"
               :node-name="rightNode.name"
@@ -1209,7 +1184,8 @@ onBeforeUnmount(() => {
     ref="policyActionDialog"
     :local-asn="draft?.asn ?? null"
     :node-id="policySession?.nodeId ?? null"
-    @saved="insertPolicyFunction"
+    :inventory="currentInventory" :inventory-revision="inventoryRevision" :conflict="conflict"
+    @conflict="conflict = true" @saved="insertPolicyFunction"
   />
 </template>
 

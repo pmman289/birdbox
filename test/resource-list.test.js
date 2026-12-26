@@ -64,3 +64,55 @@ test('pagination covers boundaries, deletion clamping, empty results, invalid si
  assert.deepEqual(resourcePageButtons(1, 10), [1, 2, 3, 4, 5, 'gap-10', 10]);
  const buttons = resourcePageButtons(50, 100); assert.deepEqual(buttons.filter(i => typeof i === 'number'), [1, 49, 50, 51, 100]);
 });
+
+test('resource searches include IRR sources, references, table numbers and RTR endpoints without credentials', () => {
+ const inv = inventory();
+ inv.defines[0].entrySource = { kind: 'irr-as-set', asSet: 'AS-EXAMPLE', databases: ['DEMO-IRR'], server: 'irr.example' };
+ inv.rpki[0] = { ...inv.rpki[0], port: 3324, localAddress: '2001:db8::45', password: 'DO_NOT_INDEX', birdPrivateKey: '/private/secret' };
+ inv.sourcePolicies[0].groups[0].kernelTable = 51600;
+ inv.sourcePolicies[0].groups[0].id = 'group_1';
+ inv.staticProtocols[1].defineId = 'global';
+ const match = (kind, keyword) => filterResourceItems(resourceListItems(inv, kind), query({ keyword })).map(item => item.id);
+ assert.deepEqual(match('defines', 'as-example irr.example demo-irr'), ['global']);
+ assert.deepEqual(match('statics', 'global_prefixes'), ['s2']);
+ assert.deepEqual(match('sourcePolicies', 'group_1 51600'), ['egress']);
+ assert.deepEqual(match('rpki', 'rpki.example 3324 2001:db8::45'), ['roa']);
+ assert.deepEqual(match('rpki', 'DO_NOT_INDEX'), []);
+ assert.deepEqual(match('rpki', '/private/secret'), []);
+});
+
+test('static projection indexes Defines in one pass and the default query reuses its ordered view', () => {
+ const inv = inventory();
+ let accesses = 0;
+ const size = 4000;
+ inv.defines = Array.from({ length: size }, (_, i) => ({
+   get id() { accesses++; return 'id_' + i; },
+   name: 'define_' + i,
+ }));
+ inv.staticProtocols = Array.from({ length: size }, (_, i) => ({
+   ...inv.staticProtocols[0], id: 'static_' + i, defineId: 'id_' + (size - i - 1),
+ }));
+ const items = resourceListItems(inv, 'statics');
+ assert.ok(accesses <= size * 2, `expected a linear number of Define reads, got ${accesses}`);
+ assert.equal(filterResourceItems(items, query()), items);
+ assert.equal(filterResourceItems(items, query({ keyword: 'define_3999' }))[0].id, 'static_0');
+});
+
+test('resource page projections resolve arbitrary ordering and deleted IDs without rescanning inventory on each page', async () => {
+  const { resourcePageLookup } = await import('../apps/web/src/shared/resource-list.ts');
+  let reads = 0;
+  const items = Array.from({ length: 10000 }, (_, i) => ({
+    ordinal: i,
+    get id() { reads++; return String(i); },
+  }));
+  const page = resourcePageLookup(items);
+  assert.equal(reads, items.length);
+  assert.equal(page(), items);
+  for (let offset = 0; offset < 10000; offset += 50) {
+    const ids = Array.from({ length: 50 }, (_, i) => String(offset + 49 - i));
+    const result = page([...ids, 'already-deleted']);
+    assert.deepEqual(result.map(item => String(item.ordinal)), ids);
+  }
+  assert.deepEqual(page([]), []);
+  assert.equal(reads, items.length);
+});

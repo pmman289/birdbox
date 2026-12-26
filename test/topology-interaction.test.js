@@ -78,3 +78,14 @@ test("a wire arriving from either side or above stops at the target card border"
   assert.deepEqual(cardBorder({ x: 100, y: 30 }, center, 72, 34), { x: 100, y: 166 });
   assert.deepEqual(cardBorder(center, center, 72, 34), center);
 });
+
+test("fit includes widely spaced nodes even when the map needs less than 25% magnification", () => {
+  const points = [{ x: -1300, y: 0 }, { x: 2600, y: 1400 }];
+  const { scale, pan } = fitTopology(points, 310, 320);
+  assert.ok(scale > 0 && scale < 0.25);
+  for (const point of points) {
+    assert.ok(Math.abs((point.x - 1200) * scale + pan.x) + 90 * scale < 155);
+    assert.ok(Math.abs((point.y - 800) * scale + pan.y) + 40 * scale < 160);
+  }
+  assert.equal(zoomAt(scale, pan, -0.1, { x: 0, y: 0 }, scale).scale, scale);
+});

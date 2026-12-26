@@ -70,3 +70,6 @@
   .ibgp-toolbar .ui-icon, .ibgp-stage .protocol-step-number { display: none; }
   .ibgp-stage .protocol-workflow button { justify-content: center; text-align: center; min-height: 36px; }
 }
+
+.ibgp-pair-heading .ibgp-pair-status { align-items: center; }
+.ibgp-runtime-errors { list-style: none; flex-basis: 100%; margin: 0; padding: 8px 10px; border-radius: 6px; background: var(--surface-soft); color: var(--muted); font-size: 12px; line-height: 1.5; overflow-wrap: anywhere; }

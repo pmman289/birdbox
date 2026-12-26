@@ -283,3 +283,104 @@ test("iBGP 真实预检允许空域，只使用两个端点明确填写的 IGP �
   expect(pair.sides.find((item: { nodeId: string }) => item.nodeId === "local").config).toContain("10.10.0.2");
   expect(pair.sides.find((item: { nodeId: string }) => item.nodeId === "edge").config).toContain("10.10.0.1");
 });
+
+test('iBGP 双端状态独立呈现，重试和停用草稿不会掩盖另一端结果', async ({ page }) => {
+  let fail = true;
+  await page.route('**/api/nodes/*/runtime', async route => {
+    const nodeId = new URL(route.request().url()).pathname.split('/').at(-2);
+    if (nodeId === 'edge' && fail) return route.fulfill({ status: 503, json: { error: '邻端巡检超时' } });
+    return route.fulfill({ json: { nodeId, runtime: {
+      nodeId, reachable: true, error: null, bird2: true,
+      protocols: [{ name: nodeId === 'edge' ? 'core_1' : 'core_0', configured: true, established: true, disabled: false }],
+    } } });
+  });
+  const h = await fixture(page);
+  const states = page.locator('.ibgp-pair-status .ibgp-status');
+  await expect(states.nth(0)).toContainText('已建立');
+  await expect(states.nth(1)).toContainText('读取失败');
+  await expect(page.locator('.ibgp-runtime-errors')).toContainText('邻端巡检超时');
+  fail = false;
+  await page.getByRole('button', { name: '刷新双端状态' }).click();
+  await expect(states.nth(1)).toContainText('已建立');
+  await expect(page.locator('.ibgp-runtime-errors')).toHaveCount(0);
+  await page.locator('.pair-title label').filter({ hasText: '启用当前连接' }).click();
+  await expect(states.nth(0)).toContainText('已停用');
+  await expect(states.nth(1)).toContainText('已停用');
+  expect(h.writes).toHaveLength(0);
+  expect(h.errors).toEqual([]);
+});
+
+test('iBGP 画布键盘操作与取消拖动不会修改布局或产生部署请求', async ({ page }) => {
+  const h = await fixture(page);
+  let patches = 0;
+  page.on('request', request => {
+    if (request.method() === 'PATCH' && request.url().endsWith('/layout')) patches++;
+  });
+  const canvas = page.getByRole('group', { name: 'iBGP 拓扑画布' });
+  await canvas.focus();
+  const world = canvas.locator('.topology-world');
+  const transform = await world.evaluate(el => el.style.transform);
+  await canvas.press('ArrowDown');
+  await expect.poll(() => world.evaluate(el => el.style.transform)).not.toEqual(transform);
+  await canvas.press('=');
+  await canvas.press('Home');
+  await expect.poll(() => world.evaluate(el => el.style.transform)).toBe(transform);
+  const card = canvas.locator('.ibgp-node').first();
+  await card.scrollIntoViewIfNeeded();
+  const box = (await card.boundingBox())!;
+  await page.mouse.move(box.x + 20, box.y + 20);
+  await page.mouse.down();
+  await page.mouse.move(box.x + 50, box.y + 50);
+  await page.keyboard.press('Escape');
+  await page.mouse.up();
+  await expect.poll(async () => (await card.boundingBox())?.x).toBeCloseTo(box.x, 0);
+  expect(patches).toBe(0);
+  expect(h.writes).toHaveLength(0);
+  expect(h.errors).toEqual([]);
+});
+
+test('iBGP 控制台在侧栏临界宽度和较窄的窗口保留双端编辑入口', async ({ page }, testInfo) => {
+  await page.emulateMedia({ colorScheme: 'dark', reducedMotion: 'reduce' });
+  const h = await fixture(page);
+  const canvas = page.locator('.ibgp-canvas');
+  const panel = page.locator('.ibgp-pair-workspace');
+  const widths = testInfo.project.name === 'mobile' ? [320, 480, 700] : [1024, 1199, 1200, 1366, 1536];
+  for (const width of widths) {
+    await page.setViewportSize({ width, height: 800 });
+    await expect(canvas).toBeVisible();
+    await expect(panel.getByRole('button', { name: '同时查看双端' })).toBeVisible();
+    await expect.poll(() => page.evaluate(() => document.documentElement.scrollWidth - innerWidth)).toBeLessThanOrEqual(1);
+    const overflow = await panel.evaluate(element => {
+      const control = element.querySelector<HTMLElement>('.ibgp-pair-jump')!;
+      return Math.max(control.scrollWidth - control.clientWidth, element.scrollWidth - element.clientWidth);
+    });
+    expect.soft(overflow, width + 'px endpoint panel').toBeLessThanOrEqual(1);
+    if (width === 1200 || width === 320) await page.screenshot({ path: testInfo.outputPath('ibgp-' + width + '-dark.png') });
+  }
+  expect(h.writes).toHaveLength(0);
+  expect(h.errors).toHaveLength(0);
+});
+
+test('iBGP 预检会恢复另一端的无效地址族并定位到具体输入框', async ({ page }) => {
+  const h = await fixture(page);
+  await page.getByRole('button', { name: '编辑 E2E Edge', exact: true }).click();
+  const right = page.locator('.ibgp-side-editor[data-node-id="edge"]');
+  await right.locator('.afi-tab').filter({ hasText: 'IPv6' }).click();
+  const policy = right.locator('[data-family=ipv6] .channel-policy-disclosure').first();
+  await policy.locator('summary').click();
+  await policy.locator('label').filter({ hasText: '自定义' }).click();
+  await policy.locator('label').filter({ hasText: '当前项编写' }).click();
+  const editor = policy.locator('.policy-source-editor');
+  await editor.fill('');
+  await policy.locator('summary').click();
+  await right.locator('.afi-tab').filter({ hasText: 'IPv4' }).click();
+  await page.getByRole('button', { name: '编辑 E2E Router', exact: true }).click();
+  await expect(right).toBeHidden();
+  await page.getByRole('button', { name: /^保存域/ }).last().click();
+  await expect(right).toBeVisible();
+  await expect(editor).toBeFocused();
+  await expect(page.getByRole('dialog', { name: '保存前预检' })).toBeHidden();
+  expect(h.previews).toHaveLength(0);
+  expect(h.writes).toHaveLength(0);
+  expect(h.errors).toHaveLength(0);
+});

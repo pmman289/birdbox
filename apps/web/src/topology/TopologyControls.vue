@@ -5,6 +5,7 @@ import UiIcon from "../shared/UiIcon.vue";
 defineProps<{
   protocol: "ibgp" | "ospf";
   scale: number;
+  minimum?: number;
   nodes: ReadonlyArray<{ id: string; name: string }>;
   links: ReadonlyArray<{ id: string; label: string }>;
   choosing: boolean;
@@ -39,8 +40,8 @@ function manageNodes() {
       </optgroup>
     </select>
     <div class="topology-zoom" :class="protocol + '-topology-zoom'" role="group" aria-label="拓扑缩放">
-      <button type="button" :disabled="scale <= MIN_TOPOLOGY_SCALE" aria-label="缩小拓扑" title="缩小" @click="emit('zoom', -0.1)"><UiIcon name="minus" :size="16" /></button>
-      <span>{{ Math.round(scale * 100) }}%</span>
+      <button type="button" :disabled="scale <= (minimum ?? MIN_TOPOLOGY_SCALE)" aria-label="缩小拓扑" title="缩小" @click="emit('zoom', -0.1)"><UiIcon name="minus" :size="16" /></button>
+      <span aria-live="polite" aria-atomic="true">{{ Math.round(scale * 100) }}%</span>
       <button type="button" :disabled="scale >= MAX_TOPOLOGY_SCALE" aria-label="放大拓扑" title="放大" @click="emit('zoom', 0.1)"><UiIcon name="plus" :size="16" /></button>
       <button type="button" aria-label="重置视图，适应全部节点" title="适应全部节点，保留布局" @click="emit('center')"><UiIcon name="fit" :size="16" /></button>
     </div>

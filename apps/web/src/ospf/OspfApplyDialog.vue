@@ -2,12 +2,7 @@
 import FormHeader from "../shared/FormHeader.vue";
 import { nextTick, ref, watch } from "vue";
 
-export interface OspfApplyNode {
-  nodeId: string;
-  name: string;
-  status: "ready" | "applying" | "success" | "failed" | "unknown" | "rolled_back" | "not_attempted";
-  detail?: string;
-}
+import type { OspfApplyNode } from "./deployment-results";
 
 const props = withDefaults(defineProps<{
   open: boolean;
@@ -54,15 +49,19 @@ function close(): void {
     </FormHeader>
     <div class="form-body">
       <div class="ospf-apply-copy">
-        <strong v-if="nodes.length">{{ completed ? '已完成' : '即将更新' }} {{ nodes.length }} 个节点</strong>
+        <strong v-if="nodes.length">{{ completed || error ? '执行结果' : pending ? '正在更新' : '即将更新' }} · {{ nodes.length }} 个节点</strong>
         <strong v-else>仅保存域信息</strong>
         <span v-if="nodes.length">应用会按节点执行检查、部署和重载。失败节点会显示原因并保留当前草稿。</span>
         <span v-else>节点配置没有变化，无需下发或重载 BIRD。</span>
       </div>
-      <div class="ospf-apply-list">
+      <div class="ospf-apply-list" aria-live="polite" :aria-busy="pending">
         <div v-for="node in nodes" :key="node.nodeId" class="ospf-apply-row" :class="`status-${node.status}`">
-          <span class="ospf-apply-node"><i aria-hidden="true" /><strong>{{ node.name }}</strong><small>{{ node.nodeId }}</small></span>
+          <span class="ospf-apply-node"><i aria-hidden="true" /><strong>{{ node.name }}</strong><small>{{ node.nodeId }}<template v-if="node.added || node.removed"> · +{{ node.added }} / −{{ node.removed }} 行</template></small></span>
           <span class="ospf-apply-status">{{ statusLabel[node.status] }}<small v-if="node.detail"> · {{ node.detail }}</small></span>
+          <details v-if="node.diff" class="apply-node-diff">
+            <summary>查看 {{ node.name }} 配置差异</summary>
+            <pre tabindex="0">{{ node.diff }}</pre>
+          </details>
         </div>
       </div>
       <p v-if="error" class="field-error" role="alert">{{ error }}</p>
@@ -75,3 +74,10 @@ function close(): void {
     </div>
   </dialog>
 </template>
+
+<style scoped>
+.ospf-apply-list .ospf-apply-row:has(.apply-node-diff) { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, auto); align-items: center; }
+.apply-node-diff { grid-column: 1 / -1; min-width: 0; font-size: 12px; color: var(--accent); overflow-wrap: anywhere; }
+.apply-node-diff summary { cursor: pointer; padding-block: 6px; }
+.apply-node-diff pre { max-height: 32dvh; padding: 12px; background: var(--code-bg, #101820); color: var(--code-fg, #d6e4ef); border-radius: 6px; overflow: auto; white-space: pre; }
+</style>

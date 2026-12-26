@@ -13,7 +13,7 @@ import type {
 
 import type { ResourceEditKind } from "../shared/events";
 import { useDashboardStore } from "../dashboard/dashboard-store";
-import { nodeConnectionStatus } from "../shared/resource-list";
+import { nodeConnectionStatus, resourcePageLookup } from "../shared/resource-list";
 import { resourceScopeCompactLabel, resourceScopeLabel } from "../shared/resource-scope";
 
 const props = defineProps<{ kind: ResourceEditKind; selectedNodeIds?: string[]; resourceIds?: string[]; reorderDisabled?: boolean }>();
@@ -26,12 +26,23 @@ const { dashboard } = useDashboardStore();
 const inventory = computed<Inventory | null>(() => dashboard.value?.inventory ?? null);
 const nodeNames = computed(() => new Map((inventory.value?.nodes ?? []).map((node) => [node.id, node.name])));
 const defineNames = computed(() => new Map((inventory.value?.defines ?? []).map((resource) => [resource.id, resource.label ?? resource.name])));
-const visibleOrder = computed(() => new Map(props.resourceIds?.map((id, index) => [id, index]) ?? []));
-function visible<T extends { id: string }>(resources: T[] | undefined): T[] {
-  if (!props.resourceIds) return resources ?? [];
-  return (resources ?? []).filter(resource => visibleOrder.value.has(resource.id)).sort((a, b) => visibleOrder.value.get(a.id)! - visibleOrder.value.get(b.id)!);
+const selection = computed(() => new Set(props.selectedNodeIds));
+function visibleRows<T extends { id: string }>(read: () => T[] | undefined) {
+  const resources = computed(read);
+  const lookup = computed(() => resourcePageLookup(resources.value ?? []));
+  return computed(() => lookup.value(props.resourceIds));
 }
-const externalPeers = computed(() => visible((inventory.value?.peers ?? []).filter(peer => !peer.managedBy)));
+const externalPeers = visibleRows(() => inventory.value?.peers.filter(peer => !peer.managedBy));
+const nodes = visibleRows(() => inventory.value?.nodes);
+const defines = visibleRows(() => inventory.value?.defines);
+const staticProtocols = visibleRows(() => inventory.value?.staticProtocols);
+const directProtocols = visibleRows(() => inventory.value?.directProtocols);
+const pipeProtocols = visibleRows(() => inventory.value?.pipeProtocols);
+const kernelProtocols = visibleRows(() => inventory.value?.kernelProtocols);
+const functions = visibleRows(() => inventory.value?.functions);
+const filters = visibleRows(() => inventory.value?.filters);
+const rpki = visibleRows(() => inventory.value?.rpki);
+const sourcePolicies = visibleRows(() => inventory.value?.sourcePolicies);
 const defineOrder = computed(() => new Map((inventory.value?.defines ?? []).map((resource, i) => [resource.id, i + 1])));
 const functionOrder = computed(() => new Map((inventory.value?.functions ?? []).map((resource, i) => [resource.id, i + 1])));
 const nodeHealth = computed(() => new Map((dashboard.value?.health.nodeStatuses ?? []).map(node => [node.nodeId, node])));
@@ -50,13 +61,16 @@ function status(resource: { enabled: boolean }, collection: PolicyCollection): s
 }
 
 // Count distinct consumers using the same references as the editor and preview.
+const policyReferences = computed(() => inventory.value && indexPolicyReferences(inventory.value));
 const referenceCounts = computed(() => {
   const state = inventory.value;
   const collection = kind.value;
   const counts = new Map<string, number>();
   if (!state || (collection !== "defines" && collection !== "functions" && collection !== "filters")) return counts;
-  const references = indexPolicyReferences(state);
-  for (const resource of visible<Inventory[PolicyCollection][number]>(state[collection])) {
+  const references = policyReferences.value;
+  if (!references) return counts;
+  const page = { defines, functions, filters }[collection];
+  for (const resource of page.value) {
     counts.set(resource.id, references(resource, collection).length);
   }
   return counts;
@@ -120,8 +134,8 @@ function sourcePolicySources(resource: SourcePolicyEgress): number {
 <template>
   <template v-if="kind === 'nodes'">
     <tr v-if="!inventory?.nodes.length"><td colspan="6" class="empty-cell">尚无受管节点</td></tr>
-    <tr v-for="node in visible(inventory?.nodes)" v-else :key="node.id" :data-resource-id="node.id">
-      <td><label v-if="node.transport === 'agent'" class="resource-node-select"><input type="checkbox" :checked="props.selectedNodeIds?.includes(node.id) ?? false" :aria-label="`选择节点 ${node.name} 批量升级 Agent`" title="选择此 Agent 节点" @change="emit('toggle-node', node.id)"><strong>{{ node.name }}</strong></label><strong v-else>{{ node.name }}</strong><small :title="node.id">{{ node.id }}</small></td>
+    <tr v-for="node in nodes" v-else :key="node.id" :data-resource-id="node.id">
+      <td><label v-if="node.transport === 'agent'" class="resource-node-select"><input type="checkbox" :checked="selection.has(node.id)" :aria-label="`选择节点 ${node.name} 批量升级 Agent`" title="选择此 Agent 节点" @change="emit('toggle-node', node.id)"><strong>{{ node.name }}</strong></label><strong v-else>{{ node.name }}</strong><small :title="node.id">{{ node.id }}</small></td>
       <td>
         <template v-if="node.transport === 'ssh'">SSH<small>{{ node.sshUser ? `${node.sshUser}@` : "" }}{{ node.sshHost }}:{{ node.sshPort }}</small></template>
         <template v-else-if="node.transport === 'agent'">Agent<small>节点主动连接</small></template>
@@ -147,7 +161,7 @@ function sourcePolicySources(resource: SourcePolicyEgress): number {
 
   <template v-else-if="kind === 'defines'">
     <tr v-if="!inventory?.defines.length"><td colspan="8" class="empty-cell">尚无 Define</td></tr>
-    <tr v-for="resource in visible(inventory?.defines)" v-else :key="resource.id" :data-resource-id="resource.id">
+    <tr v-for="resource in defines" v-else :key="resource.id" :data-resource-id="resource.id">
       <td><strong>{{ resource.label }}</strong><small :title="`${resource.name} · ${resource.id}`">{{ resource.name }} · {{ resource.id }}</small></td>
       <td>{{ defineType(resource) }}</td>
       <td :title="resourceScopeLabel(resource, nodeNames)">{{ resourceScopeCompactLabel(resource, nodeNames) }}</td>
@@ -165,7 +179,7 @@ function sourcePolicySources(resource: SourcePolicyEgress): number {
 
   <template v-else-if="kind === 'statics'">
     <tr v-if="!inventory?.staticProtocols.length"><td colspan="7" class="empty-cell">尚无 Static 资源</td></tr>
-    <tr v-for="resource in visible(inventory?.staticProtocols)" v-else :key="resource.id" :data-resource-id="resource.id">
+    <tr v-for="resource in staticProtocols" v-else :key="resource.id" :data-resource-id="resource.id">
       <td><strong>{{ resource.label }}</strong><small :title="`${resource.name} · ${resource.id}`">{{ resource.name }} · {{ resource.id }}</small></td>
       <td>{{ nodeNames.get(resource.nodeId) ?? resource.nodeId }}</td>
       <td>{{ resource.family === "ipv4" ? "IPv4" : "IPv6" }}</td>
@@ -178,7 +192,7 @@ function sourcePolicySources(resource: SourcePolicyEgress): number {
 
   <template v-else-if="kind === 'directs'">
     <tr v-if="!inventory?.directProtocols.length"><td colspan="6" class="empty-cell">尚无 Direct 资源</td></tr>
-    <tr v-for="resource in visible(inventory?.directProtocols)" v-else :key="resource.id" :data-resource-id="resource.id">
+    <tr v-for="resource in directProtocols" v-else :key="resource.id" :data-resource-id="resource.id">
       <td><strong>{{ resource.label }}</strong><small :title="`${resource.name} · ${resource.id}`">{{ resource.name }} · {{ resource.id }}</small></td>
       <td>{{ nodeNames.get(resource.nodeId) ?? resource.nodeId }}</td>
       <td><code>{{ resource.interfaces.length ? resource.interfaces.join(', ') : '*' }}</code></td>
@@ -190,7 +204,7 @@ function sourcePolicySources(resource: SourcePolicyEgress): number {
 
   <template v-else-if="kind === 'pipes'">
     <tr v-if="!(inventory?.pipeProtocols ?? []).length"><td colspan="7" class="empty-cell">尚无 Pipe 资源。添加 Pipe，在同一节点的两张 BIRD 路由表间传递路由。</td></tr>
-    <tr v-for="resource in visible(inventory?.pipeProtocols)" v-else :key="resource.id" :data-resource-id="resource.id">
+    <tr v-for="resource in pipeProtocols" v-else :key="resource.id" :data-resource-id="resource.id">
       <td><strong>{{ resource.label }}</strong><small :title="`${resource.name} · ${resource.id}`">{{ resource.name }} · {{ resource.id }}</small></td>
       <td :title="resourceScopeLabel(resource, nodeNames)">{{ resourceScopeCompactLabel(resource, nodeNames) }}</td>
       <td>{{ resource.family === 'ipv4' ? 'IPv4' : 'IPv6' }}</td>
@@ -203,7 +217,7 @@ function sourcePolicySources(resource: SourcePolicyEgress): number {
 
   <template v-else-if="kind === 'kernels'">
     <tr v-if="!inventory?.kernelProtocols.length"><td colspan="6" class="empty-cell">尚无 Kernel 资源</td></tr>
-    <tr v-for="resource in visible(inventory?.kernelProtocols)" v-else :key="resource.id" :data-resource-id="resource.id">
+    <tr v-for="resource in kernelProtocols" v-else :key="resource.id" :data-resource-id="resource.id">
       <td><strong>{{ resource.label }}</strong><small :title="`${resource.name} · ${resource.id}`">{{ resource.name }} · {{ resource.id }}</small></td>
       <td :title="resourceScopeLabel(resource, nodeNames)">{{ resourceScopeCompactLabel(resource, nodeNames) }}</td>
       <td>{{ [resource.ipv4 ? 'IPv4' : '', resource.ipv6 ? 'IPv6' : ''].filter(Boolean).join(' / ') }}</td>
@@ -215,7 +229,7 @@ function sourcePolicySources(resource: SourcePolicyEgress): number {
 
   <template v-else-if="kind === 'functions'">
     <tr v-if="!inventory?.functions.length"><td colspan="6" class="empty-cell">尚无 Function</td></tr>
-    <tr v-for="resource in visible(inventory?.functions)" v-else :key="resource.id" :data-resource-id="resource.id">
+    <tr v-for="resource in functions" v-else :key="resource.id" :data-resource-id="resource.id">
       <td><strong>{{ resource.label ?? resource.name }}</strong><small :title="`${resource.name} · ${resource.id}`">{{ resource.name }} · {{ resource.id }}</small></td>
       <td :title="resourceScopeLabel(resource, nodeNames)">{{ resourceScopeCompactLabel(resource, nodeNames) }}</td>
       <td>{{ functionOrder.get(resource.id) }}</td>
@@ -231,7 +245,7 @@ function sourcePolicySources(resource: SourcePolicyEgress): number {
 
   <template v-else-if="kind === 'filters'">
     <tr v-if="!inventory?.filters.length"><td colspan="5" class="empty-cell">尚无 Filter</td></tr>
-    <tr v-for="resource in visible(inventory?.filters)" v-else :key="resource.id" :data-resource-id="resource.id">
+    <tr v-for="resource in filters" v-else :key="resource.id" :data-resource-id="resource.id">
       <td><strong>{{ resource.label ?? resource.name }}</strong><small :title="`${resource.name} · ${resource.id}`">{{ resource.name }} · {{ resource.id }}</small></td>
       <td :title="resourceScopeLabel(resource, nodeNames)">{{ resourceScopeCompactLabel(resource, nodeNames) }}</td>
       <td><span class="resource-state" :class="resource.enabled ? 'enabled' : 'disabled'">{{ status(resource, 'filters') }}</span></td>
@@ -242,7 +256,7 @@ function sourcePolicySources(resource: SourcePolicyEgress): number {
 
   <template v-else-if="kind === 'rpki'">
     <tr v-if="!inventory?.rpki.length"><td colspan="6" class="empty-cell">尚无 RPKI 来源</td></tr>
-    <tr v-for="resource in visible(inventory?.rpki)" v-else :key="resource.id" :data-resource-id="resource.id">
+    <tr v-for="resource in rpki" v-else :key="resource.id" :data-resource-id="resource.id">
       <td><strong>{{ resource.label }}</strong><small :title="`${resource.name} · ${resource.id}`">{{ resource.name }} · {{ resource.id }}</small></td>
       <td>{{ resource.sourceType === "file" ? "本地文件" : `RPKI-RTR · ${resource.remote}` }}</td>
       <td :title="resourceScopeLabel(resource, nodeNames)">{{ resourceScopeCompactLabel(resource, nodeNames) }}</td>
@@ -254,7 +268,7 @@ function sourcePolicySources(resource: SourcePolicyEgress): number {
 
   <template v-else>
     <tr v-if="!(inventory?.sourcePolicies ?? []).length"><td colspan="6" class="empty-cell">尚无源地址出口映射</td></tr>
-    <tr v-for="resource in visible(inventory?.sourcePolicies)" v-else :key="resource.id" :data-resource-id="resource.id">
+    <tr v-for="resource in sourcePolicies" v-else :key="resource.id" :data-resource-id="resource.id">
       <td><strong>{{ resource.label }}</strong><small :title="resource.id">{{ resource.id }}</small></td>
       <td :title="resourceScopeLabel(resource, nodeNames)">{{ resourceScopeCompactLabel(resource, nodeNames) }}</td>
       <td>{{ resource.groups.length }}</td>

@@ -23,7 +23,10 @@ import TopologyControls from "../topology/TopologyControls.vue";
 import OspfRoutePathDialog from "./OspfRoutePathDialog.vue";
 import type { PathNode } from "./route-path";
 import OspfOverview from "./OspfOverview.vue";
-import OspfApplyDialog, { type OspfApplyNode } from "./OspfApplyDialog.vue";
+import OspfPreviewDialog from "./OspfPreviewDialog.vue";
+import { policySummary } from "../sessions/channel-policy";
+import OspfApplyDialog from "./OspfApplyDialog.vue";
+import { deploymentResults, type OspfApplyNode } from "./deployment-results";
 import OspfRuntimeDrawer from "./OspfRuntimeDrawer.vue";
 import OspfInterfaceField from "./OspfInterfaceField.vue";
 import OspfAreaEntries from "./OspfAreaEntries.vue";
@@ -72,7 +75,7 @@ const {
 );
 const runtimeDetailKind = ref<"neighbors" | "routes" | "areas" | null>(null);
 const pathStart = ref<string | null>(null);
-const previewDialog = ref<HTMLDialogElement | null>(null);
+const previewDialog = ref<InstanceType<typeof OspfPreviewDialog> | null>(null);
 function makeDraftDomainId(): string {
   return `ospf_${Array.from(crypto.getRandomValues(new Uint32Array(4)), (value) => value.toString(16).padStart(8, "0")).join("")}`;
 }
@@ -366,7 +369,7 @@ const suppressNodeClickId = ref<string | null>(null);
 const topologyCanvas = useTemplateRef<HTMLElement>("topologyCanvas");
 const {
   scale: topologyScale, position: topologyPosition, center: centerTopologyView,
-  compact: compactMap, zoom: zoomTopology, pointAt, viewportEvents, worldStyle, focusPoint,
+  compact: compactMap, zoom: zoomTopology, pointAt, viewportEvents, minimum: minimumScale, worldStyle, focusPoint,
 } = useTopologyViewport(topologyCanvas, compact => new Map(Object.entries(nodePosition.value)
   .map(([id, point]) => [id, projectPosition(point, compact)])));
 function topologyCanvasPoint(x: number, y: number) {
@@ -411,7 +414,7 @@ function closeRuntimeDetails(): void {
   runtimeDetailKind.value = null;
 }
 function openOspfPreview(): void {
-  previewDialog.value?.showModal();
+  previewDialog.value?.open(selectedNodeId.value);
 }
 function closeOspfPreview(): void {
   previewDialog.value?.close();
@@ -743,11 +746,14 @@ function removeSelectedLink(): void {
   selectDomainInspector();
 }
 function prepareApplyDialog(): void {
-  if (previewDialog.value?.open) closeOspfPreview();
-  const configuredNodeIds = new Set(Object.keys(previewDiffByNode.value).filter(id => previewDiffByNode.value[id]?.checked));
-  applyNodes.value = nodes.value
-    .filter((node) => configuredNodeIds.has(node.id))
-    .map((node) => ({ nodeId: node.id, name: node.name, status: "ready" }));
+  closeOspfPreview();
+  const names = new Map(nodes.value.map(node => [node.id, node.name]));
+  applyNodes.value = Object.entries(previewDiffByNode.value)
+    .filter(([, result]) => result.checked)
+    .map(([nodeId, result]) => ({
+      nodeId, name: names.get(nodeId) ?? nodeId, status: "ready",
+      diff: result.unified, added: result.added, removed: result.removed,
+    }));
   applyDialogError.value = "";
   applyCompleted.value = false;
   applyDialogOpen.value = true;
@@ -760,7 +766,7 @@ function focusRuntime(): void {
   openRuntimeDetails("neighbors");
 }
 async function saveDraftOspf(): Promise<void> {
-  if (ospfActionPending.value || !ospfDomainsReady.value) return;
+  if (ospfActionPending.value || !ospfDomainsReady.value || conflictError.value) return;
   ospfActionPending.value = "draft";
   try {
     const payload = { ...domainPayload(true), mode: "draft" as const };
@@ -819,16 +825,14 @@ async function applyOspf(): Promise<void> {
     ospfDomainName.value = response.domain.name ?? ospfDomainName.value;
     await loadOspfDomains(undefined, true);
     await loadDashboard(selectedNodeId.value || null, dashboard.value?.selectedPeer?.id ?? null).catch(() => dispatchToast("操作已成功，请刷新节点摘要", "error"));
-    const results = new Map((response.deployment?.nodeResults ?? []).filter(item => typeof item.nodeId === "string").map((item) => [item.nodeId, item]));
-    applyNodes.value = applyNodes.value.map((node) => {
-      const result = results.get(node.nodeId);
-      if (!result || result.status === "success") return { ...node, status: "success", detail: response.deployment?.transactionId ? `配置已应用 · ${response.deployment.transactionId}` : "配置已应用" };
-      if (result.status === "unknown") return { ...node, status: "unknown", detail: result.error ?? "结果未知" };
-      if (result.status === "rolled_back" || result.status === "not_attempted" || result.status === "failed") return { ...node, status: result.status, detail: result.error ?? "节点未完成应用" };
-      return { ...node, status: "success", detail: "配置已应用" };
-    });
+    applyNodes.value = deploymentResults(applyNodes.value, response.deployment, "applied");
     applyCompleted.value = true;
-    dispatchToast("OSPF 配置已保存并应用", "success");
+    if (applyNodes.value.some(node => node.status !== "success")) {
+      applyDialogError.value = "配置已保存，部分节点尚未确认成功。请核对节点运行态与部署记录。";
+      dispatchToast(applyDialogError.value);
+    } else {
+      dispatchToast("OSPF 配置已保存并应用", "success");
+    }
   } catch (error) {
     if (needsReconciliation(error)) {
       const saved = await reconcileDomain<OspfDomainListResponse>(
@@ -848,11 +852,7 @@ async function applyOspf(): Promise<void> {
     const outcomeUnknown = error instanceof ApiError && error.unknownOutcome;
     applyCompleted.value = error instanceof ApiError && error.committed;
     const report = error instanceof ApiError ? (error.data as { deployment?: DeploymentReport } | null)?.deployment : undefined;
-    applyNodes.value = applyNodes.value.map(node => {
-      const result = report?.nodeResults?.find(item => item.nodeId === node.nodeId);
-      if (applyCompleted.value) return { ...node, status: "success", detail: message };
-      return { ...node, status: result?.status === "rolled_back" ? "rolled_back" : result?.status === "not_attempted" ? "not_attempted" : result?.status === "unknown" || outcomeUnknown ? "unknown" : "failed", detail: result?.error ?? (result?.status === "rolled_back" ? "已恢复原配置" : result?.status === "not_attempted" ? "本次未下发" : message) };
-    });
+    applyNodes.value = deploymentResults(applyNodes.value, report, outcomeUnknown || applyCompleted.value ? "unknown" : "failed", message);
     dispatchToast(message, "error");
   } finally {
     ospfActionPending.value = null;
@@ -943,6 +943,7 @@ const {
   active: () => props.active,
   ready: () => ospfDomainsReady.value && !conflictError.value,
   pending: () => !!ospfActionPending.value,
+  revision: () => inventoryRevision.value,
   serialize: () => JSON.stringify(domainPayload()),
 });
 const displayedConfigPreview = computed(() => serverPreviewByNode.value[selectedNodeId.value] ?? "");
@@ -1016,11 +1017,10 @@ function openNodeInspector(): void {
   const node = nodes.value.find(item => item.id === selectedNodeId.value) ?? nodes.value[0];
   if (node) selectNode(node);
 }
-function ospfPolicySummary(policy: ChannelPolicy): string {
-  if (policy.mode === "custom") return `Filter · ${availableFilters.value.find(item => item.id === policy.filterId)?.name ?? '尚未选择'}`;
-  const action = policy.formAction === "none" ? "禁止" : policy.formAction === "cidr" ? "指定前缀" : "允许全部";
-  const count = policy.steps.filter(step => step.type === "function").length;
-  return count ? `${count} 个 Function · ${action}` : action;
+function ospfPolicySummary(version: OspfVersion, direction: "import" | "export"): string {
+  const policies = direction === "import" ? ospfImportPolicies : ospfExportPolicies;
+  return policySummary(policies.value[version], direction, availableDefinesForVersion(version),
+    ospfExportDefineIds.value[version], availableFilters.value);
 }
 const { interfacesForNode, interfaceSource, discoveryHint } = useLinkInterfaces(
   () => dashboard.value?.inventory.nodes ?? [],
@@ -1190,11 +1190,17 @@ function handleNodeClick(event: MouseEvent, node: OspfNode): void {
   if (linkConnectMode.value) connection.choose(node.id);
   else selectNode(node);
 }
+function cancelDragOnEscape(event: KeyboardEvent): void {
+  if (event.key === "Escape") cancelNodeDrag();
+}
 function cancelNodeDrag(): void {
   const drag = dragging.value;
   dragging.value = null;
   if (!drag) return;
-  if (drag.moved) nodePosition.value = { ...nodePosition.value, [drag.id]: drag.start };
+  if (drag.moved) {
+    suppressNodeClickId.value = drag.id;
+    nodePosition.value = { ...nodePosition.value, [drag.id]: drag.start };
+  }
   if (drag.target.hasPointerCapture(drag.pointerId)) drag.target.releasePointerCapture(drag.pointerId);
 }
 function stopNodeDrag(event: PointerEvent): void {
@@ -1247,6 +1253,7 @@ async function saveLayout(snapshot: Record<string, OspfNodePosition> = nodePosit
 }
 onMounted(() => {
   window.addEventListener("blur", cancelNodeDrag);
+  window.addEventListener("keydown", cancelDragOnEscape);
 });
 async function loadOspfDomains(saved?: OspfDomainListResponse, preferActive = false): Promise<void> {
   const requestGeneration = ++domainRequestGeneration;
@@ -1313,6 +1320,7 @@ onBeforeUnmount(() => {
   domainRequestGeneration += 1;
   domainAbortController?.abort();
   window.removeEventListener("blur", cancelNodeDrag);
+  window.removeEventListener("keydown", cancelDragOnEscape);
 });
 </script>
 
@@ -1395,7 +1403,10 @@ onBeforeUnmount(() => {
         :from="linkSelectionFromNode?.name" :to="linkSelectionToNode?.name"
         @change="connection.change" @edit="revealAddLinkConfig" @cancel="closeAddLink" />
       <div ref="topologyCanvas" class="ospf-topology-canvas topology-surface"
-        :class="{ 'choosing-endpoint': linkConnectMode, zoomed: topologyScale > 1 }" v-on="viewportEvents">
+        :class="{ 'choosing-endpoint': linkConnectMode, zoomed: topologyScale > 1 }" v-on="viewportEvents"
+          tabindex="0" role="group" aria-label="OSPF 拓扑画布" aria-describedby="ospf-canvas-help"
+          aria-keyshortcuts="ArrowLeft ArrowRight ArrowUp ArrowDown Home 0 - =">
+          <span id="ospf-canvas-help" class="topology-key-help">方向键平移，按住 Shift 加快。加减键缩放，0 或 Home 显示全部节点，Tab 选择节点与操作。</span>
         <div class="ospf-topology-world topology-world" :style="worldStyle">
           <svg :viewBox="`0 0 ${TOPOLOGY_WIDTH} ${TOPOLOGY_HEIGHT}`" role="img" aria-label="OSPF 节点拓扑">
           <g v-for="link in topologyLinks" :key="link.id">
@@ -1485,7 +1496,7 @@ onBeforeUnmount(() => {
           :disabled="!active || !ospfDomainsReady || !!ospfActionPending || !!dragging"
           @choose="connection.port" @connect="connection.connect" />
         </div>
-        <TopologyControls protocol="ospf" :scale="topologyScale" :nodes="nodes" :choosing="linkConnectMode" :first="linkSelectionFromId" :links="linkChoices"
+        <TopologyControls :minimum="minimumScale" protocol="ospf" :scale="topologyScale" :nodes="nodes" :choosing="linkConnectMode" :first="linkSelectionFromId" :links="linkChoices"
           @zoom="zoomTopology" @center="centerTopologyView" @locate="locateNode" @edit="editLink" />
       </div>
       <dialog ref="addLinkPanel" class="form-dialog ospf-add-link" aria-labelledby="ospfCreateLinkTitle" @cancel.prevent="closeAddLink">
@@ -1553,7 +1564,7 @@ onBeforeUnmount(() => {
         class="ospf-runtime ospf-inspector-runtime-summary" aria-label="当前节点运行态摘要">
         <button type="button" class="runtime-summary-card" @click="openRuntimeDetails('neighbors')"><strong>{{ hasSelectedRuntime ? selectedRuntime.neighbors : "—" }}</strong><span>邻居</span></button>
         <button type="button" class="runtime-summary-card" @click="openRuntimeDetails('routes')"><strong>{{ hasSelectedRuntime ? selectedRuntime.routes : "—" }}</strong><span>OSPF 路由</span></button>
-        <button type="button" class="runtime-summary-card" @click="openRuntimeDetails('areas')"><strong>{{ hasSelectedRuntime ? runtimeAreaCount : "—" }}</strong><span>实际 Area</span></button>
+        <button type="button" class="runtime-summary-card" @click="openRuntimeDetails('areas')"><strong>{{ hasSelectedRuntime ? runtimeAreaCount : "未知" }}</strong><span>实际 Area</span></button>
         <p v-if="selectedRuntimeError" class="field-error ospf-runtime-error" role="alert">
           {{ selectedRuntimeError }}
           <button class="secondary-button compact-button" type="button" @click="refreshRuntime">重试</button>
@@ -1805,7 +1816,7 @@ onBeforeUnmount(() => {
             ><small>独立的导入与导出策略</small>
           </div>
           <div class="ospf-policy-grid">
-            <details class="channel-policy-disclosure"><summary><strong>导入策略（Import）</strong><span>{{ ospfPolicySummary(ospfImportPolicies[ospfVersion]) }}</span></summary>
+            <details class="channel-policy-disclosure"><summary><strong>导入策略（Import）</strong><span>{{ ospfPolicySummary(ospfVersion, 'import') }}</span></summary>
             <PolicyEditor
               :key="`${selectedNodeId}-${ospfVersion}-import`"
               :family="ospfVersion === 'ospfv2' ? 'ipv4' : 'ipv6'"
@@ -1818,7 +1829,7 @@ onBeforeUnmount(() => {
               :disabled="!enabled"
               :show-policy-action="false"
               @update:policy="updateImportPolicy(ospfVersion, $event)"
-            /></details><details class="channel-policy-disclosure"><summary><strong>导出策略（Export）</strong><span>{{ ospfPolicySummary(ospfExportPolicies[ospfVersion]) }}</span></summary><PolicyEditor
+            /></details><details class="channel-policy-disclosure"><summary><strong>导出策略（Export）</strong><span>{{ ospfPolicySummary(ospfVersion, 'export') }}</span></summary><PolicyEditor
               :key="`${selectedNodeId}-${ospfVersion}-export`"
               :family="ospfVersion === 'ospfv2' ? 'ipv4' : 'ipv6'"
               direction="export"
@@ -1897,29 +1908,8 @@ onBeforeUnmount(() => {
       @close="closeRuntimeDetails"
       @select-node="selectNode(selectedNode ?? nodes[0]!)"
     />
-    <dialog ref="previewDialog" class="route-dialog ospf-preview-dialog" aria-labelledby="ospfPreviewDialogTitle" @cancel.prevent="closeOspfPreview">
-      <div class="route-dialog-shell">
-        <header class="route-dialog-head">
-          <div><p class="eyebrow">GENERATED CONFIGURATION</p><h2 id="ospfPreviewDialogTitle">OSPF 配置预览</h2><span>{{ selectedNode?.name ?? "当前节点" }} · {{ previewValidated ? "已通过服务端预检" : "服务端生成草稿" }}</span></div>
-          <button class="icon-button" type="button" title="关闭" aria-label="关闭 OSPF 配置预览" @click="closeOspfPreview">×</button>
-        </header>
-        <p v-if="previewError" role="alert" class="field-error">{{ previewError }}</p>
-        <pre class="ospf-preview-fullscreen">{{ displayedConfigPreview }}</pre>
-        <section v-if="Object.keys(previewDiffByNode).length" class="ospf-preview-diff-summary" aria-label="节点配置变更摘要">
-          <h3>节点变更摘要</h3>
-          <div v-for="node in nodes.filter((item) => previewDiffByNode[item.id])" :key="`preview-diff-${node.id}`" class="ospf-preview-diff-row">
-            <strong>{{ node.name }}</strong>
-            <span v-if="!previewDiffByNode[node.id]?.valid" class="field-error">预检失败：{{ previewDiffByNode[node.id]?.error }}</span>
-            <span v-else-if="previewDiffByNode[node.id]?.changed">+{{ previewDiffByNode[node.id]?.added }} / −{{ previewDiffByNode[node.id]?.removed }} 行</span>
-            <span v-else class="field-hint">无配置变化</span>
-          </div>
-        </section>
-        <div v-if="previewValidated" class="dialog-actions ospf-preview-actions">
-          <span class="field-hint">服务端已完成所有受影响节点的预检。</span>
-          <button class="primary-button" type="button" @click="prepareApplyDialog">查看应用计划</button>
-        </div>
-      </div>
-    </dialog>
+    <OspfPreviewDialog ref="previewDialog" :nodes="nodes" :configs="serverPreviewByNode" :diffs="previewDiffByNode"
+      :validated="previewValidated" :error="previewError" @apply="prepareApplyDialog" />
     <OspfApplyDialog
       :open="applyDialogOpen"
       :domain-name="ospfDomainName"

@@ -123,3 +123,34 @@ test("Pipe reconciles a lost create acknowledgement by ID before the next edit",
   expect(h.writes.map(item => item.method)).toEqual(["POST", "PUT"]);
   expect(h.writes.at(-1)?.body).toMatchObject({ inventoryRevision: 8, id: "saved_pipe", label: "新修改" });
 });
+
+test("Pipe runtime retries preserve status, local route filters never requery and editing returns to the same resource", async ({ page }) => {
+  const h = await fixture(page);
+  await page.getByRole("button", { name: "+ 添加 Pipe", exact: true }).click();
+  const editor = page.locator("#pipeDialog");
+  await page.locator("#pipeLabel").fill("业务表");
+  await page.locator("#pipePeerTable").fill("branch4");
+  await editor.getByRole("button", { name: "保存并应用", exact: true }).click();
+  await expect(editor).not.toBeVisible();
+  let queries = 0;
+  page.on("request", request => { if (request.url().includes("/api/pipes/saved_pipe/routes")) queries++; });
+  await page.getByRole("button", { name: "查看 Pipe birdbox_pipe 运行态" }).click();
+  const drawer = page.locator("#pipeRuntimeDialog");
+  await expect(drawer).toContainText("运行中");
+  await expect(drawer).toContainText("198.51.100.0/24");
+  await drawer.getByLabel("筛选已读取的路由").fill("不存在");
+  await expect(drawer).toContainText("本次结果中没有匹配项");
+  await drawer.getByLabel("筛选已读取的路由").fill("original_STATIC 177");
+  await expect(drawer).toContainText("198.51.100.0/24");
+  expect(queries).toBe(1);
+  await page.route("**/api/pipes/*/runtime", route => route.fulfill({ status: 502, json: { error: "检查暂时失败" } }), { times: 1 });
+  await drawer.getByRole("button", { name: "刷新协议状态", exact: true }).click();
+  await expect(drawer).toContainText("下方保留上次结果");
+  await expect(drawer).toContainText("运行中");
+  await drawer.getByRole("button", { name: "刷新协议状态", exact: true }).click();
+  await expect(drawer).not.toContainText("下方保留上次结果");
+  await drawer.getByRole("button", { name: "编辑配置", exact: true }).click();
+  await expect(editor).toBeVisible();
+  await expect(page.locator("#pipePeerTable")).toHaveValue("branch4");
+  expect(h.writes).toHaveLength(1);
+});

@@ -184,3 +184,53 @@ test("OSPF reconciles a lost apply response and permits deletion without another
   expect(h.writes[1].body).toMatchObject({ inventoryRevision: 2, draftSavedAt: null });
   expect(h.errors).toEqual([]);
 });
+
+test('OSPF 拓扑支持键盘缩放与复位，节点和下拉框的方向键不触发画布平移', async ({ page }) => {
+  const h = await fixture(page);
+  const canvas = page.getByRole('group', { name: 'OSPF 拓扑画布' });
+  await canvas.focus();
+  const zoom = canvas.locator('.topology-zoom span');
+  const baseline = await zoom.innerText();
+  await canvas.press('=');
+  await expect(zoom).not.toHaveText(baseline);
+  await canvas.press('0');
+  await expect(zoom).toHaveText(baseline);
+  const card = canvas.locator('.ospf-topology-node').first();
+  await card.focus();
+  const transform = () => canvas.locator('.topology-world').evaluate(el => el.style.transform);
+  const original = await transform();
+  await card.press('ArrowRight');
+  expect(await transform()).toBe(original);
+  await canvas.getByRole('combobox').focus();
+  await page.keyboard.press('-');
+  await expect(zoom).toHaveText(baseline);
+  expect(h.writes).toHaveLength(0);
+  expect(h.errors).toEqual([]);
+});
+
+test('OSPF 逐节点审阅候选和差异，确认前清楚显示变更内容', async ({ page }) => {
+  const h = await fixture(page);
+  await page.locator('.ospf-topology-node').filter({ hasText: 'E2E Router' }).click();
+  const selected = page.locator('.ospf-topology-node.selected');
+  await expect(selected).toContainText('E2E Router');
+  const original = await selected.allTextContents();
+  await page.getByRole('button', { name: '预检配置', exact: true }).click();
+  const preview = page.getByRole('dialog', { name: 'OSPF 配置预览' });
+  await preview.locator('.ospf-preview-diff-row').filter({ hasText: 'E2E Edge' }).click();
+  const source = preview.locator('.ospf-preview-fullscreen');
+  await expect(source).toHaveText('candidate edge');
+  await preview.getByRole('button', { name: '配置差异' }).click();
+  await expect(source).toHaveText('+ candidate');
+  await preview.getByRole('button', { name: '候选配置' }).click();
+  await expect(source).toHaveText('candidate edge');
+  await preview.getByRole('button', { name: '查看应用计划' }).click();
+  const plan = page.locator('.ospf-apply-dialog');
+  const diff = plan.locator('.apply-node-diff').filter({ hasText: 'E2E Edge' });
+  await diff.locator('summary').click();
+  await expect(diff.locator('pre')).toHaveText('+ candidate');
+  await plan.getByRole('button', { name: '取消' }).click();
+  await expect(plan).toBeHidden();
+  expect(await selected.allTextContents()).toEqual(original);
+  expect(h.writes).toHaveLength(0);
+  expect(h.errors).toEqual([]);
+});

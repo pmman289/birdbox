@@ -6,6 +6,7 @@ import type { IbgpDomain, ManagedNode, TopologyPosition } from "@birdbox/contrac
 interface Drag {
   nodeId: string;
   pointerId: number;
+  target: HTMLElement;
   startX: number;
   startY: number;
   origin: TopologyPosition;
@@ -68,7 +69,27 @@ export function useIbgpCanvas(
     }));
   }, 620);
   const { compact, scale, position } = viewport;
-  watch([draft, compact], () => { dragging.value = null; });
+  function cancelDrag(): void {
+    const drag = dragging.value;
+    if (!drag) return;
+    dragging.value = null;
+    if (drag.position) ignoreClick = drag.nodeId;
+    if (drag.target.hasPointerCapture(drag.pointerId)) drag.target.releasePointerCapture(drag.pointerId);
+  }
+  function cancelOnEscape(event: KeyboardEvent) {
+    if (event.key === "Escape") cancelDrag();
+  }
+  watch([draft, compact, blocked], cancelDrag);
+  watch(canvas, (element, _, onCleanup) => {
+    if (!element) return;
+    window.addEventListener("blur", cancelDrag);
+    window.addEventListener("keydown", cancelOnEscape);
+    onCleanup(() => {
+      window.removeEventListener("blur", cancelDrag);
+      window.removeEventListener("keydown", cancelOnEscape);
+      cancelDrag();
+    });
+  });
   watch(draft, () => viewport.center(), { flush: "post" });
 
   function layoutForId(id: string): TopologyPosition {
@@ -83,7 +104,7 @@ export function useIbgpCanvas(
     const origin = layoutForId(nodeId);
     if (!element || !draft.value || blocked() || origin.locked) return;
     dragging.value = {
-      nodeId, pointerId: event.pointerId, origin, position: null,
+      nodeId, target: event.currentTarget as HTMLElement, pointerId: event.pointerId, origin, position: null,
       startX: event.clientX, startY: event.clientY,
     };
     (event.currentTarget as HTMLElement).setPointerCapture(event.pointerId);
@@ -105,8 +126,11 @@ export function useIbgpCanvas(
     const drag = dragging.value;
     if (!drag || drag.pointerId !== event.pointerId) return;
     dragging.value = null;
-    if (!drag.position || event.type !== "pointerup" || !draft.value || blocked()) return;
+    if (!drag.position) return;
+    // Some touch devices send a compatibility click after cancelling a drag.
+    // Suppress it so the editor cannot steal focus and scroll the map away.
     ignoreClick = drag.nodeId;
+    if (event.type !== "pointerup" || !draft.value || blocked()) return;
     const next = savedIbgpPosition(drag.position, compact.value);
     const old = savedIbgpPosition(drag.origin, compact.value);
     if (next.x === old.x && next.y === old.y) return;

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, useId, watch } from "vue";
+import { computed, ref, useId, watch } from "vue";
 
 import type { BgpOptions, BgpSessionType } from "@birdbox/contracts/inventory";
 
@@ -94,10 +94,20 @@ watch([capabilities, () => model.value.localRole], ([enabled, role]) => {
   if (!enabled || !role) model.value.requireRoles = false;
 });
 
+const allowLocalAsInput = ref<HTMLInputElement | null>(null);
+const allowLocalAsText = ref("");
+watch(model, value => {
+  allowLocalAsText.value = String(value.allowLocalAs ?? "");
+  allowLocalAsInput.value?.setCustomValidity("");
+}, { immediate: true });
+
 function updateAllowLocalAs(event: Event): void {
-  const input = (event.currentTarget as HTMLInputElement).value
-    .trim()
-    .toLowerCase();
+  const control = event.currentTarget as HTMLInputElement;
+  allowLocalAsText.value = control.value;
+  const input = control.value.trim().toLowerCase();
+  const valid = !input || input === "all" || (/^\d+$/.test(input) && Number(input) >= 1 && Number(input) <= 255);
+  control.setCustomValidity(valid ? "" : "请输入 1 到 255 的整数或 all");
+  if (!valid) return;
   if (!input) model.value.allowLocalAs = null;
   else if (input === "all") model.value.allowLocalAs = "all";
   else {
@@ -290,7 +300,8 @@ function updateAllowLocalAs(event: Event): void {
           <div class="field">
             <label :for="headingId + '-allowLocalAs'">Allow Local AS</label>
             <input :id="headingId + '-allowLocalAs'"
-              :value="model.allowLocalAs ?? ''"
+              ref="allowLocalAsInput"
+              :value="allowLocalAsText"
               placeholder="次数或 all"
               @input="updateAllowLocalAs"
             />

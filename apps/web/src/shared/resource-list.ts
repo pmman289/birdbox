@@ -52,7 +52,7 @@ export function nodeConnectionStatus(health: Pick<NodeHealthSummary, 'reachable'
 export function resourceListItems(inventory: Inventory | null, kind: ResourceWorkspaceTarget, health: NodeHealthSummary[] = []): ResourceListItem[] {
   if (!inventory) return [];
   const nodeNames = new Map(inventory.nodes.map(node => [node.id, node.name]));
-  const nodeHealth = new Map(health.map(node => [node.nodeId, node]));
+
   const families = (ipv4: boolean, ipv6: boolean): AddressFamily[] => [...(ipv4 ? ['ipv4' as const] : []), ...(ipv6 ? ['ipv6' as const] : [])];
   function item(resource: { id: string; label?: string; name?: string; enabled?: boolean }, index: number, options: Partial<ResourceListItem> = {}, fields: unknown[] = []): ResourceListItem {
     const nodeIds = options.nodeIds ?? null;
@@ -64,22 +64,79 @@ export function resourceListItems(inventory: Inventory | null, kind: ResourceWor
     };
   }
   switch (kind) {
-    case 'nodes': return inventory.nodes.map((node, i) => item(node, i, { nodeIds: [node.id], type: node.transport, status: nodeConnectionStatus(nodeHealth.get(node.id)) }, [node.sshHost, node.sshUser, node.routerId, node.igpAddress, node.listenPort, node.transport]));
-    case 'peers': return inventory.peers.filter(peer => !peer.managedBy).map((peer, i) => item(peer, i, { nodeIds: [peer.nodeId], families: [peer.address.includes(':') ? 'ipv6' : 'ipv4'] }, [peer.address, peer.asn, `AS${peer.asn}`, peer.port]));
-    case 'defines': return inventory.defines.map((resource, i) => item(resource, i, { nodeIds: resource.nodeIds, type: resource.type, families: resource.type === 'expression' ? [] : [resource.type === 'cidr4' ? 'ipv4' : 'ipv6'] }, resource.type === 'expression' ? [resource.value] : resource.entries));
-    case 'statics': return inventory.staticProtocols.map((resource, i) => item(resource, i, { nodeIds: [resource.nodeId], families: [resource.family], type: resource.defineId ? resource.routes?.length ? 'mixed' : 'define' : resource.routes?.length ? 'manual' : 'custom' }, [resource.table?.name, resource.igpTable, inventory.defines.find(define => define.id === resource.defineId)?.label, ...Object.keys(resource.routeActions), ...(resource.routes ?? []).flatMap(route => [route.prefix, route.recursiveVia, ...route.nextHops.flatMap(hop => [hop.address, hop.interface])])]));
-    case 'directs': return inventory.directProtocols.map((resource, i) => item(resource, i, { nodeIds: [resource.nodeId], families: families(resource.ipv4, resource.ipv6) }, resource.interfaces));
-    case 'kernels': return inventory.kernelProtocols.map((resource, i) => item(resource, i, { nodeIds: resource.nodeIds, families: families(resource.ipv4, resource.ipv6) }, [resource.table, resource.tables?.ipv4.name, resource.tables?.ipv6.name]));
-    case 'pipes': return (inventory.pipeProtocols ?? []).map((resource, i) => item(resource, i, { nodeIds: resource.nodeIds, families: [resource.family] }, [resource.table.name, resource.peerTable.name]));
-    case 'functions': return inventory.functions.map((resource, i) => item(resource, i, { nodeIds: resource.nodeIds, type: resource.callable === false ? 'source' : 'callable' }));
-    case 'filters': return inventory.filters.map((resource, i) => item(resource, i, { nodeIds: resource.nodeIds }));
-    case 'rpki': return inventory.rpki.map((resource, i) => item(resource, i, { nodeIds: resource.nodeIds, type: resource.sourceType === 'file' ? 'file' : 'rtr', families: families(Boolean(resource.roa4Table), Boolean(resource.roa6Table)) }, [resource.roa4Table, resource.roa6Table, ...(resource.sourceType === 'file' ? [resource.file4, resource.file6] : [resource.remote])]));
-    case 'sourcePolicies': return (inventory.sourcePolicies ?? []).map((resource, i) => item(resource, i, { nodeIds: resource.nodeIds }, resource.groups.flatMap(group => [group.egressAddress, ...group.sources])));
+    case 'nodes': {
+      const statuses = new Map(health.map(node => [node.nodeId, node]));
+      return inventory.nodes.map((node, i) => item(node, i, {
+        nodeIds: [node.id], type: node.transport, status: nodeConnectionStatus(statuses.get(node.id)),
+      }, [node.sshHost, node.sshUser, node.sshPort, node.routerId, node.igpAddress, node.listenPort, node.transport]));
+    }
+    case 'peers':
+      return inventory.peers.filter(peer => !peer.managedBy).map((peer, i) => item(peer, i, {
+        nodeIds: [peer.nodeId], families: [peer.address.includes(':') ? 'ipv6' : 'ipv4'],
+      }, [peer.address, peer.asn, `AS${peer.asn}`, peer.port]));
+    case 'defines':
+      return inventory.defines.map((resource, i) => {
+        const source = resource.type === 'expression' ? null : resource.entrySource;
+        const fields = resource.type === 'expression' ? [resource.value] : resource.entries;
+        return item(resource, i, {
+          nodeIds: resource.nodeIds, type: resource.type,
+          families: resource.type === 'expression' ? [] : [resource.type === 'cidr4' ? 'ipv4' : 'ipv6'],
+        }, source?.kind === 'irr-as-set'
+          ? [source.asSet, source.server, ...source.databases, ...fields]
+          : fields);
+      });
+    case 'statics': {
+      // Build the dependency index once per inventory projection, never once per row.
+      const defines = new Map(inventory.defines.map(define => [define.id, define]));
+      return inventory.staticProtocols.map((resource, i) => {
+        const define = resource.defineId ? defines.get(resource.defineId) : undefined;
+        const manual = Boolean(resource.routes?.length);
+        return item(resource, i, {
+          nodeIds: [resource.nodeId], families: [resource.family],
+          type: resource.defineId ? manual ? 'mixed' : 'define' : manual ? 'manual' : 'custom',
+        }, [
+          resource.table?.name, resource.igpTable, resource.defineId, define?.label, define?.name,
+          ...Object.keys(resource.routeActions ?? {}),
+          ...(resource.routes ?? []).flatMap(route => [route.prefix, route.recursiveVia, route.type,
+            ...route.nextHops.flatMap(hop => [hop.address, hop.interface])]),
+        ]);
+      });
+    }
+    case 'directs':
+      return inventory.directProtocols.map((resource, i) => item(resource, i, {
+        nodeIds: [resource.nodeId], families: families(resource.ipv4, resource.ipv6),
+      }, resource.interfaces));
+    case 'kernels':
+      return inventory.kernelProtocols.map((resource, i) => item(resource, i, {
+        nodeIds: resource.nodeIds, families: families(resource.ipv4, resource.ipv6),
+      }, [resource.table, resource.tables?.ipv4.name, resource.tables?.ipv6.name]));
+    case 'pipes':
+      return (inventory.pipeProtocols ?? []).map((resource, i) => item(resource, i, {
+        nodeIds: resource.nodeIds, families: [resource.family],
+      }, [resource.table.name, resource.peerTable.name]));
+    case 'functions':
+      return inventory.functions.map((resource, i) => item(resource, i, {
+        nodeIds: resource.nodeIds, type: resource.callable === false ? 'source' : 'callable',
+      }));
+    case 'filters':
+      return inventory.filters.map((resource, i) => item(resource, i, { nodeIds: resource.nodeIds }));
+    case 'rpki':
+      return inventory.rpki.map((resource, i) => item(resource, i, {
+        nodeIds: resource.nodeIds, type: resource.sourceType === 'file' ? 'file' : 'rtr',
+        families: families(Boolean(resource.roa4Table), Boolean(resource.roa6Table)),
+      }, [resource.roa4Table, resource.roa6Table, ...(resource.sourceType === 'file'
+        ? [resource.file4, resource.file6]
+        : [resource.remote, resource.port, resource.localAddress, resource.transport])]));
+    case 'sourcePolicies':
+      return (inventory.sourcePolicies ?? []).map((resource, i) => item(resource, i, {
+        nodeIds: resource.nodeIds,
+      }, resource.groups.flatMap(group => [group.id, group.egressAddress, group.kernelTable, ...group.sources])));
   }
 }
 
 const nameOrder = new Intl.Collator('zh-CN', { numeric: true, sensitivity: 'base' });
 export function filterResourceItems(items: ResourceListItem[], query: ResourceListQuery): ResourceListItem[] {
+  if (query.sort === 'inventory' && !activeResourceFilters(query)) return items;
   const words = query.keyword.trim().toLocaleLowerCase().split(/\s+/).filter(Boolean);
   const result = items.filter(item => words.every(word => item.search.includes(word))
     && (!query.nodeId || (query.nodeId === GLOBAL_SCOPE ? item.nodeIds === null : item.nodeIds === null || item.nodeIds.includes(query.nodeId)))
@@ -105,4 +162,19 @@ export function resourcePageButtons(page: number, pageCount: number): Array<numb
     : [page - 1, page, page + 1];
   const pages = [...new Set([1, pageCount, ...window])].sort((a, b) => a - b);
   return pages.flatMap((value, i) => i && value - pages[i - 1]! > 1 ? [`gap-${value}`, value] : [value]);
+}
+
+/** Build once per collection snapshot. Project page IDs in the requested order
+ * without scanning unrelated rows on every page, sort or selection update. */
+export function resourcePageLookup<T extends { id: string }>(items: T[]) {
+  const byId = new Map(items.map(item => [item.id, item]));
+  return (ids?: readonly string[]): T[] => {
+    if (!ids) return items;
+    const result: T[] = [];
+    for (const id of ids) {
+      const item = byId.get(id);
+      if (item) result.push(item);
+    }
+    return result;
+  };
 }

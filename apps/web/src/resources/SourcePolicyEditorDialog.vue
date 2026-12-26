@@ -430,7 +430,9 @@ function handleCreate(event: CustomEvent<{ kind: string }>): void {
 }
 
 function handleEdit(event: CustomEvent<{ kind: string; id: string }>): void {
-  if (event.detail.kind !== "sourcePolicies" || !canSwitch()) return;
+  if (event.detail.kind !== "sourcePolicies") return;
+  if (dialog.value?.open && editingId.value === event.detail.id) return;
+  if (!canSwitch()) return;
   const resource = inventory.value?.sourcePolicies.find((item) => item.id === event.detail.id) ?? null;
   if (resource) open(resource);
 }
