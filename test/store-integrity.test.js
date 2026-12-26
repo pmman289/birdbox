@@ -155,3 +155,33 @@ test("single-session import keeps actual routes and never substitutes a demonstr
   assert.equal(state.sessions[0].channels.ipv4.exportDefineId, state.defines[0].id);
   assert.equal(state.staticProtocols[0].defineId, state.defines[0].id);
 });
+
+test("legacy import requires an explicit owner on a multi-node controller and can resume after correction", async t => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "birdbox-multi-import-"));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  const db = new MemoryDatabase();
+  const store = createStore(db, dir);
+  const nodes = ["one", "two"].map((id, i) => ({ id, name: id, transport: "agent", routerId: "192.0.2." + (i + 1) }));
+  const session = {
+    name: "external", left: { address: "192.0.2.2", asn: 64500, advertisePrefix: "198.51.100.0/24" },
+    right: { name: "Peer", address: "192.0.2.3", asn: 64501 },
+  };
+  const file = path.join(dir, "session.json");
+  await fs.writeFile(path.join(dir, "nodes.json"), JSON.stringify(nodes));
+  await fs.writeFile(file, JSON.stringify(session));
+  await assert.rejects(store.initialize(), { code: "INVENTORY_LEGACY_SESSION_INVALID" });
+  assert.equal(await db.readState("inventory"), null);
+  assert.equal(await fs.readFile(file, "utf8"), JSON.stringify(session));
+
+  session.left.nodeId = "two";
+  await fs.writeFile(file, JSON.stringify(session));
+  const state = await store.read();
+  for (const collection of [state.sessions, state.peers, state.staticProtocols]) {
+    assert.equal(collection[0].nodeId, "two");
+  }
+  assert.deepEqual(state.defines[0].nodeIds, ["two"]);
+  delete session.left.nodeId;
+  await fs.writeFile(file, JSON.stringify(session));
+  await fs.writeFile(path.join(dir, "nodes.json"), JSON.stringify(nodes.slice(1)));
+  assert.equal((await createStore(new MemoryDatabase(), dir).read()).sessions[0].nodeId, "two");
+});

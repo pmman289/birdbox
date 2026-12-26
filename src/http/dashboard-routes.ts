@@ -22,9 +22,9 @@ export const dashboardRoutes: FastifyPluginAsync<DashboardRoutesOptions> = async
   });
 
   // Health stays available to reconnecting Agents during journal recovery.
+  const unavailable = () => options.stopping?.() || (options.recoveryState?.() ?? "idle") !== "idle";
   app.get("/api/ready", async (_request, reply) => {
-    const recovering = (options.recoveryState?.() ?? "idle") !== "idle";
-    if (options.stopping?.() || recovering || await options.ping() === false) {
+    if (unavailable() || await options.ping() === false || unavailable()) {
       return jsonReply(reply, 503, { status: "unavailable" });
     }
     return jsonReply(reply, 200, { status: "ready" });

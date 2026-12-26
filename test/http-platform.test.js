@@ -281,3 +281,17 @@ test("audit backpressure is bounded, flushable and observable after a failed wri
   await writer.flush();
   assert.equal(calls, 2049);
 });
+
+test("readiness rechecks shutdown and recovery after an in-flight storage probe", async t => {
+  for (const transition of ["stopping", "pending", "failed"]) {
+    let state = "idle";
+    const { get } = await fixture(t, {
+      ping: async () => { state = transition; return true; },
+      stopping: () => state === "stopping",
+      recoveryState: () => state === "stopping" ? "idle" : state,
+    });
+    const response = await get("/api/ready");
+    assert.equal(response.statusCode, 503, transition);
+    assert.deepEqual(response.json(), { status: "unavailable" });
+  }
+});

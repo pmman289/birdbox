@@ -37,6 +37,9 @@ export async function importSeedInventory(nodesPath: string, sessionPath: string
   const legacy = optionalRecord(rawSession);
   const local = optionalRecord(legacy.local ?? legacy.left);
   const remote = optionalRecord(legacy.remote ?? legacy.right);
+  if (local.nodeId == null && nodes.length > 1) {
+    fail(409, "旧会话未指定本端节点。请核对所属节点并补充 local.nodeId 或 left.nodeId，已保留原文件", "INVENTORY_LEGACY_SESSION_INVALID");
+  }
   const node = local.nodeId == null ? nodes[0] : nodes.find(item => item.id === local.nodeId);
   if (!node || !remote.address || !local.advertisePrefix) {
     fail(409, "旧会话缺少匹配的节点、对端或通告前缀，已保留原文件", "INVENTORY_LEGACY_SESSION_INVALID");
