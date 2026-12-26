@@ -24,6 +24,7 @@
     "test:soak": "BIRDBOX_RUN_LONG_E2E=1 playwright test --workers=1 test/e2e/ospf-topology-pressure.spec.ts --grep 一小时",
     "test:visual": "playwright test --config playwright.visual.config.ts",
     "bench:browser": "playwright test --config playwright.bench.config.ts",
+    "bench:server": "BIRDBOX_DOMAIN_BENCH=1 node --import tsx --import ./test/helpers/isolated.js --test --test-concurrency=1 --test-reporter=tap --test-name-pattern='^BIRD (domain performance|runtime pagination)' test/bird-domain-performance.test.js",
     "docs:screenshots": "BIRDBOX_WRITE_DOC_IMAGES=1 playwright test --config playwright.visual.config.ts --project=manual"
   },
   "engines": {

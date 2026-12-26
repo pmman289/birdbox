@@ -5,6 +5,7 @@ import test from "node:test";
 
 import { validateInventory } from "../src/bird-inventory.js";
 import { validateResourceDependencyGraph } from "../src/bird-resource-dependencies.js";
+import { parseRouteDetails } from "../src/bird-runtime-parser.js";
 
 function dependencyChain(count) {
   const functions = Array.from({ length: count }, (_, index) => {
@@ -88,4 +89,25 @@ test("BIRD resolves deep dependencies without exhausting the JavaScript call sta
   assert.doesNotThrow(() => validateResourceDependencyGraph(chain));
   chain.functions[0].source = "function fn_0() { return fn_11999(); }";
   assert.throws(() => validateResourceDependencyGraph(chain), /资源依赖形成循环：Function fn_0 -> Function fn_11999/);
+});
+
+test("BIRD runtime pagination preserves the first, middle, last and empty windows of a 50k-route response", (t) => {
+  const size = 50_000;
+  const limit = 100;
+  const prefix = i => `198.18.${i >>> 8}.${i & 255}/32`;
+  const route = i => `${prefix(i)} unicast [bgp1 10:00:00] * (100)\n  via 192.0.2.1 on eth0\n  BGP.med: ${i}`;
+  const raw = "Table master4:\n" + Array.from({ length: size }, (_, i) => route(i)).join("\n") + "\n";
+  if (process.env.BIRDBOX_DOMAIN_BENCH === "1") t.diagnostic(`Full response size = ${Buffer.byteLength(raw)} bytes`);
+  for (const offset of [0, 1_000, 24_950, 49_911, 50_000]) {
+    const expected = Array.from({ length: Math.min(limit, size - offset) }, (_, i) => ({
+      prefix: prefix(offset + i), summary: "unicast [bgp1 10:00:00] * (100)",
+      details: `via 192.0.2.1 on eth0\n  BGP.med: ${offset + i}`,
+    }));
+    measure(t, `route window offset ${offset}`, () => {
+      const page = parseRouteDetails(raw, "ipv4", limit, offset);
+      assert.equal(page.table, "master4");
+      assert.equal(page.truncated, offset + limit < size);
+      assert.deepEqual(page.routes, expected);
+    });
+  }
 });
