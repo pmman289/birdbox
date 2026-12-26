@@ -67,6 +67,36 @@ test("stdin is separate from command arguments and only known SSH notices are fi
   assert.ok(argumentsSeen.some(arg => /ControlPath=.*cm-%C/.test(arg)));
 });
 
+test("only managed nodes using the same initialized identity can share an SSH master", async () => {
+  const calls = [];
+  const legacy = normalizeNode({ ...remote, sshIdentity: "default", deploymentMode: "legacy" });
+  await withNodeConnections(async () => {
+    const credentials = { identityFile: "/tmp/controller/id", knownHostsFile: "/tmp/controller/known_hosts" };
+    configureManagedSsh(credentials);
+    for (const node of [legacy, remote, remote]) assert.equal((await runOnNode(node, "fixture")).ok, true);
+    configureManagedSsh({ ...credentials, identityFile: "/tmp/controller/other" });
+    await runOnNode(remote, "fixture");
+    configureManagedSsh(credentials);
+    await runOnNode(remote, "fixture");
+    configureManagedSsh({ ...credentials, identityFile: "/tmp/" + "组".repeat(32) + "/id" });
+    await runOnNode(remote, "fixture");
+  }, async (_file, args) => {
+    calls.push(args);
+    return { stdout: "", stderr: "" };
+  });
+  assert.equal(calls.length, 6);
+  const control = calls.map(args => args.find(value => value.startsWith("ControlPath=")));
+  assert.equal(calls[0].at(-2), calls[1].at(-2));
+  assert.equal(control[0], "ControlPath=none");
+  assert.equal(calls[0].includes("-i"), false);
+  assert.match(control[1], /^ControlPath=\/tmp\/controller\/[^/]+-cm-%C$/);
+  assert.equal(control[1], control[2]);
+  assert.notEqual(control[1], control[3]);
+  assert.notEqual(control[1], control[4]);
+  assert.equal(control[5], "ControlPath=none");
+  assert.ok(calls[5].includes("IdentitiesOnly=yes"));
+});
+
 test("SSH include access requires the exact active include and a device protocol", async () => {
   let command;
   const result = await remoteFixture(() => checkIncludeNodeAccess(remote), async (_exe, args) => {

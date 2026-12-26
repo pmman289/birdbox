@@ -1,4 +1,5 @@
 import { AsyncLocalStorage } from "node:async_hooks";
+import { randomBytes } from "node:crypto";
 import path from "node:path";
 
 import { nodeProcess, type NodeProcessError } from "./node-process.js";
@@ -90,6 +91,7 @@ export async function executeNodeRpc(
 interface ManagedSshConfiguration {
   identityFile: string | null;
   knownHostsFile: string | null;
+  controlPath?: string;
 }
 
 const OPENSSH_INFORMATION_LINES = new Set([
@@ -167,12 +169,15 @@ function sshArgs(node: ManagedNode, remoteCommand: string): string[] {
     "-o", "HashKnownHosts=yes",
     "-o", "UpdateHostKeys=yes",
   ];
-  if (managedSshConfiguration.identityFile) {
+  if (node.sshIdentity === "managed" && managedSshConfiguration.controlPath) {
     args.push(
       "-o", "ControlMaster=auto",
       "-o", "ControlPersist=300",
-      "-o", `ControlPath=${path.join(path.dirname(managedSshConfiguration.identityFile), "cm-%C")}`,
+      "-o", `ControlPath=${managedSshConfiguration.controlPath}`,
     );
+  } else {
+    // ControlMaster=no by itself still permits reuse of a configured master.
+    args.push("-o", "ControlMaster=no", "-o", "ControlPath=none");
   }
   if (node.sshPort !== 22) args.push("-p", String(node.sshPort));
   if (node.sshIdentity === "managed") {
@@ -195,9 +200,18 @@ function sshArgs(node: ManagedNode, remoteCommand: string): string[] {
 }
 
 export function configureManagedSsh({ identityFile, knownHostsFile }: { identityFile: string; knownHostsFile: string }): void {
+  const directory = path.dirname(path.resolve(identityFile));
+  // %C identifies the target, not the private key or host-key database.
+  // Allocate a namespace per initialized identity, including after a restart.
+  const prefix = path.join(directory, randomBytes(6).toString("base64url") + "-cm-");
+  // Reserve room for the 40-byte expansion and OpenSSH's temporary ".<16>"
+  // suffix. Long paths still work through a normal, non-multiplexed session.
+  const capacity = process.platform === "linux" ? 108 : 104;
+  const share = Buffer.byteLength(prefix) + 40 + 17 < capacity && !/[\s%$"'#\\]/.test(directory);
   connections().ssh = {
     identityFile: path.resolve(identityFile),
     knownHostsFile: path.resolve(knownHostsFile),
+    ...(share && { controlPath: prefix + "%C" }),
   };
 }
 
