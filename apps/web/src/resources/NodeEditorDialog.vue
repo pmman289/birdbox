@@ -280,6 +280,10 @@ async function generateScript(kind: "setup" | "upgrade" | "reinstall" | "rotate"
   onboardingState.value = "";
   try {
     const result = await api<NodeSetupScriptResponse>(url, { method: "POST", body });
+    if (typeof result?.script !== "string" || !result.script.trim()
+      || (isAgent.value && kind === "setup" && !result.nodeId)) {
+      throw new ApiError("未收到完整的节点脚本，请检查控制器响应", { code: "INVALID_RESPONSE" });
+    }
     setup.value = {
       script: result.script,
       setupScriptUrl: result.setupScriptUrl,
@@ -298,7 +302,10 @@ async function generateScript(kind: "setup" | "upgrade" | "reinstall" | "rotate"
     if (kind === "rotate") {
       review.recordConflict(error);
       const uncertain = error instanceof ApiError && (error.unknownOutcome || !error.status || error.code === "INVALID_RESPONSE");
-      if (uncertain) onboardingStatus.value = "重置结果未确认，请核对 Agent 状态";
+      if (uncertain) {
+        onboardingStatus.value = "重置结果未确认，旧凭据可能已失效，请核对 Agent 状态";
+        resetAgentView(nodeId ?? undefined);
+      }
       dispatchToast(uncertain ? "旧凭据可能已失效。请刷新并核对节点状态，必要时重新生成安装脚本。" :
         error instanceof Error ? error.message : "凭据重置失败", "error");
     } else if (kind === "reinstall") dispatchToast(error instanceof Error ? error.message : "生成重新安装脚本失败", "error");

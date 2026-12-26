@@ -329,3 +329,59 @@ test("links failed changes to an audited request without copying form values or 
   await assert.rejects(api("/api/dashboard"), error => error.requestId === id);
   assert.deepEqual(browser.events.map(event => [event.type, event.detail]), [["birdbox:operation-failed", { id }]]);
 });
+
+test("Peer writes and Agent credential rotation reconcile lost or incomplete receipts once", async t => {
+  const rotate = JSON.stringify({ id: "node1", rotateCredential: true });
+  for (const [method, path, body] of [
+    ["POST", "/api/nodes/node1/peers", "{}"], ["DELETE", "/api/peers/peer1", "{}"],
+    ["PUT", "/api/peers/peer1", "{}"], ["POST", "/api/nodes/setup-script", rotate],
+  ]) {
+    for (const reply of [
+      () => Response.json({ error: "gateway timeout" }, { status: 504 }),
+      () => { throw new TypeError("offline"); },
+      () => new Response(""),
+      () => Response.json({}),
+    ]) {
+      const browser = installBrowserFakes(async () => reply());
+      try {
+        await assert.rejects(api(path, { method, body }), e => e instanceof ApiError && e.unknownOutcome, path);
+        assert.deepEqual(browser.events.filter(e => e.type === "birdbox:unknown-mutation-outcome").map(e => e.detail), [{ path, method }]);
+      } finally { browser.restore(); }
+    }
+  }
+  const browser = installBrowserFakes(async () => Response.json({ script: "# installer", nodeId: "different" }));
+  t.after(() => browser.restore());
+  await assert.rejects(api("/api/nodes/setup-script", { method: "POST", body: rotate }),
+    e => e.code === "INVALID_RESPONSE" && e.unknownOutcome);
+});
+
+test("an uncertain account operation never claims success or starts a deployment refresh", async t => {
+  let send;
+  const browser = installBrowserFakes(async () => send());
+  t.after(() => browser.restore());
+  for (const action of ["logout", "password", "setup", "login", "sessions", "sessions/one"]) {
+    const method = action.startsWith("sessions") ? "DELETE" : "POST";
+    for (send of [
+      () => Response.json({}), () => new Response(""), () => Response.json({ error: "timeout" }, { status: 504 }),
+      () => Response.json({ code: "AUTH_COMMIT_OUTCOME_UNKNOWN" }, { status: 503 }),
+      () => { throw new TypeError("offline"); },
+    ]) {
+      await assert.rejects(api("/api/auth/" + action, { method }), e => e instanceof ApiError && e.unknownOutcome, action);
+    }
+  }
+  assert.equal(browser.events.some(e => e.type === "birdbox:unknown-mutation-outcome"), false);
+});
+
+test("only explicit authentication status can end a console session", async t => {
+  const { readAuthStatus } = await import("../apps/web/src/auth/auth-status.ts");
+  let value;
+  const browser = installBrowserFakes(async () => Response.json(value));
+  t.after(() => browser.restore());
+  for (value of [{}, null, { authenticated: false }, { configured: false, authenticated: true },
+    { configured: "true", authenticated: false }, { configured: true, authenticated: "false" }]) {
+    await assert.rejects(readAuthStatus(), /登录状态响应不完整/);
+  }
+  assert.equal(browser.events.length, 0);
+  value = { configured: true, authenticated: false };
+  assert.deepEqual(await readAuthStatus(), value);
+});

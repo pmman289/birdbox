@@ -2,9 +2,10 @@
 import { nextTick, ref } from "vue";
 import AccountSessions from "../account-sessions/AccountSessions.vue";
 import FormHeader from "../shared/FormHeader.vue";
-import { api } from "../shared/api-client";
+import { api, ApiError } from "../shared/api-client";
 import { dispatchToast } from "../shared/events";
 
+defineProps<{ confirmLogout: () => boolean }>();
 const accountDialog = ref<HTMLDialogElement | null>(null);
 const passwordForm = ref<HTMLFormElement | null>(null);
 const currentPassword = ref("");
@@ -56,7 +57,10 @@ async function changePassword(): Promise<void> {
     clearPasswordForm();
     dispatchToast("管理密码已更新，其他登录会话已注销", "success");
   } catch (error) {
-    passwordError.value = error instanceof Error ? error.message : "管理密码更新失败";
+    if (error instanceof ApiError && error.unknownOutcome) {
+      clearPasswordForm();
+      passwordError.value = "无法确认密码是否已更新。请先核对登录状态，若需要重新登录，请先尝试新密码。";
+    } else passwordError.value = error instanceof Error ? error.message : "管理密码更新失败";
   } finally {
     passwordPending.value = false;
   }
@@ -72,7 +76,7 @@ defineExpose({ open: openAccountSettings });
         管理登录会话与访问密码
       </FormHeader>
       <div class="form-body">
-        <div id="accountSessionsApp"><AccountSessions /></div>
+        <div id="accountSessionsApp"><AccountSessions :confirm-logout="confirmLogout" /></div>
         <section class="password-settings-section" aria-labelledby="changePasswordTitle">
           <h3 id="changePasswordTitle">修改管理密码</h3>
           <div class="dialog-grid account-password-fields">

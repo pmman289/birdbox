@@ -177,3 +177,23 @@ test("node and peer mutations reject conflicting URL identities and return the a
   assert.equal(h.store.revisionOf(await h.store.read()), inventoryRevision);
   assert.deepEqual(h.calls, []);
 });
+
+test("a Peer create can reserve a unique ID and a lost receipt cannot cause a duplicate", async t => {
+  const h = await setupResourceApi(t);
+  const route = "/api/nodes/one/peers";
+  const candidateId = "peer_" + "a".repeat(24);
+  const body = { name: "receipt", address: "198.51.100.10", asn: 64509, candidateId };
+  const send = request => h.request("POST", route, request);
+  for (const id of ["", "peer", "peer_1234", "node_" + "a".repeat(24), null, [candidateId]]) {
+    assert.equal((await send({ ...body, candidateId: id })).statusCode, 400);
+  }
+  const result = await send(body);
+  assert.equal(result.statusCode, 201, result.body);
+  assert.equal(result.json().peer.id, candidateId);
+  const before = await h.store.read();
+  const duplicate = await send({ ...body, name: "changed" });
+  assert.equal(duplicate.statusCode, 409);
+  assert.equal(duplicate.json().code, "STATE_CONFLICT");
+  assert.deepEqual(await h.store.read(), before);
+  assert.equal(before.peers.filter(peer => peer.id === candidateId).length, 1);
+});

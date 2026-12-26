@@ -11,6 +11,7 @@ import type {
 import { dispatchAuthRequired, dispatchToast } from "../shared/events";
 import { api } from "../shared/api-client";
 
+const props = defineProps<{ confirmLogout: () => boolean }>();
 const sessions = ref<AuthSession[]>([]);
 const loading = ref(false);
 const errorMessage = ref("");
@@ -59,7 +60,10 @@ async function loadSessions(): Promise<void> {
   try {
     const result = await api<AuthSessionsResponse>("/api/auth/sessions");
     if (sequence !== loadSequence) return;
-    sessions.value = Array.isArray(result.sessions) ? result.sessions.filter(isAuthSession) : [];
+    if (!Array.isArray(result?.sessions) || !result.sessions.every(isAuthSession)) {
+      throw new Error("登录会话列表不完整，请刷新重试");
+    }
+    sessions.value = result.sessions;
   } catch (error) {
     if (sequence !== loadSequence) return;
     errorMessage.value = errorText(error);
@@ -70,7 +74,7 @@ async function loadSessions(): Promise<void> {
 
 async function revokeSession(session: AuthSession): Promise<void> {
   const prompt = session.current ? "退出当前登录会话？" : "注销这个登录会话？对应设备将需要重新登录。";
-  if (!window.confirm(prompt)) return;
+  if (pendingAction.value || !window.confirm(prompt) || (session.current && !props.confirmLogout())) return;
 
   pendingAction.value = session.id;
   errorMessage.value = "";

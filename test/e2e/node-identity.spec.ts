@@ -64,3 +64,36 @@ test("重置 Agent 凭据需要输入准确的节点 ID，保留草稿并立即�
     await page.request.post("/api/auth/logout");
   }
 });
+
+test("凭据重置遇到网关超时时只核对状态，不提供无效脚本", async ({ page }) => {
+  await signIn(page);
+  const created = await page.request.post("/api/nodes", { data: node });
+  expect(created.status()).toBe(201);
+  try {
+    await page.reload();
+    await page.locator("#resourceWorkspaceTab").click();
+    await page.getByRole("button", { name: "编辑节点 " + node.name }).click();
+    await page.locator("#nodeEditorName").fill("凭据待核对的草稿");
+    let writes = 0;
+    await page.route("**/api/nodes/setup-script", async route => {
+      writes++;
+      const ack = await route.fetch();
+      expect(ack.status()).toBe(200);
+      await route.fulfill({ status: 504, json: { error: "gateway timeout" } });
+    });
+    await page.getByText("重置 Agent 凭据", { exact: true }).click();
+    await page.locator("#credentialResetConfirmation").fill(node.id);
+    const status = page.waitForResponse(res => res.url().endsWith("/api/agent/status"));
+    await page.locator("#resetAgentCredentialButton").click();
+    await status;
+    await expect(page.locator("#nodeOnboardingPanel")).toContainText("旧凭据可能已失效");
+    await expect(page.locator("#nodeSetupGuide")).toHaveCount(0);
+    await expect(page.locator("#nodeEditorName")).toHaveValue("凭据待核对的草稿");
+    await expect(page.getByRole("button", { name: "加载最新版本并对比" })).toBeVisible();
+    expect(writes).toBe(1);
+  } finally {
+    await page.unrouteAll({ behavior: "ignoreErrors" });
+    expect((await page.request.delete("/api/nodes/" + node.id + "?force=true")).status()).toBe(200);
+    await page.request.post("/api/auth/logout");
+  }
+});

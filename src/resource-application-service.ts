@@ -112,7 +112,13 @@ export function createResourceApplicationService(
     },
 
     async createPeer(nodeId, body) {
-      const peer = normalizePeer({ ...body, id: makeId("peer"), nodeId, managedBy: undefined });
+      // An editor can reserve a stable, random identity before its first
+      // request. A later retry must never silently allocate a second peer.
+      const reserved = body.candidateId;
+      if (reserved !== undefined && (typeof reserved !== "string" || !/^peer_[0-9a-f]{24}$/.test(reserved))) {
+        fail(400, "Peer 候选标识格式无效", "PEER_CANDIDATE_INVALID");
+      }
+      const peer = normalizePeer({ ...body, id: reserved ?? makeId("peer"), nodeId, managedBy: undefined });
       const { state, deployment } = await mutateResources((draft, current) => {
         assertInventoryRevision(body, store.revisionOf(current), "Peer");
         findNode(draft, nodeId);

@@ -17,6 +17,7 @@ import { clearFormValidation, presentFormError, validateForm } from "../shared/f
 const dialog = ref<HTMLDialogElement | null>(null);
 const form = ref<HTMLFormElement | null>(null);
 const editingId = ref<string | null>(null);
+let candidateId: string | undefined;
 const nodeId = ref("");
 const pending = ref(false);
 const draft = reactive<Omit<PeerMutationRequest, "asn"> & { asn: number | null }>({ name: "", address: "", asn: null, port: 179 });
@@ -41,6 +42,8 @@ function open(peer: Peer | null): void {
     return;
   }
   review.begin(peer);
+  candidateId = peer ? undefined : "peer_" + Array.from(crypto.getRandomValues(new Uint8Array(12)),
+    value => value.toString(16).padStart(2, "0")).join("");
   editingId.value = peer?.id ?? null;
   nodeId.value = selectedNodeId;
   Object.assign(draft, { name: peer?.name ?? "", address: peer?.address ?? "", asn: peer?.asn ?? null, port: peer?.port ?? 179 });
@@ -56,7 +59,11 @@ function close(): void {
 }
 
 function resolveConflict(useSaved: boolean): void {
-  review.accept(useSaved, open, () => {
+  review.accept(useSaved, open, id => {
+    if (id) {
+      editingId.value = id;
+      nodeId.value = dashboard.value?.inventory.peers.find(item => item.id === id)?.nodeId ?? nodeId.value;
+    }
     if (form.value) clearFormValidation(form.value);
   });
 }
@@ -78,17 +85,15 @@ async function save(): Promise<void> {
     const id = editingId.value;
     const result = await api<PeerMutationResponse>(id ? `/api/peers/${encodeURIComponent(id)}` : `/api/nodes/${encodeURIComponent(nodeId.value)}/peers`, {
       method: id ? "PUT" : "POST",
-      body: JSON.stringify({ ...draft, inventoryRevision: review.revision.value ?? undefined }),
+      body: JSON.stringify({ ...draft, candidateId: id ? undefined : candidateId, inventoryRevision: review.revision.value ?? undefined }),
     });
     await refreshAfterWrite(id ? `Peer 已更新，${result.deployment ? deploymentSummary(result.deployment) : "配置已同步"}` : "Peer 已添加", result.peer.id);
   } catch (error) {
-    if (error instanceof ApiError && (error.committed || (!editing.value && error.unknownOutcome))) {
-      dialog.value?.close();
-      dispatchToast(error.committed ? error.message : "添加 Peer 的结果未知，请核对最新列表后再操作", "error");
-      await loadDashboard(nodeId.value).catch(() => null);
+    review.recordConflict(error, candidateId);
+    if (error instanceof ApiError && (error.committed || error.unknownOutcome)) {
+      dispatchToast(error.committed ? error.message : "Peer 写入结果未确认，请加载最新版本并核对后再操作", "error");
       return;
     }
-    review.recordConflict(error);
     presentFormError(form.value, error, fieldMappings);
   } finally {
     pending.value = false;
@@ -107,7 +112,8 @@ async function remove(): Promise<void> {
     await refreshAfterWrite("Peer 已删除");
   } catch (error) {
     review.recordConflict(error);
-    dispatchToast(error instanceof Error ? error.message : "Peer 删除失败", "error");
+    dispatchToast(error instanceof ApiError && error.unknownOutcome ? "Peer 删除结果未确认，请加载最新版本并核对"
+      : error instanceof Error ? error.message : "Peer 删除失败", "error");
   } finally {
     pending.value = false;
   }

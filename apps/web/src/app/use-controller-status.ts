@@ -2,6 +2,7 @@ import { computed, onBeforeUnmount, onMounted, ref, watch, type Ref } from "vue"
 import type { AuthStatusResponse } from "@birdbox/contracts/auth";
 
 import { api } from "../shared/api-client";
+import { readAuthStatus } from "../auth/auth-status";
 import { dispatchToast } from "../shared/events";
 import {
   loadDashboard, pauseBackgroundReads, refreshDashboardRuntime, refreshOtherNodeHealth, useDashboardStore,
@@ -83,12 +84,15 @@ export function useControllerStatus(
     const last = recovery.value;
     try {
       if (!initial) {
-        const status = await api<AuthStatusResponse>("/api/auth/status");
+        const status = await readAuthStatus();
         if (disposed) return;
         if (!status.authenticated) return expire(status);
       }
-      const state = await api<{ recovery?: Recovery }>("/api/health");
+      const state = await api<{ status: string; recovery?: Recovery }>("/api/health");
       if (disposed) return;
+      if (state?.status !== "ok" || (state.recovery !== undefined && !["idle", "pending", "failed"].includes(state.recovery))) {
+        throw new Error("健康检查响应不完整");
+      }
       recovery.value = state.recovery ?? "idle";
       controllerError.value = "";
       if (last !== "idle" && recovery.value === "idle" && canRead()) {

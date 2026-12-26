@@ -7,6 +7,7 @@ import { api, ApiError } from "../shared/api-client";
 import ThemeToggle from "../shared/ThemeToggle.vue";
 import UiIcon from "../shared/UiIcon.vue";
 import FlightMap from "./FlightMap.vue";
+import { readAuthStatus } from "./auth-status";
 
 defineProps<{ theme: "light" | "dark" }>();
 const emit = defineEmits<{ toggleTheme: [] }>();
@@ -75,11 +76,8 @@ async function initialize(): Promise<void> {
   checking.value = true;
   resetFields();
   try {
-    const status = await api<AuthStatusResponse>("/api/auth/status");
+    const status = await readAuthStatus();
     if (current !== version) return;
-    if (typeof status?.configured !== "boolean" || typeof status.authenticated !== "boolean") {
-      throw new Error("登录状态响应不完整，请检查服务和反向代理。");
-    }
     if (status.authenticated) dispatchAuthenticated();
     else showAuthentication(status);
   } catch (error) {
@@ -126,8 +124,14 @@ async function submit(): Promise<void> {
     dispatchAuthenticated();
   } catch (error) {
     if (current !== version) return;
-    if (setupMode.value && error instanceof ApiError && error.status === 409) {
+    if (error instanceof ApiError && (error.unknownOutcome || (setupMode.value && error.status === 409))) {
+      const wasSetup = setupMode.value;
       await initialize();
+      if (error.unknownOutcome && visible.value && !connectionError.value) {
+        errorMessage.value = wasSetup && !setupMode.value
+          ? "管理密码已设置。请使用刚才设置的密码登录。"
+          : "上次请求未收到确认，已重新核对登录状态，请检查后再继续。";
+      }
       return;
     }
     errorMessage.value = errorText(error);

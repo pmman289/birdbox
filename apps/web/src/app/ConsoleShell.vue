@@ -51,8 +51,12 @@ async function reconcile(committed: boolean): Promise<void> {
     : "请求结果未知，已刷新库存和节点状态", "");
 }
 
+function confirmLogout(): boolean {
+  return confirmLeaveSession() && ibgp.value?.confirmLeave(true) !== false && ospf.value?.confirmLogout() !== false;
+}
+
 async function logout(): Promise<void> {
-  if (!confirmLeaveSession() || ibgp.value?.confirmLeave(true) === false || ospf.value?.confirmLogout() === false) return;
+  if (!confirmLogout()) return;
   try {
     await api("/api/auth/logout", { method: "POST" });
     emit("leave");
@@ -188,7 +192,7 @@ onBeforeUnmount(() => {
   <div id="routeDetailsApp"><RouteDetailsDialog /></div>
   <div id="protocolDetailsApp"><ProtocolDetailsDialog /></div>
   <div id="routePathApp"><RoutePathDialog /></div>
-  <AccountDialog ref="account" />
+  <AccountDialog ref="account" :confirm-logout="confirmLogout" />
 
   <dialog id="mutationWaitDialog" ref="mutationDialog" class="mutation-wait-dialog"
     aria-labelledby="mutationWaitTitle" aria-describedby="mutationWaitDetail" @cancel.prevent>
