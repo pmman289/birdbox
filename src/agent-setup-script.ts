@@ -5,6 +5,7 @@ import { fail } from "./errors.js";
 import { includeChecks } from "./bird-include.js";
 import { birdIncludeTransaction, setupPreamble, shellSingleQuote } from "./setup-script-common.js";
 import { backupAgent, installGuard } from "./agent-setup-script-transaction.js";
+import { agentOwnershipGuard } from "./agent-setup-script-identity.js";
 
 export function ensureAgentControllerUrl(value: string, env: NodeJS.ProcessEnv = process.env): void {
   let loopback: boolean;
@@ -73,7 +74,6 @@ function verifiedDownload(baseUrl: string): string {
 }
 AGENT_URL=${shellSingleQuote(`${baseUrl}/api/agent/releases/latest/download`)}"?arch=$AGENT_ARCH"
 CHECKSUM_URL=${shellSingleQuote(`${baseUrl}/api/agent/releases/latest/checksum`)}"?arch=$AGENT_ARCH"
-${installGuard}
 TMP=$(mktemp /usr/local/bin/.birdbox-agent.XXXXXX)
 CHECKSUM_TMP=$(mktemp /usr/local/bin/.birdbox-checksum.XXXXXX)
 download "$AGENT_URL" "$TMP"
@@ -198,6 +198,7 @@ export function prepareAgentSetup(
 ) {
   if (node.deploymentMode !== "include") fail(400, "Agent 安装只支持 Include 模式", "AGENT_INCLUDE_REQUIRED");
   const { includeLine, script } = setupPreamble(node, requirements);
+  const ownership = agentOwnershipGuard(node.id);
   const migration = existingInclude ? [
     'test -f "$GENERATED_CONFIG" && test ! -L "$GENERATED_CONFIG" || { echo "请先按节点运维文档拆分旧主配置，准备普通文件 $GENERATED_CONFIG" >&2; exit 1; }',
     ...includeChecks(node),
@@ -207,7 +208,7 @@ export function prepareAgentSetup(
     includeLine,
     script: `${script}
 ${migration}
-for REQUIRED_COMMAND in birdc awk sed tr mktemp chmod cp mv ln ls chgrp mkdir rm wc; do
+for REQUIRED_COMMAND in birdc awk sed tr mktemp chmod cp mv ln ls chgrp mkdir rmdir rm wc; do
   command -v "$REQUIRED_COMMAND" >/dev/null 2>&1 || { echo "缺少 $REQUIRED_COMMAND 命令" >&2; exit 1; }
 done
 if [ "$IS_OPENWRT" -eq 1 ] && [ -r /etc/rc.common ]; then
@@ -218,9 +219,12 @@ else
   echo '未找到 systemd 或 OpenWrt procd 服务管理器' >&2; exit 1
 fi
 ${detectArchitecture}
+${installGuard}
+${ownership}
 mkdir -p /usr/local/bin
 ${verifiedDownload(baseUrl)}
 
+require_agent_owner
 ${prepareInclude}
 
 # An existing SSH installation may own /etc/birdbox. Keep root service
@@ -229,9 +233,7 @@ safe_env_dir() {
   test ! -L /etc/birdbox || return 1
   if [ ! -e /etc/birdbox ]; then mkdir /etc/birdbox || return 1; fi
   test -d /etc/birdbox || return 1
-  LC_ALL=C ls -ldn /etc/birdbox | awk '
-    NR == 1 { ok = ($3 == 0 && substr($1,6,1) != "w" && substr($1,9,1) != "w") }
-    END { exit !ok }'
+  trusted_agent_path /etc/birdbox
 }
 if safe_env_dir; then
   ENV_FILE=/etc/birdbox/agent.env
@@ -256,8 +258,10 @@ ${serviceFiles}
 
 ${backupAgent}
 ${birdIncludeTransaction}
+require_agent_owner
 apply_bird_include${existingInclude ? " existing" : ""}
 
+require_agent_owner
 ${startService}
 `,
   });

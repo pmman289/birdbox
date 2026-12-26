@@ -13,6 +13,8 @@ WAS_RUNNING=0
 WAS_ENABLED=0
 COMMITTED=0
 RESTORE_FAILED=0
+AGENT_INSTALL_LOCK=/var/run/birdbox-agent.install.lock
+AGENT_LOCK_HELD=0
 
 backup_file() {
   if [ -L "$1" ] || { [ -e "$1" ] && [ ! -f "$1" ]; }; then
@@ -88,6 +90,9 @@ cleanup() {
   for STAGED in "$TMP" "$CHECKSUM_TMP" "$ENV_TMP" "$SERVICE_TMP"; do
     if [ -n "$STAGED" ]; then rm -f "$STAGED"; fi
   done
+  if [ "$AGENT_LOCK_HELD" -eq 1 ]; then
+    rmdir "$AGENT_INSTALL_LOCK" || echo "请检查本机 Agent 安装锁：$AGENT_INSTALL_LOCK" >&2
+  fi
   if [ "$RESTORE_FAILED" -ne 0 ]; then
     echo "安装回滚未完成，请检查 Agent 服务、BIRD 主配置及保留的备份" >&2
     exit 1
