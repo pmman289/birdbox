@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 
+import { defaultBgpOptions, defaultChannel } from "../apps/web/src/sessions/session-draft.ts";
 import { ApiError, api, invalidateApiSession } from "../apps/web/src/shared/api-client.ts";
 import { readCommittedState, reconcileDomain } from "../apps/web/src/shared/reconcile-write.ts";
 
@@ -278,13 +279,15 @@ test("gateway JSON without a controller result cannot confirm a failed write", a
 
 test("domain reconciliation only reads, retries an unchanged revision, and stops on expiry or other writes", async t => {
   const calls = [];
+  const domain = { id: "core", name: "Core", nodeConfigs: [], links: [], layout: {} };
+  const empty = { domains: [], drafts: {}, inventory: { ospfDomains: [] } };
   const responses = [
-    { inventoryRevision: 1, matchesPreview: false, domains: [] },
-    { inventoryRevision: 2, matchesPreview: true, domains: [{ id: "core" }] },
+    { ...empty, inventoryRevision: 1, matchesPreview: false },
+    { inventoryRevision: 2, matchesPreview: true, domains: [domain], drafts: {}, inventory: { ospfDomains: [domain] } },
     { inventoryRevision: 2, matchesPreview: false, domains: [] },
     { inventoryRevision: 1, matchesPreview: null, domains: [] },
-    { inventoryRevision: 2, domains: [], drafts: { core: {} } },
-    { inventoryRevision: 2, domains: [], drafts: {} },
+    { ...empty, inventoryRevision: 2, drafts: { core: {} } },
+    { ...empty, inventoryRevision: 2 },
   ];
   const browser = installBrowserFakes(async (path, options) => {
     calls.push([path, options.method ?? "GET"]);
@@ -307,6 +310,25 @@ test("domain reconciliation only reads, retries an unchanged revision, and stops
     ...Array(2).fill(["/api/ospf", "GET"]),
   ]);
   assert.deepEqual(browser.events, []);
+});
+
+test("incomplete lists, strings and unadvanced revisions cannot confirm writes after disconnection", async t => {
+  const domain = { id: "core", name: "Core", nodeConfigs: [], links: [], layout: {} };
+  const full = { inventoryRevision: 2, matchesPreview: true, domains: [domain], drafts: {}, inventory: { ospfDomains: [domain] } };
+  let response;
+  const browser = installBrowserFakes(async () => Response.json(response));
+  t.after(browser.restore);
+  const read = action => reconcileDomain("/api/ospf", "core", 1, action, new AbortController().signal);
+  for (const patch of [{ inventoryRevision: 1 }, { matchesPreview: "false" }, { inventory: {} }, { domains: [{ id: "core" }] }]) {
+    response = { ...full, ...patch };
+    assert.equal(await read({ kind: "apply", previewId: "v" }), null);
+  }
+  for (response of [{ domains: [] }, { inventoryRevision: 2, domains: [] }, { ...full, domains: [] }]) {
+    assert.equal(await read({ kind: "delete" }), null);
+  }
+  response = { inventoryRevision: 1, domains: [], drafts: {}, inventory: { ospfDomains: [] } };
+  assert.equal(await read({ kind: "delete" }), null);
+  assert.deepEqual(await read({ kind: "delete", draftOnly: true }), response);
 });
 
 test("a stale editor cannot accept a late match or continue retrying after it closes", async t => {
@@ -409,13 +431,13 @@ test("2xx alone never confirms a write to a node, protocol, draft, layout or sel
   const skipped = { applied: false, nodeIds: [], nodes: [], sessions: [] };
   const ospf = { id: "domain", name: "OSPF", nodeConfigs: [], links: [], layout: {} };
   const ibgp = { id: "domain", name: "iBGP", asn: 64512, members: [], adjacencies: [], layout: {} };
-  const draft = { ...revision, domain: ospf, draft: true, deployment: skipped };
+  const draft = { ...revision, domain: ospf, draft: true, deployment: skipped, savedAt: "2026-12-26T00:00:01Z" };
   const discard = { ...revision, draft: true, deletedDraftId: ospf.id, deployment: skipped, inventory: { ospfDomains: [] } };
   const applied = { ...revision, domain: ospf, inventory: { ospfDomains: [ospf] }, deployment };
   const mesh = { ...revision, domain: ibgp, inventory: { ibgpDomains: [ibgp] }, deployment };
   const session = {
     id: "s1", nodeId: "r1", peerId: "p1", enabled: true, protocolName: "external",
-    localAsn: 64512, localPort: 179, localAddress: null, sessionType: "ebgp", bgp: {}, channels: { ipv4: {}, ipv6: {} },
+    localAsn: 64512, localPort: 179, localAddress: null, sessionType: "ebgp", bgp: defaultBgpOptions(), channels: { ipv4: defaultChannel(), ipv6: defaultChannel() },
   };
   const connected = {
     ...revision, applied: true, enabled: true, established: false, session, config: "cfg", sessionConfig: "s", events: [],
@@ -444,7 +466,7 @@ test("2xx alone never confirms a write to a node, protocol, draft, layout or sel
     ["/api/nodes/r1/peers", "POST", { candidateId: "p1" }, { ...revision, deployment, peer: { id: "p1", nodeId: "r1" }, inventory: { peers: [{ id: "p1", nodeId: "r1" }] } },
       [{ ...revision, peer: { id: "p2", nodeId: "r1" } }, { ...revision, peer: { id: "p1", nodeId: "r3" } }]],
     ["/api/ospf/domain", "PUT", { ...revision, mode: "draft" }, draft, [
-      { ...draft, draft: false }, { ...draft, domain: { id: "domain" } }, { ...draft, domain: { ...ospf, id: "other" } },
+      { ...draft, savedAt: null }, { ...draft, draft: false }, { ...draft, domain: { id: "domain" } }, { ...draft, domain: { ...ospf, id: "other" } },
       { ...draft, deployment }, { ...draft, inventoryRevision: 8 },
     ]],
     ["/api/ospf/domain", "DELETE", { ...revision, draftOnly: true }, discard,
@@ -467,6 +489,8 @@ test("2xx alone never confirms a write to a node, protocol, draft, layout or sel
       { ...connected, session: { id: "s1", nodeId: "r1", peerId: "p1" } }, { ...connected, enabled: false },
       { ...connected, deployment }, { ...connected, deployment: undefined }, { ...connected, deployment: skipped },
       { ...connected, sessionConfig: undefined }, { ...connected, session: { ...session, channels: {} } },
+      { ...connected, session: { ...session, channels: { ipv4: {}, ipv6: {} } } },
+      { ...connected, session: { ...session, localAsn: 64513 } }, { ...connected, session: { ...session, bgp: {} } },
     ]],
     ["/api/sessions/s1", "DELETE", base, { ...revision, inventory: { sessions: [] }, deployment },
       [{ ...revision, inventory: { sessions: [] } }, { ...revision, inventory: { sessions: [] }, deployment: skipped }]],
@@ -498,9 +522,14 @@ test("2xx alone never confirms a write to a node, protocol, draft, layout or sel
       [{ ...confirmation, confirmed: false }, { ...confirmation, taskId: "task_2" }, { ...confirmation, inventoryRevision: 8 }]],
     ["/api/pipes/one", "DELETE", {}, { ...revision, deployment, inventory: { pipeProtocols: [] } },
       [{ ...revision, inventory: { pipeProtocols: [{ id: "one" }] } }]],
-    ["/api/agent/nodes/r1/upgrade", "POST", {}, { ok: true, stdout: "", stderr: "" }, [{ ok: false }]],
+    ["/api/agent/nodes/r1/upgrade", "POST", {},
+      { nodeId: "r1", taskId: "upgrade_1", targetVersion: "new", stage: "replaced", ok: true, stdout: "", stderr: "" },
+      [{ ok: false }, { ok: true, stdout: "", stderr: "" },
+        { nodeId: "r2", taskId: "upgrade_1", targetVersion: "new", stage: "replaced", ok: true, stdout: "", stderr: "" }]],
     ["/api/agent/upgrades/batch", "POST", { nodes: [{ nodeId: "r1" }] },
-      { job: { id: "j", status: "running", items: [{ nodeId: "r1", status: "running" }] } },
+      { job: { id: "j", targetVersion: "new", status: "running", currentNodeId: "r1", createdAt: "2026-02-01T12:00:00Z",
+        startedAt: "2026-02-01T12:00:00Z", finishedAt: null, items: [{ nodeId: "r1", targetVersion: "new", status: "running",
+          runningVersion: null, verifyUntil: null, startedAt: "2026-02-01T12:00:00Z", finishedAt: null, error: null }] } },
       [{ job: { id: "j", status: "running", items: [{ nodeId: "r2", status: "running" }] } }]],
   ];
   for (const [path, method, body, valid, invalid] of cases) {

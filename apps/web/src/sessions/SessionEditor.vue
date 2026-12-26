@@ -27,6 +27,7 @@ import NullableNumberInput from "../shared/NullableNumberInput.vue";
 import OptionalTextInput from "../shared/OptionalTextInput.vue";
 import ProtocolWorkflow from "../shared/ProtocolWorkflow.vue";
 import { api, ApiError } from "../shared/api-client";
+import { matchingSession, text } from "../shared/receipt-shapes";
 import { needsReconciliation, readCommittedState } from "../shared/reconcile-write";
 import { dispatchToast } from "../shared/events";
 import BgpOptionsEditor from "./BgpOptionsEditor.vue";
@@ -321,11 +322,12 @@ async function performPreview(silent = false): Promise<boolean> {
       autoPreviewQueued = true;
       return false;
     }
-    if (!result.valid || !result.validation?.ok) {
+    if (result.valid !== true || result.validation?.ok !== true) {
       throw new Error(result.validation?.stderr || result.validation?.stdout || "节点预检未通过");
     }
-    if (!result.previewId || !result.candidateHash || result.inventoryRevision !== inventoryRevision.value ||
-      result.session?.nodeId !== payload.nodeId || result.session.peerId !== payload.peerId) {
+    if (!text(result.previewId) || !text(result.candidateHash) || result.inventoryRevision !== inventoryRevision.value ||
+      !matchingSession(result.session, payload) || typeof result.diff !== "string" || typeof result.config !== "string"
+      || typeof result.sessionConfig !== "string" || !Array.isArray(result.events)) {
       throw new Error("未取得当前会话的完整预检结果，请重新预检。");
     }
     updateDashboardPreview(result.config, result.events, result.session.protocolName, result.sessionConfig);
@@ -556,7 +558,9 @@ watch(draftSignature, () => {
 });
 
 watch(hasConflict, blocked => {
-  if (!blocked) return;
+  // A clean, hidden editor will adopt the latest dashboard when reopened.
+  // An edited or disputed session must retain its original comparison point.
+  if (!blocked || (!props.active && !dirty.value && !stateConflict.value && !applyPending.value)) return;
   stateConflict.value = true;
   inventoryRevision.value = null;
   reviewedPreview.value = null;
@@ -579,7 +583,7 @@ watch([contextKey, () => props.active], ([key], [previousKey]) => {
   if (key !== previousKey) stateConflict.value = false;
   comparison.value = null;
   policyActionContext.value = null;
-  if (props.active && !dirty.value) resetDraft();
+  if (props.active && !dirty.value && !stateConflict.value) resetDraft();
   reviewedPreview.value = null;
   if (autoPreviewTimer !== null) window.clearTimeout(autoPreviewTimer);
   autoPreviewTimer = null;

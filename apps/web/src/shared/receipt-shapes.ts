@@ -69,21 +69,35 @@ export function validDomain(kind: string, domain: unknown, id: unknown): domain 
       object(pair) && text(pair.id) && text(pair.leftNodeId) && text(pair.rightNodeId));
 }
 
+function validChannel(value: unknown) {
+  if (!object(value) || typeof value.enabled !== "boolean") return false;
+  return [value.importPolicy, value.exportPolicy].every(policy => object(policy) && text(policy.mode)
+    && Array.isArray(policy.steps) && policy.steps.every(step => object(step) && text(step.type)))
+    && [value.importLimit, value.receiveLimit, value.exportLimit].every(limit => object(limit) && text(limit.action));
+}
+
+/** Apply reuses the reviewed session, so reject a partial or unrelated
+ * candidate before it can become a draft or open the confirmation dialog. */
+export function matchingSession(session: unknown, request: Fields): session is Fields & { id: string } {
+  return matchesId(session, request.id) && text(session.nodeId) && session.nodeId === request.nodeId
+    && text(session.peerId) && session.peerId === request.peerId
+    && session.enabled === (request.enabled !== false) && session.sessionType === "ebgp"
+    && text(session.protocolName) && (!text(request.protocolName) || session.protocolName === request.protocolName.trim())
+    && positiveInteger(session.localAsn) && session.localAsn === request.localAsn
+    && positiveInteger(session.localPort) && session.localPort === request.localPort
+    && (session.localAddress === null || text(session.localAddress))
+    && object(session.bgp) && text(session.bgp.connectionMode) && text(session.bgp.authentication)
+    && object(session.channels) && validChannel(session.channels.ipv4) && validChannel(session.channels.ipv6);
+}
+
 export function sessionReceipt(data: Fields, request: Fields, deployment: DeploymentReport): boolean {
   const { session } = data;
-  if (data.applied !== true || !matchesId(session, request.id)
-      || !text(session.nodeId) || session.nodeId !== request.nodeId
-      || !text(session.peerId) || session.peerId !== request.peerId) return false;
+  if (data.applied !== true || !matchingSession(session, request)) return false;
   // An unchanged session can have no router work. When a node was targeted,
   // the controller also lists its sessions in the deployment report.
   if (deployment.nodeIds.length && (deployment.nodeIds.length !== 1 || deployment.nodeIds[0] !== session.nodeId
       || !deployment.sessions.some(item => item.id === session.id && item.nodeId === session.nodeId
         && item.protocolName === session.protocolName))) return false;
-  return data.enabled === session.enabled && session.enabled === (request.enabled !== false)
-    && data.established === false && session.sessionType === "ebgp" && text(session.protocolName)
-    && (!text(request.protocolName) || session.protocolName === request.protocolName.trim())
-    && positiveInteger(session.localAsn) && positiveInteger(session.localPort)
-    && (session.localAddress === null || text(session.localAddress))
-    && object(session.bgp) && object(session.channels) && object(session.channels.ipv4) && object(session.channels.ipv6)
+  return data.enabled === session.enabled && data.established === false
     && typeof data.config === "string" && typeof data.sessionConfig === "string" && Array.isArray(data.events);
 }
