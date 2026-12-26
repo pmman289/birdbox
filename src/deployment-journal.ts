@@ -27,6 +27,10 @@ export interface ActiveDeploymentJournal {
   rollbackTargets: DeploymentTarget[];
   /** The forward stage confirmed a deployment-specific rollback marker. */
   rollbackPreparedNodeIds?: string[];
+  /** Rules on these nodes have a separate checkpoint keyed by this ID. */
+  ruleTransactionNodeIds?: string[];
+  /** The Agent explicitly confirmed that its rule mutation never started. */
+  rulesNotStartedNodeIds?: string[];
   /** Persist successful rollbacks by retaining only unresolved node IDs here. */
   pendingRollbackNodeIds?: string[];
   resync?: true;
@@ -106,6 +110,9 @@ export function readDeploymentJournal(value: unknown): DeploymentJournal {
     return value;
   };
   const prepared = checkedSubset(active.rollbackPreparedNodeIds);
+  const transactions = checkedSubset(active.ruleTransactionNodeIds);
+  const untouched = checkedSubset(active.rulesNotStartedNodeIds);
+  if (untouched && active.direction !== "rollback") throw new Error("部署恢复日志中的未执行规则标记不合法");
   const pending = checkedSubset(active.pendingRollbackNodeIds);
   if (pending && (!pending.length || active.direction !== "rollback")) throw new Error("部署恢复日志的重试节点不合法");
   const locks = active.lockedNodeIds ?? [];
@@ -120,6 +127,8 @@ export function readDeploymentJournal(value: unknown): DeploymentJournal {
       ...(beforeRevision !== undefined && { beforeRevision }),
       ...(rollbackCursorRevision !== undefined && { rollbackCursorRevision }),
       ...(prepared !== undefined && { rollbackPreparedNodeIds: prepared }),
+      ...(transactions !== undefined && { ruleTransactionNodeIds: transactions }),
+      ...(untouched !== undefined && { rulesNotStartedNodeIds: untouched }),
       ...(pending !== undefined && { pendingRollbackNodeIds: pending }),
       ...(active.resync === true && { resync: true }),
       forwardTargets, rollbackTargets, lockedNodeIds: uniqueNodeIds(locks, [...ids], removedNodeIds(before, after)).sort(),

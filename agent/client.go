@@ -185,7 +185,7 @@ func (c *Client) Register(ctx context.Context, version string) error {
 		OK      *bool `json:"ok"`
 		Version *int  `json:"protocolVersion"`
 	}
-	capabilities := []string{"system.info", "system.interfaces", "network.ip_rules", "network.ip_rules.inspect", "bird.inspect", "bird.validate", "bird.stage", "bird.apply", "bird.rollback", "bird.protocol", "bird.routes", "bird.protocol_state", "bird.ospf", "bird.access", "agent.self_upgrade", "task.large_payload", "task.delivery_ack"}
+	capabilities := []string{"system.info", "system.interfaces", "network.ip_rules", "network.ip_rules.inspect", ruleTransactionMethod, "bird.inspect", "bird.validate", "bird.stage", "bird.apply", "bird.rollback", "bird.protocol", "bird.routes", "bird.protocol_state", "bird.ospf", "bird.access", "agent.self_upgrade", "task.large_payload", "task.delivery_ack"}
 	if strings.EqualFold(strings.TrimSpace(os.Getenv("BIRDBOX_AGENT_LEGACY_EXEC")), "enabled") {
 		capabilities = append(capabilities, "legacy.exec")
 	}

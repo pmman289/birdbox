@@ -2,6 +2,7 @@ import type { NodeCommandResponse } from "../packages/contracts/src/api.js";
 
 export const AGENT_PROTOCOL_VERSION = 1;
 export const DELIVERY_ACK_CAPABILITY = "task.delivery_ack";
+export const RULE_TRANSACTION_METHOD = "network.ip_rules.transaction";
 export const MAX_TASK_PARAMETER_BYTES = 16 * 1024 * 1024;
 export const MAX_RESULT_BYTES = 20 * 1024 * 1024;
 export const AGENT_ID = /^[A-Za-z0-9_-]{1,128}$/;
@@ -40,7 +41,7 @@ const READ_METHODS = new Set([
 ]);
 
 export const AGENT_METHODS: ReadonlySet<string> = new Set([
-  ...READ_METHODS, "network.ip_rules", "bird.validate", "bird.stage", "bird.apply",
+  ...READ_METHODS, "network.ip_rules", RULE_TRANSACTION_METHOD, "bird.validate", "bird.stage", "bird.apply",
   "bird.rollback", "bird.protocol_state", "legacy.exec", "agent.self_upgrade",
 ]);
 
@@ -53,7 +54,7 @@ export function incompatibleTask(
   agent: { capabilities: string[]; agentVersion: string }, method: string, parameterBytes: number,
 ): string | null {
   // Before capabilities were added, a missing/empty list meant "unknown".
-  if (agent.capabilities.length && !agent.capabilities.includes(method)) {
+  if ((agent.capabilities.length || method === RULE_TRANSACTION_METHOD) && !agent.capabilities.includes(method)) {
     return `当前 Agent 版本（${agent.agentVersion}）不支持 ${method}，请先升级 Agent`;
   }
   if (parameterBytes > 1_900_000 && !agent.capabilities.includes("task.large_payload")) {

@@ -129,6 +129,10 @@ export function withNodeConnections<Result>(operation: () => Result, runNodeProc
 /** Install the controller-side broker used by nodes configured with transport=agent. */
 export function configureAgentBroker(broker: AgentBroker | null): void { connections().agentBroker = broker; }
 
+export function agentSupports(nodeId: string, method: string): boolean {
+  return connections().agentBroker?.status?.(nodeId)?.capabilities?.includes(method) === true;
+}
+
 function commandStderr(node: ManagedNode, value: unknown): string {
   const stderr = String(value ?? "").replace(/\r\n/g, "\n");
   if (node.transport !== "ssh") return stderr.trim();

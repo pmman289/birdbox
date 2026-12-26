@@ -50,9 +50,22 @@ export class DeploymentRecords {
   setLegacyDirection(id: string, direction: DeploymentDirection): Promise<void> {
     return this.#change(id, active => {
       if (active.beforeRevision !== undefined) throw new Error("新部署只能在库存事务中改变恢复方向");
-      if (direction === "forward" && active.pendingRollbackNodeIds) throw new Error("节点仍待回滚，拒绝切换到提交方向");
+      if (direction === "forward" && (active.pendingRollbackNodeIds || active.rulesNotStartedNodeIds)) throw new Error("节点仍待回滚，拒绝切换到提交方向");
       return { ...active, direction };
     });
+  }
+
+  async rememberUntouchedRules(plan: ActiveDeploymentJournal, nodeId: string): Promise<void> {
+    try {
+      await this.#change(plan.id, active => {
+        if (active.direction !== "rollback") throw new Error("部署恢复日志方向已改变");
+        return { ...active, rulesNotStartedNodeIds: [...new Set([...(active.rulesNotStartedNodeIds ?? []), nodeId])] };
+      });
+    } catch (error) {
+      // A transactional Agent still knows that its local marker is untouched.
+      // The in-memory rollback can proceed without touching any rules.
+      logger.error("记录未执行的规则下发失败", { deploymentId: plan.id, nodeId, ...errorContext(error) });
+    }
   }
 
   clear(plan: ActiveDeploymentJournal): Promise<void> {

@@ -5,6 +5,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"strconv"
@@ -77,6 +78,10 @@ func ipRuleArgs(action string, rule ipRuleInput) []string {
 }
 
 func networkIPRulesTask(parent context.Context, params map[string]any, r result) result {
+	return newIPRuleManager(r.NodeID).task(parent, params, r, false)
+}
+
+func (m ipRuleManager) task(parent context.Context, params map[string]any, r result, transactional bool) result {
 	removed, okRemoved := params["removeRules"].([]any)
 	desired, okDesired := params["rules"].([]any)
 	if !okRemoved || !okDesired || len(removed) > maxManagedIPRules || len(desired) > maxManagedIPRules {
@@ -104,15 +109,30 @@ func networkIPRulesTask(parent context.Context, params map[string]any, r result)
 		r.Stderr, r.Code = err.Error(), "INVALID_IP_RULE"
 		return r
 	}
-	manager := newIPRuleManager(r.NodeID)
 	unlock, err := lockIPRules(parent)
 	if err != nil {
 		r.Stderr, r.Code = err.Error(), "TIMEOUT"
 		return r
 	}
 	defer unlock()
-	if err := manager.apply(parent, remove, rules); err != nil {
+	if transactional {
+		id, _ := params["deploymentId"].(string)
+		direction, _ := params["direction"].(string)
+		saved, savedOK := params["useSavedRules"].(bool)
+		if !validRuleTransactionID(id) || direction != "forward" && direction != "rollback" ||
+			params["useSavedRules"] != nil && !savedOK || saved && len(remove) != 0 {
+			r.Stderr, r.Code = "invalid rule deployment parameters", "INVALID_IP_RULES"
+			return r
+		}
+		err = m.transact(parent, id, direction, remove, rules, saved)
+	} else {
+		err = m.apply(parent, remove, rules)
+	}
+	if err != nil {
 		r.Stderr, r.Code = err.Error(), "IP_RULES_FAILED"
+		if errors.As(err, &ipRulesUnchanged{}) {
+			r.Code = "IP_RULES_NOT_STARTED"
+		}
 		return r
 	}
 	r.OK, r.Stdout = true, "IPv4 policy rules applied and saved for restart recovery"

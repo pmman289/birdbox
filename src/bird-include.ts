@@ -6,6 +6,7 @@ const AGENT_FILES = new Set([
   "/etc/birdbox/agent.env", "/etc/birdbox-agent.env", "/usr/local/bin/birdbox-agent", "/usr/local/bin/birdbox-agent.prev",
   "/etc/init.d/birdbox-agent", "/etc/systemd/system/birdbox-agent.service",
   "/etc/birdbox/source-policy-rules.json", "/etc/birdbox-source-policy-rules.json",
+  "/etc/birdbox/source-policy-rules.json.transaction", "/etc/birdbox-source-policy-rules.json.transaction",
 ]);
 const TRANSACTION_SUFFIXES = new Set([
   ".candidate", ".switch", ".rollback", ".rollback.id", ".rollback.json", ".rollback.missing",

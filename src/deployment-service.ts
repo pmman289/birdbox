@@ -20,7 +20,7 @@ import type { NodeConfigBundle } from "./config-bundle.js";
 import { SshTargets, sshFileLocks } from "./ssh-targets.js";
 import { errorContext, logger } from "./logger.js";
 import { deploymentSteps, replayForward, replayRollback, type DeploymentStep } from "./deployment-replay.js";
-import { deploySourcePolicyRules } from "./source-policy-deployment.js";
+import { deploySourcePolicyRules, planRuleTransaction, RulesNotStarted } from "./source-policy-deployment.js";
 
 import {
   removedNodeIds,
@@ -220,7 +220,10 @@ export class DeploymentService {
     if (hooks.resync) plan.resync = true;
     const steps = deploymentSteps(plan, "forward", hooks.onlyChanges);
     const targets = new SshTargets(after, before);
-    for (const step of steps) targets.check(step.node, step.config);
+    for (const step of steps) {
+      targets.check(step.node, step.config);
+      if (step.rules && planRuleTransaction(step.rules)) (plan.ruleTransactionNodeIds ??= []).push(step.node.id);
+    }
     const ids = steps.map(step => step.node.id);
     if (ids.length !== plan.forwardTargets.length) {
       const included = new Set(ids);
@@ -304,7 +307,16 @@ export class DeploymentService {
           }
           if (rules) {
             attempt.rulesStarted = true;
-            await deploySourcePolicyRules(rules, "forward");
+            try {
+              await deploySourcePolicyRules(rules, "forward", plan);
+            } catch (error) {
+              if (error instanceof RulesNotStarted) {
+                attempt.rulesStarted = false;
+                await this.#records.rememberUntouchedRules(plan, node.id);
+                if (!bird) attempted.pop();
+              }
+              throw error;
+            }
           }
           if (hooks.apply) {
             attempt.hookStarted = true;
@@ -398,7 +410,7 @@ export class DeploymentService {
       }
       if (rules && rulesStarted) {
         try {
-          await deploySourcePolicyRules(rules, "rollback");
+          await deploySourcePolicyRules(rules, "rollback", plan);
         } catch (error) {
           result.code = errorCode(error);
           failures.push(error instanceof Error ? error.message : "系统规则回滚失败");

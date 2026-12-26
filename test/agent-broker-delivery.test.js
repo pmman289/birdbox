@@ -143,3 +143,15 @@ test("credential corruption and duplicates never activate a partial cache or ove
     assert.deepEqual((await database.readState(key)).value, value);
   }
 });
+
+test("transactional rule changes require explicit support on admission and after reconnect", async t => {
+  const { broker, nodeId, register } = await setup(t);
+  const method = "network.ip_rules.transaction";
+  await register([]);
+  assert.equal((await broker.dispatch(nodeId, method)).code, "AGENT_UPGRADE_REQUIRED");
+  await register([method]);
+  const pending = broker.dispatch(nodeId, method);
+  await register([]);
+  assert.equal((await pending).code, "AGENT_UPGRADE_REQUIRED");
+  assert.equal(broker.stats().pending, 0);
+});

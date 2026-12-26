@@ -39,7 +39,7 @@ POST 请求使用 UTF-8 JSON 对象和 `Authorization: Bearer <token>`。为兼�
 | --- | --- | --- |
 | 只读 | `system.info`、`system.interfaces`、`network.ip_rules.inspect`、`bird.inspect`、`bird.access`、`bird.protocol`、`bird.routes`、`bird.ospf` | 可与另一任务重叠。每 3 秒携任务 ID 查询是否取消 |
 | 校验与暂存 | `bird.validate`、`bird.stage` | 写候选文件，独占节点变更槽位。可通过心跳取消 |
-| 变更 | `bird.apply`、`bird.rollback`、`bird.protocol_state`、`network.ip_rules`、`agent.self_upgrade` | 同节点串行。每 15 秒普通心跳，浏览器断开后继续执行到完成或截止 |
+| 变更 | `bird.apply`、`bird.rollback`、`bird.protocol_state`、`network.ip_rules`、`network.ip_rules.transaction`、`agent.self_upgrade` | 同节点串行。每 15 秒普通心跳，浏览器断开后继续执行到完成或截止 |
 | 兼容 | `legacy.exec` | 仅用于显式开启兼容模式的旧部署。生产控制器与节点都需开启，默认关闭 |
 
 主控对单节点最多保留 32 个任务，其中后台读取最多 8 个。每个节点最多同时挂起两个空闲轮询。单项参数最多 16 MiB，节点待处理参数合计最多 64 MiB，单个控制器最多 256 MiB。任务入队时固定参数快照。节点重新注册会关闭旧的空闲轮询，重新校验待投递任务的能力，取消尚未开始的旧架构升级。任务尚未投递到 Agent 时，变更任务优先于读请求。
@@ -64,3 +64,13 @@ Go Agent 保持一个长轮询，最多同时处理两个任务。轮询线程�
 部署暂存写入配置与资源清单的指纹。应用前保存每个活动路径的类型和恢复摘要。重复应用会核对原始备份和当前内容，已回滚的事务拒绝迟到应用。旧版没有指纹或摘要的恢复记录仍按原格式校验。预检不会覆盖经活动软链接手工编辑的版本。版本与资源子目录不能重定向到符号链接。
 
 IPv4 源策略规则先读取系统现状，发现非受管规则占用优先级时拒绝写入。仅添加缺失项和移除过期或重复项。首次接管时，现有匹配规则作为失败恢复基线。变更前将清理范围和此前状态持久化，中断后按快照恢复。详情见[源策略路由](source-policy-routing.md)。
+
+## 源策略规则事务
+
+只有注册时明确声明 `network.ip_rules.transaction` 的 Agent 才会使用该方法。控制器在部署日志中固定协议，重连后继续校验能力。未声明该能力的旧节点仍使用 `network.ip_rules` 和逆向规则列表。旧协议无法区分节点上原有的匹配规则与本次新建的规则，首次接管前建议先升级 Agent。
+
+事务请求包含 `deploymentId`、`direction`、`removeRules` 和 `rules`。前向操作使用 `forward`，回滚使用 `rollback`，两个列表和可选的 `useSavedRules` 在两个方向保持一致。Agent 在系统规则快照旁的 `.transaction` 文件中记录请求指纹和切换前状态，保留最近 128 个已结束或已替代的部署 ID。首次接管没有快照时，以实际匹配的规则为恢复基线。若后续库存提交失败，回滚会恢复这些规则，并撤销本次新增的启动恢复记录。
+
+预检确认没有更改系统规则和启动快照时，Agent 以 `IP_RULES_NOT_STARTED` 拒绝本次写入。控制器记录这一事实，保留同节点的 BIRD 回滚，跳过规则撤销。对于超时、回执丢失或旧版 `IP_RULES_FAILED`，控制器仍尝试恢复，不能只凭诊断文本推断规则未变。
+
+每个规则列表最多 4096 条。旧库存超限时，先把候选范围缩减到上限以内。支持事务的 Agent 可以使用 `useSavedRules` 和空的 `removeRules`，以本机有效且没有待恢复变更的持久化快照确定清理范围。没有有效快照时停止下发，请先核对目标节点和原快照。不要通过截断列表或清空快照跳过检查。

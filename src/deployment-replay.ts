@@ -41,7 +41,7 @@ export async function replayForward(plan: ActiveDeploymentJournal): Promise<void
   for (const target of targets) owners.check(target.node, target.config);
   for (const target of targets) if (target.bird) await stage(target, plan.id);
   for (const target of targets) if (target.bird) await apply(target, plan.id);
-  for (const target of targets) if (target.rules) await deploySourcePolicyRules(target.rules, "forward");
+  for (const target of targets) if (target.rules) await deploySourcePolicyRules(target.rules, "forward", plan);
 }
 
 /** Each rollback is independent. An offline node must not keep healthy nodes
@@ -49,6 +49,7 @@ export async function replayForward(plan: ActiveDeploymentJournal): Promise<void
 export async function replayRollback(plan: ActiveDeploymentJournal, scope?: ReadonlySet<string>): Promise<Map<string, string>> {
   const failures = new Map<string, string>();
   const prepared = new Set(plan.rollbackPreparedNodeIds);
+  const untouched = new Set(plan.rulesNotStartedNodeIds);
   const pending = plan.pendingRollbackNodeIds && new Set(plan.pendingRollbackNodeIds);
   const original = new Map(plan.forwardTargets.map(target => [target.node.id, target]));
   const previous = new Set(plan.before.nodes.map(node => node.id));
@@ -88,7 +89,7 @@ export async function replayRollback(plan: ActiveDeploymentJournal, scope?: Read
           await apply(target, plan.id);
         }
       }
-      if (target.rules) await deploySourcePolicyRules(target.rules, "rollback");
+      if (target.rules && !untouched.has(id)) await deploySourcePolicyRules(target.rules, "rollback", plan);
     } catch (cause) {
       failures.set(id, cause instanceof Error ? cause.message : "节点回滚失败");
     }

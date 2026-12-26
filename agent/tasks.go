@@ -49,6 +49,9 @@ func (c *Client) executeTask(parent context.Context, t task) result {
 	if t.Method == "network.ip_rules" {
 		return networkIPRulesTask(parent, t.Params, r)
 	}
+	if t.Method == ruleTransactionMethod {
+		return newIPRuleManager(t.NodeID).task(parent, t.Params, r, true)
+	}
 	if t.Method == "network.ip_rules.inspect" {
 		return inspectIPRulesTask(parent, t.Params, r)
 	}

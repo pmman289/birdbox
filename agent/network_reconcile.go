@@ -116,7 +116,20 @@ func (m ipRuleManager) execute(ctx context.Context, p rulePlan) error {
 	return ctx.Err()
 }
 
+// Only the preflight of a new forward operation may certify that the kernel
+// and its committed restart snapshot are untouched. A retry of a transaction
+// that already obtained a checkpoint has an uncertain previous outcome.
+type ipRulesUnchanged struct{ error }
+
+func (e ipRulesUnchanged) Unwrap() error { return e.error }
+
 func (m ipRuleManager) apply(ctx context.Context, remove, desired []ipRuleInput) error {
+	return m.reconcile(ctx, remove, desired, nil)
+}
+
+type saveRuleBaseline func(previous ipRuleState, first bool) error
+
+func (m ipRuleManager) reconcile(ctx context.Context, remove, desired []ipRuleInput, prepare saveRuleBaseline) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -135,7 +148,7 @@ func (m ipRuleManager) apply(ctx context.Context, remove, desired []ipRuleInput)
 	cleanup := uniqueIPRules(previous.Cleanup, previous.Rules, remove, desired)
 	plan, err := m.plan(ctx, cleanup, desired)
 	if err != nil {
-		return err
+		return ipRulesUnchanged{err}
 	}
 	if first {
 		// An SSH migration may already have matching rules but no Agent snapshot.
@@ -145,6 +158,11 @@ func (m ipRuleManager) apply(ctx context.Context, remove, desired []ipRuleInput)
 	committed := ipRuleState{Version: 1, NodeID: m.nodeID, Rules: desired}
 	if err := ctx.Err(); err != nil {
 		return err
+	}
+	if prepare != nil {
+		if err := prepare(previous, first); err != nil {
+			return ipRulesUnchanged{err}
+		}
 	}
 	if plan.empty() {
 		if !first && len(previous.Cleanup) == 0 && slices.Equal(previous.Rules, desired) {

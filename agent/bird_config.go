@@ -125,13 +125,17 @@ func checkReservedPaths(main, generated, socket string) error {
 			if main == file || socket == file || managedBirdPath(file, generated) {
 				return fmt.Errorf("BIRD path overlaps %s", setting)
 			}
+			if tx := file + ruleTransactionSuffix; setting == "BIRDBOX_IP_RULES_STATE_PATH" && (main == tx || socket == tx || managedBirdPath(tx, generated)) {
+				return fmt.Errorf("BIRD path overlaps the policy rule transaction")
+			}
 		}
 	}
 	for _, file := range []string{main, generated, socket} {
 		switch file {
 		case "/", "/etc/birdbox/agent.env", "/etc/birdbox-agent.env", "/usr/local/bin/birdbox-agent", "/usr/local/bin/birdbox-agent.prev",
 			"/etc/init.d/birdbox-agent", "/etc/systemd/system/birdbox-agent.service",
-			"/etc/birdbox/source-policy-rules.json", "/etc/" + fallbackIPRuleFile:
+			"/etc/birdbox/source-policy-rules.json", "/etc/" + fallbackIPRuleFile,
+			"/etc/birdbox/source-policy-rules.json" + ruleTransactionSuffix, "/etc/" + fallbackIPRuleFile + ruleTransactionSuffix:
 			return fmt.Errorf("BIRD file cannot use a reserved Agent path")
 		}
 	}
