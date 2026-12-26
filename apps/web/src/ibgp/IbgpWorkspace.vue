@@ -31,6 +31,7 @@ import { dispatchToast } from "../shared/events";
 import { cloneReactive } from "../shared/clone-reactive";
 import { uniqueBirdName } from "../shared/resource-names";
 import { canvasMembers, configuredDomain, setMemberAddress } from "./domain-draft";
+import { ibgpNeighborAddress } from "@birdbox/contracts/ibgp-address";
 import { useIbgpCanvas } from "./use-ibgp-canvas";
 import IbgpCandidatePreview from "./IbgpCandidatePreview.vue";
 import ProtocolWorkflow from "../shared/ProtocolWorkflow.vue";
@@ -178,13 +179,15 @@ function peerForSide(side: "left" | "right"): Peer | null {
   );
   const remoteNode = nodes.value.find((node) => node.id === remoteNodeId);
   if (!remote) return null;
+  const remoteSession = sessionDrafts.value[remoteSessionId];
+  const localAddress = session.localAddress ?? domain.members.find(member => member.nodeId === session.nodeId)?.address ?? "";
   return {
     id: session.peerId,
     nodeId: session.nodeId,
     name: remoteNode?.name ?? remoteNodeId,
-    address: remote.address,
+    address: ibgpNeighborAddress(remoteSession?.localAddress ?? remote.address, localAddress, session.bgp.interface),
     asn: domain.asn,
-    port: sessionDrafts.value[remoteSessionId]?.localPort ?? remoteNode?.listenPort ?? 179,
+    port: remoteSession?.localPort ?? remoteNode?.listenPort ?? 179,
     managedBy: session.managedBy,
   };
 }

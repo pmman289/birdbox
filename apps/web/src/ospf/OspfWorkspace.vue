@@ -13,7 +13,7 @@ import {
   groupParallelLinks, nodePairKey, topologyLines,
   TOPOLOGY_HEIGHT, TOPOLOGY_WIDTH,
 } from "./topology-geometry";
-import { domainLink, domainSelection, editorLink, readDomains, rebaseDomain, type DomainSnapshot, type EditorLink as OspfLink } from "./domain-draft";
+import { deleteDomainPrompt, domainLink, domainSelection, editorLink, readDomains, rebaseDomain, type DomainSnapshot, type EditorLink as OspfLink } from "./domain-draft";
 import { defaultProtocolOptions, domainSignature, emptyInterfaceOptions } from "./domain-signature";
 import { useOspfPreview } from "./use-ospf-preview";
 import { useOspfCanvas } from "./use-ospf-canvas";
@@ -31,14 +31,13 @@ import { useOspfChanges } from "./use-ospf-changes";
 import { useOspfDomainList } from "./use-ospf-domain-list";
 import OspfRuntimeDrawer from "./OspfRuntimeDrawer.vue";
 import OspfInterfaceField from "./OspfInterfaceField.vue";
-import OspfAreaEntries from "./OspfAreaEntries.vue";
+import OspfAreaEditor from "./OspfAreaEditor.vue";
+import { domainAreaCount, planAreaRemoval } from "./area-draft";
 import OspfVirtualLinks from "./OspfVirtualLinks.vue";
 import OspfPasswordFields from "./OspfPasswordFields.vue";
 import type {
   ChannelPolicy,
   PolicyDefine,
-  PolicyFilter,
-  PolicyFunction,
   OspfVersion,
   OspfNodeConfig,
   OspfInterfaceOptions,
@@ -91,9 +90,16 @@ function makeDraftDomainId(): string {
 }
 const draftDomainId = ref(makeDraftDomainId());
 const ospfActionPending = ref<"preview" | "draft" | "save" | null>(null);
+// A dashboard refresh can be newer or older than the open domain. Keep the
+// node list, policy pickers and interface discovery on the reviewed revision.
+// Only legacy controllers omit the inventory on their domain list.
+const currentInventory = computed(() => {
+  const snapshot = domainSnapshot.value?.inventory;
+  return snapshot?.nodes ? snapshot : dashboard.value?.inventory;
+});
 const nodes = computed<OspfNode[]>(
   () =>
-    dashboard.value?.inventory.nodes.map((node) => ({
+    currentInventory.value?.nodes.map((node) => ({
       id: node.id,
       name: node.name,
       routerId: node.routerId,
@@ -119,7 +125,7 @@ type OspfInspectorTarget =
   | { kind: "domain" }
   | { kind: "node"; nodeId: string }
   | { kind: "link"; linkId: string }
-  | { kind: "area"; areaId: string };
+  | { kind: "area"; areaId: string | null };
 const inspectorTarget = ref<OspfInspectorTarget>({ kind: "domain" });
 const showNodePanel = computed(() => ["domain", "node"].includes(inspectorTarget.value.kind));
 const inspectorElement = ref<HTMLElement | null>(null);
@@ -129,7 +135,7 @@ async function revealInspector(): Promise<void> {
   inspector?.querySelector<HTMLElement>(".ospf-inspector-body")?.scrollTo({ top: 0 });
   if (window.matchMedia("(max-width: 760px)").matches) inspector?.scrollIntoView({ block: "start" });
 }
-const selectedAreaId = ref<string | null>(null);
+const selectedAreaId = computed(() => inspectorTarget.value.kind === "area" ? inspectorTarget.value.areaId : null);
 const enabledVersions = ref<OspfVersion[]>(["ospfv2"]);
 const enabled = ref(true);
 const routerId = ref("172.20.177.7");
@@ -144,28 +150,32 @@ const configuredAreas = computed(() => [...new Set([
   ...Object.keys(areaOptions.value),
   ...virtualLinks.value.map((link) => link.area),
 ])].sort());
-function ensureAreaOptions(area: string): OspfAreaOptions {
-  if (!areaOptions.value[area]) areaOptions.value = { ...areaOptions.value, [area]: {} };
-  return areaOptions.value[area]!;
+const selectedMember = computed(() => !!selectedNodeId.value && !!nodeConfigs.value[selectedNodeId.value]);
+const areaCount = computed(() => domainAreaCount(memberDrafts.value, links.value));
+function joinDomain(): void {
+  if (!selectedNodeId.value || selectedMember.value) return;
+  enabled.value = true;
+  saveSelectedNodeConfig();
 }
 function addArea(): void {
-  const candidates = Array.from({ length: 254 }, (_, index) => `0.0.${Math.floor(index / 254)}.${index + 1}`);
-  const area = candidates.find((candidate) => !configuredAreas.value.includes(candidate)) ?? `10.0.0.${configuredAreas.value.length + 1}`;
+  if (!selectedMember.value) return;
+  const used = new Set(configuredAreas.value);
+  let index = 1;
+  const id = () => [index >>> 24, (index >>> 16) & 255, (index >>> 8) & 255, index & 255].join(".");
+  while (used.has(id())) index++;
+  const area = id();
   areaOptions.value = { ...areaOptions.value, [area]: {} };
+  if (inspectorTarget.value.kind !== "node") selectAreaInspector(area);
 }
 function removeArea(area: string): void {
-  if (area === "0.0.0.0") return;
-  const affectedLinks = links.value.filter((link) => link.area === area);
-  const affectedNodes = new Set(affectedLinks.flatMap((link) => [link.from, link.to]));
-  const impact = affectedLinks.length
-    ? `Area ${area} 关联 ${affectedLinks.length} 条链路和 ${affectedNodes.size} 个节点。确认后将这些链路移到 Backbone Area 0.0.0.0。`
-    : `确认删除 Area ${area}？`;
+  const plan = planAreaRemoval(area, memberDrafts.value, links.value);
+  if (!plan) return;
+  const impact = `从整个域删除 Area ${area}？这会清理 ${plan.nodeCount} 个节点上的关联配置，删除 ${plan.virtualCount} 条虚链路，并将 ${plan.linkCount} 条链路移到 Backbone Area 0.0.0.0。`;
   if (!window.confirm(impact)) return;
-  if (affectedLinks.length) links.value = links.value.map((link) => link.area === area ? { ...link, area: "0.0.0.0" } : link);
-  const next = { ...areaOptions.value };
-  delete next[area];
-  areaOptions.value = next;
-  virtualLinks.value = virtualLinks.value.filter((link) => link.area !== area);
+  if (selectedAreaId.value === area) inspectorTarget.value = { kind: "area", areaId: null };
+  links.value = plan.links;
+  nodeConfigs.value = plan.members;
+  loadNodeConfig(selectedNodeId.value);
 }
 function addVirtualLink(): void {
   // A virtual link must use a non-Backbone transit area. Prefer an area
@@ -184,36 +194,7 @@ function ensurePasswordOptions(options: OspfInterfaceOptions): OspfPasswordOptio
 }
 function stabilizeDraftForSerialization(): void {
   for (const link of links.value) ensureLinkEndpointOptions(link);
-  for (const area of configuredAreas.value) if (!areaOptions.value[area]) areaOptions.value = { ...areaOptions.value, [area]: {} };
   for (const link of virtualLinks.value) if (!link.passwordOptions) link.passwordOptions = {};
-}
-function areaListText(area: string, key: "networks" | "external" | "stubnets"): string {
-  const items = ensureAreaOptions(area)[key] as Array<{ prefix: string }> | undefined;
-  return items?.map((item) => item.prefix).join(", ") ?? "";
-}
-function setAreaListText(area: string, key: "networks" | "external" | "stubnets", value: string): void {
-  const prefixes = value.split(/[\s,]+/).map((item) => item.trim()).filter(Boolean);
-  const current = ensureAreaOptions(area);
-  const items = prefixes.map((prefix) => ({ prefix }));
-  areaOptions.value = { ...areaOptions.value, [area]: { ...current, [key]: items } };
-}
-function addAreaEntry(area: string, key: "networks" | "external" | "stubnets"): void {
-  const current = ensureAreaOptions(area);
-  const items = [...((current[key] ?? []) as Array<Record<string, unknown>>), { prefix: "" }];
-  areaOptions.value = { ...areaOptions.value, [area]: { ...current, [key]: items } };
-}
-function removeAreaEntry(area: string, key: "networks" | "external" | "stubnets", index: number): void {
-  const current = ensureAreaOptions(area);
-  const items = [...((current[key] ?? []) as Array<Record<string, unknown>>)].filter((_, itemIndex) => itemIndex !== index);
-  areaOptions.value = { ...areaOptions.value, [area]: { ...current, [key]: items } };
-}
-function neighborText(link: OspfLink): string {
-  const options = link === selectedLink.value ? selectedLinkOptions.value : (link.options ?? {});
-  return options.neighbors?.map((item) => `${item.address}${item.eligible ? " eligible" : ""}`).join(", ") ?? "";
-}
-function setNeighborText(link: OspfLink, value: string): void {
-  const options = link === selectedLink.value ? selectedLinkOptions.value : (link.options ?? {});
-  options.neighbors = value.split(",").map((item) => item.trim()).filter(Boolean).map((item) => ({ address: item.replace(/\s+eligible$/i, "").trim(), eligible: /\s+eligible$/i.test(item) }));
 }
 const search = ref("");
 const links = ref<OspfLink[]>([]);
@@ -237,9 +218,6 @@ const ospfExportDefineIds = ref<Record<OspfVersion, string | null>>({
   ospfv2: null,
   ospfv3: null,
 });
-const policyDefines = ref<PolicyDefine[]>([]);
-const policyFunctions = ref<PolicyFunction[]>([]);
-const policyFilters = ref<PolicyFilter[]>([]);
 const nodeConfigs = ref<Record<string, OspfNodeConfig>>({});
 const ospfDomainName = ref("默认 OSPF 域");
 const inventoryRevision = ref<number | null>(null);
@@ -287,6 +265,7 @@ async function keepOspfConflictDraft(): Promise<void> {
   const comparison = conflictComparison.value;
   const base = conflictBase.value;
   if (!comparison || !base) return;
+  saveSelectedNodeConfig();
   domainSnapshot.value = comparison.snapshot;
   hydrateLayout(comparison.snapshot);
   inventoryRevision.value = comparison.revision;
@@ -308,7 +287,7 @@ function adoptOspfRemote(source: "active" | "draft"): void {
   else clearOspfDraft();
 }
 const savedDomainSignature = ref("");
-const ospfDomainsReady = computed(() => ospfDomainsState.value === "ready" && !!dashboard.value);
+const ospfDomainsReady = computed(() => ospfDomainsState.value === "ready" && !!currentInventory.value);
 const domainMemberCount = computed(() => Object.keys(nodeConfigs.value).length);
 
 const selectedLink = computed(
@@ -365,11 +344,7 @@ const selectedNode = computed(
     nodes.value[0],
 );
 const selectedAreaDetails = computed(() => {
-  const areas = [...new Set([
-    ...selectedNodeLinks.value.map((link) => link.area),
-    ...Object.keys(areaOptions.value),
-  ])].sort();
-  return areas.map((area) => ({
+  return configuredAreas.value.map((area) => ({
     area,
     links: selectedNodeLinks.value.filter((link) => link.area === area),
     options: areaOptions.value[area] ?? {},
@@ -398,13 +373,13 @@ function resourceAvailableForSelectedNode(resource: NodeScopedResource): boolean
   return !selectedNodeId.value || resourceAppliesToNode(resource, selectedNodeId.value);
 }
 const availableDefines = computed(() =>
-  (dashboard.value?.inventory.defines ?? policyDefines.value).filter(resourceAvailableForSelectedNode),
+  (currentInventory.value?.defines ?? []).filter(resourceAvailableForSelectedNode),
 );
 const availableFunctions = computed(() =>
-  (dashboard.value?.inventory.functions ?? policyFunctions.value).filter(resourceAvailableForSelectedNode),
+  (currentInventory.value?.functions ?? []).filter(resourceAvailableForSelectedNode),
 );
 const availableFilters = computed(() =>
-  (dashboard.value?.inventory.filters ?? policyFilters.value).filter(resourceAvailableForSelectedNode),
+  (currentInventory.value?.filters ?? []).filter(resourceAvailableForSelectedNode),
 );
 function availableDefinesForVersion(version: OspfVersion): PolicyDefine[] {
   const expectedType = version === "ospfv2" ? "cidr4" : "cidr6";
@@ -423,6 +398,19 @@ const topologyLinks = computed(() => {
     (link) => nodeIds.has(link.from) && nodeIds.has(link.to),
   );
 });
+// Keep separators and partially typed "eligible" in the field, while
+// publishing the parsed neighbors immediately to preflight and draft writes.
+const neighborInput = ref("");
+watch(selectedLinkOptions, options => {
+  neighborInput.value = options.neighbors?.map(item => item.address + (item.eligible ? " eligible" : "")).join(", ") ?? "";
+});
+function setNeighbors(value: string): void {
+  neighborInput.value = value;
+  selectedLinkOptions.value.neighbors = value.split(",").map(item => item.trim()).filter(Boolean).map(item => ({
+    address: item.replace(/\s+eligible$/i, "").trim(),
+    eligible: /\s+eligible$/i.test(item),
+  }));
+}
 const linkChoices = computed(() => {
   const names = new Map(nodes.value.map(node => [node.id, node.name]));
   return topologyLinks.value.map(link => ({
@@ -461,29 +449,36 @@ function startNextOspfStep(): void {
   else if (setup.value.step === 2) void previewOspf();
   else openOspfPreview();
 }
-watch(() => nodes.value.map((node) => node.id).join(","), () => {
-  const nextNodes = nodes.value;
-  if (!nextNodes.length) {
-    selectedNodeId.value = "";
+// Save the previous form under its own node ID before changing selection.
+// Separate node-list and selection watchers can otherwise write A's form to B.
+watch(() => nodes.value.map(node => node.id).join(","), (_, previous) => {
+  const next = nodes.value;
+  if (!next.some(node => node.id === selectedNodeId.value)) {
+    saveSelectedNodeConfig();
+    selectedNodeId.value = next.find(node => nodeConfigs.value[node.id])?.id ?? next[0]?.id ?? "";
+    loadNodeConfig(selectedNodeId.value);
+    inspectorTarget.value = { kind: "domain" };
     selectedLinkId.value = null;
-    return;
   }
-  if (!nextNodes.some((node) => node.id === selectedNodeId.value))
-    selectedNodeId.value = nextNodes[0]!.id;
-  ensureNodePositions(nextNodes);
+  ensureNodePositions(next);
+  if (!previous && !domainSnapshot.value?.inventory?.nodes && ospfDomainId.value) {
+    savedDomainSignature.value = currentDomainSignature();
+  }
 });
-watch(
-  selectedNodeId,
-  (nodeId) => {
-    // Hydrate only when the selected node changes. Watching the config object
-    // as well causes a policy edit/save to immediately re-hydrate the form
-    // from a reactive snapshot and can make actions appear to leak between
-    // nodes. Explicit loads are used after the domain itself is fetched.
-    if (nodeId) loadNodeConfig(nodeId);
-  },
-);
-const parallelGroups = computed(() => groupParallelLinks(links.value));
+const parallelGroups = computed(() => groupParallelLinks(topologyLinks.value));
 const projectedLinks = computed(() => topologyLines(parallelGroups.value, topologyPosition));
+// Cost is shared by every link in a node pair. Keep one centered badge
+// and one independent pointer and keyboard target per physical link.
+const costLabels = computed(() => Array.from(parallelGroups.value, ([id, group]) => {
+  const first = group[0]!;
+  const a = topologyPosition(first.from), b = topologyPosition(first.to);
+  const label = "Cost " + first.cost + (group.length > 1 ? " ×" + group.length : "");
+  return {
+    id, group, label, width: Math.max(68, label.length * 7 + 14),
+    x: (a.x + b.x) / 2, y: (a.y + b.y) / 2,
+    selected: group.some(link => selectedLinkId.value === link.id),
+  };
+}));
 
 function parallelLinks(link: OspfLink): OspfLink[] {
   return parallelGroups.value.get(nodePairKey(link.from, link.to)) ?? [];
@@ -565,7 +560,7 @@ function handleDomainSelectionById(nextDomainId: string): void {
   selectOspfDomain(nextDomainId);
 }
 
-function domainPayload(includeLayout = false) {
+const memberDrafts = computed(() => {
   // New endpoint drafts are enabled when they are first materialized. Existing
   // endpoint settings remain authoritative, including an intentional disable.
   // Domain membership is explicit. Sending a disabled config for every
@@ -575,13 +570,16 @@ function domainPayload(includeLayout = false) {
   // untouched nodes stay outside this domain.
   const drafts = { ...nodeConfigs.value };
   if (selectedNodeId.value && (drafts[selectedNodeId.value] || enabled.value)) drafts[selectedNodeId.value] = selectedNodeConfigDraft();
-  const available = new Set(nodes.value.map(node => node.id));
-  const configs = Object.values(drafts).filter(config => available.has(config.nodeId));
+  return drafts;
+});
+
+function domainPayload(includeLayout = false) {
   return {
     inventoryRevision: inventoryRevision.value ?? undefined,
     id: ospfDomainId.value ?? draftDomainId.value,
     name: ospfDomainName.value.trim() || "默认 OSPF 域",
-    nodeConfigs: configs,
+    // Only an explicit removal may drop a member, including an unlinked one.
+    nodeConfigs: Object.values(memberDrafts.value),
     links: links.value.map(domainLink),
     draftSavedAt: draftSavedAt.value,
     useActiveCredentials: useActiveCredentials.value || undefined,
@@ -603,15 +601,12 @@ function clearOspfDraft(): void {
   links.value = [];
   selectedLinkId.value = null;
   inspectorTarget.value = { kind: "domain" };
-  selectedAreaId.value = null;
   selectedLinkEndpoint.value = "from";
   nodeConfigs.value = {};
   nodePosition.value = cloneDraft(restoreLayout());
   ensureNodePositions();
-  if (nodes.value[0]) {
-    selectedNodeId.value = nodes.value[0].id;
-    loadNodeConfig(selectedNodeId.value);
-  }
+  selectedNodeId.value = nodes.value[0]?.id ?? "";
+  loadNodeConfig(selectedNodeId.value);
   savedDomainSignature.value = currentDomainSignature();
 }
 function selectOspfDomain(domainId: string, latest = false): void {
@@ -633,7 +628,6 @@ function selectOspfDomain(domainId: string, latest = false): void {
   ospfDomainName.value = domain.name;
   selectedLinkId.value = null;
   inspectorTarget.value = { kind: "domain" };
-  selectedAreaId.value = null;
   selectedLinkEndpoint.value = "from";
   links.value = cloneDraft(domain.links).map(editorLink);
   nodeConfigs.value = Object.fromEntries(cloneDraft(domain.nodeConfigs).map(config => [config.nodeId, config]));
@@ -641,7 +635,7 @@ function selectOspfDomain(domainId: string, latest = false): void {
   resetRuntime();
   ensureNodePositions();
   if (!preserveNode) selectedNodeId.value = nodes.value.find(node => nodeConfigs.value[node.id])?.id ?? nodes.value[0]?.id ?? "";
-  if (selectedNodeId.value) loadNodeConfig(selectedNodeId.value);
+  loadNodeConfig(selectedNodeId.value);
   savedDomainSignature.value = currentDomainSignature();
   void refreshRuntime();
 }
@@ -766,6 +760,8 @@ const {
   draft: () => domainPayload(true),
   selectedId: () => ospfDomainId.value,
   active: id => !!domainSnapshot.value?.activeIds.has(id),
+  deletionPrompt: id => domainSnapshot.value
+    ? deleteDomainPrompt(domainSnapshot.value, id, hasUnsavedDomainChanges.value) : null,
   reviewed: () => reviewed.value,
   accept(id, result) {
     ospfDomainId.value = result.domain?.id ?? id;
@@ -791,7 +787,6 @@ function selectNode(node: OspfNode): void {
   // after clicking a topology node.
   selectedLinkId.value = null;
   inspectorTarget.value = { kind: "node", nodeId: node.id };
-  selectedAreaId.value = null;
   routerId.value = node.routerId;
   loadNodeConfig(node.id);
   void revealInspector();
@@ -825,22 +820,19 @@ function selectLink(link: OspfLink): void {
   selectedLinkEndpoint.value = selectedNodeId.value === link.to ? "to" : "from";
   selectedLinkId.value = link.id;
   inspectorTarget.value = { kind: "link", linkId: link.id };
-  selectedAreaId.value = null;
   void revealInspector();
 }
 function selectDomainInspector(): void {
   if (ospfActionPending.value) return;
   saveSelectedNodeConfig();
   selectedLinkId.value = null;
-  selectedAreaId.value = null;
   inspectorTarget.value = { kind: "domain" };
   void revealInspector();
 }
-function selectAreaInspector(area: string): void {
+function selectAreaInspector(area: string | null): void {
   if (ospfActionPending.value) return;
   saveSelectedNodeConfig();
   selectedLinkId.value = null;
-  selectedAreaId.value = area;
   inspectorTarget.value = { kind: "area", areaId: area };
   void revealInspector();
 }
@@ -854,7 +846,7 @@ function ospfPolicySummary(version: OspfVersion, direction: "import" | "export")
     ospfExportDefineIds.value[version], availableFilters.value);
 }
 const { interfacesForNode, interfaceSource, discoveryHint } = useLinkInterfaces(
-  () => dashboard.value?.inventory.nodes ?? [],
+  () => currentInventory.value?.nodes ?? [],
   () => {
     if (!props.active) return [];
     if (showAddLink.value) return [linkSelectionFromId.value, linkSelectionToId.value];
@@ -891,7 +883,6 @@ function addLink(draft: LinkDraft): void {
   selectedLinkId.value = id;
   selectedLinkEndpoint.value = "from";
   inspectorTarget.value = { kind: "link", linkId: id };
-  selectedAreaId.value = null;
   closeAddLink();
   void revealInspector();
 }
@@ -907,27 +898,19 @@ function confirmLogout(): boolean {
   return !ospfActionPending.value && (!ospfDomainsReady.value || confirmDiscardDomainDraft());
 }
 defineExpose({ confirmLogout });
-watch(
-  () => dashboard.value?.inventory.nodes.map((node) => node.id).join(",") ?? "",
-  (_next, previous) => {
-    if (!dashboard.value?.inventory.nodes.length) return;
-    if (previous) saveSelectedNodeConfig();
-    if (ospfDomainId.value) {
-      if (!selectedNodeId.value || !nodes.value.some((node) => node.id === selectedNodeId.value)) {
-        selectedNodeId.value = nodes.value[0]?.id ?? "";
-      }
-      if (selectedNodeId.value && nodeConfigs.value[selectedNodeId.value]) loadNodeConfig(selectedNodeId.value);
-      // The dashboard and OSPF domain load independently. Once node IDs are
-      // available, hydrate the selected endpoint and establish the saved
-      // baseline; otherwise the initial empty-node snapshot looks dirty and
-      // a harmless first domain switch prompts to discard changes.
-      if (selectedNodeId.value && !previous) savedDomainSignature.value = currentDomainSignature();
-      return;
-    }
-    // Preserve an unsaved new domain when Dashboard receives a changed node list.
-    ensureNodePositions();
-  },
-);
+// Returning from resource management can reveal new nodes. Reload an
+// untouched workspace, but never replace a local draft behind the operator.
+watch([() => props.active, () => dashboard.value?.inventoryRevision], ([active, revision]) => {
+  if (!active || !ospfDomainsReady.value || ospfActionPending.value || conflictError.value) return;
+  const current = domainSnapshot.value?.inventoryRevision;
+  if (current == null || revision == null || revision <= current) return;
+  if (hasUnsavedDomainChanges.value) {
+    conflictError.value = "库存已变化，请核对最新成员和策略后重新预检。";
+    invalidatePreview();
+  } else {
+    void loadOspfDomains();
+  }
+});
 onMounted(() => {
   window.addEventListener("beforeunload", protectOspfDraft);
   void loadOspfDomains();
@@ -951,6 +934,7 @@ onBeforeUnmount(() => {
       :nodes="overviewNodes"
       :action-pending="ospfActionPending"
       :ready="ospfDomainsReady"
+      :conflicted="!!conflictError"
       :stored-draft="storedDraft"
       :dirty="hasUnsavedDomainChanges"
       @update:domain-name="ospfDomainName = $event"
@@ -977,7 +961,7 @@ onBeforeUnmount(() => {
       </div>
     </section>
     <div class="ospf-workbench">
-    <section class="ospf-topology-panel" :inert="ospfActionPending !== null">
+    <section class="ospf-topology-panel" :inert="ospfActionPending !== null || !ospfDomainsReady">
       <div v-if="!showAddLink" class="panel-head">
         <div>
           <h3><UiIcon name="topology" :size="19" />OSPF 拓扑</h3>
@@ -1035,39 +1019,21 @@ onBeforeUnmount(() => {
               @click.stop="selectLink(link)"
             />
           </g>
-          <g
-            v-for="link in topologyLinks"
-            :key="`${link.id}-label`"
-            class="ospf-link-label" :class="{ selected: selectedLinkId === link.id }" data-edge
-            :transform="`translate(${(linkGeometry(link).x1 + linkGeometry(link).x2) / 2},${(linkGeometry(link).y1 + linkGeometry(link).y2) / 2})`"
-          >
-            <rect
-              x="-34"
-              y="-11"
-              width="68"
-              height="22"
-              rx="4"
-              @click.stop="selectLink(link)"
-            />
-            <text text-anchor="middle" y="4" @click.stop="selectLink(link)">
-              Cost {{ linkCostInput(link) }}
-            </text>
-          </g></svg>
-        <button
-          v-for="link in topologyLinks"
-          :key="`${link.id}-hit-button`"
-          type="button"
-          class="ospf-link-hit-button"
-          :disabled="linkConnectMode || !!ospfActionPending"
-          :aria-label="`编辑 ${link.from} 到 ${link.to} 的 OSPF 链路`"
-          :data-link-id="link.id"
-          :style="{
-            left: `${((linkGeometry(link).x1 + linkGeometry(link).x2) / 2 / TOPOLOGY_WIDTH) * 100}%`,
-            top: `${((linkGeometry(link).y1 + linkGeometry(link).y2) / 2 / TOPOLOGY_HEIGHT) * 100}%`,
-          }"
-          @pointerdown.stop
-          @click.stop.prevent="selectLink(link)"
-        />
+          <g v-for="badge in costLabels" :key="badge.id + '-label'" class="ospf-link-label"
+            :class="{ selected: badge.selected }" data-edge :transform="`translate(${badge.x},${badge.y})`">
+            <rect :x="-badge.width / 2" y="-11" :width="badge.width" height="22" rx="4" />
+            <text text-anchor="middle" y="4">{{ badge.label }}</text>
+          </g>
+          </svg>
+          <div v-for="badge in costLabels" :key="badge.id + '-buttons'" class="ospf-link-targets" data-edge
+            :style="{ left: (badge.x / TOPOLOGY_WIDTH * 100) + '%', top: (badge.y / TOPOLOGY_HEIGHT * 100) + '%', width: badge.width + 'px' }">
+            <button
+              v-for="link in badge.group" :key="link.id" type="button" class="ospf-link-hit-button"
+              :disabled="linkConnectMode || !!ospfActionPending"
+              :aria-label="`编辑 ${link.from} 到 ${link.to} 的 OSPF 链路` + (badge.group.length > 1 ? `（${link.localInterface} ↔ ${link.remoteInterface}）` : '')"
+              :title="`${link.localInterface} ↔ ${link.remoteInterface} · ${badge.label}`"
+              :data-link-id="link.id" @pointerdown.stop @click.stop.prevent="selectLink(link)" />
+          </div>
         <button
           v-for="node in nodes"
           :key="node.id"
@@ -1118,7 +1084,7 @@ onBeforeUnmount(() => {
         :to="linkSelectionToNode" :interfaces-for-node="interfacesForNode" :discovery-hint="discoveryHint"
         :busy="!!ospfActionPending" @cancel="closeAddLink" @change="connection.change" @create="addLink" />
     </section>
-    <aside id="ospf-inspector" ref="inspectorElement" class="ospf-inspector" :inert="ospfActionPending !== null">
+    <aside id="ospf-inspector" ref="inspectorElement" class="ospf-inspector" :inert="ospfActionPending !== null || !ospfDomainsReady">
       <div class="ospf-inspector-head">
         <div>
           <h3>{{ inspectorTarget.kind === 'link' ? '链路配置' : inspectorTarget.kind === 'node' ? '节点配置' : inspectorTarget.kind === 'area' ? 'Area 配置' : 'OSPF 域' }}</h3>
@@ -1138,7 +1104,7 @@ onBeforeUnmount(() => {
         <button type="button" :class="{ active: inspectorTarget.kind === 'domain' }" @click="selectDomainInspector">域摘要</button>
         <button type="button" :disabled="!nodes.length" :class="{ active: inspectorTarget.kind === 'node' }" @click="openNodeInspector">节点</button>
         <button type="button" :disabled="!topologyLinks.length" :class="{ active: inspectorTarget.kind === 'link' }" @click="(selectedLink ?? selectedNodeLinks[0] ?? topologyLinks[0]) && selectLink((selectedLink ?? selectedNodeLinks[0] ?? topologyLinks[0])!)">链路</button>
-        <button type="button" :class="{ active: inspectorTarget.kind === 'area' }" @click="selectAreaInspector(configuredAreas[0] ?? '0.0.0.0')">Area</button>
+        <button type="button" :class="{ active: inspectorTarget.kind === 'area' }" @click="selectAreaInspector(configuredAreas[0] ?? null)">Area</button>
       </nav>
       <section v-if="selectedNode && showNodePanel" v-show="inspectorTarget.kind === 'node'"
         class="ospf-runtime ospf-inspector-runtime-summary" aria-label="当前节点运行态摘要">
@@ -1152,7 +1118,7 @@ onBeforeUnmount(() => {
       </section>
       <div class="ospf-inspector-body">
       <section v-if="inspectorTarget.kind === 'domain' || inspectorTarget.kind === 'area'" class="ospf-domain-inspector">
-        <div class="ospf-domain-health-strip"><strong>{{ domainMemberCount }} 个节点</strong><span>{{ topologyLinks.length }} 条链路 · {{ configuredAreas.length }} 个 Area</span></div>
+        <div class="ospf-domain-health-strip"><strong>{{ domainMemberCount }} 个节点</strong><span>{{ topologyLinks.length }} 条链路 · {{ areaCount }} 个 Area</span></div>
         <div v-if="inspectorTarget.kind === 'domain'" class="ospf-setup-card">
           <ol class="ospf-setup-steps" aria-label="OSPF 配置步骤">
             <li v-for="(label, index) in ['建立链路', '预检', '确认应用']" :key="label"
@@ -1161,32 +1127,35 @@ onBeforeUnmount(() => {
           </ol>
           <h4>{{ setup.title }}</h4>
           <p>{{ setup.detail }}</p>
-          <button class="primary-button" type="button" :disabled="ospfActionPending !== null || !ospfDomainsReady" @click="startNextOspfStep">{{ setup.action }}</button>
+          <button class="primary-button" type="button" :disabled="ospfActionPending !== null || !ospfDomainsReady || (setup.step > 1 && !!conflictError)" @click="startNextOspfStep">{{ setup.action }}</button>
         </div>
-        <div class="ospf-area-inspector">
-          <div class="ospf-subheading"><div><h4>Area 管理</h4><small>Area 属于域级配置，链路只引用 Area。</small></div><button class="secondary-button compact-button" type="button" @click="addArea">＋ 添加 Area</button></div>
-          <div v-for="area in configuredAreas" :key="`inspector-area-${area}`" class="ospf-area-card" :class="{ selected: selectedAreaId === area }" @click="selectAreaInspector(area)">
-            <div class="ospf-subheading"><strong>Area {{ area }}</strong><span class="field-hint">{{ links.filter((link) => link.area === area).length }} 条链路</span><button v-if="area !== '0.0.0.0'" class="danger-button compact-button" type="button" @click.stop="removeArea(area)">删除</button></div>
-            <div class="ospf-area-summary"><span>{{ ensureAreaOptions(area).stub ? 'Stub' : ensureAreaOptions(area).nssa ? 'NSSA' : 'Normal' }}</span><span>{{ new Set(links.filter((link) => link.area === area).flatMap((link) => [link.from, link.to])).size }} 个节点</span><span>{{ (ensureAreaOptions(area).networks ?? []).length }} Networks</span></div>
-            <div v-if="selectedAreaId === area" class="ospf-area-compact-fields">
-              <label class="checkbox-inline"><input v-model="ensureAreaOptions(area).stub" type="checkbox" /> Stub</label><label class="checkbox-inline"><input v-model="ensureAreaOptions(area).nssa" type="checkbox" /> NSSA</label><label class="checkbox-inline"><input v-model="ensureAreaOptions(area).translator" type="checkbox" /> Translator</label><label class="field">Default Cost<input v-model.number="ensureAreaOptions(area).defaultCost" type="number" inputmode="numeric" min="1" /></label>
-              <label class="field area-wide">Networks<input :value="areaListText(area, 'networks')" placeholder="192.0.2.0/24，多个前缀用逗号分隔" @input="setAreaListText(area, 'networks', ($event.currentTarget as HTMLInputElement).value)" /></label>
-            </div>
+        <section v-if="selectedNode" class="ospf-area-inspector" aria-label="节点 Area 管理">
+          <div class="ospf-subheading">
+            <div><h4>Area 管理 · {{ selectedNode.name }}</h4><small>选项、前缀和虚链路仅修改当前节点。删除 Area 会影响整个域。</small></div>
+            <button v-if="selectedMember" class="secondary-button compact-button" type="button" @click="addArea">＋ 添加 Area</button>
           </div>
-          <details v-if="selectedAreaId" :key="selectedAreaId" class="ospf-area-advanced-details">
-            <summary>Area 高级选项 · {{ selectedAreaId }}</summary>
-            <div class="ospf-advanced-grid">
-              <label class="checkbox-inline"><input v-model="ensureAreaOptions(selectedAreaId!).defaultNssa" type="checkbox" /> Default NSSA</label>
-              <label class="field">Summary<select v-model="ensureAreaOptions(selectedAreaId!).summary"><option :value="null">默认</option><option :value="true">启用</option><option :value="false">禁用</option></select></label>
-              <label class="field">Default Cost2<input v-model.number="ensureAreaOptions(selectedAreaId!).defaultCost2" type="number" inputmode="numeric" min="1" /></label>
-              <label class="field">Translator Stability<input v-model.number="ensureAreaOptions(selectedAreaId!).translatorStability" type="number" inputmode="numeric" min="1" /></label>
+          <template v-if="selectedMember">
+            <div v-for="area in configuredAreas" :key="area" class="ospf-area-card" :class="{ selected: selectedAreaId === area }">
+              <div class="ospf-subheading">
+                <button type="button" class="ospf-area-select" :aria-expanded="selectedAreaId === area" @click="selectAreaInspector(area)">Area {{ area }}</button>
+                <button v-if="area !== '0.0.0.0'" class="danger-button compact-button" type="button" @click="removeArea(area)">从全域删除</button>
+              </div>
+              <div class="ospf-area-summary">
+                <span>{{ areaOptions[area]?.stub ? 'Stub' : areaOptions[area]?.nssa ? 'NSSA' : 'Normal' }}</span>
+                <span>{{ selectedNodeLinks.filter(link => link.area === area).length }} 条本节点链路</span>
+                <span>{{ areaOptions[area]?.networks?.length ?? 0 }} Networks</span>
+              </div>
+              <OspfAreaEditor v-if="selectedAreaId === area" v-model="areaOptions[area]" :area="area" compact>
+                <OspfVirtualLinks v-model="virtualLinks" @add="addVirtualLink" />
+              </OspfAreaEditor>
             </div>
-            <OspfAreaEntries :options="ensureAreaOptions(selectedAreaId!)" hide-networks
-              @add="addAreaEntry(selectedAreaId!, $event)" @remove="(key, index) => removeAreaEntry(selectedAreaId!, key, index)" />
-            <OspfVirtualLinks v-model="virtualLinks" @add="addVirtualLink" />
-          </details>
-          <p v-if="!configuredAreas.length" class="field-hint">尚未创建 Area。创建后可在此配置类型、前缀、默认 Cost 和 Virtual Link。</p>
-        </div>
+            <p v-if="!configuredAreas.length" class="field-hint">当前节点暂无 Area。可添加 Area 或在拓扑中建立链路。</p>
+          </template>
+          <template v-else>
+            <p class="field-hint">此节点尚未加入域。加入后可编辑 Area，也可以先连接两个节点。</p>
+            <button class="secondary-button" type="button" @click="joinDomain">加入本域并启用 OSPF</button>
+          </template>
+        </section>
       </section>
       <div v-if="inspectorTarget.kind === 'link' && selectedLink" class="ospf-link-editor">
         <div class="ospf-link-endpoints">
@@ -1247,7 +1216,7 @@ onBeforeUnmount(() => {
             <label class="field">Instance ID<input v-model.number="selectedLinkOptions!.instanceId" type="number" inputmode="numeric" min="0" max="255" /></label>
             <label class="field">Priority<input v-model.number="selectedLinkOptions!.priority" type="number" inputmode="numeric" min="0" max="255" /></label>
             <label class="field">ECMP 权重<input v-model.number="selectedLinkOptions!.ecmpWeight" type="number" inputmode="numeric" min="1" max="256" /></label>
-            <label class="field area-wide">NBMA/PtMP 邻居（逗号分隔，可加 eligible）<input :value="neighborText(selectedLink)" @input="setNeighborText(selectedLink, ($event.currentTarget as HTMLInputElement).value)" placeholder="192.0.2.2 eligible, 192.0.2.3" /></label>
+            <label class="field area-wide">NBMA/PtMP 邻居（逗号分隔，可加 eligible）<input :value="neighborInput" @input="setNeighbors(($event.currentTarget as HTMLInputElement).value)" placeholder="192.0.2.2 eligible, 192.0.2.3" /></label>
           </div>
           <details class="ospf-option-group">
             <summary>计时器<small>Poll、Retransmit、Dead 计时方式</small></summary>
@@ -1336,7 +1305,7 @@ onBeforeUnmount(() => {
           </div>
           <div class="ospf-node-membership-actions">
             <label class="switch-label"
-              ><input v-model="enabled" type="checkbox" /><span
+              ><input v-model="enabled" type="checkbox" @change="saveSelectedNodeConfig" /><span
                 >启用 OSPF</span
               ></label
             ><button v-if="nodeConfigs[selectedNodeId]" class="danger-button compact-button" type="button" :disabled="ospfActionPending !== null" @click="removeSelectedNodeFromDomain">从域移除</button>
@@ -1345,31 +1314,15 @@ onBeforeUnmount(() => {
         <div class="ospf-form-grid">
           <div class="field">
             <span id="ospfVersionLabel" class="field-label">协议版本（可多选）</span>
-            <div class="ospf-version-checks" role="group" aria-labelledby="ospfVersionLabel">
-              <label
-                ><input
-                  type="checkbox"
-                  :checked="enabledVersions.includes('ospfv2')"
-                  @change="
-                    toggleVersion(
-                      'ospfv2',
-                      ($event.currentTarget as HTMLInputElement).checked,
-                    )
-                  "
-                /><span>OSPFv2 · IPv4</span></label
-              ><label
-                ><input
-                  type="checkbox"
-                  :checked="enabledVersions.includes('ospfv3')"
-                  @change="
-                    toggleVersion(
-                      'ospfv3',
-                      ($event.currentTarget as HTMLInputElement).checked,
-                    )
-                  "
-                /><span>OSPFv3 · IPv6</span></label
-              >
+            <div class="ospf-version-checks" role="group" aria-labelledby="ospfVersionLabel" aria-describedby="ospfVersionHint">
+              <label v-for="version in (['ospfv2', 'ospfv3'] as const)" :key="version">
+                <input type="checkbox" :checked="enabledVersions.includes(version)"
+                  :disabled="enabledVersions.length === 1 && enabledVersions.includes(version)"
+                  @change="toggleVersion(version, ($event.currentTarget as HTMLInputElement).checked)" />
+                <span>{{ version === 'ospfv2' ? 'OSPFv2 · IPv4' : 'OSPFv3 · IPv6' }}</span>
+              </label>
             </div>
+            <small id="ospfVersionHint" class="field-hint">至少启用一个版本。切换时请先勾选另一个版本。</small>
           </div>
           <div class="field">
             <label for="ospf-router-id">Router ID</label
@@ -1439,24 +1392,19 @@ onBeforeUnmount(() => {
             <label class="field">Graceful Restart<select v-model="protocolOptions.gracefulRestartMode"><option value="aware">仅辅助（默认）</option><option value="on">启用</option><option value="off">禁用</option></select></label>
             <label class="field">重启等待（秒）<input v-model.number="protocolOptions.gracefulRestartTime" type="number" inputmode="numeric" min="1" placeholder="120" /></label>
           </div>
-          <div v-if="inspectorTarget.kind === 'node'" class="ospf-area-advanced">
-            <div class="ospf-subheading"><h4>Area 管理</h4><button class="secondary-button compact-button" type="button" @click="addArea">＋ 添加 Area</button></div>
-            <div v-for="area in configuredAreas" :key="area" class="ospf-area-card">
-              <div class="ospf-subheading"><strong>Area {{ area }}</strong><button v-if="area !== '0.0.0.0'" class="danger-button compact-button" type="button" @click="removeArea(area)">删除 Area</button></div>
-              <label class="checkbox-inline"><input v-model="ensureAreaOptions(area).stub" type="checkbox" /> Stub</label>
-              <label class="checkbox-inline"><input v-model="ensureAreaOptions(area).nssa" type="checkbox" /> NSSA</label>
-              <label class="checkbox-inline"><input v-model="ensureAreaOptions(area).translator" type="checkbox" /> Translator</label>
-              <label class="checkbox-inline"><input v-model="ensureAreaOptions(area).defaultNssa" type="checkbox" /> Default NSSA</label>
-              <label class="field">Summary<select v-model="ensureAreaOptions(area).summary"><option :value="null">默认</option><option :value="true">启用</option><option :value="false">禁用</option></select></label>
-              <label class="field">Default Cost<input v-model.number="ensureAreaOptions(area).defaultCost" type="number" inputmode="numeric" min="1" /></label>
-              <label class="field">Default Cost2<input v-model.number="ensureAreaOptions(area).defaultCost2" type="number" inputmode="numeric" min="1" /></label>
-              <label class="field">Translator Stability<input v-model.number="ensureAreaOptions(area).translatorStability" type="number" inputmode="numeric" min="1" /></label>
-              <OspfAreaEntries :options="ensureAreaOptions(area)"
-                @add="addAreaEntry(area, $event)" @remove="(key, index) => removeAreaEntry(area, key, index)" />
+          <template v-if="inspectorTarget.kind === 'node'">
+            <div v-if="selectedMember" class="ospf-area-advanced">
+              <div class="ospf-subheading"><h4>当前节点的 Area</h4><button class="secondary-button compact-button" type="button" @click="addArea">＋ 添加 Area</button></div>
+              <p class="field-hint">选项和前缀仅修改当前节点，删除 Area 会影响整个域。</p>
+              <div v-for="area in configuredAreas" :key="area" class="ospf-area-card">
+                <div class="ospf-subheading"><strong>Area {{ area }}</strong><button v-if="area !== '0.0.0.0'" class="danger-button compact-button" type="button" @click="removeArea(area)">从全域删除</button></div>
+                <OspfAreaEditor v-model="areaOptions[area]" :area="area" />
+              </div>
+              <OspfVirtualLinks v-model="virtualLinks" @add="addVirtualLink" />
+              <p class="field-hint">未填写的项目使用 BIRD 默认值。Networks、External 和 Stubnet 支持按 OSPFv2/v3 地址族填写 IPv4 或 IPv6 前缀。</p>
             </div>
-          </div>
-          <OspfVirtualLinks v-model="virtualLinks" @add="addVirtualLink" />
-          <p class="field-hint">未填写的项目使用 BIRD 默认值。Networks、External 和 Stubnet 支持按 OSPFv2/v3 地址族填写 IPv4 或 IPv6 前缀。</p>
+            <p v-else class="field-hint">请先为此节点启用 OSPF，再编辑 Area 和虚链路。</p>
+          </template>
         </details>
       </section>
       <p v-if="previewError" class="field-error" role="alert">

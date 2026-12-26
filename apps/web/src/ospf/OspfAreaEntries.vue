@@ -10,12 +10,12 @@ const sections = [
 type SectionKey = typeof sections[number]["key"];
 type Entry = NonNullable<OspfAreaOptions["external"]>[number] & NonNullable<OspfAreaOptions["stubnets"]>[number];
 
-const props = defineProps<{ options: OspfAreaOptions; hideNetworks?: boolean }>();
+const props = defineProps<{ options: OspfAreaOptions; group: "networks" | "advanced" }>();
 const emit = defineEmits<{
   add: [key: SectionKey];
   remove: [key: SectionKey, index: number];
 }>();
-const groups = computed(() => sections.filter(({ key }) => key !== "networks" || !props.hideNetworks));
+const groups = computed(() => sections.filter(({ key }) => (key === "networks") === (props.group === "networks")));
 
 function entries(key: SectionKey): Entry[] {
   return props.options[key] ?? [];

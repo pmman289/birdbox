@@ -27,6 +27,7 @@ interface ChangeOptions {
   draft: () => Draft;
   selectedId: () => string | null;
   active: (id: string) => boolean;
+  deletionPrompt: (id: string) => string | null;
   reviewed: () => Ticket | null;
   accept: (id: string, result: ChangeResult) => void;
   reload: (saved?: OspfDomainListResponse, preferActive?: boolean) => Promise<void>;
@@ -138,7 +139,10 @@ export function useOspfChanges(options: ChangeOptions) {
     const selected = options.selectedId();
     const draft = options.draft();
     const ticket = options.reviewed();
-    if (operation === "delete" && (!selected || !window.confirm(`确认删除 OSPF 域“${draft.name}”？两端邻接将被撤销。`))) return;
+    if (operation === "delete") {
+      const prompt = selected && options.deletionPrompt(selected);
+      if (!prompt || !window.confirm(prompt)) return;
+    }
     if (operation === "apply") {
       if (!open.value || completed.value) return;
       if (!ticket) {

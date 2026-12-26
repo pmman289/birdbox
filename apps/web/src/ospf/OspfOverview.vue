@@ -28,6 +28,7 @@ const props = defineProps<{
   nodes: NodeHealth[];
   actionPending: "preview" | "draft" | "save" | null;
   ready: boolean;
+  conflicted: boolean;
   dirty: boolean;
   storedDraft?: boolean;
 }>();
@@ -94,13 +95,13 @@ const configLabel = computed(() => {
         <button class="secondary-button" type="button" aria-label="查看运行态" :disabled="!ready || !nodeCount" @click="emit('runtime')">
           <UiIcon name="activity" :size="16" /><span>查看</span>运行态
         </button>
-        <button class="secondary-button" type="button" :disabled="actionPending !== null || !ready" @click="emit('draft')">
+        <button class="secondary-button" type="button" :disabled="actionPending !== null || !ready || conflicted" @click="emit('draft')">
           {{ actionPending === "draft" ? "保存中" : "保存草稿" }}
         </button>
-        <button class="secondary-button" type="button" aria-label="预检配置" :disabled="actionPending !== null || !ready" @click="emit('preview')">
+        <button class="secondary-button" type="button" aria-label="预检配置" :disabled="actionPending !== null || !ready || conflicted" @click="emit('preview')">
           {{ actionPending === "preview" ? "正在预检" : "预检" }}<span v-if="actionPending !== 'preview'">并查看变更</span>
         </button>
-        <button class="primary-button" type="button" aria-label="保存并应用" :disabled="actionPending !== null || !ready" @click="emit('save')">
+        <button class="primary-button" type="button" aria-label="保存并应用" :disabled="actionPending !== null || !ready || conflicted" @click="emit('save')">
           <UiIcon name="check" :size="17" /><span v-if="actionPending !== 'save'">保存并</span>{{ actionPending === "save" ? "正在应用" : "应用" }}
         </button>
       </div>
@@ -132,7 +133,7 @@ const configLabel = computed(() => {
       <button class="secondary-button" type="button" :disabled="actionPending !== null || !ready" @click="emit('new')">
         <UiIcon name="plus" :size="16" />新建域
       </button>
-      <button v-if="domainId" class="text-danger-button" type="button" :disabled="actionPending !== null || !ready" @click="emit('remove')">删除域</button>
+      <button v-if="domainId" class="text-danger-button" type="button" :disabled="actionPending !== null || !ready || conflicted" @click="emit('remove')">删除域</button>
       <small class="ospf-action-help">保存草稿不会下发配置。应用前会预检并请你确认变更。</small>
     </div>
     <button class="health-disclosure" type="button" aria-controls="ospfHealth" :aria-expanded="expanded" @click="expanded = !expanded">

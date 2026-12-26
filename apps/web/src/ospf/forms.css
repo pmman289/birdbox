@@ -50,6 +50,7 @@
 .ospf-form-grid, .ospf-version-checks { grid-template-columns: minmax(0, 1fr); }
 .ospf-form-grid .ospf-version-checks { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
 .ospf-form-grid .ospf-version-checks label { min-width: 0; margin: 0; cursor: pointer; }
+.ospf-form-grid .ospf-version-checks label:has(input:disabled) { cursor: default; }
 .ospf-version-checks label:has(input:checked) { background: var(--accent-soft); border-color: var(--accent-border); }
 .ospf-inspector .ospf-options { gap: 8px 14px; margin-block: 12px; }
 .ospf-options label { display: flex; align-items: center; gap: 6px; min-height: 30px; cursor: pointer; }
@@ -96,6 +97,15 @@
 .ospf-inspector .text-danger-button { grid-column: auto; min-height: 32px; }
 .ospf-inspector .ospf-subheading { gap: 8px; flex-wrap: wrap; }
 .ospf-inspector .ospf-area-entry-group { min-width: 0; padding: 10px; }
+.ospf-inspector .ospf-area-inspector .ospf-area-card { cursor: auto; }
+.ospf-inspector .ospf-area-select {
+  flex: 1 1 auto; min-width: 0; min-height: 32px; background: transparent;
+  padding: 0; color: var(--accent); font-weight: 650; border: 0; text-align: left; overflow-wrap: anywhere;
+}
+.ospf-area-select::before { content: "▸"; margin-right: 6px; }
+.ospf-area-select[aria-expanded="true"]::before { content: "▾"; }
+.ospf-area-inspector .ospf-subheading > div { min-width: 0; overflow-wrap: anywhere; }
+.ospf-area-inspector .ospf-subheading small { font-size: 12px; color: var(--muted); line-height: 1.5; }
 .ospf-area-entry-row { margin-top: 5px; padding-top: 10px; border-top: 1px solid var(--line); }
 .ospf-area-entry-row button { justify-self: end; }
 .ospf-virtual-link-row { margin-top: 10px; padding: 12px; border: 1px solid var(--line); border-radius: 8px; }

@@ -82,4 +82,13 @@
 .ospf-editor-head h3 { margin: 0 0 4px; font-size: 16px; }
 .ospf-editor-head > div:first-child > span { font: 12px var(--font-mono); color: var(--muted); }
 .ospf-link-config-hint { font-size: 12px; color: var(--muted); }
+.ospf-link-targets {
+  position: absolute; z-index: 1; display: flex; height: 28px; transform: translate(-50%, -50%);
+}
+.ospf-link-targets .ospf-link-hit-button {
+  position: relative; transform: none; width: auto; flex: 1 1 0; min-width: 0; border-radius: 4px;
+}
+.ospf-link-targets .ospf-link-hit-button:is(:focus-visible, :hover) {
+  outline: 2px solid var(--accent); background: color-mix(in srgb, var(--accent) 9%, transparent);
+}
 .ospf-topology-node { z-index: 2; }

@@ -29,6 +29,7 @@ const props = defineProps<{
 }>();
 const emit = defineEmits<{ close: []; "select-node": [] }>();
 const dialog = ref<HTMLDialogElement | null>(null);
+const columns = ["协议", "Router ID", "状态", "接口", "邻居地址", "Dead"] as const;
 const protocolDetails = computed(() => ([{ label: "OSPFv2", data: props.protocols?.v2 }, { label: "OSPFv3", data: props.protocols?.v3 }]).filter(item => item.data));
 const protocolState = { up: "运行中", down: "未运行", start: "启动中", disabled: "已停用", not_configured: "协议未加载", unknown: "未知", error: "检查失败" };
 const title = () => props.kind === "neighbors" ? "OSPF 邻居详情" : props.kind === "routes" ? "OSPF 路由详情" : "OSPF Area 详情";
@@ -54,7 +55,21 @@ watch(() => props.open, async (open) => {
       </div>
       <div v-if="kind === 'neighbors'" class="ospf-runtime-detail-body">
         <div v-if="neighbors.length === 0" class="route-dialog-state">{{ neighborDetailsUnavailable ? `运行状态显示 ${neighborCount} 个邻居，但当前实例未返回明细，请刷新服务后重试` : "当前没有邻居信息" }}</div>
-        <div v-else class="ospf-runtime-table-wrap"><table class="ospf-runtime-table"><thead><tr><th>协议</th><th>Router ID</th><th>状态</th><th>接口</th><th>邻居地址</th><th>Dead</th></tr></thead><tbody><tr v-for="(neighbor, index) in neighbors" :key="`${neighbor.version}-${neighbor.routerId}-${neighbor.address}-${index}`"><td>{{ neighbor.version === 'ospfv2' ? 'OSPFv2' : 'OSPFv3' }}</td><td>{{ neighbor.routerId }}</td><td><span :class="neighbor.state.toLowerCase().startsWith('full') ? 'runtime-state-up' : 'runtime-state-warn'">{{ neighbor.state }}</span></td><td>{{ neighbor.interface }}</td><td>{{ neighbor.address }}</td><td>{{ neighbor.deadTime ?? '-' }}</td></tr></tbody></table></div>
+        <div v-else class="ospf-runtime-table-wrap">
+          <table class="ospf-runtime-table" aria-label="OSPF 邻居" role="table">
+            <thead role="rowgroup"><tr role="row"><th v-for="column in columns" :key="column" scope="col" role="columnheader">{{ column }}</th></tr></thead>
+            <tbody role="rowgroup">
+              <tr v-for="(neighbor, index) in neighbors" :key="`${neighbor.version}-${neighbor.routerId}-${neighbor.address}-${index}`" role="row">
+                <td role="cell"><small aria-hidden="true">{{ columns[0] }}</small>{{ neighbor.version === 'ospfv2' ? 'OSPFv2' : 'OSPFv3' }}</td>
+                <td role="cell"><small aria-hidden="true">{{ columns[1] }}</small>{{ neighbor.routerId }}</td>
+                <td role="cell"><small aria-hidden="true">{{ columns[2] }}</small><span :class="neighbor.state.toLowerCase().startsWith('full') ? 'runtime-state-up' : 'runtime-state-warn'">{{ neighbor.state }}</span></td>
+                <td role="cell"><small aria-hidden="true">{{ columns[3] }}</small>{{ neighbor.interface }}</td>
+                <td role="cell"><small aria-hidden="true">{{ columns[4] }}</small>{{ neighbor.address }}</td>
+                <td role="cell"><small aria-hidden="true">{{ columns[5] }}</small>{{ neighbor.deadTime ?? '-' }}</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
       </div>
       <div v-else-if="kind === 'routes'" class="ospf-runtime-detail-body">
         <div v-if="routes.length === 0" class="route-dialog-state">{{ routeDetailsUnavailable ? `运行状态显示 ${routeCount} 条 OSPF 路由，但当前实例未返回明细，请刷新服务后重试` : "当前没有已导入的 OSPF 路由" }}</div>
@@ -74,3 +89,28 @@ watch(() => props.open, async (open) => {
     </div>
   </dialog>
 </template>
+
+<style scoped>
+.ospf-runtime-table-wrap { container-type: inline-size; }
+.ospf-runtime-table { table-layout: auto; }
+.ospf-runtime-table :is(th, td) { white-space: normal; overflow-wrap: anywhere; text-transform: none; }
+.ospf-runtime-table td small { display: none; }
+@container (max-width: 620px) {
+  .ospf-runtime-table, .ospf-runtime-table tbody { display: block; }
+  .ospf-runtime-table thead {
+    position: absolute; width: 1px; height: 1px; padding: 0; overflow: hidden; clip-path: inset(50%);
+  }
+  .ospf-runtime-table tbody tr {
+    display: grid; grid-template-columns: repeat(auto-fit, minmax(min(118px, 100%), 1fr));
+    gap: 10px 14px; padding: 12px 14px;
+  }
+  .ospf-runtime-table tbody tr + tr { border-top: 1px solid var(--line-strong); }
+  .ospf-runtime-table td {
+    min-width: 0; height: auto; padding: 0; border: 0;
+    font-size: 13px; line-height: 1.45; font-variant-numeric: tabular-nums;
+  }
+  .ospf-runtime-table td small {
+    display: block; margin-bottom: 2px; color: var(--muted); font-size: 11px; font-weight: 600;
+  }
+}
+</style>

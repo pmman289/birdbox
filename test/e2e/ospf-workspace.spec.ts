@@ -379,7 +379,13 @@ test("OSPF 20 节点 100 链路拓扑保持可交互", async ({ page }, testInfo
   };
   const largeInventory = { ...inventory, nodes: largeNodes, ospfDomains: [largeDomain] };
   const baseDashboard = dashboardPayload();
-  const largeDashboard = { ...baseDashboard, inventory: largeInventory, node: largeNodes[0], health: { ...baseDashboard.health, totalNodes: 20, onlineNodes: 20, nodeStatuses: largeNodes.map((node) => ({ nodeId: node.id, name: node.name, status: "ready", reachable: true, bird2: true, version: "2.19.2", error: null, activeSessions: 0, normalSessions: 0 })) } };
+  const initial = largeNodes[0];
+  if (!initial) throw new Error("大型拓扑测试缺少选中节点");
+  const largeDashboard = {
+    ...baseDashboard, inventory: largeInventory, node: initial,
+    selection: { nodeId: initial.id, peerId: null }, runtime: { ...baseDashboard.runtime, nodeId: initial.id },
+    health: { ...baseDashboard.health, totalNodes: 20, onlineNodes: 20, nodeStatuses: largeNodes.map((node) => ({ nodeId: node.id, name: node.name, status: "ready", reachable: true, bird2: true, version: "2.19.2", error: null, activeSessions: 0, normalSessions: 0 })) },
+  };
   const largeRuntime = { nodes: largeNodes.map((node) => ({ nodeId: node.id, name: node.name, runtime: { v2: { state: "Full/PtP", neighbors: 5, routes: 10 }, v3: { state: "Full/PtP", neighbors: 5, routes: 10 }, neighbors: [], routes: [], routesTruncated: false } })) };
   await page.route("**/api/dashboard*", async (route) => await route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(largeDashboard) }));
   await page.route("**/api/ospf", async (route) => await route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ domains: [largeDomain], layout: largeLayout, inventory: largeInventory }) }));
