@@ -123,13 +123,14 @@ export class SessionApplicationService {
         candidate = this.#prepareSession(current, token ? restoreSecretPlaceholders(body, token.session) : body, token?.session.id);
         const { session, node } = candidate;
         if (token && (session.id !== token.session.id || previewHash(session) !== token.hash || body.candidateHash !== token.hash)) fail(409, "eBGP 草稿已变化，请重新预检", "SESSION_PREVIEW_STALE");
-        await deploymentService.applyPrepared(current, candidate.inventory, [node.id], { applyFailureStatus: 500 });
+        const { state: committed } = await deploymentService.applyPrepared(current, candidate.inventory, [node.id], { applyFailureStatus: 500 });
         this.#options.addEvent("success", `会话 ${session.protocolName} ${session.enabled ? "配置已应用" : "已停用"}`, node.id);
         logger.info("会话配置已应用", { nodeId: node.id, sessionId: session.id, enabled: session.enabled });
         return {
           status: session.enabled ? 202 : 200,
           payload: {
             applied: true,
+            inventoryRevision: store.revisionOf(committed),
             enabled: session.enabled,
             established: false,
             ...sessionPayload(candidate),
@@ -171,7 +172,7 @@ export class SessionApplicationService {
       const { state } = await this.#options.deploymentService.applyPrepared(current, candidate, [session.nodeId], { applyFailureStatus: 500 });
       this.#options.addEvent("success", `已移除会话 ${session.protocolName}`, session.nodeId);
       logger.info("会话已删除", { nodeId: session.nodeId, sessionId });
-      return { status: 200, payload: { inventory: state, events: this.#options.getEvents() } };
+      return { status: 200, payload: { inventory: state, inventoryRevision: this.#options.store.revisionOf(state), events: this.#options.getEvents() } };
     });
   }
 

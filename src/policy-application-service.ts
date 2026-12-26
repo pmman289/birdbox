@@ -227,7 +227,7 @@ export function createPolicyApplicationService(
       (scope) => scope,
     );
     event("success", `${previous ? "已更新" : "已添加"} ${kind} ${resource.name}`, resourceSingleNodeId(resource));
-    return { status: previous ? 200 : 201, payload: { resource, inventory: state, deployment, events: events() } };
+    return { status: previous ? 200 : 201, payload: { resource, inventory: state, inventoryRevision: store.revisionOf(state), deployment, events: events() } };
   }
 
   return {
@@ -385,7 +385,7 @@ export function createPolicyApplicationService(
         (change) => change.scope,
       );
       event("success", `已删除 ${kind} ${result.target.name}`, resourceSingleNodeId(result.target));
-      return { status: 200, payload: { inventory: state, deployment, events: events() } };
+      return { status: 200, payload: { inventory: state, inventoryRevision: store.revisionOf(state), deployment, events: events() } };
     },
 
     async resolveIrrDefine(body, signal) {

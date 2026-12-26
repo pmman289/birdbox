@@ -3,12 +3,14 @@ import type {
   DashboardResponse,
   InventoryHealth,
   NodeRuntime,
+  NodeHealthResponse,
 } from "../packages/contracts/src/api.js";
 import { aggregateHealth, dashboardPeers, summarizeNodeHealth } from "../packages/contracts/src/dashboard-health.js";
 import type { BgpSession, Inventory, ManagedNode, Peer } from "../packages/contracts/src/inventory.js";
 import { resourceAppliesToNode } from "../packages/contracts/src/resource-scope.js";
-import { timedRead } from "./runtime-query.js";
-import { inspectNode } from "./bird.js";
+import { mapRuntimeNodes } from "./runtime-query.js";
+import { NodeInspections } from "./node-inspections.js";
+export { inspectNodeForDashboard } from "./node-inspections.js";
 import {
   configForNode,
   nodePeers,
@@ -22,28 +24,12 @@ import {
 interface DashboardServiceOptions {
   getEvents(): ChangeEvent[];
   revisionOf(state: Inventory): number | null;
+  inspections?: NodeInspections;
 }
 
-// Dashboard health is best-effort. A single offline/black-holed node must not
-// hold the whole controller request open (or reject the dashboard altogether).
-// Keep the timeout below the HTTP read timeout and convert failures into the
-// same runtime shape used by the normal inspector.
-const DASHBOARD_NODE_INSPECT_TIMEOUT_MS = 5_000;
-
-export async function inspectNodeForDashboard(node: ManagedNode): Promise<NodeRuntime> {
-  try {
-    return await timedRead(DASHBOARD_NODE_INSPECT_TIMEOUT_MS, signal => inspectNode(node, DASHBOARD_NODE_INSPECT_TIMEOUT_MS, signal));
-  } catch (error) {
-    return {
-      nodeId: node.id,
-      reachable: false,
-      bird2: false,
-      version: null,
-      protocols: [],
-      error: error instanceof Error ? error.message.slice(0, 500) : "节点状态检查失败",
-      raw: "",
-    };
-  }
+export interface DashboardReadOptions {
+  selectedOnly?: boolean;
+  signal?: AbortSignal;
 }
 
 export function summarizeInventoryHealth(state: Inventory, runtimes: NodeRuntime[]): InventoryHealth {
@@ -75,27 +61,26 @@ export function chooseEbgpSelection(
 
 export class DashboardService {
   readonly #options: DashboardServiceOptions;
-  readonly #inspections = new Map<string, Promise<NodeRuntime>>();
+  readonly #inspections: NodeInspections;
 
   constructor(options: DashboardServiceOptions) {
     this.#options = options;
+    this.#inspections = options.inspections ?? new NodeInspections();
   }
 
-  // Share concurrent reads of a single revision, never a completed or pre-commit result.
-  #inspect(node: ManagedNode, revision: number | null): Promise<NodeRuntime> {
-    if (revision === null) return inspectNodeForDashboard(node);
-    const key = `${revision}:${node.id}`;
-    const pending = this.#inspections.get(key);
-    if (pending) return pending;
-    const result = inspectNodeForDashboard(node).finally(() => this.#inspections.delete(key));
-    this.#inspections.set(key, result);
-    return result;
+  async health(state: Inventory, exclude: string | null, signal?: AbortSignal): Promise<NodeHealthResponse> {
+    const nodes = state.nodes.filter(node => node.id !== exclude);
+    const revision = this.#options.revisionOf(state);
+    const runtimes = await mapRuntimeNodes(nodes, signal, (node, batch) => this.#inspections.read(node, revision, batch));
+    const health = summarizeInventoryHealth({ ...state, nodes }, runtimes);
+    return { inventoryRevision: revision, nodeStatuses: health.nodeStatuses ?? [] };
   }
 
   async load(
     state: Inventory,
     requestedNodeId: string | null,
     requestedPeerId: string | null,
+    options: DashboardReadOptions = {},
   ): Promise<DashboardResponse> {
     const revision = this.#options.revisionOf(state);
     const selection = chooseEbgpSelection(state, requestedNodeId, requestedPeerId);
@@ -132,8 +117,13 @@ export class DashboardService {
       };
     }
     const selectedNode = selection.node;
-    const runtimes = await Promise.all(state.nodes.map(node => this.#inspect(node, revision)));
-    const runtime = runtimes[state.nodes.indexOf(selectedNode)]!;
+    const selectedOnly = options.selectedOnly && state.nodes.length > 1;
+    // Always start the requested node in the first batch, even near the end
+    // of a large inventory. Aggregate results in inventory order afterwards.
+    const nodes = selectedOnly ? [selectedNode] : [selectedNode, ...state.nodes.filter(item => item !== selectedNode)];
+    const runtimes = await mapRuntimeNodes(nodes, options.signal,
+      (node, signal) => this.#inspections.read(node, revision, signal));
+    const runtime = runtimes[0]!;
     const peerState = dashboardPeers(selection.peers, nodeSessions(state, selectedNode.id), runtime, selection.peer?.id ?? null);
     const defines = nodePolicyResources(state, "defines", selectedNode.id, true);
     return {
@@ -156,7 +146,8 @@ export class DashboardService {
       pipeProtocols: state.pipeProtocols.filter((item) => resourceAppliesToNode(item, selectedNode.id)),
       sourcePolicies: nodeSourcePolicies(state, selectedNode.id, true),
       runtime,
-      health: summarizeInventoryHealth(state, runtimes),
+      ...(selectedOnly ? { healthScope: "selected" as const } : {}),
+      health: summarizeInventoryHealth(selectedOnly ? { ...state, nodes } : state, runtimes),
       config: configForNode(state, selectedNode),
       events: this.#options.getEvents(),
     };

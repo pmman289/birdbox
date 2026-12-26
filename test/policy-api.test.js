@@ -35,6 +35,9 @@ for (const kind of ['functions', 'filters']) test(`${kind}: metadata-only update
  const h = await setupResourceApi(t);
  const created = await h.request('POST', `/api/${kind}`, accepted(await preview(h, kind, body(kind))));
  assert.equal(created.statusCode, 201, created.body);
+ const committed = await h.store.read();
+ assert.equal(created.json().inventoryRevision, h.store.revisionOf(committed));
+ assert.ok(Number.isSafeInteger(created.json().inventoryRevision));
  h.calls.length = 0;
  const metadata = await preview(h, kind, { ...created.json().resource, label: '仅修改备注' });
  assert.equal(metadata.valid, true);

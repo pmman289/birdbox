@@ -4,7 +4,8 @@ import { staticFiles } from "./static-files.js";
 import { randomUUID } from "node:crypto";
 import Fastify from "fastify";
 
-import type { ChangeEvent, DashboardResponse } from "../../packages/contracts/src/api.js";
+import type { DashboardReadOptions } from "../dashboard-service.js";
+import type { ChangeEvent, DashboardResponse, NodeHealthResponse } from "../../packages/contracts/src/api.js";
 import type { MutationService } from "../application-contracts.js";
 import type { AuthStore } from "../auth.js";
 import type { InventoryStore } from "../store.js";
@@ -32,7 +33,8 @@ interface HttpApplicationOptions {
   ping(): Promise<unknown>;
   isDeploymentLocked(): boolean;
   recoveryState?: () => "idle" | "pending" | "failed";
-  loadDashboard(nodeId: string | null, peerId: string | null): Promise<DashboardResponse>;
+  loadDashboard(nodeId: string | null, peerId: string | null, options?: DashboardReadOptions): Promise<DashboardResponse>;
+  loadNodeHealth?(exclude: string | null, signal: AbortSignal): Promise<NodeHealthResponse>;
   withNodeOperationLock: WithNodeLock;
   mutationService: MutationService;
   addEvent(level: string, message: unknown, nodeId?: string | null): ChangeEvent;
@@ -94,6 +96,7 @@ export async function createHttpApplication(options: HttpApplicationOptions) {
     recoveryState: options.recoveryState,
     stopping: options.stopping,
     loadDashboard: options.loadDashboard,
+    loadNodeHealth: options.loadNodeHealth,
   });
   await app.register(sessionRuntimeRoutes, {
     authStore: options.authStore,

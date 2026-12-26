@@ -130,3 +130,44 @@ test("concurrent dashboards only share unfinished inspections from the same revi
   assert.equal((await h.request("GET", "/api/dashboard")).statusCode, 200);
   assert.equal(reads(), 3);
 });
+
+test("a background health read merges with the latest live snapshot and never crosses revision boundaries", async t => {
+  const { dashboard, response } = initial();
+  const { refreshOtherNodeHealth } = await import("../apps/web/src/dashboard/dashboard-store.ts");
+  const original = globalThis.window;
+  globalThis.window = Object.assign(new EventTarget(), { setTimeout, clearTimeout });
+  t.after(() => { clearDashboard(); globalThis.window = original; });
+  const pending = [];
+  t.mock.method(globalThis, "fetch", (url, { signal }) => new Promise(resolve => pending.push({ url, signal, resolve })));
+  const partial = {
+    ...dashboard, inventoryRevision: 4, healthScope: "selected",
+    health: summarizeInventoryHealth({ ...dashboard.inventory, nodes: [dashboard.node] }, [dashboard.runtime]),
+  };
+  const store = useDashboardStore();
+  const open = loadDashboard("one", "p");
+  assert.match(pending[0].url, /health=selected/);
+  pending[0].resolve(Response.json(partial));
+  await open;
+  assert.equal(store.healthLoading.value, true);
+  assert.equal(pending[1].url, "/api/nodes/health?exclude=one");
+  const live = refreshDashboardRuntime();
+  pending[1].resolve(Response.json({ inventoryRevision: 4, nodeStatuses: dashboard.health.nodeStatuses.slice(1) }));
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(store.dashboard.value.health.totalNodes, 2);
+  assert.equal(store.dashboard.value.healthScope, undefined);
+  pending[2].resolve(Response.json({ ...response, inventoryRevision: 4 }));
+  await live;
+  assert.equal(store.dashboard.value.config, "live");
+  assert.equal(store.dashboard.value.health.totalNodes, 2);
+  const outdated = refreshOtherNodeHealth();
+  pending[3].resolve(Response.json({ inventoryRevision: 6, nodeStatuses: [] }));
+  await outdated;
+  assert.equal(store.inventoryChanged.value, true);
+  const mismatched = refreshDashboardRuntime();
+  pending[4].resolve(Response.json({ ...response, inventoryRevision: 6, config: "mismatch" }));
+  await mismatched;
+  assert.equal(store.dashboard.value.config, "live");
+  clearDashboard();
+  assert.equal(store.inventoryChanged.value, false);
+  assert.equal(store.healthError.value, "");
+});

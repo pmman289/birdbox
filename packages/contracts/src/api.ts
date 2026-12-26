@@ -192,7 +192,14 @@ export interface DashboardPeer extends Peer {
   protocol: ProtocolRuntime | null;
 }
 
+export interface NodeHealthResponse {
+  inventoryRevision: number | null;
+  nodeStatuses: NodeHealthSummary[];
+}
+
 export interface DashboardResponse {
+  /** Omitted for a complete response. The console requests the selected node first. */
+  healthScope?: "selected";
   /** Revision at the last complete inventory load. Runtime refreshes do not advance it. */
   inventoryRevision: number | null;
   inventory: Inventory;
@@ -218,6 +225,7 @@ export interface DashboardResponse {
 }
 
 export interface DashboardRuntimeResponse {
+  inventoryRevision?: number | null;
   nodeId: string;
   runtime: NodeRuntime;
   sessions: BgpSession[];
@@ -345,6 +353,7 @@ export interface SessionPreviewResponse {
 }
 
 export interface SessionApplyResponse {
+  inventoryRevision?: number | null;
   applied: true;
   enabled: boolean;
   established: boolean;
@@ -357,11 +366,14 @@ export interface SessionApplyResponse {
 }
 
 export interface SessionDeleteResponse {
+  inventoryRevision?: number | null;
   inventory: Inventory;
   events: ChangeEvent[];
 }
 
 export interface ResourceMutationResponse<Resource> {
+  /** Revision of the committed inventory, when returned by this controller. */
+  inventoryRevision?: number | null;
   resource: Resource;
   inventory: Inventory;
   deployment: DeploymentReport;
