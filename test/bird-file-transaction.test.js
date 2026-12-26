@@ -10,6 +10,7 @@ import childProcess, { spawnSync } from "node:child_process";
 import { PassThrough } from "node:stream";
 import { syncBuiltinESMExports } from "node:module";
 import { nodeProcess } from "../src/node-process.js";
+import { withNodeConnections } from "../src/node-executor.js";
 import { setupResourceApi } from "./helpers/resource-api.js";
 import {
   applyStagedConfig, rollbackNode, stageAndValidate, configureManagedSsh, normalizeNode, RUNTIME,
@@ -129,7 +130,9 @@ for (const deploymentMode of ["include", "legacy"]) {
     const stamp = prepare.match(/'([a-f0-9]{64})' > "\$marker"/)?.[1];
     const marker = stage.command.match(/'(staged-[a-f0-9]{64})' > "\$marker"/)?.[1];
     assert.ok(marker);
-    assert.ok(stage.command.indexOf(marker) > stage.command.indexOf("bird -p -c"));
+    // Reading the old marker is allowed before validation. Publishing the
+    // new marker must happen only after a successful parser invocation.
+    assert.ok(stage.command.indexOf("'" + marker + "' > \"$marker\"") > stage.command.indexOf("bird -p -c"));
     assert.ok(prepare.indexOf('mv -f "$marker"') > prepare.indexOf('do save_path "$active"'));
     const digests = prepare.indexOf('backup_digests >> "$marker"');
     assert.ok(digests > prepare.indexOf('do save_path "$active"'));
@@ -152,6 +155,16 @@ for (const deploymentMode of ["include", "legacy"]) {
     assert.ok(!calls.at(-1).command.includes(stamp));
     for (const { command } of calls) {
       assert.doesNotMatch(command, /test-only main|TEST_ONLY_CONTENT|transaction-1/);
+      if (command.includes("cat > \"$tmp\"") || command.includes("switching=1")) {
+        const beforeWrite = command.indexOf(command.includes("switching=1") ? "switching=1" : 'cat > "$tmp"');
+        const guard = command.slice(0, beforeWrite);
+        assert.match(guard, /flock -n 9 \|\| lock_failed/);
+        assert.match(guard, /mkdir "\$busy" \|\| lock_failed/);
+        assert.match(guard, /rmdir "\$busy"/);
+        assert.match(guard, /restored-[a-f0-9]{64}/);
+        assert.match(guard, /untouched-[a-f0-9]{64}/);
+        assert.doesNotMatch(command, /rm .*"\$lock"|rmdir "\$lock"/);
+      }
       const parsed = spawnSync("/bin/sh", ["-n"], { input: command, encoding: "utf8" });
       assert.equal(parsed.status, 0, parsed.stderr);
     }
@@ -404,6 +417,7 @@ test("include deployments preserve operator files even when old inventories alia
   });
   for (const file of [
     "generated.conf.candidate", "generated.conf.rollback", "generated.conf.rollback.id", "generated.conf.rollback.json",
+    "generated.conf.birdbox.lock", "generated.conf.birdbox.busy", "generated.conf.birdbox.lock/file", "generated.conf.rollback.closed",
     "generated.conf.recovery.missing", "generated.conf.switch", "versions/generated.conf.0123456789abcdef.conf",
     "resources/define_local.conf", "resources/define_local.conf.candidate", "resources/define_local.conf.rollback",
     "resources/versions/define_local.0123456789abcdef.conf.tmp",
@@ -466,4 +480,51 @@ test("shared SSH directories allow independent includes but protect other nodes'
   assert.equal((await h.deploymentService.readJournal()).active, null);
   const separate = { ...b, generatedConfigPath: "/var/lib/west/west.conf" };
   new SshTargets(candidate).check(separate);
+});
+
+test("a timed-out SSH switch keeps its journal through lock contention and resumes only after exclusive rollback", async t => {
+  const denied = t.mock.method(nodeProcess, "run", async () => assert.fail("escaped process adapter"));
+  t.after(() => assert.equal(denied.mock.callCount(), 0));
+  const edge = normalizeNode({
+    id: "edge", transport: "ssh", deploymentMode: "include", sshHost: "edge.example", sshUser: "birdbox",
+    name: "Router", routerId: "192.0.2.1", mainConfigPath: RUNTIME.baseDir + "/main.conf",
+    generatedConfigPath: RUNTIME.baseDir + "/generated.conf", socketPath: RUNTIME.socketPath,
+  });
+  const h = await setupResourceApi(t, { inventory: validateInventory({ nodes: [edge] }) });
+  let busy = true;
+  const commands = [];
+  const adapter = async (executable, args) => {
+    assert.equal(executable, "ssh");
+    const command = args.at(-1);
+    commands.push(command);
+    if (command.includes('copy_path "$main.candidate" "$main"')) {
+      throw Object.assign(new Error("lost remote reply"), { stderr: "timeout", code: "ETIMEDOUT" });
+    }
+    if (busy && command.includes('do restore_path "$active" "$active.rollback"')) {
+      throw Object.assign(new Error("busy"), { stderr: "BIRD_TRANSACTION_BUSY：配置事务锁不可用", code: 1 });
+    }
+    return { stdout: "", stderr: "" };
+  };
+  await withNodeConnections(async () => {
+    configureManagedSsh({ identityFile: RUNTIME.baseDir + "/mock-id", knownHostsFile: RUNTIME.baseDir + "/mock-hosts" });
+    await assert.rejects(h.deploymentService.mutateAndApply(draft => { draft.nodes[0].name = "After"; }, [edge.id]), error => {
+      assert.equal(error.deployment.rollback.succeeded, false);
+      assert.equal(error.deployment.nodeResults[0].code, "BIRD_TRANSACTION_BUSY");
+      return /timeout/.test(error.message);
+    });
+    const journal = (await h.deploymentService.readJournal()).active;
+    assert.equal(journal.direction, "rollback");
+    assert.deepEqual(journal.rollbackPreparedNodeIds, [edge.id]);
+    await assert.rejects(h.deploymentService.recover(), /BIRD_TRANSACTION_BUSY/);
+    assert.equal((await h.deploymentService.readJournal()).active.id, journal.id);
+    busy = false;
+    await h.deploymentService.recover();
+    assert.equal((await h.deploymentService.readJournal()).active, null);
+    assert.equal((await h.store.read()).nodes[0].name, "Router");
+    assert.equal(commands.filter(command => command.includes("bird -p -c")).length, 1);
+    const retry = commands.at(-1);
+    assert.ok(retry.indexOf("flock -n 9") < retry.indexOf('saved=$(cat "$main.rollback.id")'));
+    assert.ok(retry.indexOf('mv -f "$terminal" "$closed"') < retry.indexOf("echo 'BIRDBOX_APPLY_NOT_STARTED'", retry.indexOf("staged-")));
+    assert.match(retry, /reload_bird\nswitching=0\n[\s\S]*'restored-[0-9a-f]{64}' >> "\$terminal"[\s\S]*completed=1/);
+  }, adapter);
 });

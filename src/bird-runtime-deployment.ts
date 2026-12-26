@@ -2,6 +2,7 @@ import path from "node:path";
 import type { ManagedNode } from "../packages/contracts/src/inventory.js";
 import { ACTIVE_BIRD_INCLUDE_AWK, activeDeviceCheckCommand, includeChecks, validateManagedPaths } from "./bird-include.js";
 import { APPLY_NOT_STARTED, birdFileTransaction, markDeploymentStaged, pruneStagedVersions, versionName } from "./bird-file-transaction.js";
+import { deploymentIdentity, stageGuard, type DeploymentIdentity } from "./bird-deployment-lock.js";
 import { activeConfigPath, assertValidation, normalizeNode } from "./bird-normalize-common.js";
 import { configBundle, configResourcePath, type NodeConfigBundle } from "./config-bundle.js";
 import { executeNodeCommand, executeNodeRpc, type NodeCommandResult } from "./node-executor.js";
@@ -24,6 +25,11 @@ function deploymentNode(input: unknown): ManagedNode {
   return node;
 }
 
+function transactionResult(result: NodeCommandResult): NodeCommandResult {
+  if (!result.ok && /^BIRD_TRANSACTION_BUSY：/m.test(result.stderr)) return { ...result, code: "BIRD_TRANSACTION_BUSY" };
+  return result;
+}
+
 /** Legacy installations may supply an existing directory with operator-owned
  * permissions. Only set owner and mode on a newly created runtime directory.
  * The first resource transfer may precede the main-file transfer. */
@@ -32,7 +38,7 @@ function legacyDirectory(directory: string): string {
   if [ "$(id -u)" -eq 0 ]; then
     install -d -o bird -g bird -m 0750 '${directory}'
   else
-    mkdir -p -m 0750 '${directory}'
+    (umask 0027; mkdir -p '${directory}')
   fi
 fi
 test -w '${directory}'`;
@@ -80,7 +86,7 @@ function stageVersion(active: string, name: string, resource: boolean): string[]
     `chmod 0750 '${versions}'`,
     pruneStagedVersions(active, `${versions}/${prefix}`),
     `tmp=$(mktemp '${versions}/${name}.XXXXXX')`,
-    `trap 'rm -f "$tmp"' 0`,
+    `trap 'rm -f "$tmp"; release_bird_lock' 0`,
     "trap 'exit 1' 1 2 15",
     'cat > "$tmp"',
     'chgrp "$bird_group" "$tmp"',
@@ -106,11 +112,11 @@ fi
 rm -f "$tmp"`,
     `test ! -d '${active}.candidate' || exit 1`,
     `ln -sfn 'versions/${name}' '${active}.candidate'`,
-    "trap - 0 1 2 15",
+    "trap 'release_bird_lock' 0",
   ];
 }
 
-async function stageResourceFiles(node: ManagedNode, bundle: NodeConfigBundle, directory: string, signal?: AbortSignal): Promise<NodeCommandResult> {
+async function stageResourceFiles(node: ManagedNode, bundle: NodeConfigBundle, directory: string, tags?: DeploymentIdentity, signal?: AbortSignal): Promise<NodeCommandResult> {
   const resources = path.posix.join(directory, "resources");
   for (const [index, resource] of bundle.resources.entries()) {
     signal?.throwIfAborted();
@@ -119,6 +125,7 @@ async function stageResourceFiles(node: ManagedNode, bundle: NodeConfigBundle, d
     const result = await executeNodeCommand(node, [
       "set -eu", "umask 0077",
       ...(node.deploymentMode === "legacy" && index === 0 ? [legacyDirectory(directory)] : []),
+      stageGuard(activeConfigPath(node), tags),
       REMOTE_FILE_GID_HELPER,
       node.deploymentMode === "include"
         ? `test -S '${node.socketPath}' && bird_group=$(file_gid '${node.socketPath}') || exit 1`
@@ -131,7 +138,7 @@ async function stageResourceFiles(node: ManagedNode, bundle: NodeConfigBundle, d
       ...stageVersion(active, name, true),
     ].join("\n"), { timeout: 15_000, input: resource.content, signal });
     signal?.throwIfAborted();
-    if (!result.ok) return result;
+    if (!result.ok) return transactionResult(result);
   }
   return { ok: true, stdout: "", stderr: "" };
 }
@@ -144,7 +151,7 @@ function checkStagedFiles(node: ManagedNode, active: string, bundle: NodeConfigB
   if (!include && !paths.length) return [`bird -p -c '${active}.candidate'`];
   return [
     `check_dir=$(mktemp -d '${directory}/.birdbox-check.XXXXXX')`,
-    `trap 'rm -rf "$check_dir"' 0`,
+    `trap 'rm -rf "$check_dir"; release_bird_lock' 0`,
     "trap 'exit 1' 1 2 15",
     ...(paths.length ? [
       `awk -v targets='${paths.join(" ")}' '${ACTIVE_BIRD_INCLUDE_AWK}' '${active}.candidate' > "$check_dir/generated.conf" || { echo '候选配置缺少活动资源 Include' >&2; exit 1; }`,
@@ -208,10 +215,13 @@ export async function stageAndValidate(nodeInput: unknown, bundleInput: string |
     const check = await deviceCheck(node, options.signal);
     if (!check.ok) return check;
   }
-  const staged = await stageResourceFiles(node, bundle, directory, options.signal);
+  const tags = options.deploymentId ? deploymentIdentity(node, bundle, options.deploymentId) : undefined;
+  const staged = await stageResourceFiles(node, bundle, directory, tags, options.signal);
   if (!staged.ok) return staged;
   const command = [
     "set -eu", "umask 0077",
+    ...(!include ? [legacyDirectory(directory)] : []),
+    stageGuard(active, tags),
     ...(include ? [
       `test -S '${node.socketPath}'`,
       `test -w '${directory}'`,
@@ -220,23 +230,22 @@ export async function stageAndValidate(nodeInput: unknown, bundleInput: string |
       'test -n "$bird_group" && test "$bird_group" != 0 || exit 1',
       ...stageVersion(active, versionName(path.posix.basename(active), bundle.main), false),
     ] : [
-      legacyDirectory(directory),
       `test ! -d '${active}.candidate' || exit 1`,
       `tmp=$(mktemp '${active}.XXXXXX')`,
-      `trap 'rm -f "$tmp"' 0`,
+      `trap 'rm -f "$tmp"; release_bird_lock' 0`,
       "trap 'exit 1' 1 2 15",
       'cat > "$tmp"',
       'if [ "$(id -u)" -eq 0 ]; then chown bird:bird "$tmp"; fi',
       'chmod 0640 "$tmp"',
       `mv -f "$tmp" '${active}.candidate'`,
-      "trap - 0 1 2 15",
+      "trap 'release_bird_lock' 0",
     ]),
     ...checkStagedFiles(node, active, bundle),
-    ...(options.deploymentId ? [markDeploymentStaged(active, options.deploymentId)] : []),
+    ...(tags ? [markDeploymentStaged(tags)] : []),
   ].join("\n");
   const result = await executeNodeCommand(node, command, { timeout: 15_000, input: bundle.main, signal: options.signal });
   options.signal?.throwIfAborted();
-  return result.ok && options.deploymentId ? { ...result, rollbackPrepared: true } : result;
+  return result.ok && options.deploymentId ? { ...result, rollbackPrepared: true } : transactionResult(result);
 }
 
 export async function applyStagedConfig(nodeInput: unknown, bundleInput: string | NodeConfigBundle = "", options: DeploymentTaskOptions = {}): Promise<NodeCommandResult> {
@@ -244,8 +253,8 @@ export async function applyStagedConfig(nodeInput: unknown, bundleInput: string 
   const bundle = configBundle(bundleInput);
   if (node.transport === "agent") return executeBirdConfigTask(node, "bird.apply", bundle, options);
   const command = birdFileTransaction(node, bundle, "apply", options.deploymentId);
-  const result = await executeNodeCommand(node, command, { timeout: 20_000 });
-  if (!result.ok && result.stderr.split("\n").at(-1) === APPLY_NOT_STARTED) {
+  const result = transactionResult(await executeNodeCommand(node, command, { timeout: 20_000 }));
+  if (!result.ok && result.code !== "BIRD_TRANSACTION_BUSY" && result.stderr.split("\n").at(-1) === APPLY_NOT_STARTED) {
     return { ...result, code: "APPLY_NOT_STARTED", stderr: result.stderr.slice(0, -APPLY_NOT_STARTED.length).trim() };
   }
   return result;
@@ -256,6 +265,6 @@ export async function rollbackNode(nodeInput: unknown, bundleInput: string | Nod
   const bundle = configBundle(bundleInput);
   if (node.transport === "agent") return executeBirdConfigTask(node, "bird.rollback", bundle, options);
   const command = birdFileTransaction(node, bundle, "rollback", options.deploymentId);
-  const result = await executeNodeCommand(node, command, { timeout: 20_000 });
+  const result = transactionResult(await executeNodeCommand(node, command, { timeout: 20_000 }));
   return result.ok && result.stdout === APPLY_NOT_STARTED ? { ...result, stdout: "", code: "APPLY_NOT_STARTED" } : result;
 }

@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 )
@@ -24,6 +25,7 @@ type rollbackRecord struct {
 	Kinds         map[string]string `json:"kinds"`
 	Digests       map[string]string `json:"digests,omitempty"`
 	DigestVersion int               `json:"digestVersion,omitempty"`
+	Closed        []string          `json:"closed,omitempty"`
 }
 
 func bundleFingerprint(bundle birdBundle) string {
@@ -99,6 +101,7 @@ func readRollbackRecord(generated string) (rollbackRecord, error) {
 		return record, err
 	}
 	if err := json.Unmarshal(data, &record); err != nil || record.Kinds == nil || record.Applied && record.Restored ||
+		len(record.Closed) > 128 ||
 		record.DigestVersion != 0 && (record.DigestVersion != 2 || record.Digests == nil) ||
 		record.Staged && (record.DeploymentID == "" || record.Applied || record.Restored || len(record.Kinds) != 0 || len(record.Digests) != 0) {
 		return rollbackRecord{}, fmt.Errorf("invalid deployment rollback record")
@@ -121,23 +124,45 @@ func markBirdStaged(generated, deploymentID string, r result) result {
 	return recordBirdStage(generated, deploymentID, "", r)
 }
 
+// Consult the terminal state both before writing any candidate and when
+// publishing the final stage. Existing complete snapshots are never reset.
+func nextBirdStage(generated, deploymentID, fingerprint string) (*rollbackRecord, error) {
+	previous, err := readRollbackRecord(generated)
+	if err != nil && !os.IsNotExist(err) {
+		return nil, err
+	}
+	if slices.Contains(previous.Closed, deploymentID) {
+		return nil, fmt.Errorf("deployment has been superseded")
+	}
+	if previous.DeploymentID == deploymentID {
+		if previous.Restored || previous.Fingerprint != "" && previous.Fingerprint != fingerprint {
+			return nil, fmt.Errorf("deployment has already been rolled back or staged with different content")
+		}
+		return nil, nil
+	}
+	closed := previous.Closed
+	if previous.DeploymentID != "" {
+		if len(closed) == 128 {
+			closed = closed[1:]
+		}
+		closed = append(closed, previous.DeploymentID)
+	}
+	return &rollbackRecord{DeploymentID: deploymentID, Staged: true, Fingerprint: fingerprint,
+		Kinds: map[string]string{}, Closed: closed}, nil
+}
+
 func recordBirdStage(generated, deploymentID, fingerprint string, r result) result {
 	if !r.OK || deploymentID == "" {
 		return r
 	}
-	previous, err := readRollbackRecord(generated)
-	if os.IsNotExist(err) || err == nil && previous.DeploymentID != deploymentID {
-		err = writeRollbackRecord(generated, rollbackRecord{
-			DeploymentID: deploymentID, Staged: true, Fingerprint: fingerprint, Kinds: map[string]string{},
-		})
-	} else if err == nil && (previous.Restored || previous.Fingerprint != "" && previous.Fingerprint != fingerprint) {
-		err = fmt.Errorf("deployment has already been rolled back or staged with different content")
-	}
-	// Repeated staging of a transaction that already switched files must
-	// never replace a complete backup with a staged-only marker.
-	if err != nil {
+	if next, err := nextBirdStage(generated, deploymentID, fingerprint); err != nil {
 		r.OK, r.Code, r.Stderr = false, "STAGE_FAILED", err.Error()
 		return r
+	} else if next != nil {
+		if err := writeRollbackRecord(generated, *next); err != nil {
+			r.OK, r.Code, r.Stderr = false, "STAGE_FAILED", err.Error()
+			return r
+		}
 	}
 	r.Result = map[string]any{"rollbackPrepared": deploymentID}
 	return r
@@ -149,9 +174,9 @@ func saveBirdRollback(generated, deploymentID string, changes []birdFileChange, 
 }
 
 // Publish the full marker only after every backup has reached disk.
-func saveBirdSnapshot(ctx context.Context, generated, deploymentID, fingerprint string, changes []birdFileChange, gid int) (rollbackRecord, error) {
+func saveBirdSnapshot(ctx context.Context, generated, deploymentID, fingerprint string, changes []birdFileChange, gid int, closed ...string) (rollbackRecord, error) {
 	record := rollbackRecord{
-		DeploymentID: deploymentID, Fingerprint: fingerprint, DigestVersion: 2,
+		DeploymentID: deploymentID, Fingerprint: fingerprint, DigestVersion: 2, Closed: closed,
 		Kinds: make(map[string]string, len(changes)), Digests: make(map[string]string, len(changes)),
 	}
 	for _, change := range changes {

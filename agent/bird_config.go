@@ -91,7 +91,10 @@ func birdParamPath(params map[string]any, name, setting string) (string, error) 
 // Only reserve paths written by staging, backup or cleanup. Other files in
 // these directories can belong to the operator.
 func managedBirdPath(file, generated string) bool {
-	for _, suffix := range []string{".candidate", ".rollback", ".rollback.json", ""} {
+	if strings.HasPrefix(file, generated+birdLockSuffix+"/") || strings.HasPrefix(file, generated+birdClaimSuffix+"/") {
+		return true
+	}
+	for _, suffix := range []string{".candidate", ".rollback", ".rollback.id", ".rollback.closed", ".rollback.json", birdLockSuffix, birdClaimSuffix, ""} {
 		active, ok := strings.CutSuffix(file, suffix)
 		if ok && (active == generated || (filepath.Dir(active) == filepath.Join(filepath.Dir(generated), "resources") &&
 			safeResourceName.MatchString(filepath.Base(active)))) {
@@ -276,6 +279,10 @@ func runIncludeBirdCheckWith(parent context.Context, run parserRunner, mainPath,
 }
 
 func stageBirdTask(parent context.Context, params map[string]any, r result) result {
+	return stageBirdTaskWith(parent, params, r, runCommandInDir)
+}
+
+func stageBirdTaskWith(parent context.Context, params map[string]any, r result, parser parserRunner) result {
 	mode, main, generated, socket, base, err := birdPaths(params)
 	if err != nil {
 		r.Stderr, r.Code = err.Error(), "INVALID_STAGE"
@@ -294,6 +301,19 @@ func stageBirdTask(parent context.Context, params map[string]any, r result) resu
 		r.Stderr, r.Code = err.Error(), "INVALID_STAGE"
 		return r
 	}
+	unlock, err := lockBirdFiles(generated)
+	if err != nil {
+		return birdLockFailure(r, err)
+	}
+	defer unlock()
+	deploymentID, _ := params["deploymentId"].(string)
+	fingerprint := bundleFingerprint(bundle)
+	if deploymentID != "" {
+		if _, err = nextBirdStage(generated, deploymentID, fingerprint); err != nil {
+			r.Stderr, r.Code = err.Error(), "STAGE_FAILED"
+			return r
+		}
+	}
 	gid := socketGID(socket)
 	if err = stageResourcesContext(parent, bundle, base, gid); err == nil {
 		err = parent.Err()
@@ -309,15 +329,14 @@ func stageBirdTask(parent context.Context, params map[string]any, r result) resu
 		r.Stderr, r.Code = err.Error(), "STAGE_FAILED"
 		return r
 	}
-	check := runIncludeBirdCheckWith(parent, runCommandInDir, main, generated, bundle, base, gid)
+	check := runIncludeBirdCheckWith(parent, parser, main, generated, bundle, base, gid)
 	r.Stdout, r.Stderr, r.OK, r.Code = check.stdout, check.stderr, check.ok, check.code
 	if parent.Err() != nil {
 		r.OK, r.Stderr, r.Code = false, parent.Err().Error(), "TIMEOUT"
 		return r
 	}
-	deploymentID, _ := params["deploymentId"].(string)
 	if deploymentID == "" || !r.OK {
 		return r
 	}
-	return recordBirdStage(generated, deploymentID, bundleFingerprint(bundle), r)
+	return recordBirdStage(generated, deploymentID, fingerprint, r)
 }

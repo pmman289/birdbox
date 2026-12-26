@@ -201,6 +201,11 @@ type birdConfigCommands struct {
 	configure func(ctx context.Context, socket, command string) commandResult
 }
 
+func closeBirdStage(generated string, record rollbackRecord) error {
+	record.Staged, record.Restored = false, true
+	return writeRollbackRecord(generated, record)
+}
+
 func changeBirdTask(parent context.Context, params map[string]any, r result, rollback bool) result {
 	return (birdConfigCommands{check: runBirdCheck, configure: runBirdcConfigure}).change(parent, params, r, rollback)
 }
@@ -209,15 +214,6 @@ func (commands birdConfigCommands) change(parent context.Context, params map[str
 	operation := "APPLY"
 	if rollback {
 		operation = "ROLLBACK"
-	}
-	ownsBackup := false
-	fail := func(err error) result {
-		r.Stderr, r.Code = err.Error(), operation+"_FAILED"
-		if !rollback && !ownsBackup {
-			// No active file was changed and this attempt owns no backup.
-			r.Code = "APPLY_NOT_STARTED"
-		}
-		return r
 	}
 	mode, main, generated, socket, base, err := birdPaths(params)
 	if err != nil {
@@ -231,12 +227,42 @@ func (commands birdConfigCommands) change(parent context.Context, params map[str
 	}
 	deploymentID, _ := params["deploymentId"].(string)
 	if err := parent.Err(); err != nil {
-		return fail(err)
+		r.Stderr, r.Code = err.Error(), "TIMEOUT"
+		return r
+	}
+	unlock, err := lockBirdFiles(generated)
+	if err != nil {
+		// Another operation may already be switching files. Never signal
+		// APPLY_NOT_STARTED when the outcome cannot yet be observed.
+		return birdLockFailure(r, err)
+	}
+	defer unlock()
+	ownsBackup := false
+	var untouched *rollbackRecord
+	fail := func(err error) result {
+		r.Stderr, r.Code = err.Error(), operation+"_FAILED"
+		if !rollback && !ownsBackup {
+			// The controller forgets a confirmed pre-switch rejection. Close
+			// this exact reviewed stage first so delayed copies cannot run.
+			if untouched != nil {
+				if closeErr := closeBirdStage(generated, *untouched); closeErr != nil {
+					r.Stderr += ": could not close staged deployment: " + closeErr.Error()
+					return r
+				}
+			}
+			// No active file was changed and this attempt owns no backup.
+			r.Code = "APPLY_NOT_STARTED"
+		}
+		return r
 	}
 	var record rollbackRecord
 	if deploymentID != "" {
 		record, err = readRollbackRecord(generated)
 		if err != nil {
+			if !os.IsNotExist(err) {
+				r.Stderr, r.Code = err.Error(), operation+"_FAILED"
+				return r
+			}
 			return fail(err)
 		}
 		if record.DeploymentID != deploymentID {
@@ -249,10 +275,23 @@ func (commands birdConfigCommands) change(parent context.Context, params map[str
 		if !rollback && record.Restored {
 			return fail(fmt.Errorf("cannot apply a rolled-back deployment"))
 		}
+		if !rollback && record.Staged {
+			stage := record
+			untouched = &stage
+		}
+		if rollback && (record.Staged || record.Restored && len(record.Kinds) == 0) {
+			if !record.Restored {
+				if err := closeBirdStage(generated, record); err != nil {
+					return fail(err)
+				}
+			}
+			r.OK, r.Code = true, "APPLY_NOT_STARTED"
+			return r
+		}
 	}
 	// A legacy stage that never switched can be closed safely. For a real
 	// change the old parser-only path cannot prove a daemon reload.
-	if mode != "include" && !(rollback && record.Staged) {
+	if mode != "include" {
 		return fail(fmt.Errorf("%s", unsupportedLegacyAgent))
 	}
 	var changes []birdFileChange
@@ -284,7 +323,7 @@ func (commands birdConfigCommands) change(parent context.Context, params map[str
 	}
 	gid := socketGID(socket)
 	if !rollback && !ownsBackup {
-		record, err = saveBirdSnapshot(parent, generated, deploymentID, record.Fingerprint, changes, gid)
+		record, err = saveBirdSnapshot(parent, generated, deploymentID, record.Fingerprint, changes, gid, record.Closed...)
 		if err != nil {
 			return fail(err)
 		}

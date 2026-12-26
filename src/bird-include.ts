@@ -10,11 +10,13 @@ const AGENT_FILES = new Set([
 ]);
 const TRANSACTION_SUFFIXES = new Set([
   ".candidate", ".switch", ".rollback", ".rollback.id", ".rollback.json", ".rollback.missing",
+  ".rollback.closed", ".birdbox.lock", ".birdbox.busy",
   ".rollback.switch", ".recovery", ".recovery.missing", ".recovery.switch",
 ]);
 
 export function managedFile(file: string, generated: string): boolean {
   if (file === generated) return true;
+  if (file.startsWith(generated + ".birdbox.lock/") || file.startsWith(generated + ".birdbox.busy/")) return true;
   if (file.startsWith(generated) && TRANSACTION_SUFFIXES.has(file.slice(generated.length))) return true;
   const relative = path.posix.relative(path.posix.dirname(generated), file);
   const resource = /^resources\/define_[A-Za-z_][A-Za-z0-9_]*\.conf(.*)$/.exec(relative);
