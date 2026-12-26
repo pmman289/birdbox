@@ -12,3 +12,9 @@
 9. 本次版本标识 0.39.0-alpha.1 未发布。Compose 保留原部署入口，增加本地源码合并文件，按 [Compose 文件合并规则](https://docs.docker.com/compose/how-tos/multiple-compose-files/merge/) 跟随主文件解析路径。Docker 和控制器的 Agent 版本取同一来源并检查一致。更新到仍在[维护窗口](https://go.dev/doc/devel/release)的 Go 1.26 构建，保留 go.mod 最低兼容要求。
 10. 根据 [mysql2 上游公告](https://github.com/advisories/GHSA-f763-mv98-7rv9) 升级驱动到 3.27.0，原有数据库关系、连接和备份仍然兼容。CI 使用隔离的 [MySQL 服务容器](https://docs.github.com/en/actions/tutorials/use-containerized-services/create-postgresql-service-containers) 和 [Chromium](https://playwright.dev/docs/ci)，只在本地构建镜像，CI 不推送。
 11. 认证状态、密码操作和事务分层。新记录采用 [OWASP scrypt 建议参数](https://cheatsheetseries.owasp.org/cheatsheets/Password_Storage_Cheat_Sheet.html#scrypt) 的 32 MiB 档，使用 [Node 内置 scrypt](https://nodejs.org/docs/latest-v24.x/api/crypto.html#cryptoscryptpassword-salt-keylen-options-callback)。保留旧默认参数及无 params 记录验证，仅在成功登录时更新已知旧默认值。本次变更不重置有效数据库会话。每个控制器最多 2 个并发派生和 16 个等待者，密码派生不持有数据库锁。
+
+## 重装和连接身份
+
+生成 Agent 重装脚本保留现有凭据。新凭据第一次注册才转移接单权，以持久化的发行位置防止重启后旧凭据反向接管。旧凭据可发送兼容心跳、完成已接受的任务和重试回执。新任务、待确认任务、连接在线时间和后续安装链接均核对所属凭据。回迁需再次生成安装脚本。新旧主机使用同一凭据副本仍不可区分，操作员应当为不同主机单独生成凭据。恢复失败时允许在重试间隙完成交接，不得与正在切换或回滚的部署并行。
+
+SSH 默认身份禁用控制套接字复用。托管身份初始化时在私有目录分配新前缀。按 [OpenSSH 配置](https://man.openbsd.org/ssh_config.5#ControlPath)、[连接标识计算](https://github.com/openssh/openssh-portable/blob/master/readconf.c)、[监听临时文件](https://github.com/openssh/openssh-portable/blob/master/mux.c) 和 [Linux 套接字路径限制](https://man7.org/linux/man-pages/man7/unix.7.html) 预留长度，较深目录采用普通 SSH 会话。连接名中的 %C 无法区分登录地址相同的私钥和 known_hosts。
