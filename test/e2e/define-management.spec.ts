@@ -1,4 +1,4 @@
-import { scopeNodes, deploymentReport } from "./review-fixtures";
+import { reviewHeaders, scopeNodes, deploymentReport } from "./review-fixtures";
 import { expect, test, type Page } from '@playwright/test';
 test.afterEach(async ({ page }) => {
  await page.unrouteAll({ behavior: 'ignoreErrors' });
@@ -17,16 +17,16 @@ async function fixture(page: Page, irr = false) {
  await page.route('**/api/defines/editor-context*', route => { const id = new URL(route.request().url()).searchParams.get('id'); return route.fulfill({ json: { scopeNodes, inventoryRevision: revision, resource: resources.find(r => r.id === id) ?? null, references } }); });
  await page.route('**/api/defines/preview', async route => {
   const b = route.request().postDataJSON();
-  if (b.inventoryRevision !== revision) return route.fulfill({ status: 409, json: { code: 'STATE_CONFLICT', error: '库存已变化，草稿保留' } });
+  if (b.inventoryRevision !== revision) return route.fulfill({ headers: reviewHeaders(route), status: 409, json: { code: 'STATE_CONFLICT', error: '库存已变化，草稿保留' } });
   const resource = { ...b, id: b.id ?? 'new_define', entries: b.type === 'expression' ? undefined : b.entrySource.kind === 'irr-as-set' ? ['198.51.100.0/24'] : String(b.entries).split('\n').filter(Boolean), sync };
   if (failPreflight) {
    failPreflight = false;
-   return route.fulfill({ json: { valid: false, resource, inventoryRevision: revision, references, changes: { added: [], removed: [], addedCount: 0, removedCount: 0 }, configs: [
+   return route.fulfill({ headers: reviewHeaders(route), json: { valid: false, resource, inventoryRevision: revision, references, changes: { added: [], removed: [], addedCount: 0, removedCount: 0 }, configs: [
     { nodeId: 'local', config: 'candidate', diff: '+ candidate', validation: { ok: true, stdout: '', stderr: '' } },
     { nodeId: 'edge', config: 'candidate', diff: '+ candidate', validation: { ok: false, stdout: '', stderr: '节点预检超时，当前配置保持不变' } },
    ] } });
   }
-  await route.fulfill({ json: { valid: true, previewId: 'preflight', candidateHash: 'candidate', inventoryRevision: revision, resource, references: [], changes: { added: resource.entries ?? [], removed: [], addedCount: resource.entries?.length ?? 0, removedCount: 0 }, configs: (b.nodeIds ?? scopeNodes.map(node => node.id)).map((nodeId: string) => ({ nodeId, config: `define ${b.name} = SERVER_GENERATED;`, diff: '+ SERVER_GENERATED', validation: { ok: true, stdout: '', stderr: '' } })) } });
+  await route.fulfill({ headers: reviewHeaders(route), json: { valid: true, previewId: 'preflight', candidateHash: 'candidate', inventoryRevision: revision, resource, references: [], changes: { added: resource.entries ?? [], removed: [], addedCount: resource.entries?.length ?? 0, removedCount: 0 }, configs: (b.nodeIds ?? scopeNodes.map(node => node.id)).map((nodeId: string) => ({ nodeId, config: `define ${b.name} = SERVER_GENERATED;`, diff: '+ SERVER_GENERATED', validation: { ok: true, stdout: '', stderr: '' } })) } });
  });
  await page.route(/\/api\/defines(?:\/[^/?]+)?$/, async route => {
   const path = new URL(route.request().url()).pathname, method = route.request().method();
@@ -187,7 +187,7 @@ test('Define discards stale preview responses and cancels IRR expansion after sw
  await page.locator('#policyResourceEntrySource').selectOption('manual'); await page.locator('#policyResourceSource').fill('192.0.2.0/24'); release();
  await expect(page.locator('#policyResourceSource')).toHaveValue('192.0.2.0/24');
  let unblock!: () => void; const wait = new Promise<void>(r => { unblock = r; });
- await page.route('**/api/defines/preview', async route => { await wait; await route.fulfill({ json: { valid: true, configs: [{ config: 'STALE' }] } }); });
+ await page.route('**/api/defines/preview', async route => { await wait; await route.fulfill({ headers: reviewHeaders(route), json: { valid: true, configs: [{ config: 'STALE' }] } }); });
  const preview = page.waitForRequest('**/api/defines/preview'); await page.getByRole('button', { name: '预检并查看变更', exact: true }).click(); await preview;
  await page.locator('#policyResourceLabel').fill('new draft'); unblock(); await expect(page.locator('#definePreview')).toHaveCount(0);
 });

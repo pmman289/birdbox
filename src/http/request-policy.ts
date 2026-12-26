@@ -1,5 +1,6 @@
 import type { FastifyInstance, FastifyRequest } from "fastify";
 
+import { isReviewRequest, REVIEW_REQUEST_HEADER, validReviewId } from "../../packages/contracts/src/review-request.js";
 import { fail } from "../errors.js";
 
 const headers = {
@@ -59,6 +60,10 @@ export function installRequestPolicy(app: FastifyInstance): void {
     reply.headers(headers).header("x-request-id", request.id);
     if (!request.url.startsWith("/api/")) return;
     reply.header("cache-control", "no-store");
+    const review = request.headers[REVIEW_REQUEST_HEADER];
+    if (validReviewId(review) && isReviewRequest(request.method, requestPath(request))) {
+      reply.header(REVIEW_REQUEST_HEADER, review);
+    }
     if (!["GET", "HEAD", "OPTIONS"].includes(request.method) && !permittedOrigin(request)) {
       fail(403, "请求来源不受信任", "ORIGIN_DENIED");
     }

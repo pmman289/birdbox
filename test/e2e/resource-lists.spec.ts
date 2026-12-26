@@ -1,4 +1,4 @@
-import { deploymentReport } from "./review-fixtures";
+import { reviewHeaders, deploymentReport } from "./review-fixtures";
 import { expect, test, type Page } from '@playwright/test';
 test.afterEach(async ({ page }) => { await page.unrouteAll({ behavior: 'ignoreErrors' }); await page.request.post('/api/auth/logout'); });
 
@@ -41,7 +41,7 @@ async function fixture(page: Page, staticCount = 47, withReferences = false) {
  });
  await page.route(/\/api\/statics(?:[/?].*)?$/, async route => {
   const url = new URL(route.request().url()), method = route.request().method();
-  if (url.pathname.endsWith('/preview')) { const body = route.request().postDataJSON(); return route.fulfill({ json: { valid: true, previewId: 'list-preview', candidateHash: 'reviewed-static', inventoryRevision: revision, resource: { ...body, id: body.id ?? 'new_static' }, configs: [{ nodeId: body.nodeId, config: `protocol static ${body.name} { ipv4; }`, diff: '+ route', validation: { ok: true, stdout: 'Syntax OK', stderr: '' } }] } }); }
+  if (url.pathname.endsWith('/preview')) { const body = route.request().postDataJSON(); return route.fulfill({ headers: reviewHeaders(route), json: { valid: true, previewId: 'list-preview', candidateHash: 'reviewed-static', inventoryRevision: revision, resource: { ...body, id: body.id ?? 'new_static' }, configs: [{ nodeId: body.nodeId, config: `protocol static ${body.name} { ipv4; }`, diff: '+ route', validation: { ok: true, stdout: 'Syntax OK', stderr: '' } }] } }); }
   const id = url.pathname.split('/').at(-1);
   if (method === 'DELETE') { statics.splice(statics.findIndex(s => s.id === id), 1); return route.fulfill({ json: { inventoryRevision: ++revision, inventory: { staticProtocols: statics }, deployment: deploymentReport() } }); }
   const body = route.request().postDataJSON(); writes.push(body);

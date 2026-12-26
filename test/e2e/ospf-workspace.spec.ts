@@ -1,5 +1,5 @@
 import { expect, test, type Route } from "@playwright/test";
-import { deploymentReport, skippedDeployment } from "./review-fixtures";
+import { reviewHeaders, deploymentReport, skippedDeployment } from "./review-fixtures";
 test.afterEach(async ({ page }) => { await page.unrouteAll({ behavior: 'ignoreErrors' }); await page.request.post('/api/auth/logout'); });
 
 type NodeId = "local" | "edge" | "core" | "backup";
@@ -136,7 +136,7 @@ test("OSPF 桌面工作区覆盖拓扑、链路、策略、预览、详情和失
   } }) : writeDomain(route));
   await page.route("**/api/ospf/ospf_e2e", route => route.request().method() === "PUT" ? writeDomain(route) : route.continue());
   await page.route("**/api/ospf/*/runtime", async (route) => await route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(runtime) }));
-  await page.route("**/api/ospf/preview", async (route) => await route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ valid: true, previewId: "preview_e2e", candidateHash: "hash_e2e", domain, configs: nodes.map((node) => ({ nodeId: node.id, config: `protocol ospf v2 ospf_e2e_v2 {\n  router id ${node.routerId};\n}`, validation: { ok: true, stdout: "", stderr: "" } })) }) }));
+  await page.route("**/api/ospf/preview", async (route) => await route.fulfill({ headers: reviewHeaders(route), status: 200, contentType: "application/json", body: JSON.stringify({ valid: true, previewId: "preview_e2e", candidateHash: "hash_e2e", domain, configs: nodes.map((node) => ({ nodeId: node.id, config: `protocol ospf v2 ospf_e2e_v2 {\n  router id ${node.routerId};\n}`, validation: { ok: true, stdout: "", stderr: "" } })) }) }));
   await page.route("**/api/ospf/layout", async (route) => await route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ layout: saved.layout, inventory, inventoryRevision: revision }) }));
   await page.route("**/api/nodes/*/interfaces", async (route) => {
     const id = new URL(route.request().url()).pathname.split("/").at(-2) as NodeId;
@@ -251,7 +251,7 @@ test("OSPF 失败保存后恢复交互并可再次操作", async ({ page }) => {
   });
   await page.route("**/api/ospf/preview", async (route) => {
     previewAttempts += 1;
-    return route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({
+    return route.fulfill({ headers: reviewHeaders(route), status: 200, contentType: "application/json", body: JSON.stringify({
       valid: false,
       diagnostics: [{ nodeId: "local", message: "OSPF 链路 link_ab 接口不合法", code: "OSPF_INTERFACE_INVALID" }],
       configs: [{ nodeId: "local", config: "", validation: { ok: false, stdout: "", stderr: "OSPF 链路 link_ab 接口不合法" } }],
@@ -285,7 +285,7 @@ test("OSPF Area 与节点草稿独立，重复选择节点保留未保存参数"
   await page.route("**/api/nodes/*/interfaces", (route) => route.fulfill({ json: { interfaces: ["bbtest23", "bbtest24"] } }));
   await page.route("**/api/ospf/preview", (route) => {
     submitted = route.request().postDataJSON();
-    return route.fulfill({ json: { valid: true, previewId: "preview_area", candidateHash: "hash_area", configs: [] } });
+    return route.fulfill({ headers: reviewHeaders(route), json: { valid: true, previewId: "preview_area", candidateHash: "hash_area", configs: [] } });
   });
   await authenticate(page);
   await openOspfWorkspace(page);
@@ -517,7 +517,7 @@ test("OSPF 切换域独立恢复版本，移动节点不撤销预检，应用仅
   await page.route("**/api/nodes/*/interfaces", route => route.fulfill({ json: { interfaces: ["bbtest23"] } }));
   await page.route("**/api/ospf/preview", route => {
     requests.push(route.request().postDataJSON());
-    return route.fulfill({ json: reviewedOspfResponse() });
+    return route.fulfill({ headers: reviewHeaders(route), json: reviewedOspfResponse() });
   });
   await page.route("**/api/ospf/layout", route => route.fulfill({ json: { ...route.request().postDataJSON(), inventoryRevision: 9 } }));
   await authenticate(page);
@@ -572,7 +572,7 @@ test("OSPF 保留内容相同的旧版草稿后切换域无需丢弃修改", asy
   } }));
   await page.route("**/api/ospf/*/runtime", route => route.fulfill({ json: runtime }));
   await page.route("**/api/nodes/*/interfaces", route => route.fulfill({ json: { interfaces: ["bbtest23"] } }));
-  await page.route("**/api/ospf/preview", route => route.fulfill({ json: reviewedOspfResponse() }));
+  await page.route("**/api/ospf/preview", route => route.fulfill({ headers: reviewHeaders(route), json: reviewedOspfResponse() }));
   await authenticate(page);
   await openOspfWorkspace(page);
   const picker = page.locator(".ospf-domain-picker select");
@@ -614,7 +614,7 @@ test("OSPF 两个窗口并发保存时可对比生效配置和新草稿，保留
   await context.route("**/api/ospf/render", route => route.fulfill({ json: { configs: [] } }));
   await context.route("**/api/ospf/preview", route => {
     previewRequests.push(route.request().postDataJSON());
-    return route.fulfill({ json: reviewedOspfResponse() });
+    return route.fulfill({ headers: reviewHeaders(route), json: reviewedOspfResponse() });
   });
   await authenticate(page);
   await openOspfWorkspace(page);
@@ -659,7 +659,7 @@ test("离开 OSPF 工作区可取消长时间预检，迟到的结果不会打�
   await page.route("**/api/ospf/preview", async route => {
     checks++;
     if (checks === 1) await held;
-    await route.fulfill({ json: reviewedOspfResponse() });
+    await route.fulfill({ headers: reviewHeaders(route), json: reviewedOspfResponse() });
   });
   await authenticate(page);
   await openOspfWorkspace(page);

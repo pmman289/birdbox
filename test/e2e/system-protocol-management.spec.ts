@@ -1,4 +1,4 @@
-import { scopeNodes, deploymentReport } from "./review-fixtures";
+import { reviewHeaders, scopeNodes, deploymentReport } from "./review-fixtures";
 import { test, expect, type Page } from '@playwright/test';
 test.afterEach(async ({ page }) => { await page.unrouteAll({ behavior: 'ignoreErrors' }); await page.request.post('/api/auth/logout'); });
 async function fixture(page: Page, kind: 'directs' | 'kernels') {
@@ -15,8 +15,8 @@ async function fixture(page: Page, kind: 'directs' | 'kernels') {
  await page.route('**/api/nodes/*/interfaces', route => route.fulfill({ status: 503, json: { error: '节点接口目录离线' } }));
  await page.route(`**/api/${kind}/preview`, async route => {
   const b = route.request().postDataJSON(); previews.push(b); if (hold) await barrier;
-  if (b.inventoryRevision !== revision) return route.fulfill({ status: 409, json: { code: 'STATE_CONFLICT', error: '库存已变化' } });
-  await route.fulfill({ json: { valid, previewId: 'preflight', candidateHash: 'candidate', inventoryRevision: revision, resource: { ...b, id: b.id ?? 'system_new' }, configs: [{ nodeId: 'local', config: 'SERVER_GENERATED_CONFIG', diff: '+ SERVER_GENERATED_DIFF', validation: { ok: valid, stdout: '', stderr: valid ? '' : '接口参数非法' } }] } });
+  if (b.inventoryRevision !== revision) return route.fulfill({ headers: reviewHeaders(route), status: 409, json: { code: 'STATE_CONFLICT', error: '库存已变化' } });
+  await route.fulfill({ headers: reviewHeaders(route), json: { valid, previewId: 'preflight', candidateHash: 'candidate', inventoryRevision: revision, resource: { ...b, id: b.id ?? 'system_new' }, configs: [{ nodeId: 'local', config: 'SERVER_GENERATED_CONFIG', diff: '+ SERVER_GENERATED_DIFF', validation: { ok: valid, stdout: '', stderr: valid ? '' : '接口参数非法' } }] } });
  });
  await page.route(new RegExp(`/api/${kind}(?:/[^/?]+)?$`), async route => {
   if (['/preview', '/editor-context'].some(p => new URL(route.request().url()).pathname.endsWith(p))) return route.fallback();

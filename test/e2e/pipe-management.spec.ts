@@ -1,4 +1,4 @@
-import { deploymentReport, scopeNodes } from "./review-fixtures";
+import { reviewHeaders, deploymentReport, scopeNodes } from "./review-fixtures";
 import { expect, test, type Page } from "@playwright/test";
 test.afterEach(async ({ page }) => { await page.unrouteAll({ behavior: 'ignoreErrors' }); await page.request.post('/api/auth/logout'); });
 import type { PipeProtocol } from "../../packages/contracts/src/inventory";
@@ -20,7 +20,7 @@ async function fixture(page: Page) {
       const old = pipes.find(item => item.id === body.id);
       const targets = body.nodeIds ?? all;
       const affected = new Set<string>([...(old ? old.nodeIds ?? all : []), ...targets]);
-      return route.fulfill({ json: {
+      return route.fulfill({ headers: reviewHeaders(route), json: {
         valid: true, previewId: "reviewed-pipe", candidateHash: "reviewed-hash", inventoryRevision: revision,
         resource: { ...body, id: body.id ?? "saved_pipe" },
         configs: [...affected].map(nodeId => ({
@@ -88,7 +88,7 @@ for (const width of [375, 390, 430]) test(`Pipe editor and expanded policies fit
 });
 test("Pipe preview responses cannot overwrite changed drafts", async ({ page }) => {
   await fixture(page); let release!: () => void; const barrier = new Promise<void>(resolve => release = resolve);
-  await page.route("**/api/pipes/preview", async route => { await barrier; await route.fulfill({ json: { valid: true, configs: [{ nodeId: "local", config: "STALE_CONFIG", validation: { ok: true } }] } }); });
+  await page.route("**/api/pipes/preview", async route => { await barrier; await route.fulfill({ headers: reviewHeaders(route), json: { valid: true, configs: [{ nodeId: "local", config: "STALE_CONFIG", validation: { ok: true } }] } }); });
   try {
     await page.getByRole("button", { name: "+ 添加 Pipe", exact: true }).click(); await page.locator("#pipeLabel").fill("预览草稿"); await page.locator("#pipePeerTable").fill("peer4");
     const request = page.waitForRequest(r => r.url().endsWith("/api/pipes/preview")); await page.locator("#pipeDialog").getByRole("button", { name: "预检配置", exact: true }).click(); await request;

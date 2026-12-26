@@ -1,5 +1,5 @@
 import { expect, test, type Page } from '@playwright/test';
-import { deploymentReport, skippedDeployment } from "./review-fixtures";
+import { reviewHeaders, deploymentReport, skippedDeployment } from "./review-fixtures";
 test.afterEach(async ({ page }) => { await page.unrouteAll({ behavior: 'ignoreErrors' }); await page.request.post('/api/auth/logout'); });
 async function fixture(page: Page, draftOnly = false, runtime: any = { nodes: [] }) {
  const policy = (formAction: string) => ({ mode: 'form', formAction, steps: [{ type: 'form' }], filterId: null });
@@ -35,8 +35,8 @@ async function fixture(page: Page, draftOnly = false, runtime: any = { nodes: []
  await page.route('**/api/ospf/render', route => route.fulfill({ json: { configs: [{ nodeId: 'local', config: 'server generated draft' }] } }));
  await page.route('**/api/ospf/preview', route => {
   const body = route.request().postDataJSON();
-  if (body.inventoryRevision !== revision) return route.fulfill({ status: 409, json: { code: 'STATE_CONFLICT', error: '库存已变化' } });
-  return route.fulfill({ json: { valid: !failPreview, inventoryRevision: revision, previewId: 'ticket', candidateHash: 'hash', configs: ['local', 'edge'].map(nodeId => ({ nodeId, config: `candidate ${nodeId}`, diff: { changed: true, added: 2, removed: 1, unified: '+ candidate' }, validation: { ok: !failPreview || nodeId === 'local', stderr: failPreview && nodeId === 'edge' ? '远端节点预检超时' : '' } })) } });
+  if (body.inventoryRevision !== revision) return route.fulfill({ headers: reviewHeaders(route), status: 409, json: { code: 'STATE_CONFLICT', error: '库存已变化' } });
+  return route.fulfill({ headers: reviewHeaders(route), json: { valid: !failPreview, inventoryRevision: revision, previewId: 'ticket', candidateHash: 'hash', configs: ['local', 'edge'].map(nodeId => ({ nodeId, config: `candidate ${nodeId}`, diff: { changed: true, added: 2, removed: 1, unified: '+ candidate' }, validation: { ok: !failPreview || nodeId === 'local', stderr: failPreview && nodeId === 'edge' ? '远端节点预检超时' : '' } })) } });
  });
  await page.route('**/api/ospf/*/runtime', route => route.fulfill({ json: runtime }));
  await page.route('**/api/ospf/layout', route => route.fulfill({ json: { layout: {}, inventoryRevision: revision } }));

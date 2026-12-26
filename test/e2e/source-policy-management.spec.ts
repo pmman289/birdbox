@@ -1,3 +1,4 @@
+import { reviewHeaders } from "./review-fixtures";
 import { expect, test, type Page } from '@playwright/test';
 
 test.afterEach(async ({ page }) => {
@@ -22,7 +23,7 @@ async function fixture(page: Page) {
  await page.route('**/api/source-policies/editor-context*', route => route.fulfill({ json: { inventoryRevision: revision, scopeNodes, resource: new URL(route.request().url()).searchParams.has('id') ? resource : null } }));
  await page.route('**/api/source-policies/preview', async route => {
   const body = route.request().postDataJSON();
-  if (body.inventoryRevision !== revision) return route.fulfill({ status: 409, json: { code: 'STATE_CONFLICT', error: '库存已变化，草稿保留' } });
+  if (body.inventoryRevision !== revision) return route.fulfill({ headers: reviewHeaders(route), status: 409, json: { code: 'STATE_CONFLICT', error: '库存已变化，草稿保留' } });
   const candidate = { ...body, id: body.id ?? 'new_mapping', rulePriorityBase: 12048, groups: body.groups.map((g: any) => ({ ...g, id: g.id ?? 'new_gateway', kernelTable: g.kernelTable ?? 50100, ruleSlot: 0 })) };
   const { mode: _mode, inventoryRevision: _revision, ...normalized } = candidate;
   const affected = scopeNodes.filter(node => !body.nodeIds || body.nodeIds.includes(node.id) || resource?.nodeIds.includes(node.id));
@@ -35,12 +36,12 @@ async function fixture(page: Page) {
   }));
   if (body.mode !== 'plan' && failPreflight) {
    failPreflight = false;
-   return route.fulfill({ json: { resource: normalized, inventoryRevision: revision, manualPlans, ruleChanges, valid: false, configs: [
+   return route.fulfill({ headers: reviewHeaders(route), json: { resource: normalized, inventoryRevision: revision, manualPlans, ruleChanges, valid: false, configs: [
     { nodeId: 'local', config: 'candidate', diff: '+ candidate', validation: { ok: true, stdout: '', stderr: '' } },
     { nodeId: 'edge', config: 'candidate', diff: '+ candidate', validation: { ok: false, stdout: '', stderr: '节点预检超时，未应用配置' } },
    ] } });
   }
-  return route.fulfill({ json: { resource: normalized, manualPlans, ruleChanges, inventoryRevision: revision, ...(body.mode === 'plan' ? {} : { valid: true, previewId: 'source_preflight', candidateHash: 'hash', configs: [{ nodeId: 'local', config: 'SERVER_GENERATED', diff: '+ SERVER_GENERATED', validation: { ok: true, stdout: '', stderr: '' } }] }) } });
+  return route.fulfill({ headers: reviewHeaders(route), json: { resource: normalized, manualPlans, ruleChanges, inventoryRevision: revision, ...(body.mode === 'plan' ? {} : { valid: true, previewId: 'source_preflight', candidateHash: 'hash', configs: [{ nodeId: 'local', config: 'SERVER_GENERATED', diff: '+ SERVER_GENERATED', validation: { ok: true, stdout: '', stderr: '' } }] }) } });
  });
  await page.route(/\/api\/source-policies(?:\/[^/?]+)?$/, async route => {
   const path = new URL(route.request().url()).pathname; if (path.endsWith('/preview') || path.endsWith('/editor-context')) return route.fallback();
@@ -153,7 +154,7 @@ test('source policy isolates failed nodes and discards obsolete preflight when t
  let release!: () => void; const barrier = new Promise<void>(r => { release = r; });
  await page.route('**/api/source-policies/preview', async route => {
   if (route.request().postDataJSON().mode === 'plan') return route.fallback();
-  await barrier; await route.fulfill({ json: { valid: true, configs: [{ nodeId: 'local', config: 'STALE_RESPONSE' }] } });
+  await barrier; await route.fulfill({ headers: reviewHeaders(route), json: { valid: true, configs: [{ nodeId: 'local', config: 'STALE_RESPONSE' }] } });
  });
  try {
   const started = page.waitForRequest(r => r.url().endsWith('/api/source-policies/preview') && r.postDataJSON()?.mode !== 'plan');

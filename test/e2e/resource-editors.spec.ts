@@ -1,4 +1,4 @@
-import { manualTask, ruleChanges, scopeNodes } from "./review-fixtures";
+import { reviewHeaders, manualTask, ruleChanges, scopeNodes } from "./review-fixtures";
 import { expect, test, type Page, type Route } from "@playwright/test";
 import type { DashboardResponse, NodeMutationResponse, ResourceDeleteResponse, SourcePolicyManualPlan } from "../../packages/contracts/src/api";
 import type { Inventory, ManagedNode, SourcePolicyEgress } from "../../packages/contracts/src/inventory";
@@ -134,7 +134,7 @@ test("源地址出口保存后继续编辑保留分配，删除结果不被旧�
       }
       const body = route.request().postDataJSON();
       const candidate = { ...body, id: 'e2e_saved_source_policy', rulePriorityBase: 10000, groups: body.groups.map((g: any) => ({ ...g, id: 'e2e_saved_gateway', kernelTable: 50001, ruleSlot: 0 })) };
-      await route.fulfill({ json: {
+      await route.fulfill({ headers: reviewHeaders(route), json: {
         resource: candidate, ruleChanges: ruleChanges(candidate.id), inventoryRevision: revision, manualPlans: [plan("旧草稿预览", body.id ? "update" : "create")],
         ...(body.mode === 'plan' ? {} : { valid: true, previewId: 'reviewed', candidateHash: 'candidate', configs: [
           { nodeId: 'local', config: 'candidate', diff: '+ candidate', validation: { ok: true, stdout: '', stderr: '' } },

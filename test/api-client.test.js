@@ -158,11 +158,17 @@ test("reconciles a deployment whose successful or gateway response is not JSON",
   assert.equal(browser.events.filter((event) => event.type === "birdbox:unknown-mutation-outcome").length, 2);
 });
 
-test("still dispatches authentication expiry when a proxy returns non-JSON 401", async (context) => {
-  const browser = installBrowserFakes(async () => new Response("unauthorized", { status: 401 }));
-  context.after(() => browser.restore());
-  await assert.rejects(api("/api/dashboard"), (error) => error instanceof ApiError && error.status === 401);
-  assert.deepEqual(browser.events.map((event) => event.type), ["birdbox:auth-required"]);
+test("a failed proxy authentication response cannot expire an otherwise valid controller session", async context => {
+  let body = "";
+  const browser = installBrowserFakes(async () => new Response(body, { status: 401 }));
+  context.after(browser.restore);
+  for (body of ["", "unauthorized", "<html>Sign in</html>", "{}"]) {
+    await assert.rejects(api("/api/auth/status"), error => error instanceof ApiError && error.status === 401);
+    assert.deepEqual(browser.events, []);
+  }
+  body = JSON.stringify({ code: "AUTH_REQUIRED" });
+  await assert.rejects(api("/api/dashboard"), error => error instanceof ApiError && error.status === 401);
+  assert.deepEqual(browser.events.map(event => event.type), ["birdbox:auth-required"]);
 });
 
 test("Pipe mutations refresh unknown outcomes but read-only previews do not", async (context) => {
@@ -506,6 +512,26 @@ test("2xx alone never confirms a write to a node, protocol, draft, layout or sel
     receipt = valid;
     assert.deepEqual(await api(path, options), valid);
   }
+});
+
+test("consecutive checks of the same object and revision cannot accept one another's successful review", async t => {
+  const ids = [];
+  const header = "x-birdbox-review-id";
+  const valid = { valid: true, inventoryRevision: 7, candidateHash: "A", previewId: "ticket" };
+  const browser = installBrowserFakes(async (_path, options) => {
+    ids.push(options.headers.get(header));
+    return Response.json(valid, { headers: ids.length === 3 ? {} : { [header]: ids[0] } });
+  });
+  t.after(browser.restore);
+  const check = asn => api("/api/sessions/preview?peer=peer", {
+    method: "POST", body: JSON.stringify({ inventoryRevision: 7, localAsn: asn }), mutationWait: false,
+  });
+  assert.deepEqual(await check(64511), valid);
+  for (const asn of [64512, 64513]) {
+    await assert.rejects(check(asn), error => error.code === "PREVIEW_REQUEST_MISMATCH" && !error.unknownOutcome);
+  }
+  assert.equal(new Set(ids).size, 3);
+  for (const id of ids) assert.match(id, /^[0-9a-f]{32}$/);
 });
 
 test("eBGP preflight diagnostics returned as HTTP 422 explain the failed check", async t => {

@@ -71,6 +71,26 @@ test("the audit API serves a protected keyset page, redacts diagnostics and iden
   assert.equal((await get("/api/audit/events?limit=1e1")).statusCode, 400);
 });
 
+test("only bounded preflight IDs are echoed, separate from the server request ID and audit", async t => {
+  const service = async () => ({ status: 200, payload: { valid: true } });
+  const { app, database, headers } = await fixture(t, {
+    mutationService: { previewOspfDomain: service, renderOspfDomain: service },
+  });
+  const valid = "a1".repeat(16);
+  for (const [operation, supplied, expected] of [
+    ["preview", valid, valid], ["preview", "client-supplied text", undefined],
+    ["preview", valid + "a", undefined], ["preview", undefined, undefined], ["render", valid, undefined],
+  ]) {
+    const response = await app.inject({ method: "POST", url: "/api/ospf/" + operation,
+      headers: { ...headers, ...(supplied && { "x-birdbox-review-id": supplied }) }, payload: {} });
+    assert.equal(response.statusCode, 200);
+    assert.equal(response.headers["x-birdbox-review-id"], expected);
+    assert.notEqual(response.headers["x-request-id"], valid);
+  }
+  await setImmediate();
+  assert.ok(!JSON.stringify(await database.listAuditEvents()).includes(valid));
+});
+
 test("audit classifies a rejected 2xx preflight by request ID without altering its response", async t => {
   const preview = async body => ({ status: 200, payload: {
     valid: body.pass === true, previewId: "private-preview-id",

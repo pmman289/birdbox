@@ -1,4 +1,4 @@
-import { scopeNodes, deploymentReport } from "./review-fixtures";
+import { reviewHeaders, scopeNodes, deploymentReport } from "./review-fixtures";
 import { expect, test, type Page } from '@playwright/test';
 test.afterEach(async ({ page }) => { await page.unrouteAll({ behavior: 'ignoreErrors' }); await page.request.post('/api/auth/logout'); });
 async function fixture(page: Page) {
@@ -11,9 +11,9 @@ async function fixture(page: Page) {
  await page.route('**/api/rpki/editor-context*',route=>{const id=new URL(route.request().url()).searchParams.get('id');return route.fulfill({json:{scopeNodes,inventoryRevision:revision,resource:resources.find(r=>r.id===id)??null,references:[]}});});
  await page.route('**/api/rpki/preview',async route=>{
   const b=route.request().postDataJSON();previews.push(b);if(hold)await barrier;
-  if(b.inventoryRevision!==revision)return route.fulfill({status:409,json:{code:'STATE_CONFLICT',error:'库存已变化，草稿保留'}});
+  if(b.inventoryRevision!==revision)return route.fulfill({ headers: reviewHeaders(route),status:409,json:{code:'STATE_CONFLICT',error:'库存已变化，草稿保留'}});
   const resource={...source,...b,id:b.id??'rpki_new',...(b.authentication==='md5'?{password:'********'}:{password:null})};
-  await route.fulfill({json:{valid,previewId:'preflight',candidateHash:'candidate',inventoryRevision:revision,resource,references:[],configs:[{nodeId:'local',config:'SERVER_RPKI_CONFIG',diff:'+ SERVER_RPKI_DIFF',validation:{ok:valid,stdout:'',stderr:valid?'':'节点不支持此传输方式'}}]}});
+  await route.fulfill({ headers: reviewHeaders(route),json:{valid,previewId:'preflight',candidateHash:'candidate',inventoryRevision:revision,resource,references:[],configs:[{nodeId:'local',config:'SERVER_RPKI_CONFIG',diff:'+ SERVER_RPKI_DIFF',validation:{ok:valid,stdout:'',stderr:valid?'':'节点不支持此传输方式'}}]}});
  });
  await page.route(/\/api\/rpki(?:\/[^/?]+)?$/,async route=>{
   const path=new URL(route.request().url()).pathname;if(path.endsWith('/preview')||path.endsWith('/editor-context'))return route.fallback();

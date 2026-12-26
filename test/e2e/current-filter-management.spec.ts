@@ -1,4 +1,4 @@
-import { deploymentReport } from "./review-fixtures";
+import { reviewHeaders, deploymentReport } from "./review-fixtures";
 import { expect, test, type Page } from "@playwright/test";
 
 test.afterEach(async ({ page }) => {
@@ -22,7 +22,7 @@ test("当前项 Filter 代码输入可进入 eBGP 预检且不要求共享 Filte
   let previewBody: Record<string, any> | undefined;
   await page.route("**/api/sessions/preview", async (route) => {
     previewBody = route.request().postDataJSON() as Record<string, any>;
-    await route.fulfill({
+    await route.fulfill({ headers: reviewHeaders(route),
       json: {
         valid: true,
         inventoryRevision: previewBody.inventoryRevision ?? 1,
@@ -78,7 +78,7 @@ test("属性动作只在确认预检凭据后插入原会话草稿，编辑后�
   await page.route("**/api/sessions/preview", async route => {
     const session = route.request().postDataJSON();
     draft = session;
-    await route.fulfill({ json: {
+    await route.fulfill({ headers: reviewHeaders(route), json: {
       valid: true, inventoryRevision: session.inventoryRevision, previewId: "session-preview",
       candidateHash: "session-hash", diff: "", config: "", sessionConfig: "protocol bgp e2e_peer {}",
       session: { ...session, id: "session_e2e" }, events: [], validation: { ok: true, stdout: "", stderr: "" },
@@ -193,7 +193,7 @@ test("缺少授权凭据的 eBGP 预检即使返回成功也不能进入确认",
   let writes = 0;
   await page.route("**/api/sessions/preview", async route => {
     const session = route.request().postDataJSON();
-    await route.fulfill({ json: {
+    await route.fulfill({ headers: reviewHeaders(route), json: {
       valid: true, inventoryRevision: session.inventoryRevision, candidateHash: "no-ticket",
       session: { ...session, id: "incomplete" }, events: [], validation: { ok: true, stdout: "", stderr: "" },
     } });

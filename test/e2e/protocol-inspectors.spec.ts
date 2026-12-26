@@ -1,3 +1,4 @@
+import { reviewHeaders } from "./review-fixtures";
 import { expect, test, type Page } from "@playwright/test";
 import type { DashboardResponse } from "../../packages/contracts/src/api";
 import type { BgpSession, ChannelPolicy, IbgpDomain, OspfDomain, OspfNodeConfig } from "../../packages/contracts/src/inventory";
@@ -96,7 +97,7 @@ async function open(page: Page, h = state()) {
   await page.route("**/api/ospf/preview", route => {
     const body: Submission = route.request().postDataJSON();
     h.previews.push(body);
-    return route.fulfill({ json: {
+    return route.fulfill({ headers: reviewHeaders(route), json: {
       valid: true, inventoryRevision: h.revision, previewId: "inspector", candidateHash: "reviewed",
       configs: body.nodeConfigs.map(config => ({ nodeId: config.nodeId, config: "OSPF candidate", validation: { ok: true } })),
     } });

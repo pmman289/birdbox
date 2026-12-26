@@ -1,4 +1,12 @@
+import type { Route } from "@playwright/test";
+import { REVIEW_REQUEST_HEADER, validReviewId } from "../../packages/contracts/src/review-request";
 import type { DeploymentReport, EditorScopeNode } from "../../packages/contracts/src/api";
+
+export function reviewHeaders(route: Route) {
+  const value = route.request().headers()[REVIEW_REQUEST_HEADER];
+  if (!validReviewId(value)) throw new Error("Missing review identifier");
+  return { [REVIEW_REQUEST_HEADER]: value };
+}
 
 export const scopeNodes: EditorScopeNode[] = [
   { id: "local", name: "E2E Router", transport: "local" },

@@ -1,3 +1,4 @@
+import { reviewHeaders } from "./review-fixtures";
 import { expect, test, type Page } from "@playwright/test";
 import type {
   SourcePolicyManualPlan, SourcePolicyRuleInstruction, SourcePolicyTask,
@@ -82,7 +83,7 @@ async function fixture(page: Page, legacy = false) {
     const payload = route.request().postDataJSON();
     const preview = plan("update", "PREVIEW_FORBIDDEN");
     if (state.mismatchPreview && payload.mode !== "plan") preview.nodeId = "edge";
-    return route.fulfill({ json: {
+    return route.fulfill({ headers: reviewHeaders(route), json: {
       inventoryRevision: state.revision, resource: { ...resource, enabled: payload.enabled, nodeIds: payload.nodeIds },
       manualPlans: [preview], ruleChanges: [{
         resourceId: resource.id, nodeId: "local", nodeName: "Branch router", management,

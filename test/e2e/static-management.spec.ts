@@ -1,4 +1,4 @@
-import { deploymentReport } from "./review-fixtures";
+import { reviewHeaders, deploymentReport } from "./review-fixtures";
 import { expect, test, type Page } from '@playwright/test';
 test.afterEach(async ({ page }) => { await page.unrouteAll({ behavior: 'ignoreErrors' }); await page.request.post('/api/auth/logout'); });
 async function fixture(page: Page, withDefines = false, largeEntries?: string[]) {
@@ -15,7 +15,7 @@ async function fixture(page: Page, withDefines = false, largeEntries?: string[])
   await route.fulfill({ response, json: data }); });
  await page.route(/\/api\/statics(?:[/?].*)?$/, async route => {
   const url = new URL(route.request().url()), method = route.request().method();
-  if (url.pathname.endsWith('/preview')) { const body = route.request().postDataJSON(); return route.fulfill({ json: { valid: true, previewId: 'preview', candidateHash: 'reviewed-static', inventoryRevision: revision, resource: { ...body, id: body.id ?? 'saved_static' }, configs: [{ nodeId: body.nodeId, config: `protocol static ${body.name} { ipv4; }`, diff: `+ route ${body.routes[0]?.prefix} blackhole;`, validation: { ok: true, stdout: 'Syntax OK', stderr: '' } }] } }); }
+  if (url.pathname.endsWith('/preview')) { const body = route.request().postDataJSON(); return route.fulfill({ headers: reviewHeaders(route), json: { valid: true, previewId: 'preview', candidateHash: 'reviewed-static', inventoryRevision: revision, resource: { ...body, id: body.id ?? 'saved_static' }, configs: [{ nodeId: body.nodeId, config: `protocol static ${body.name} { ipv4; }`, diff: `+ route ${body.routes[0]?.prefix} blackhole;`, validation: { ok: true, stdout: 'Syntax OK', stderr: '' } }] } }); }
   if (url.pathname.endsWith('/runtime')) return route.fulfill({ json: { state: 'up', table: 'business4', imported: 1, lastCheckedAt: new Date().toISOString(), raw: 'Static up' } });
   if (url.pathname.endsWith('/routes')) return route.fulfill({ json: { table: 'business4', routes: [{ prefix: '198.51.100.0/24', summary: 'blackhole [test_static] * (200)', details: 'Type: static univ' }], truncated: false } });
   if (method === 'DELETE') {
@@ -90,7 +90,7 @@ for (const width of [375, 390, 430]) test(`Static advanced form and sticky actio
 });
 test('Static ignores a preview response for an older draft', async ({ page }) => {
  await fixture(page); await create(page); let release!: () => void; const barrier = new Promise<void>(r => release = r);
- await page.route('**/api/statics/preview', async route => { await barrier; await route.fulfill({ json: { valid: true, configs: [{ config: 'STALE' }] } }); });
+ await page.route('**/api/statics/preview', async route => { await barrier; await route.fulfill({ headers: reviewHeaders(route), json: { valid: true, configs: [{ config: 'STALE' }] } }); });
  try { const request = page.waitForRequest(r => r.url().endsWith('/api/statics/preview')); await page.locator('#staticDialog').getByRole('button', { name: '预检并查看变更', exact: true }).click(); await request; await page.locator('#staticLabel').fill('新草稿'); release(); await expect(page.locator('#staticServerPreview')).toHaveCount(0); await expect(page.locator('#staticLabel')).toHaveValue('新草稿'); }
  finally { release(); await page.unrouteAll({ behavior: 'ignoreErrors' }); }
 });

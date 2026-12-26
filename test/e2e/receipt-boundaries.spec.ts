@@ -18,8 +18,10 @@ async function editSession(page: Page) {
 
 test("异常认证心跳保留草稿，明确过期后才返回登录", async ({ page }) => {
   const draft = await editSession(page);
-  let expired = false;
-  await page.route("**/api/auth/status", route => route.fulfill({
+  let expired = false, proxyError = false;
+  await page.route("**/api/auth/status", route => proxyError
+    ? route.fulfill({ status: 401, contentType: "text/html", body: "<html>Proxy login failed</html>" })
+    : route.fulfill({
     json: expired ? { configured: true, authenticated: false } : {},
   }));
   const check = async () => {
@@ -30,6 +32,11 @@ test("异常认证心跳保留草稿，明确过期后才返回登录", async ({
   await check();
   await expect(page.locator(".dashboard-alert")).toContainText("登录状态响应不完整");
   await expect(draft).toHaveValue("keep_this_draft");
+  proxyError = true;
+  await check();
+  await expect(page.locator(".dashboard-alert")).toContainText("401");
+  await expect(draft).toHaveValue("keep_this_draft");
+  proxyError = false;
   expired = true;
   await check();
   await expect(page.locator("#authTitle")).toHaveText("登录 Birdbox");

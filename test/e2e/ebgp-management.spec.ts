@@ -1,5 +1,5 @@
 import { expect, test, type Page } from '@playwright/test';
-import { deploymentReport } from "./review-fixtures";
+import { reviewHeaders, deploymentReport } from "./review-fixtures";
 test.afterEach(async({page})=>{await page.unrouteAll({behavior:'ignoreErrors'});await page.request.post('/api/auth/logout');});
 async function fixture(page:Page, options: { empty?: boolean; ipv6?: boolean; changeBeforeContext?: boolean } = {}){
  let saved:any, seed:any, revision=1, failure='', loseResponse=false, valid=true, hold=false, release=()=>{};let barrier=Promise.resolve();const writes:any[]=[],previews:any[]=[],errors:string[]=[];
@@ -38,7 +38,7 @@ async function fixture(page:Page, options: { empty?: boolean; ipv6?: boolean; ch
      matchesPreview:new URL(r.request().url()).searchParams.get('previewId') === 'preview' && revision > 1,
    }});
  });
- await page.route('**/api/sessions/preview',async r=>{const b=r.request().postDataJSON();previews.push(b);if(hold)await barrier;if(b.inventoryRevision!==revision)return r.fulfill({status:409,json:{code:'STATE_CONFLICT',error:'库存已变化，草稿已保留'}});const session={...seed,...b,id:saved?.id??'ebgp_new'};for(const k of['inventoryRevision','previewId','candidateHash','mode'])delete session[k];await r.fulfill({status:valid?200:422,json:{valid,inventoryRevision:revision,previewId:'preview',candidateHash:'hash',session,config:`protocol bgp ${b.protocolName} { local ${b.localAddress} as ${b.localAsn}; }`,sessionConfig:`protocol bgp ${b.protocolName} { local ${b.localAddress} as ${b.localAsn}; }`,previousConfig:'OLD',diff:'+ SERVER_REVIEWED_DIFF',validation:{ok:valid,stdout:'',stderr:valid?'':'原生预检失败'},error:valid?undefined:'原生预检失败',events:[]}});});
+ await page.route('**/api/sessions/preview',async r=>{const b=r.request().postDataJSON();previews.push(b);if(hold)await barrier;if(b.inventoryRevision!==revision)return r.fulfill({ headers: reviewHeaders(r),status:409,json:{code:'STATE_CONFLICT',error:'库存已变化，草稿已保留'}});const session={...seed,...b,id:saved?.id??'ebgp_new'};for(const k of['inventoryRevision','previewId','candidateHash','mode'])delete session[k];await r.fulfill({ headers: reviewHeaders(r),status:valid?200:422,json:{valid,inventoryRevision:revision,previewId:'preview',candidateHash:'hash',session,config:`protocol bgp ${b.protocolName} { local ${b.localAddress} as ${b.localAsn}; }`,sessionConfig:`protocol bgp ${b.protocolName} { local ${b.localAddress} as ${b.localAsn}; }`,previousConfig:'OLD',diff:'+ SERVER_REVIEWED_DIFF',validation:{ok:valid,stdout:'',stderr:valid?'':'原生预检失败'},error:valid?undefined:'原生预检失败',events:[]}});});
  await page.route('**/api/sessions/apply',async r=>{const b=r.request().postDataJSON();writes.push(b);if(failure){const code=failure;failure='';return r.fulfill({status:code==='STATE_CONFLICT'?409:500,json:{code,error:code==='STATE_CONFLICT'?'库存已变化，草稿已保留':'部署失败，已回滚'}});}saved={...seed,...b,id:saved?.id??'ebgp_new'};for(const k of['inventoryRevision','previewId','candidateHash','mode'])delete saved[k];revision++;if(loseResponse){loseResponse=false;return r.abort('connectionreset');}
    const { id, nodeId, protocolName } = saved;
    const deployment = { ...deploymentReport([nodeId]), sessions: [{ id, nodeId, protocolName }] };
@@ -337,7 +337,7 @@ test('a rejected eBGP preflight identifies the BIRD line and a read-only audit v
   const h = await fixture(page);
   const diagnostic = 'line 42: syntax error near ipv6';
   let rejectCheck = true;
-  await page.route('**/api/sessions/preview', route => !rejectCheck ? route.fallback() : route.fulfill({
+  await page.route('**/api/sessions/preview', route => !rejectCheck ? route.fallback() : route.fulfill({ headers: reviewHeaders(route),
     status: 422, json: { valid: false, validation: { ok: false, stderr: diagnostic, stdout: '' } },
   }));
   await local(page).fill('192.0.2.65');

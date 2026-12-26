@@ -1,5 +1,5 @@
 import { expect, test, type Page } from "@playwright/test";
-import { deploymentReport, manualTask, ruleChanges, scopeNodes } from "./review-fixtures";
+import { reviewHeaders, deploymentReport, manualTask, ruleChanges, scopeNodes } from "./review-fixtures";
 import { signIn } from "./session";
 
 test.afterEach(async ({ page }) => {
@@ -35,7 +35,7 @@ test("Pipe deletion uses the saved global scope even after clearing the draft", 
       importPolicy: policy, exportPolicy: policy, enabled: true }];
     await route.fulfill({ response, json: dashboard });
   });
-  await page.route("**/api/pipes/preview", route => route.fulfill({ json: {
+  await page.route("**/api/pipes/preview", route => route.fulfill({ headers: reviewHeaders(route), json: {
     valid: true, previewId: "ticket", candidateHash: "hash", resource: route.request().postDataJSON(),
     inventoryRevision: route.request().postDataJSON().inventoryRevision,
     configs: scopeNodes.map(node => ({
@@ -114,7 +114,7 @@ for (const { kind, tab, add, dialog } of editors) test(kind + " checks a lost cr
   await page.route("**" + base + "/preview", route => {
     const body = route.request().postDataJSON();
     const resource = { ...body, id: body.id ?? "reserved" };
-    return route.fulfill({ json: { resource, valid: true, inventoryRevision: stored ? 2 : 1,
+    return route.fulfill({ headers: reviewHeaders(route), json: { resource, valid: true, inventoryRevision: stored ? 2 : 1,
       previewId: "ticket", candidateHash: "hash", references: [],
       manualPlans: [{ ...ruleChanges(resource.id)[0], managedRules: [], operation: body.id ? "update" : "create", birdConfig: "BIRD" }],
       ruleChanges: ruleChanges(resource.id), configs: [{
@@ -213,7 +213,7 @@ test("manual source-policy commands require a fresh lookup even with a complete 
   await page.route(path + "/preview", route => {
     const body = route.request().postDataJSON();
     const id = body.id ?? (body.mode ? "tentative" : saved.id);
-    return route.fulfill({ json: {
+    return route.fulfill({ headers: reviewHeaders(route), json: {
       resource: { ...saved, id }, inventoryRevision: revision, valid: passes, previewId: "preview", candidateHash: "hash",
       configs: [{ nodeId: "local", diff: "+ BIRD", config: "BIRD", validation: { ok: passes, stderr: "", stdout: "" } }],
       manualPlans: [plan(id, body.id ? "update" : "create", "unsafe")], ruleChanges: ruleChanges(id),
@@ -300,7 +300,7 @@ test("an invalid comparison cannot release a lost Direct create, an absent recor
     const resource = id && targets.length === 1 ? { id: "different" } : null;
     return route.fulfill({ json: { scopeNodes, inventoryRevision: 3, resource } });
   });
-  await page.route("**/api/directs/preview", route => route.fulfill({ json: {
+  await page.route("**/api/directs/preview", route => route.fulfill({ headers: reviewHeaders(route), json: {
     valid: true, previewId: "ticket", candidateHash: "hash", inventoryRevision: 3,
     resource: { ...route.request().postDataJSON(), id: "reserved" },
     configs: [{ nodeId: "local", diff: "+ protocol direct", config: "protocol direct", validation: { ok: true } }],

@@ -1,3 +1,4 @@
+import { isReviewRequest, REVIEW_REQUEST_HEADER } from "../../../../packages/contracts/src/review-request.js";
 import { AUDIT_OUTCOME_HEADER } from "../../../../packages/contracts/src/audit.js";
 import { dispatchAuthRequired } from "./events";
 import { hasWriteReceipt, rotatesCredential } from "./write-receipts";
@@ -170,6 +171,10 @@ export async function api<Response>(path: string, options: ApiRequestOptions = {
   const timeoutId = window.setTimeout(() => controller.abort(), timeoutMs ?? timeoutByKind[kind]);
   try {
     const requestHeaders = new Headers(headers);
+    const reviewId = isReviewRequest(method, pathname)
+      ? Array.from(crypto.getRandomValues(new Uint8Array(16)), byte => byte.toString(16).padStart(2, "0")).join("")
+      : null;
+    if (reviewId) requestHeaders.set(REVIEW_REQUEST_HEADER, reviewId);
     if (!requestHeaders.has("content-type")) requestHeaders.set("content-type", "application/json");
     const response = await fetch(path, {
       credentials: "same-origin",
@@ -194,13 +199,22 @@ export async function api<Response>(path: string, options: ApiRequestOptions = {
       }
     } catch {
       const unknownOutcome = (needsReceipt && (response.ok || response.status >= 500)) || (layoutWrite && response.ok);
-      if (response.status === 401) dispatchAuthRequired();
+      // A gateway may return an HTML 401 for a healthy session. Keep drafts
+      // until the controller explicitly reports AUTH_REQUIRED or expires it.
       if (unknownOutcome && deployment) dispatchUnknownMutationOutcome(pathname, method);
       throw new ApiError(taskConfirmation && unknownOutcome ? taskWarning : unknownOutcome
         ? accountWrite ? accountWarning : layoutWrite ? "无法确认布局保存结果，请刷新拓扑核对。"
           : "服务器返回了无效响应，变更可能已经生效，正在自动刷新状态确认结果"
         : `服务器返回了无效响应 (${response.status})`, {
         status: response.status, requestId: correlation, code: "INVALID_RESPONSE", unknownOutcome,
+      });
+    }
+    // Failed checks have no usable ticket. Keep their diagnostics, including
+    // old-controller errors, while rejecting any uncorrelated successful review.
+    if (reviewId && response.ok && (data as { valid?: unknown } | null)?.valid !== false
+        && response.headers?.get(REVIEW_REQUEST_HEADER) !== reviewId) {
+      throw new ApiError("无法核对本次预检响应，请重新预检。若问题持续，请检查控制器版本和代理响应头。", {
+        status: response.status, requestId: correlation, code: "PREVIEW_REQUEST_MISMATCH",
       });
     }
     if (!response.ok) {
