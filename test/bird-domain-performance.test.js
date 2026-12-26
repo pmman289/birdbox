@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { availableParallelism, cpus, release } from "node:os";
 import { performance } from "node:perf_hooks";
 import test from "node:test";
 
@@ -31,6 +32,24 @@ function sourcePolicies(count) {
   };
 }
 
+// A legacy inventory at the per-Static override limit, including the empty
+// per-route blocks persisted by earlier versions. No IRR or database access.
+function staticInventory(count) {
+  const defines = Array.from({ length: count }, (_, index) => ({
+    id: `routes_${index}`, name: `ROUTES_${index}`, type: "cidr4",
+    entries: Array.from({ length: 256 }, (_, item) => `10.1.${index}.${item}/32`),
+  }));
+  return {
+    nodes: [{ id: "one", name: "One", transport: "local", routerId: "192.0.2.1" }],
+    defines,
+    staticProtocols: defines.map(({ id, entries }, index) => ({
+      id: `static_${index}`, name: `static_${index}`, nodeId: "one", defineId: id, action: "blackhole",
+      routeActions: Object.fromEntries(entries.map((prefix, i) => [prefix, i === 0 ? "unreachable" : "blackhole"])),
+      routeFilters: Object.fromEntries(entries.map((prefix) => [prefix, { operations: [], custom: "" }])),
+    })),
+  };
+}
+
 function measure(t, label, check) {
   check();
   if (process.env.BIRDBOX_DOMAIN_BENCH !== "1") return;
@@ -40,16 +59,28 @@ function measure(t, label, check) {
     check();
     samples.push(performance.now() - start);
   }
-  samples.sort((a, b) => a - b);
-  t.diagnostic(`${label} median of 5 = ${samples[2].toFixed(2)} ms`);
+  const median = [...samples].sort((a, b) => a - b)[2];
+  t.diagnostic(`${label} median of 5 = ${median.toFixed(3)} ms, samples (ms) = ${samples.map(n => n.toFixed(3)).join(", ")}`);
 }
 
 // Timings are diagnostics, never machine-dependent assertions.
 test("BIRD domain performance with a long chain and a populated source policy inventory", (t) => {
+  if (process.env.BIRDBOX_DOMAIN_BENCH === "1") {
+    t.diagnostic(`Node ${process.version}, V8 ${process.versions.v8}, ${process.platform} ${release()} ${process.arch}, ${cpus()[0]?.model}, available CPUs = ${availableParallelism()}`);
+  }
   const chain = dependencyChain(300);
   const inventory = sourcePolicies(8);
   measure(t, "300 functions", () => validateResourceDependencyGraph(chain));
   measure(t, "8192 source CIDRs", () => assert.equal(validateInventory(inventory).sourcePolicies.length, 8));
+  const legacy = staticInventory(32);
+  measure(t, "32 Static resources with 256 prefixes each", () => {
+    const { staticProtocols } = validateInventory(legacy);
+    assert.equal(staticProtocols.length, 32);
+    for (const [index, resource] of staticProtocols.entries()) {
+      assert.equal(resource.routeActions[`10.1.${index}.0/32`], "unreachable");
+      assert.equal(resource.routeActions[`10.1.${index}.255/32`] ?? resource.action, "blackhole");
+    }
+  });
 });
 
 test("BIRD resolves deep dependencies without exhausting the JavaScript call stack", () => {
