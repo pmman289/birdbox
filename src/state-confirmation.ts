@@ -1,5 +1,5 @@
 import { isDeepStrictEqual } from "node:util";
-import type { StateDatabase, StateRecord, StateReplacement } from "./database.js";
+import type { StateDatabase, StateRecord, StateChange } from "./database.js";
 import { logger } from "./logger.js";
 
 /** MySQL JSON does not persist undefined object properties. Object order is
@@ -11,7 +11,7 @@ export function sameStoredValue(left: unknown, right: unknown): boolean {
 /** Keep a lost ACK distinct from an explicit conflict. A transaction claiming
  * success must have advanced each exact row once, including the journal ID. */
 export async function replaceAndConfirm<Value>(
-  database: StateDatabase, key: string, revision: number, value: Value, ...companions: StateReplacement[]
+  database: StateDatabase, key: string, revision: number, value: Value, ...companions: StateChange[]
 ): Promise<StateRecord<Value>> {
   try {
     return await database.replaceState(key, revision, value, ...companions);
@@ -26,6 +26,10 @@ export async function replaceAndConfirm<Value>(
         if (!sameStoredValue(record.value, value)) throw new Error("提交后库存内容不同");
         for (const change of companions) {
           const paired = await database.readState(change.key, { waitForWriter: true });
+          if (change.checkOnly) {
+            if (paired?.revision !== change.expectedRevision) throw new Error("提交后依赖版本不匹配");
+            continue;
+          }
           if (paired?.revision !== change.expectedRevision + 1 || !sameStoredValue(paired.value, change.value)) {
             throw new Error("提交后关联状态不匹配");
           }

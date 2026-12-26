@@ -97,6 +97,14 @@ export function registerReviewedResources(app: FastifyInstance, service: Mutatio
       ),
     ),
   );
+  type PolicyTask = { Params: { taskId: string } };
+  app.get("/api/source-policy-tasks", (_request, reply) => respond(reply, service.listSourcePolicyTasks()));
+  app.get<PolicyTask>("/api/source-policy-tasks/:taskId", (request, reply) =>
+    respond(reply, service.getSourcePolicyTask(validId(request.params.taskId))),
+  );
+  app.post<PolicyTask>("/api/source-policy-tasks/:taskId/confirm", (request, reply) =>
+    respond(reply, service.confirmSourcePolicyTask(validId(request.params.taskId), jsonBody(request))),
+  );
 
   for (const kind of ["defines", "functions", "filters"] as const) {
     reviewed(app, kind, {

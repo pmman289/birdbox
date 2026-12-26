@@ -403,3 +403,62 @@ test("MySQL confirms authentication writes under a row lock after missing COMMIT
   assert.equal(await auth.isAuthenticated(rotated), false);
   assert.equal(intercept.mock.callCount(), 4);
 });
+
+test("MySQL binds manual rule tasks to inventory commits and confirms each task once without advancing inventory", {
+  skip: !mysqlUrl, timeout: 30_000,
+}, async t => {
+  const { validateInventory } = await import("../src/bird-inventory.js");
+  const db = await openDatabase(t);
+  const second = await openDatabase(t);
+  const key = "manual_" + process.pid + "_" + Date.now();
+  const ledger = key + "_source_policy_tasks";
+  const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), "birdbox-manual-mysql-"));
+  t.after(() => fs.rm(dataDir, { recursive: true, force: true }));
+  const store = database => new InventoryStore({ database, stateKey: key, dataDir,
+    nodesPath: path.join(dataDir, "nodes.json"), legacySessionPath: path.join(dataDir, "session.json"),
+  });
+  const first = store(db);
+  const concurrent = store(second);
+  const node = { id: "manual", name: "Manual Router", transport: "local", routerId: "192.0.2.12" };
+  const mapping = {
+    id: "policy", label: "Manual egress", nodeIds: [node.id], enabled: true,
+    rulePriorityBase: 10000, copyInternalRoutes: false,
+    groups: [{ id: "gateway", sources: ["198.51.100.0/24"], egressAddress: "192.0.2.254", kernelTable: 500 }],
+  };
+  await db.createState(key, validateInventory({ nodes: [node] }));
+  const before = await first.read();
+  assert.equal(await second.readState(ledger), null);
+  const next = validateInventory({ ...before, sourcePolicies: [mapping] });
+  const change = await first.sourcePolicyTasks.prepare(before, next, first.revisionOf(before));
+  assert.equal(change.change.expectedRevision, 0);
+  await assert.rejects(first.replace(before, next, { ...change.change, expectedRevision: 9 }), { code: "STATE_CONFLICT" });
+  assert.deepEqual((await concurrent.read()).sourcePolicies, []);
+  assert.equal(await second.readState(ledger), null);
+
+  const installed = await first.replace(before, next, change.change);
+  const pending = await concurrent.sourcePolicyTasks.snapshot(concurrent);
+  assert.equal(pending.inventoryRevision, first.revisionOf(installed));
+  assert.deepEqual(pending.tasks.map(task => task.resourceId), [mapping.id]);
+  const retire = await first.sourcePolicyTasks.prepare(installed, before, pending.inventoryRevision);
+  await first.replace(installed, before, retire.change);
+  const removed = await concurrent.sourcePolicyTasks.snapshot(concurrent);
+  const [task] = removed.tasks;
+  assert.equal(task.id, pending.tasks[0].id);
+  assert.equal(task.operation, "delete");
+  assert.ok(task.previousRules.some(rule => rule.source === "198.51.100.0/24"));
+  assert.deepEqual(removed.state.sourcePolicies, []);
+  const proof = { taskRevision: task.taskRevision, inventoryRevision: removed.inventoryRevision };
+  const originalLedger = await db.readState(ledger);
+  await assert.rejects(first.sourcePolicyTasks.confirm(task.id, { ...proof, inventoryRevision: pending.inventoryRevision }),
+    { code: "STATE_CONFLICT" });
+  assert.deepEqual(await second.readState(ledger), originalLedger);
+
+  const attempts = await Promise.allSettled([first, concurrent].map(owner => owner.sourcePolicyTasks.confirm(task.id, proof)));
+  assert.equal(attempts.filter(result => result.status === "fulfilled").length, 1);
+  assert.deepEqual(attempts.flatMap(result => result.status === "rejected" ? [result.reason.code] : []), ["STATE_CONFLICT"]);
+  const restarted = store(db);
+  const after = await restarted.sourcePolicyTasks.snapshot(restarted);
+  assert.equal(after.inventoryRevision, proof.inventoryRevision);
+  assert.equal((await second.readState(ledger)).revision, originalLedger.revision + 1);
+  assert.deepEqual(after.tasks, []);
+});

@@ -25,6 +25,8 @@ function endpoint(node: ManagedNode): string | null {
   return `ssh:${canonicalHost(name)}:${node.sshPort}`;
 }
 
+export { endpoint as sshEndpoint };
+
 export function sshTargetLock(node: ManagedNode): string | null {
   const host = endpoint(node);
   return host && `${host}:${activeConfigPath(node)}`;

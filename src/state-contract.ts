@@ -24,7 +24,11 @@ export interface StateReplacement {
   /** Zero requests an insert-only companion, e.g. an immutable migration snapshot. */
   expectedRevision: number;
   value: unknown;
+  checkOnly?: false;
 }
+
+/** Lock a dependency for the transaction without changing its revision. */
+export type StateChange = StateReplacement | { key: string; expectedRevision: number; checkOnly: true };
 
 export interface ReadOptions {
   /** Wait for an in-flight commit after losing its acknowledgement. */
@@ -43,7 +47,7 @@ export interface StateDatabase {
     initialValue: Value,
     mutator: (value: Value, revision: number) => Promise<StateMutationOutcome<Value, Result>> | StateMutationOutcome<Value, Result>,
   ): Promise<StateMutationResult<Value, Result>>;
-  replaceState<Value>(key: string, expectedRevision: number, value: Value, ...companions: StateReplacement[]): Promise<StateRecord<Value>>;
+  replaceState<Value>(key: string, expectedRevision: number, value: Value, ...companions: StateChange[]): Promise<StateRecord<Value>>;
   appendAuditEvent(event: AuditEventRecord): Promise<void>;
   listAuditEvents(limit?: number): Promise<AuditEventRecord[]>;
   listAuditPage(query: AuditPageQuery): Promise<AuditPage>;
@@ -71,12 +75,17 @@ export function revisionNumber(value: unknown, increment = false): number {
   return revision;
 }
 
-export function replacements(key: string, expectedRevision: number, value: unknown, companions: StateReplacement[]): StateReplacement[] {
-  const changes = [{ key, expectedRevision, value }, ...companions].map((change, index) => ({
-    key: stateKey(change.key),
-    expectedRevision: index > 0 && change.expectedRevision === 0 ? 0 : revisionNumber(change.expectedRevision, true),
-    value: change.value,
-  }));
+export function replacements(key: string, expectedRevision: number, value: unknown, companions: StateChange[]): StateChange[] {
+  const entries: StateChange[] = [{ key, expectedRevision, value }, ...companions];
+  const changes = entries.map((change, index): StateChange => {
+    const id = stateKey(change.key);
+    if (change.checkOnly) return { key: id, expectedRevision: revisionNumber(change.expectedRevision), checkOnly: true };
+    return {
+      key: id,
+      expectedRevision: index > 0 && change.expectedRevision === 0 ? 0 : revisionNumber(change.expectedRevision, true),
+      value: change.value,
+    };
+  });
   if (new Set(changes.map(row => row.key)).size !== changes.length) throw new Error("同一事务不能重复替换同一条状态");
   return changes.sort((a, b) => a.key < b.key ? -1 : a.key > b.key ? 1 : 0);
 }

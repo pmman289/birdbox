@@ -18,14 +18,21 @@ import type {
   OspfVersion,
 } from "./inventory.js";
 import type { DefineReference } from "./define-references.js";
+import type { SourcePolicyRuleChange, SourcePolicyTask } from "./source-policy-tasks.js";
+export type * from "./source-policy-tasks.js";
+
+/** Nodes from the very same inventory read as the saved resource. */
+export type EditorScopeNode = Pick<ManagedNode, "id" | "name" | "transport"> & Partial<Pick<ManagedNode, "routerId">>;
+
 
 export type SystemProtocolKind = "directs" | "kernels";
 export interface RpkiEditorContext {
+  scopeNodes: EditorScopeNode[];
   inventoryRevision: number | null;
   resource: RpkiSource | null;
   references: Array<{ kind: Exclude<DefineReference["kind"], "sourcePolicies">; id: string; label: string; symbols: string[] }>;
 }
-export interface RpkiPreviewResponse extends RpkiEditorContext {
+export interface RpkiPreviewResponse extends Omit<RpkiEditorContext, "scopeNodes"> {
   valid: boolean;
   previewId: string;
   candidateHash: string;
@@ -47,10 +54,11 @@ export interface RpkiRoaResponse {
   truncated: boolean; limit: number;
 }
 export interface SystemProtocolEditorContext {
+  scopeNodes: EditorScopeNode[];
   inventoryRevision: number | null;
   resource: DirectProtocol | KernelProtocol | null;
 }
-export interface SystemProtocolPreviewResponse extends SystemProtocolEditorContext {
+export interface SystemProtocolPreviewResponse extends Omit<SystemProtocolEditorContext, "scopeNodes"> {
   valid: boolean;
   previewId: string;
   candidateHash: string;
@@ -75,6 +83,7 @@ export interface SystemProtocolRuntimeResponse {
 }
 
 export interface PolicyResourceEditorContext {
+  scopeNodes: EditorScopeNode[];
   inventoryRevision: number | null;
   resource: PolicyDefine | PolicyFunction | PolicyFilter | null;
   references: DefineReference[];
@@ -83,7 +92,7 @@ export interface DefineEditorContext extends PolicyResourceEditorContext {
   resource: PolicyDefine | null;
 }
 
-export interface PolicyResourcePreviewResponse extends PolicyResourceEditorContext {
+export interface PolicyResourcePreviewResponse extends Omit<PolicyResourceEditorContext, "scopeNodes"> {
   valid: boolean;
   previewId: string;
   candidateHash: string;
@@ -355,7 +364,8 @@ export interface SessionPreviewResponse {
 }
 
 export interface SessionApplyResponse {
-  inventoryRevision?: number | null;
+  inventoryRevision: number;
+  deployment: DeploymentReport;
   applied: true;
   enabled: boolean;
   established: boolean;
@@ -368,7 +378,8 @@ export interface SessionApplyResponse {
 }
 
 export interface SessionDeleteResponse {
-  inventoryRevision?: number | null;
+  inventoryRevision: number;
+  deployment: DeploymentReport;
   inventory: Inventory;
   events: ChangeEvent[];
 }
@@ -423,16 +434,19 @@ export interface SourcePolicyManualPlan {
 export interface SourcePolicyMutationResponse extends ResourceMutationResponse<SourcePolicyEgress> {
   inventoryRevision: number | null;
   manualPlans: SourcePolicyManualPlan[];
+  manualTasks: SourcePolicyTask[];
 }
 
 export interface SourcePolicyEditorContext {
+  scopeNodes: EditorScopeNode[];
   resource: SourcePolicyEgress | null;
   inventoryRevision: number | null;
 }
 
-export interface SourcePolicyPreviewResponse extends SourcePolicyEditorContext {
+export interface SourcePolicyPreviewResponse extends Omit<SourcePolicyEditorContext, "scopeNodes"> {
   resource: SourcePolicyEgress;
   manualPlans: SourcePolicyManualPlan[];
+  ruleChanges: SourcePolicyRuleChange[];
   valid?: boolean;
   previewId?: string;
   candidateHash?: string;

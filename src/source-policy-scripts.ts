@@ -68,7 +68,9 @@ function helper(rules: Rule[]) {
       ? ensureGateway(rule) : [remove(rule), command(rule, "add")]).map(line => "    " + line),
     "    ;;",
     "  cleanup)",
-    ...rules.map(rule => "    " + remove(rule)),
+    // A sibling may use the gateway without a systemd dependency (e.g. a
+    // one-shot manual apply). Only an explicit last-owner cleanup can retire it.
+    ...rules.map(rule => rule.kind === "gateway" ? "    :" : "    " + remove(rule)),
     "    ;;",
     "  *) exit 2 ;;",
     "esac",
@@ -100,11 +102,17 @@ export function renderSystemdUnit(mapping: MappingRules): string {
   return unit(policyPaths(mapping.id), mapping.gateways);
 }
 
-function writeUnit(paths: Paths, rules: Rule[], gateways?: Rule[]) {
+function writeHelper(paths: Paths, rules: Rule[]) {
   return [
     `write_file '${paths.helper}' 0755 <<'BIRDBOX_SOURCE_POLICY_HELPER'`,
     helper(rules).trimEnd(),
     "BIRDBOX_SOURCE_POLICY_HELPER",
+  ];
+}
+
+function writeUnit(paths: Paths, rules: Rule[], gateways?: Rule[]) {
+  return [
+    ...writeHelper(paths, rules),
     `write_file '${paths.unit}' 0644 <<'BIRDBOX_SOURCE_POLICY_UNIT'`,
     unit(paths, gateways).trimEnd(),
     "BIRDBOX_SOURCE_POLICY_UNIT",
@@ -129,8 +137,9 @@ function legacy(paths: Paths) {
 
 function uninstall(paths: Paths) {
   return [
-    // Prevent an old ExecStop from deleting the rules of every sibling.
-    `if ${legacy(paths)}; then`,
+    // The explicit removal list has already excluded current sibling rules.
+    // Even a per-policy ExecStop may contain a selector since reassigned.
+    `if [ -f '${paths.unit}' ] && [ -f '${paths.helper}' ]; then`,
     `  printf '%s\\n' '#!/bin/sh' 'exit 0' | write_file '${paths.helper}' 0755`,
     "fi",
     `if [ -f '${paths.unit}' ]; then systemctl disable --now '${paths.name}'; fi`,
@@ -138,7 +147,7 @@ function uninstall(paths: Paths) {
   ];
 }
 
-export function renderSystemdInstallScript(mapping: MappingRules, obsolete: Rule[], siblings: MappingRules[]) {
+export function renderSystemdInstallScript(mapping: MappingRules, obsolete: Rule[], siblings: MappingRules[], shared: Rule[]) {
   const lines = [
     ...rootCheck,
     "command -v systemctl >/dev/null 2>&1 || exit 1",
@@ -151,6 +160,12 @@ export function renderSystemdInstallScript(mapping: MappingRules, obsolete: Rule
     '  mv -f "$tmp" "$1"',
     ")",
   ];
+  // Previous gateway helpers removed the exception in ExecStop. Refresh an
+  // installed helper before disabling a unit can trigger StopWhenUnneeded.
+  for (const gateway of shared) {
+    const paths = gatewayPaths(gateway);
+    lines.push(`if [ -f '${paths.unit}' ]; then`, ...writeHelper(paths, [gateway]), "fi");
+  }
   // Only upgrade installed legacy helpers. A dormant sibling stays dormant.
   for (const sibling of siblings) {
     const paths = policyPaths(sibling.id);

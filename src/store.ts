@@ -9,6 +9,7 @@ import { CURRENT_INVENTORY_VERSION, inventoryVersion, migrateInventory, migratio
 import { importInventoryFile, importSeedInventory } from "./legacy-inventory.js";
 import { logger } from "./logger.js";
 import { replaceAndConfirm, sameStoredValue } from "./state-confirmation.js";
+import { SourcePolicyTasks } from "./source-policy-tasks.js";
 
 const INVENTORY_STATE_KEY = "inventory";
 const NORMALIZATION_RETRIES = 3;
@@ -52,6 +53,7 @@ type Layout = Record<string, TopologyPosition>;
 type Layouts = Record<string, Layout>;
 
 export class InventoryStore {
+  readonly sourcePolicyTasks: SourcePolicyTasks;
   private readonly database: StateDatabase;
   private readonly stateKey: string;
   private readonly inventoryPath: string;
@@ -61,6 +63,7 @@ export class InventoryStore {
   private initialization: Promise<void> | null;
 
   constructor({ database, dataDir, nodesPath, legacySessionPath, stateKey = INVENTORY_STATE_KEY }: InventoryStoreOptions) {
+    this.sourcePolicyTasks = new SourcePolicyTasks(database, stateKey);
     this.database = database;
     this.stateKey = stateKey;
     this.inventoryPath = path.join(dataDir, "inventory.json");

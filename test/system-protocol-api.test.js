@@ -244,3 +244,16 @@ test("Kernel legacy nodeId and singular policies override saved modern projectio
   assert.equal(dual.exportPolicies.ipv4.policy.formAction, "all");
   assert.equal(dual.exportPolicies.ipv6.policy.formAction, "none");
 });
+
+test("each editor lists scope nodes from its own inventory read without SSH or filesystem settings", async t => {
+  const h = await setupResourceApi(t);
+  const inventory = await h.store.read();
+  const revision = h.store.revisionOf(inventory);
+  const nodes = inventory.nodes.map(({ id, name, routerId, transport }) => ({ id, name, routerId, transport }));
+  for (const kind of ["directs", "kernels", "defines", "functions", "filters", "rpki", "source-policies"]) {
+    const context = (await h.request("GET", "/api/" + kind + "/editor-context")).json();
+    assert.equal(context.inventoryRevision, revision, kind);
+    assert.deepEqual(context.scopeNodes, nodes, kind);
+    assert.equal(context.resource, null, kind);
+  }
+});

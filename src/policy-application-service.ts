@@ -21,7 +21,7 @@ import {
 } from "./inventory-domain.js";
 import type { resolveIrrAsSet } from "./irr-as-set.js";
 import { assertInventoryRevision, previewHash } from "./preview-cache.js";
-import { resourceNodeIds } from "./resource-impact.js";
+import { editorScopeNodes, resourceNodeIds } from "./resource-impact.js";
 import type { ResourceOperations } from "./resource-operations.js";
 
 type Operations = Pick<
@@ -148,6 +148,7 @@ export function createPolicyApplicationService(
         payload: {
           resource,
           inventoryRevision: store.revisionOf(current),
+          scopeNodes: editorScopeNodes(current),
           references: resource ? policyResourceReferences(current, resource, kind) : [],
         },
       };
@@ -179,6 +180,7 @@ export function createPolicyApplicationService(
         payload: {
           inventoryRevision: store.revisionOf(current),
           resource,
+          scopeNodes: editorScopeNodes(current),
           references: resource ? defineReferences(current, resource) : [],
         },
       };

@@ -3,7 +3,7 @@ import { codedError } from "./errors.js";
 import {
   AUDIT_RETENTION, auditLimit, auditPage, checkedAuditQuery, replacements, revisionNumber, stateConflict, stateKey,
   type AuditEventRecord, type ReadOptions, type StateDatabase, type StateMutationOutcome,
-  type StateMutationResult, type StateRecord, type StateReplacement,
+  type StateMutationResult, type StateRecord, type StateChange,
 } from "./state-contract.js";
 
 /** Isolated test adapter. Reserve every affected key before awaiting a writer.
@@ -64,7 +64,7 @@ export class MemoryDatabase implements StateDatabase {
     });
   }
 
-  async replaceState<Value>(key: string, expectedRevision: number, value: Value, ...companions: StateReplacement[]): Promise<StateRecord<Value>> {
+  async replaceState<Value>(key: string, expectedRevision: number, value: Value, ...companions: StateChange[]): Promise<StateRecord<Value>> {
     const changes = structuredClone(replacements(key, expectedRevision, value, companions));
     return this.#queue(changes.map(change => change.key), () => {
       for (const change of changes) {
@@ -73,6 +73,7 @@ export class MemoryDatabase implements StateDatabase {
       // No await between the checks and the writes. No row is visible on a
       // failed transaction, including an insert-only archive.
       for (const change of changes) {
+        if (change.checkOnly) continue;
         this.states.set(change.key, { revision: change.expectedRevision + 1, value: change.value });
       }
       return structuredClone(this.states.get(stateKey(key))!) as StateRecord<Value>;

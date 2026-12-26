@@ -312,7 +312,13 @@ test("a manual plan upgrades only installed legacy helpers and never replays old
   const change = resource(1);
   change.groups[0].sources = ["10.1.1.0/24"];
   const result = await preview(h, { ...change, mode: "plan" });
-  const [plan] = result.manualPlans;
+  assert.equal(result.manualPlans[0].applyScript, null);
+  assert.equal(result.manualPlans[0].systemdInstallScript, null);
+  assert.deepEqual(result.ruleChanges[0].removeRules.map(rule => rule.source), ["10.1.0.0/24"]);
+  assert.deepEqual(result.ruleChanges[0].addRules.map(rule => rule.source), ["10.1.1.0/24"]);
+  const saved = await h.request("PUT", "/api/source-policies/" + change.id, change);
+  assert.equal(saved.statusCode, 200, saved.body);
+  const [plan] = saved.json().manualPlans;
   assert.equal(plan.management, "local");
   assert.deepEqual(plan.managedRules.map(rule => rule.kind), ["gateway", "source"]);
   assert.doesNotMatch(plan.applyScript, /10\.2\.0\.0/);

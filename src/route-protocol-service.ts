@@ -9,7 +9,7 @@ import { commitResourceChange, previewResourceChange, resourceDraft, resourceRec
 import { ResourceReviews } from "./resource-review.js";
 import { fail } from "./errors.js";
 import { assertInventoryRevision, previewHash } from "./preview-cache.js";
-import { resourceChangeNodeIds, resourceNodeIds } from "./resource-impact.js";
+import { resourceChangeNodeIds, editorScopeNodes, resourceNodeIds } from "./resource-impact.js";
 import type { ResourceOperations } from "./resource-operations.js";
 
 type Collection = "pipeProtocols" | "staticProtocols" | "directProtocols" | "kernelProtocols";
@@ -88,6 +88,7 @@ export function createRouteProtocolService(options: ResourceOperations): Operati
       if (body.id !== undefined && (typeof body.id !== "string" || !body.id)) fail(404, `${label} 资源不存在`);
       const change = candidate(current, body, body.id);
       const { resource, state, revision } = change;
+      if (collection === "kernelProtocols") await store.sourcePolicyTasks.checkKernel(state);
       const { configs, valid } = await previewResourceChange(options, collection, current, state, change, {
         signal, mainOnly: !system, style: system ? "compact" : "unified",
       });
@@ -126,7 +127,7 @@ export function createRouteProtocolService(options: ResourceOperations): Operati
       const current = await store.read();
       const items = kind === "directs" ? current.directProtocols : current.kernelProtocols;
       const resource = items.find(item => item.id === resourceId) ?? null;
-      return { status: 200, payload: { inventoryRevision: store.revisionOf(current), resource } };
+      return { status: 200, payload: { scopeNodes: editorScopeNodes(current), inventoryRevision: store.revisionOf(current), resource } };
     },
     previewSystemProtocol(kind, body, signal) {
       // System editors can submit an expired review while asking for its replacement.

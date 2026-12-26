@@ -25,6 +25,8 @@ function range(source: string) {
   return { source, start, end: start + 2 ** (32 - Number(source.slice(separator + 1))) };
 }
 
+export { range as sourceRange };
+
 export function assertDisjointSources(sources: string[], describe: (a: string, b: string) => string): void {
   const ranges = sources.map(range).sort((a, b) => a.start - b.start);
   for (let i = 1; i < ranges.length; i++) {

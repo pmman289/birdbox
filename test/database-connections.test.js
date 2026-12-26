@@ -122,6 +122,33 @@ test("a paired MySQL CAS rolls the journal back when the inventory update fails"
   ]);
 });
 
+test("a manual task confirmation locks the inventory revision but writes only the task ledger", async t => {
+  const key = "inventory_source_policy_tasks";
+  const { database, calls } = databaseWithConnections(t, {
+    execute(operation, index, args, sql) {
+      if (operation === "SELECT revision") {
+        assert.equal(sql, "SELECT revision FROM birdbox_state WHERE state_key = ? FOR UPDATE");
+        assert.deepEqual(args, ["inventory"]);
+        return [index === 1 ? [] : [{ revision: index === 2 ? "8" : "7" }]];
+      }
+      assert.equal(operation, "UPDATE");
+      assert.deepEqual(args, ['{"version":1,"tasks":[]}', key, 3]);
+      return [{ affectedRows: 1 }];
+    },
+  });
+  const confirm = expectedRevision => database.replaceState(key, 3, { version: 1, tasks: [] },
+    { key: "inventory", expectedRevision, checkOnly: true });
+  await assert.rejects(confirm(0), { code: "DATABASE_REVISION_INVALID" });
+  await assert.rejects(confirm(7), { code: "STATE_CONFLICT" });
+  await assert.rejects(confirm(7), { code: "STATE_CONFLICT" });
+  assert.equal((await confirm(7)).revision, 4);
+  assert.deepEqual(calls, [
+    "1:borrow", "1:begin", "1:SELECT revision", "1:rollback", "1:release",
+    "2:borrow", "2:begin", "2:SELECT revision", "2:rollback", "2:release",
+    "3:borrow", "3:begin", "3:SELECT revision", "3:UPDATE", "3:commit", "3:release",
+  ]);
+});
+
 test("a stale OSPF draft rolls back both inventory and journal in a three-row MySQL transaction", async t => {
   const updates = [];
   const { database, calls } = databaseWithConnections(t, {

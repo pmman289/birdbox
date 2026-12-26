@@ -21,6 +21,8 @@ import { SshTargets, sshFileLocks } from "./ssh-targets.js";
 import { errorContext, logger } from "./logger.js";
 import { deploymentSteps, replayForward, replayRollback, type DeploymentStep } from "./deployment-replay.js";
 import { deploySourcePolicyRules, planRuleTransaction, RulesNotStarted } from "./source-policy-deployment.js";
+import type { PendingPolicyTask } from "./source-policy-history.js";
+import type { PolicyReview } from "./source-policy-tasks.js";
 
 import {
   removedNodeIds,
@@ -43,6 +45,8 @@ export interface DeploymentHooks {
   checkNode?(node: ManagedNode): Promise<void>;
   /** Related UI state to consume only if the inventory is committed. */
   prepareState?(): Promise<StateReplacement | undefined>;
+  /** A no-op save can still require an older manual cleanup plan. */
+  policyReview?: PolicyReview;
   apply?(node: ManagedNode, inventory: Inventory): Promise<void>;
   rollback?(node: ManagedNode, inventory: Inventory): Promise<void>;
   waitForActive?: boolean;
@@ -155,6 +159,12 @@ export class DeploymentService {
         } else if (!matches && !sameStoredValue(actual, opposite)) {
           throw new Error("库存与未完成部署日志均不匹配；拒绝自动覆盖，请从备份恢复");
         }
+        // Legacy journals can still require an inventory write. Capture the
+        // same manual cleanup history before replay as for a live commit.
+        const pending = !matches && (actual.nodes.some(node => node.transport !== "agent")
+          || desired.nodes.some(node => node.transport !== "agent"))
+          ? await this.#options.store.sourcePolicyTasks.prepare(actual, desired, this.#options.store.revisionOf(actual))
+          : undefined;
         if (active.direction === "rollback") {
           const scope = await rollbackScope(this.#options.database, active);
           const failures = await replayRollback(active, scope);
@@ -165,7 +175,7 @@ export class DeploymentService {
         } else if (!matches) {
           await replayForward(active);
         }
-        if (!matches) await this.#options.store.replace(actual, desired);
+        if (!matches) await this.#options.store.replace(actual, desired, ...(pending?.change ? [pending.change] : []));
         if (active.direction === "forward") await this.#revokeRemovedNodes(active);
         await this.clearJournal(active);
         this.#options.addEvent("warning", `已完成中断部署 ${active.id} 的${active.direction === "forward" ? "提交" : "回滚"}恢复`);
@@ -192,7 +202,7 @@ export class DeploymentService {
     mutator: (draft: Inventory, current: Inventory) => Promise<Result> | Result,
     nodeIdsForDraft: string[] | ((result: Result, inventory: Inventory, current: Inventory) => string[]),
     hooks: DeploymentHooks = {},
-  ): Promise<{ state: Inventory; result: Result; deployment: DeploymentReport }> {
+  ): Promise<{ state: Inventory; result: Result; deployment: DeploymentReport; policyTasks?: PendingPolicyTask[] }> {
     return this.#options.withDeploymentLock(async () => {
       for (let attempt = 1; ; attempt++) {
         const current = await this.#options.store.read();
@@ -239,6 +249,12 @@ export class DeploymentService {
       plan.beforeRevision = revision;
     }
     const related = await hooks.prepareState?.();
+    // A node edit, retirement or SSH promotion can also change who owns
+    // manual rules. Reserve their history before any remote side effects.
+    const manual = before.nodes.some(node => node.transport !== "agent") || after.nodes.some(node => node.transport !== "agent");
+    const policyTasks = manual || hooks.policyReview ? await this.#options.store.sourcePolicyTasks.prepare(
+      before, after, this.#options.store.revisionOf(before), hooks.policyReview,
+    ) : undefined;
     // A newly onboarded Agent can inherit no remote changes at all. Keep
     // ownership of its credential until the inventory CAS has completed,
     // without fabricating a remote target or an unnecessary recovery log.
@@ -331,6 +347,7 @@ export class DeploymentService {
         const changes: StateReplacement[] = [];
         if (journalRevision !== undefined) changes.push(this.#records.forward(plan, journalRevision));
         if (related) changes.push(related);
+        if (policyTasks?.change) changes.push(policyTasks.change);
         const state = await this.#options.store.replace(before, after, ...changes);
         report.applied = true;
         report.sessions = after.sessions
@@ -341,7 +358,7 @@ export class DeploymentService {
           await this.clearJournal(plan);
         }
         logger.info("部署变更已提交", { deploymentId: plan.id, nodeCount: ids.length, nodeIds: ids.join(",") });
-        return { state, deployment: report };
+        return { state, deployment: report, ...(policyTasks && { policyTasks: policyTasks.tasks }) };
       } catch (cause) {
         const error = cause instanceof Error ? cause : new Error("部署失败", { cause });
         const code = errorCode(error);

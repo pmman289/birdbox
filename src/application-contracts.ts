@@ -40,6 +40,9 @@ export interface MutationService {
   updateRpki(resourceId: string, body: Record<string, unknown>): Promise<MutationResult>;
   deleteRpki(resourceId: string, body?: Record<string, unknown>): Promise<MutationResult>;
   getSourcePolicyPlan(resourceId: string, nodeId: string | null): Promise<MutationResult>;
+  listSourcePolicyTasks(): Promise<MutationResult>;
+  getSourcePolicyTask(taskId: string): Promise<MutationResult>;
+  confirmSourcePolicyTask(taskId: string, body: Record<string, unknown>): Promise<MutationResult>;
   getSourcePolicyContext(resourceId?: string): Promise<MutationResult>;
   previewSourcePolicy(body: Record<string, unknown>, signal?: AbortSignal): Promise<MutationResult>;
   createSourcePolicy(body: Record<string, unknown>): Promise<MutationResult>;

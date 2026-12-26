@@ -9,7 +9,7 @@ import { fail } from "./errors.js";
 import { putResource } from "./inventory-domain.js";
 import { resolveSubmittedSecrets } from "./inventory-redaction.js";
 import { assertInventoryRevision, previewHash } from "./preview-cache.js";
-import { resourceNodeIds } from "./resource-impact.js";
+import { editorScopeNodes, resourceNodeIds } from "./resource-impact.js";
 import type { ResourceOperations } from "./resource-operations.js";
 
 type Operations = Pick<MutationService,
@@ -60,7 +60,7 @@ export function createRpkiApplicationService(operations: ResourceOperations): Op
     async getRpkiContext(resourceId) {
       const current = await store.read();
       const resource = current.rpki.find(item => item.id === resourceId) ?? null;
-      return { status: 200, payload: { resource, inventoryRevision: store.revisionOf(current), references: resource ? rpkiReferences(current, resource) : [] } };
+      return { status: 200, payload: { scopeNodes: editorScopeNodes(current), resource, inventoryRevision: store.revisionOf(current), references: resource ? rpkiReferences(current, resource) : [] } };
     },
 
     async previewRpki(body, signal) {

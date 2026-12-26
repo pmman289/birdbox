@@ -7,6 +7,7 @@ import { fail } from "./errors.js";
 import { putResource } from "./inventory-domain.js";
 import { resourceChangeNodeIds } from "./resource-impact.js";
 import type { ResourceOperations } from "./resource-operations.js";
+import type { DeploymentHooks } from "./deployment-service.js";
 import type { AcceptedReview } from "./resource-review.js";
 
 type Resource<K extends ProbeCollection> = Inventory[K][number];
@@ -44,6 +45,7 @@ export async function previewResourceChange<K extends ProbeCollection>(
 export async function commitResourceChange<K extends ProbeCollection>(
   operations: ResourceOperations, collection: K, { resource, previous, revision, review }: Change<K>,
   validate?: (before: Inventory, draft: Inventory) => Inventory,
+  hooks?: DeploymentHooks,
 ) {
   const result = await operations.mutateResources(async (draft, before) => {
     operations.assertPrepared(revision, before);
@@ -60,7 +62,7 @@ export async function commitResourceChange<K extends ProbeCollection>(
       review?.assertActive();
     }
     return resourceChangeNodeIds(before, previous ?? resource, resource);
-  }, scope => scope);
+  }, scope => scope, hooks);
   review?.complete();
   return result;
 }

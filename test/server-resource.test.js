@@ -483,7 +483,8 @@ exit 0
   });
   assert.equal(sourcePolicyPreview.status, 200);
   assert.equal(sourcePolicyPreview.body.resource.groups[0].kernelTable, 50002);
-  assert.match(sourcePolicyPreview.body.manualPlans[0].applyScript, /table 50002/);
+  assert.equal(sourcePolicyPreview.body.manualPlans[0].applyScript, null);
+  assert.ok(sourcePolicyPreview.body.ruleChanges[0].addRules.some(rule => rule.table === 50002));
   const afterPreview = await authenticatedRequest("/api/dashboard");
   assert.equal(afterPreview.body.inventory.sourcePolicies[0].groups[0].kernelTable, 50000);
   const sourcePolicyPlan = await authenticatedRequest(`/api/source-policies/${sourcePolicyId}/plan?nodeId=local`);
@@ -495,12 +496,13 @@ exit 0
     body: JSON.stringify({
       label: "Public source egress updated",
       groups: [
-        { ...createdSourcePolicy.body.resource.groups[0], sources: ["162.141.136.139/32", "162.141.136.140/32"] },
+        { ...createdSourcePolicy.body.resource.groups[0], kernelTable: 50002, sources: ["162.141.136.139/32", "162.141.136.140/32"] },
         createdSourcePolicy.body.resource.groups[1],
       ],
     }),
   });
   assert.equal(updatedSourcePolicy.status, 200);
+  assert.match(updatedSourcePolicy.body.manualPlans[0].applyScript, /table 50002/);
   assert.match(updatedSourcePolicy.body.manualPlans[0].applyScript, /162\.141\.136\.140\/32/);
 
   const conflictingSourcePolicy = await authenticatedRequest("/api/source-policies", {

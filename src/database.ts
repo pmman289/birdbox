@@ -10,7 +10,7 @@ import { mysqlConfiguration, mysqlTlsEnabled, mysqlTlsOptions, positiveInteger }
 import {
   replacements, revisionNumber, stateConflict, stateKey,
   type AuditEventRecord, type LockOptions, type ReadOptions, type StateDatabase,
-  type StateMutationOutcome, type StateMutationResult, type StateRecord, type StateReplacement,
+  type StateMutationOutcome, type StateMutationResult, type StateRecord, type StateChange,
 } from "./state-contract.js";
 
 export type { BirdboxError } from "./errors.js";
@@ -167,12 +167,19 @@ export class MySqlDatabase implements StateDatabase {
     });
   }
 
-  async replaceState<Value>(key: string, expectedRevision: number, value: Value, ...companions: StateReplacement[]): Promise<StateRecord<Value>> {
-    const changes = replacements(key, expectedRevision, value, companions).map(change => ({
+  async replaceState<Value>(key: string, expectedRevision: number, value: Value, ...companions: StateChange[]): Promise<StateRecord<Value>> {
+    const changes = replacements(key, expectedRevision, value, companions).map(change => change.checkOnly ? change : ({
       ...change, document: encode(change.value),
     }));
     const update = async (connection: MySqlExecutor) => {
       for (const change of changes) {
+        if (change.checkOnly) {
+          const [rows] = await connection.execute<RowDataPacket[]>(
+            "SELECT revision FROM birdbox_state WHERE state_key = ? FOR UPDATE", [change.key],
+          );
+          if (!rows[0] || revisionNumber(rows[0].revision) !== change.expectedRevision) throw stateConflict();
+          continue;
+        }
         if (change.expectedRevision === 0) {
           try {
             await connection.execute(CREATE_STATE, [change.key, change.document]);
