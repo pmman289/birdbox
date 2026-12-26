@@ -183,12 +183,13 @@ export class InventoryStore {
     });
   }
 
-  async saveOspfDraft(domain: OspfDomain, inventoryRevision: number | null, expected?: unknown): Promise<void> {
-    await this.database.mutateState<OspfDrafts, void>(`${this.stateKey}_ospf_drafts`, {}, drafts => {
+  async saveOspfDraft(domain: OspfDomain, inventoryRevision: number | null, expected?: unknown): Promise<string> {
+    const committed = await this.database.mutateState<OspfDrafts, void>(`${this.stateKey}_ospf_drafts`, {}, drafts => {
       const previous = checkDraft(drafts, domain.id, expected);
       const savedAt = nextDraftTimestamp(previous);
       return { value: { ...drafts, [domain.id]: { domain, inventoryRevision, savedAt } } };
     });
+    return committed.value[domain.id]!.savedAt;
   }
 
   /** Decommission owns every draft referencing the retired node. Include even

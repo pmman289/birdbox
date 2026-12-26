@@ -1,4 +1,4 @@
-import { reviewHeaders } from "./review-fixtures";
+import { reviewHeaders, deploymentReport, skippedDeployment } from "./review-fixtures";
 import { expect, test, type Page } from "@playwright/test";
 import type { DashboardResponse } from "../../packages/contracts/src/api";
 import type { BgpSession, ChannelPolicy, IbgpDomain, OspfDomain, OspfNodeConfig } from "../../packages/contracts/src/inventory";
@@ -73,6 +73,7 @@ async function open(page: Page, h = state()) {
       selectedPeer: null, peers: [], runtime: { ...data.runtime, nodeId: nodes[0]?.id },
     } });
   });
+  let stamp = Date.parse("2026-12-26T00:00:00Z");
   await page.route("**/api/ospf", route => {
     h.reads++;
     const active = h.live ? [h.live] : [];
@@ -80,7 +81,7 @@ async function open(page: Page, h = state()) {
     const inventory = h.legacy ? { ospfDomains: active } : { ospfDomains: active, nodes: h.nodes, filters: [], functions: [], defines: [] };
     return route.fulfill({ json: {
       domains: snapshot ? [snapshot] : [], inventory, inventoryRevision: h.legacy ? null : h.revision, layout: {},
-      drafts: h.saved ? { backhaul: { domain: h.saved, inventoryRevision: h.revision, savedAt: "2026-12-26T00:00:00Z" } } : {},
+      drafts: h.saved ? { backhaul: { domain: h.saved, inventoryRevision: h.revision, savedAt: new Date(stamp).toISOString() } } : {},
     } });
   });
   await page.route("**/api/ospf/backhaul", route => {
@@ -88,10 +89,12 @@ async function open(page: Page, h = state()) {
     h.writes.push(body);
     if (route.request().method() === "DELETE") {
       h.live = h.saved = null;
-      return route.fulfill({ json: { inventoryRevision: ++h.revision, inventory: { ospfDomains: [] } } });
+      return route.fulfill({ json: (body as { draftOnly?: boolean }).draftOnly
+        ? { draft: true, deletedDraftId: "backhaul", inventoryRevision: h.revision, inventory: { ospfDomains: [] }, deployment: skippedDeployment }
+        : { inventoryRevision: ++h.revision, inventory: { ospfDomains: [] }, deployment: deploymentReport() } });
     }
-    h.saved = body;
-    return route.fulfill({ json: { domain: body, draft: true, inventoryRevision: h.revision } });
+    h.saved = { ...body, layout: body.layout ?? {} };
+    return route.fulfill({ json: { domain: h.saved, draft: true, savedAt: new Date(++stamp).toISOString(), deployment: skippedDeployment, inventoryRevision: h.revision } });
   });
   await page.route("**/api/ospf/render", route => route.fulfill({ json: { configs: [] } }));
   await page.route("**/api/ospf/preview", route => {
@@ -99,7 +102,10 @@ async function open(page: Page, h = state()) {
     h.previews.push(body);
     return route.fulfill({ headers: reviewHeaders(route), json: {
       valid: true, inventoryRevision: h.revision, previewId: "inspector", candidateHash: "reviewed",
-      configs: body.nodeConfigs.map(config => ({ nodeId: config.nodeId, config: "OSPF candidate", validation: { ok: true } })),
+      domain: body,
+      configs: [...new Set([...body.nodeConfigs, ...h.live?.nodeConfigs ?? []].map(config => config.nodeId))].map(nodeId => ({
+        nodeId, config: "OSPF candidate", checked: true, diff: { changed: true, added: 1, removed: 0, unified: "+candidate" }, validation: { ok: true },
+      })),
     } });
   });
   await page.route("**/api/ospf/*/runtime", route => route.fulfill({ json: { nodes: [

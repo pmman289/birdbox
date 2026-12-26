@@ -156,9 +156,7 @@ export function normalizeOspfDomain(inputValue: unknown): OspfDomain {
   return normalized;
 }
 
-export function ospfDomainNodeIds(domain: OspfDomain): string[] {
-  return [...new Set([...domain.nodeConfigs.map((item) => item.nodeId), ...domain.links.flatMap((item) => [item.fromNodeId, item.toNodeId])])];
-}
+export { ospfDomainNodeIds } from "../packages/contracts/src/ospf-scope.js";
 
 /**
  * Return whether an enabled node config would have at least one BIRD OSPF

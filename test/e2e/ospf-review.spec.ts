@@ -15,7 +15,7 @@ async function fixture(page: Page, draftOnly = false, runtime: any = { nodes: []
  });
  const mutate = async (route: import('@playwright/test').Route) => {
   const body = route.request().postDataJSON(); writes.push({ method: route.request().method(), body });
-  if (body.mode === 'draft') { draft = { domain: { layout: {}, ...body }, inventoryRevision: revision }; return route.fulfill({ json: { ...draft, draft: true, deployment: skippedDeployment } }); }
+  if (body.mode === 'draft') { draft = { domain: { layout: {}, ...body }, inventoryRevision: revision, savedAt: new Date().toISOString() }; return route.fulfill({ json: { ...draft, draft: true, deployment: skippedDeployment } }); }
   if (conflict) { conflict = false; revision++; active.name = 'Remote OSPF'; return route.fulfill({ status: 409, json: { code: 'STATE_CONFLICT', error: '库存已变化' } }); }
   if (failApply) { failApply = false; return route.fulfill({ status: 500, json: { error: '第二节点应用失败，已回滚', deployment: { applied: false, nodeResults: [{ nodeId: 'local', status: 'rolled_back' }, { nodeId: 'edge', status: 'unknown', error: '节点失联，回滚待确认' }], rollback: { attempted: true, succeeded: false } } } }); }
   if (route.request().method() === 'DELETE' && draft && !active) {
@@ -36,7 +36,7 @@ async function fixture(page: Page, draftOnly = false, runtime: any = { nodes: []
  await page.route('**/api/ospf/preview', route => {
   const body = route.request().postDataJSON();
   if (body.inventoryRevision !== revision) return route.fulfill({ headers: reviewHeaders(route), status: 409, json: { code: 'STATE_CONFLICT', error: '库存已变化' } });
-  return route.fulfill({ headers: reviewHeaders(route), json: { valid: !failPreview, inventoryRevision: revision, previewId: 'ticket', candidateHash: 'hash', configs: ['local', 'edge'].map(nodeId => ({ nodeId, config: `candidate ${nodeId}`, diff: { changed: true, added: 2, removed: 1, unified: '+ candidate' }, validation: { ok: !failPreview || nodeId === 'local', stderr: failPreview && nodeId === 'edge' ? '远端节点预检超时' : '' } })) } });
+  return route.fulfill({ headers: reviewHeaders(route), json: { valid: !failPreview, domain: body, inventoryRevision: revision, previewId: 'ticket', candidateHash: 'hash', configs: ['local', 'edge'].map(nodeId => ({ nodeId, checked: true, config: `candidate ${nodeId}`, diff: { changed: true, added: 2, removed: 1, unified: '+ candidate' }, validation: { ok: !failPreview || nodeId === 'local', stderr: failPreview && nodeId === 'edge' ? '远端节点预检超时' : '' } })) } });
  });
  await page.route('**/api/ospf/*/runtime', route => route.fulfill({ json: runtime }));
  await page.route('**/api/ospf/layout', route => route.fulfill({ json: { layout: {}, inventoryRevision: revision } }));

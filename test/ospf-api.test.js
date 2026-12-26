@@ -99,6 +99,7 @@ test('OSPF saved-only drafts can be resumed, applied or deleted without changing
  const response = await h.request('POST', '/api/ospf', { ...candidate(), mode: 'draft' }); assert.equal(response.statusCode, 200);
  const listed = (await h.request('GET', '/api/ospf')).json(); assert.ok(listed.drafts.core); assert.equal(listed.domains[0].id, 'core');
  assert.deepEqual(await h.store.read(), initial);
+ assert.equal(response.json().savedAt, listed.drafts.core.savedAt);
  const version = { inventoryRevision: listed.inventoryRevision, draftSavedAt: listed.drafts.core.savedAt };
  const wrong = await h.request("DELETE", "/api/ospf/core", { ...version, draftOnly: false });
  assert.equal(wrong.statusCode, 409);

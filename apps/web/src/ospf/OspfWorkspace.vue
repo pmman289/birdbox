@@ -17,6 +17,7 @@ import {
 import { deleteDomainPrompt, domainLink, domainSelection, editorLink, readDomains, rebaseDomain, type DomainSnapshot, type EditorLink as OspfLink } from "./domain-draft";
 import { useOspfMemberEditor } from "./use-ospf-member-editor";
 import { domainSignature, emptyInterfaceOptions } from "./domain-signature";
+import { ospfDomainNodeIds } from "../../../../packages/contracts/src/ospf-scope.js";
 import { useOspfPreview } from "./use-ospf-preview";
 import { useOspfCanvas } from "./use-ospf-canvas";
 import { useConnectionSelection } from "../topology/use-connection-selection";
@@ -98,12 +99,12 @@ const currentInventory = computed(() => {
 });
 const managedNodes = computed<PathNode[]>(() => currentInventory.value?.nodes.map(({ id, name, routerId, igpAddress }) =>
   ({ id, name, routerId, igpAddress })) ?? []);
-const applied = computed(() => {
+const appliedDomain = computed(() => {
   const id = ospfDomainId.value;
   const snapshot = domainSnapshot.value;
-  const domain = id && snapshot?.activeIds.has(id) ? domainSelection(snapshot, id, true).domain : undefined;
-  return activeTopology(domain, managedNodes.value);
+  return id && snapshot?.activeIds.has(id) ? domainSelection(snapshot, id, true).domain : undefined;
 });
+const applied = computed(() => activeTopology(appliedDomain.value, managedNodes.value));
 const nodes = computed<OspfNode[]>(() => managedNodes.value.map(node => ({
   ...node, health: nodeHealth(node, applied.value.members.get(node.id), runtimeByNode.value[node.id], runtimeLoadError.value),
 })));
@@ -626,6 +627,10 @@ const {
   pending: () => !!ospfActionPending.value,
   revision: () => inventoryRevision.value,
   serialize: () => JSON.stringify(domainPayload()),
+  expected: () => {
+    const next = domainPayload();
+    return { id: next.id, nodeIds: ospfDomainNodeIds(appliedDomain.value, next) };
+  },
 });
 const {
   open: applyDialogOpen, error: applyDialogError, completed: applyCompleted, nodes: applyNodes,
@@ -642,6 +647,7 @@ const {
   accept(id, result) {
     ospfDomainId.value = result.domain?.id ?? id;
     if (result.domain?.name) ospfDomainName.value = result.domain.name;
+    if (result.savedAt) draftSavedAt.value = result.savedAt;
     if (result.inventoryRevision !== undefined) inventoryRevision.value = result.inventoryRevision;
     savedDomainSignature.value = currentDomainSignature();
   },

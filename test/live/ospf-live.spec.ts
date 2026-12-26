@@ -71,6 +71,15 @@ test('OSPF real HTTP topology, independent endpoints, draft reload, reviewed app
   await page.reload(); await openWorkspace();
   await page.locator('.ospf-domain-picker select').selectOption(domainId!);
   await expect(page.getByRole('textbox', { name: 'OSPF 域名称' })).toHaveValue(name);
+  await page.route('**/api/ospf/preview', async route => {
+   const response = await route.fetch();
+   const result = await response.json();
+   await route.fulfill({ response, json: { ...result, configs: result.configs.slice(0, 1) } });
+  }, { times: 1 });
+  await page.getByRole('button', { name: '预检配置', exact: true }).click();
+  await expect(page.locator('.ospf-preview-dialog')).toContainText('节点预检结果不完整');
+  await page.getByRole('button', { name: '关闭 OSPF 配置预览', exact: true }).click();
+  await expect(page.locator('.ospf-preview-dialog').getByRole('button', { name: '查看应用计划', includeHidden: true })).toHaveCount(0);
   await preflight();
   stored = await read(); expect(stored.inventory.ospfDomains).toEqual(before.inventory.ospfDomains);
   await apply(['core_a', 'core_b']);

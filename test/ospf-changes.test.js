@@ -96,3 +96,25 @@ test("late failed and successful OSPF reads cannot revert a newer selection even
   await last;
   assert.deepEqual(selections, [[8, false]]);
 });
+
+test("OSPF keeps the current selection when a readback is older or belongs to another draft", async t => {
+  const { state, selections } = domainFixture(t);
+  const domain = { ...draft, layout: {} };
+  const commit = { operation: "draft", id: draft.id, inventoryRevision: 8, savedAt: draft.draftSavedAt };
+  const response = {
+    domains: [domain], inventoryRevision: 8, inventory: { ospfDomains: [] },
+    drafts: { [domain.id]: { domain, inventoryRevision: 8, savedAt: commit.savedAt } },
+  };
+  assert.equal(await state.load(domainList(7)), true);
+  for (const stale of [
+    { ...response, inventoryRevision: 7 }, { ...response, drafts: {} },
+    { ...response, drafts: { [domain.id]: { ...response.drafts[domain.id], savedAt: "2026-10-25T12:00:01Z" } } },
+  ]) {
+    assert.equal(await state.load(stale, false, commit), false);
+    assert.equal(state.snapshot.value.inventoryRevision, 7);
+    assert.equal(state.status.value, "ready");
+    assert.match(state.error.value, /回执不一致/);
+  }
+  assert.equal(await state.load(response, false, commit), true);
+  assert.deepEqual(selections, [[7, false], [8, false]]);
+});

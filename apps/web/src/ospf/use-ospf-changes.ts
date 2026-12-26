@@ -5,6 +5,7 @@ import { api, ApiError } from "../shared/api-client";
 import { dispatchToast } from "../shared/events";
 import { needsReconciliation, reconcileDomain } from "../shared/reconcile-write";
 import { deploymentResults, type OspfApplyNode } from "./deployment-results";
+import type { OspfReadback } from "./use-ospf-domain-list";
 import type { NodeLayout } from "./use-ospf-layout-queue";
 import type { NodeDiff } from "./preview-state";
 
@@ -18,7 +19,8 @@ type Draft = Pick<OspfDomain, "id" | "name" | "nodeConfigs" | "links"> & {
 type Operation = "draft" | "apply" | "delete";
 interface ChangeResult {
   domain?: { id: string; name?: string };
-  inventoryRevision?: number | null;
+  inventoryRevision: number;
+  savedAt?: string;
   deployment?: DeploymentReport;
 }
 interface ChangeOptions {
@@ -29,8 +31,8 @@ interface ChangeOptions {
   active: (id: string) => boolean;
   deletionPrompt: (id: string) => string | null;
   reviewed: () => Ticket | null;
-  accept: (id: string, result: ChangeResult) => void;
-  reload: (saved?: OspfDomainListResponse, preferActive?: boolean) => Promise<void>;
+  accept: (id: string, result: Partial<ChangeResult>) => void;
+  reload: (saved?: OspfDomainListResponse, preferActive?: boolean, commit?: OspfReadback) => Promise<boolean>;
   refreshDashboard: () => Promise<unknown>;
   onError: (error: unknown) => string;
 }
@@ -84,14 +86,14 @@ export function useOspfChanges(options: ChangeOptions) {
 
   async function reconcile(reason: unknown, operation: Operation, draft: Draft, ticket: Ticket | null) {
     if (operation === "draft" || !needsReconciliation(reason)) return false;
-    const action = operation === "delete" ? { kind: "delete" as const } : { kind: "apply" as const, previewId: ticket?.previewId };
+    const action = operation === "delete" ? { kind: "delete" as const, draftOnly: !options.active(draft.id) } : { kind: "apply" as const, previewId: ticket?.previewId };
     const saved = await reconcileDomain<OspfDomainListResponse>(
       "/api/ospf", draft.id, draft.inventoryRevision, action, lifetime.signal,
     );
     if (lifetime.signal.aborted) return true;
     if (!saved) return false;
     if (operation === "apply") options.accept(draft.id, {});
-    await options.reload(saved, operation === "apply");
+    if (!await options.reload(saved, operation === "apply")) return false;
     if (lifetime.signal.aborted) return true;
     open.value = false;
     dispatchToast(reason.committed ? reason.message : operation === "delete"
@@ -120,8 +122,18 @@ export function useOspfChanges(options: ChangeOptions) {
         error.value = "配置已保存，部分节点尚未确认成功。请核对节点运行态与部署记录。";
       }
     }
-    await options.reload(undefined, operation === "apply");
+    const verified = await options.reload(undefined, operation === "apply", {
+      operation, id, inventoryRevision: result.inventoryRevision, savedAt: result.savedAt,
+    });
     if (lifetime.signal.aborted) return;
+    if (!verified) {
+      const message = operation === "draft" ? "草稿已保存，但无法核对最新版本。已保留本地内容，请对比后继续。"
+        : "操作已提交，但无法核对最新域列表。请对比后继续，勿重复提交。";
+      options.onError(new ApiError(message, { code: "STATE_CONFLICT" }));
+      if (operation === "apply") error.value = message;
+      dispatchToast(message, "error");
+      return;
+    }
     if (operation !== "draft") {
       await options.refreshDashboard().catch(() => {
         if (!lifetime.signal.aborted) dispatchToast("操作已成功，请刷新节点摘要", "error");

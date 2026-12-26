@@ -7,7 +7,6 @@ import { fail } from "./errors.js";
 import { assertInventoryRevision, topologyHash } from "./preview-cache.js";
 import { ResourceReviews } from "./resource-review.js";
 import { passedPreflight } from "./config-preflight.js";
-import { uniqueNodeIds } from "./resource-impact.js";
 import { configBundleText } from "./config-bundle.js";
 import { configBundleForNode, findNode } from "./inventory-domain.js";
 import { resolveOspfCredentials } from "./ospf-credentials.js";
@@ -62,7 +61,7 @@ export function createOspfApplicationService(operations: DomainOperations): Oper
     const inventory = validateInventory(candidate);
     // Removing a member also deploys a configuration to that former member.
     // Include it in preview/preflight so the preview covers the entire write.
-    const affected = uniqueNodeIds(previous ? ospfDomainNodeIds(previous) : [], ospfDomainNodeIds(domain));
+    const affected = ospfDomainNodeIds(previous, domain);
     return { domain, inventory, affected, current, draftSavedAt: storedDraft?.savedAt ?? null };
   }
 
@@ -81,8 +80,8 @@ export function createOspfApplicationService(operations: DomainOperations): Oper
       const { domain, current, draftSavedAt } = await ospfCandidate({ ...body, ...(domainId ? { id: domainId } : {}) });
       const revision = store.revisionOf(current);
       if (current.ospfDomains.some((item) => item.id !== domain.id && item.name === domain.name)) fail(409, "OSPF 域名称已存在");
-      await store.saveOspfDraft(domain, revision, draftSavedAt);
-      return { status: 200, payload: { domain: toOspfDomainModel(domain), inventoryRevision: revision, draft: true, deployment: { applied: false, nodeIds: [], nodes: [], sessions: [] } } };
+      const savedAt = await store.saveOspfDraft(domain, revision, draftSavedAt);
+      return { status: 200, payload: { domain: toOspfDomainModel(domain), inventoryRevision: revision, draft: true, savedAt, deployment: { applied: false, nodeIds: [], nodes: [], sessions: [] } } };
     });
   }
   async function saveOspf(body: Record<string, unknown>, domainId?: string) {
@@ -104,7 +103,7 @@ export function createOspfApplicationService(operations: DomainOperations): Oper
       review?.verify(updated.id, ospfCandidateHash(updated));
       review?.assertActive();
       if (draft.ospfDomains.some(item => item.id !== id && item.name === updated.name)) fail(409, "OSPF 域名称已存在");
-      const affected = uniqueNodeIds(previous ? ospfDomainNodeIds(previous) : [], ospfDomainNodeIds(updated));
+      const affected = ospfDomainNodeIds(previous, updated);
       const index = draft.ospfDomains.findIndex(item => item.id === id);
       if (index < 0) draft.ospfDomains.push(updated);
       else draft.ospfDomains[index] = updated;

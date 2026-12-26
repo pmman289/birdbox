@@ -1,7 +1,7 @@
 import { computed, onBeforeUnmount, ref, shallowRef, watch } from "vue";
 import type { OspfPreviewResponse } from "@birdbox/contracts/api";
 import { api } from "../shared/api-client";
-import { projectOspfReview, type NodeDiff } from "./preview-state";
+import { projectOspfReview, type ExpectedOspfReview, type NodeDiff } from "./preview-state";
 
 type PreviewTicket = Pick<OspfPreviewResponse, "previewId" | "candidateHash">;
 interface OspfPreviewOptions {
@@ -10,11 +10,12 @@ interface OspfPreviewOptions {
   pending: () => boolean;
   revision: () => number | null;
   serialize: () => string;
+  expected: () => ExpectedOspfReview;
 }
 
 // Rendering is a debounced read. Validation is explicit and can take longer.
 // They share one request slot, so a delayed render can never replace a review.
-export function useOspfPreview({ active, ready, pending, serialize, revision }: OspfPreviewOptions) {
+export function useOspfPreview({ active, ready, pending, serialize, revision, expected }: OspfPreviewOptions) {
   const draft = computed(serialize);
   const configs = shallowRef<Record<string, string>>({});
   const previewDiffByNode = shallowRef<Record<string, NodeDiff>>({});
@@ -77,6 +78,7 @@ export function useOspfPreview({ active, ready, pending, serialize, revision }: 
     invalidatePreview();
     if (!active() || !ready()) return null;
     const body = draft.value;
+    const scope = expected();
     const controller = new AbortController();
     current = controller;
     try {
@@ -84,7 +86,7 @@ export function useOspfPreview({ active, ready, pending, serialize, revision }: 
         method: "POST", body, mutationWait: false, signal: controller.signal,
       });
       if (controller.signal.aborted || body !== draft.value || !active()) return null;
-      const next = projectOspfReview(result, revision());
+      const next = projectOspfReview(result, revision(), scope);
       configs.value = next.configs;
       previewDiffByNode.value = next.diffs;
       previewError.value = next.error;
