@@ -3,6 +3,7 @@ import { DeploymentService } from "../src/deployment-service.js";
 import { SshTargets, sshFileLocks } from "../src/ssh-targets.js";
 import { configBundleForNode } from "../src/inventory-domain.js";
 import { birdFileTransaction } from "../src/bird-file-transaction.js";
+import { ACTIVE_BIRD_INCLUDE_AWK } from "../src/bird-include.js";
 import { validateInventory } from "../src/bird.js";
 import test from "node:test";
 import assert from "node:assert/strict";
@@ -29,6 +30,9 @@ for (const transport of ["local", "ssh"]) {
         assert.equal(parsed.status, 0, parsed.stderr);
         assert.ok(!script.split("\n").some(line => /\brm\b/.test(line) && (line.includes(socket) || line.includes(pid))));
         const guard = script.indexOf("\ncheck_legacy_instance || exit 1\n");
+        const split = script.indexOf(`if awk -v target='${RUNTIME.configPath}.agent.conf' '${ACTIVE_BIRD_INCLUDE_AWK}' '${RUNTIME.configPath}'`);
+        assert.ok(split > script.indexOf("flock -n 9") && split < guard);
+        assert.match(script.slice(split, guard), /拒绝整文件覆盖[^\n]*\n\s+exit 1\s+else\s+test "\$\?" -eq 1/);
         assert.ok(guard > script.indexOf("trap finish 0"));
         assert.ok(guard < script.indexOf('do save_path "$active"'));
         assert.ok(guard < script.indexOf("\nswitching=1\n"));
@@ -59,6 +63,46 @@ for (const transport of ["local", "ssh"]) {
       assert.doesNotMatch(script, /\bbirdc? -[cs] /);
       assert.match(script, /BIRDBOX_SOCKET_PATH[^\n]*\n  return 1/);
       assert.ok(script.includes("check_legacy_instance || exit 1"));
+    }
+  });
+
+  test(`legacy ${transport} remains readable after a runtime path change but cannot stage, apply or recover against another instance`, async t => {
+    const denied = t.mock.method(nodeProcess, "run", async () => assert.fail("unexpected default process adapter"));
+    t.after(() => assert.equal(denied.mock.callCount(), 0));
+    const calls = [];
+    const legacy = normalizeNode({ ...node, transport, sshHost: "router.example", deploymentMode: "legacy" });
+    for (const [change, setting] of [
+      [{ generatedConfigPath: "/srv/previous-runtime/bird.conf" }, "BIRDBOX_RUNTIME_DIR"],
+      [{ socketPath: "/run/previous.ctl" }, "BIRDBOX_SOCKET_PATH"],
+    ]) {
+      const inventory = validateInventory({ nodes: [{ ...legacy, ...change }] });
+      const saved = inventory.nodes[0];
+      for (const [field, value] of Object.entries(change)) assert.equal(saved[field], value);
+      const bundle = configBundleForNode(inventory, saved);
+      assert.match(bundle.main, /router id 192\.0\.2\.1/);
+      bundle.resources.push({ relativePath: "define_old.conf", content: "define TEST = 1;" });
+      for (const deploymentId of ["", "saved-deployment"]) {
+        await withNodeConnections(async () => {
+          for (const operation of [stageAndValidate, applyStagedConfig, rollbackNode]) {
+            const result = await operation(saved, bundle, { deploymentId });
+            assert.equal(result.ok, false);
+            assert.equal(result.code, operation === applyStagedConfig ? "APPLY_NOT_STARTED" : "LEGACY_INSTANCE_MISMATCH");
+            assert.equal(result.rollbackPrepared, undefined);
+            assert.ok(result.stderr.includes(setting));
+          }
+        }, async (program, args) => {
+          calls.push([program, args]);
+          return { stdout: "", stderr: "" };
+        });
+        assert.equal(calls.length, 0, "no resource, config or journal operation may touch the new location");
+        for (const action of ["apply", "rollback"]) {
+          const script = birdFileTransaction(saved, bundle, action, deploymentId);
+          const parsed = spawnSync("/bin/sh", ["-n"], { input: script, encoding: "utf8" });
+          assert.equal(parsed.status, 0, parsed.stderr);
+          assert.ok(script.includes(setting));
+          assert.doesNotMatch(script, /\bbirdc? -[cs] |\.rollback|\.candidate|\b(?:flock|mkdir|mv|rm|cp)\b/);
+        }
+      }
     }
   });
 }
@@ -133,6 +177,12 @@ for (const deploymentMode of ["include", "legacy"]) {
     assert.match(stage.command, /awk -v targets=.*define_new\.conf/);
     if (include) assert.match(stage.command, /awk -v target=.*-v replacement=/);
     for (const call of calls) {
+      const split = call.command.indexOf(`if awk -v target='${RUNTIME.configPath}.agent.conf'`);
+      if (include) assert.equal(split, -1);
+      else if (call.command.includes('cat > "$tmp"')) {
+        assert.ok(split > call.command.indexOf("flock -n 9"));
+        assert.ok(split < call.command.indexOf('cat > "$tmp"'));
+      }
       assert.doesNotMatch(call.command, /\beval\b|\.switch\b|sed "s\|/);
       if (call.command.includes("current_file=")) {
         assert.match(call.command, /rollback_file=/);

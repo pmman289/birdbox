@@ -1,7 +1,10 @@
 import path from "node:path";
 import type { ManagedNode } from "../packages/contracts/src/inventory.js";
 import { ACTIVE_BIRD_INCLUDE_AWK, activeDeviceCheckCommand, includeChecks, validateManagedPaths } from "./bird-include.js";
-import { APPLY_NOT_STARTED, birdFileTransaction, markDeploymentStaged, pruneStagedVersions, versionName } from "./bird-file-transaction.js";
+import {
+  APPLY_NOT_STARTED, birdFileTransaction, legacyIncludeGuard, legacyInstanceMismatch,
+  markDeploymentStaged, pruneStagedVersions, versionName,
+} from "./bird-file-transaction.js";
 import { deploymentIdentity, stageGuard, type DeploymentIdentity } from "./bird-deployment-lock.js";
 import { activeConfigPath, assertValidation, normalizeNode } from "./bird-normalize-common.js";
 import { configBundle, configResourcePath, type NodeConfigBundle } from "./config-bundle.js";
@@ -28,6 +31,15 @@ function deploymentNode(input: unknown): ManagedNode {
 function transactionResult(result: NodeCommandResult): NodeCommandResult {
   if (!result.ok && /^BIRD_TRANSACTION_BUSY：/m.test(result.stderr)) return { ...result, code: "BIRD_TRANSACTION_BUSY" };
   return result;
+}
+
+function rejectMismatchedInstance(node: ManagedNode, action: "stage" | "apply" | "rollback"): NodeCommandResult | null {
+  const stderr = legacyInstanceMismatch(node);
+  // A refused apply sent nothing. A refused rollback still needs recovery
+  // after the operator restores the original paths.
+  return stderr ? {
+    ok: false, stdout: "", stderr, code: action === "apply" ? "APPLY_NOT_STARTED" : "LEGACY_INSTANCE_MISMATCH",
+  } : null;
 }
 
 /** Legacy installations may supply an existing directory with operator-owned
@@ -126,6 +138,7 @@ async function stageResourceFiles(node: ManagedNode, bundle: NodeConfigBundle, d
       "set -eu", "umask 0077",
       ...(node.deploymentMode === "legacy" && index === 0 ? [legacyDirectory(directory)] : []),
       stageGuard(activeConfigPath(node), tags),
+      ...(node.deploymentMode === "legacy" ? [legacyIncludeGuard(activeConfigPath(node))] : []),
       REMOTE_FILE_GID_HELPER,
       node.deploymentMode === "include"
         ? `test -S '${node.socketPath}' && bird_group=$(file_gid '${node.socketPath}') || exit 1`
@@ -208,6 +221,8 @@ export async function stageAndValidate(nodeInput: unknown, bundleInput: string |
   const node = deploymentNode(nodeInput);
   const bundle = configBundle(bundleInput);
   if (node.transport === "agent") return executeBirdConfigTask(node, "bird.stage", bundle, options);
+  const blocked = rejectMismatchedInstance(node, "stage");
+  if (blocked) return blocked;
   const include = node.deploymentMode === "include";
   const active = activeConfigPath(node);
   const directory = path.posix.dirname(active);
@@ -222,6 +237,7 @@ export async function stageAndValidate(nodeInput: unknown, bundleInput: string |
     "set -eu", "umask 0077",
     ...(!include ? [legacyDirectory(directory)] : []),
     stageGuard(active, tags),
+    ...(!include ? [legacyIncludeGuard(active)] : []),
     ...(include ? [
       `test -S '${node.socketPath}'`,
       `test -w '${directory}'`,
@@ -252,6 +268,8 @@ export async function applyStagedConfig(nodeInput: unknown, bundleInput: string 
   const node = deploymentNode(nodeInput);
   const bundle = configBundle(bundleInput);
   if (node.transport === "agent") return executeBirdConfigTask(node, "bird.apply", bundle, options);
+  const blocked = rejectMismatchedInstance(node, "apply");
+  if (blocked) return blocked;
   const command = birdFileTransaction(node, bundle, "apply", options.deploymentId);
   const result = transactionResult(await executeNodeCommand(node, command, { timeout: 20_000 }));
   if (!result.ok && result.code !== "BIRD_TRANSACTION_BUSY" && result.stderr.split("\n").at(-1) === APPLY_NOT_STARTED) {
@@ -264,6 +282,8 @@ export async function rollbackNode(nodeInput: unknown, bundleInput: string | Nod
   const node = deploymentNode(nodeInput);
   const bundle = configBundle(bundleInput);
   if (node.transport === "agent") return executeBirdConfigTask(node, "bird.rollback", bundle, options);
+  const blocked = rejectMismatchedInstance(node, "rollback");
+  if (blocked) return blocked;
   const command = birdFileTransaction(node, bundle, "rollback", options.deploymentId);
   const result = transactionResult(await executeNodeCommand(node, command, { timeout: 20_000 }));
   return result.ok && result.stdout === APPLY_NOT_STARTED ? { ...result, stdout: "", code: "APPLY_NOT_STARTED" } : result;

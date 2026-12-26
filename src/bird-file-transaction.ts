@@ -1,7 +1,7 @@
 import path from "node:path";
 import type { ManagedNode } from "../packages/contracts/src/inventory.js";
-import { includeChecks } from "./bird-include.js";
-import { normalizeAbsolutePath, RUNTIME } from "./bird-normalize-common.js";
+import { ACTIVE_BIRD_INCLUDE_AWK, includeChecks } from "./bird-include.js";
+import { activeConfigPath, normalizeAbsolutePath, RUNTIME } from "./bird-normalize-common.js";
 import { configResourcePath, type NodeConfigBundle } from "./config-bundle.js";
 
 import { APPLY_NOT_STARTED, birdLock, checkClosedDeployment, closeDeployment, deploymentIdentity, digest, type DeploymentIdentity } from "./bird-deployment-lock.js";
@@ -111,21 +111,48 @@ check_candidate() {
 }
 `.trim();
 
+function legacyControlPaths() {
+  return {
+    socket: normalizeAbsolutePath(RUNTIME.socketPath, "BIRD 控制套接字", ""),
+    pid: normalizeAbsolutePath(RUNTIME.pidPath, "BIRD PID 文件", ""),
+  };
+}
+
+/** A legacy daemon reloads its original file. A healthy socket cannot prove
+ * that the current controller runtime directory still holds that file. */
+export function legacyInstanceMismatch(node: ManagedNode): string | null {
+  if (node.deploymentMode !== "legacy") return null;
+  if (node.generatedConfigPath !== activeConfigPath(node)) {
+    return "旧节点保存的整文件配置路径与控制器 BIRDBOX_RUNTIME_DIR 不一致，请核对原实例并恢复原配置目录后重试";
+  }
+  const { socket, pid } = legacyControlPaths();
+  if (node.socketPath !== socket || socket === pid) {
+    return "旧节点 Socket 与控制器路径不一致或与 PID 路径冲突，请核对原实例和 BIRDBOX_SOCKET_PATH、BIRDBOX_PID_PATH";
+  }
+  return null;
+}
+
+/** Legacy SSH still owns the inventory until Agent promotion commits, but
+ * must never overwrite a main file the operator has already split. */
+export function legacyIncludeGuard(main: string): string {
+  return `if [ -e '${main}' ] || [ -L '${main}' ]; then
+  test -f '${main}' && test -r '${main}' || { echo '无法读取旧 BIRD 主配置' >&2; exit 1; }
+  if awk -v target='${main}.agent.conf' '${ACTIVE_BIRD_INCLUDE_AWK}' '${main}'; then
+    echo '旧主配置已启用 Agent Include，拒绝整文件覆盖。请先完成 Agent 切换，或核实后恢复原主配置' >&2
+    exit 1
+  else
+    test "$?" -eq 1 || { echo '无法检查旧主配置的 Agent Include' >&2; exit 1; }
+  fi
+fi`;
+}
+
 function reloadFunctions(node: ManagedNode): string {
   if (node.deploymentMode === "include") {
     return `reload_bird() {
   birdc -s '${node.socketPath}' 'configure check' && birdc -s '${node.socketPath}' configure
 }`;
   }
-  const socket = normalizeAbsolutePath(RUNTIME.socketPath, "BIRD 控制套接字", "");
-  const pid = normalizeAbsolutePath(RUNTIME.pidPath, "BIRD PID 文件", "");
-  if (node.socketPath !== socket || socket === pid) {
-    return `check_legacy_instance() {
-  echo '旧节点 Socket 与控制器路径不一致或与 PID 路径冲突，请核对原实例和 BIRDBOX_SOCKET_PATH、BIRDBOX_PID_PATH' >&2
-  return 1
-}
-reload_bird() { return 1; }`;
-  }
+  const { socket, pid } = legacyControlPaths();
   // A failed probe is not evidence of a stopped daemon. Recheck while
   // holding the transaction lock, including when finish runs under set +e.
   // A failed start can have forked already. Never retry it in the exit trap.
@@ -280,6 +307,15 @@ trap 'exit 1' 1 2 15`;
 export function birdFileTransaction(
   node: ManagedNode, bundle: NodeConfigBundle, action: "apply" | "rollback", deploymentId = "",
 ): string {
+  // Direct template callers must not write a lock or terminal marker in an
+  // unrelated runtime directory, even for an old, staged-only transaction.
+  const mismatch = legacyInstanceMismatch(node);
+  if (mismatch) return `set -eu
+check_legacy_instance() {
+  echo '${mismatch}' >&2
+  return 1
+}
+check_legacy_instance || exit 1`;
   const tags = deploymentIdentity(node, bundle, deploymentId);
   const { main, files, transaction, header } = tags;
   const directory = path.posix.dirname(main);
@@ -302,7 +338,7 @@ export function birdFileTransaction(
     finishTransaction(tags, apply, !!deploymentId),
     ...(files.length > 1 ? [`test ! -L '${directory}/resources' || { echo '资源目录不能是符号链接' >&2; exit 1; }`] : []),
     checkTransaction(tags, apply, !!deploymentId),
-    ...(!include ? ["check_legacy_instance || exit 1"] : []),
+    ...(!include ? [legacyIncludeGuard(main), "check_legacy_instance || exit 1"] : []),
     ...(apply ? [
       ...(include ? includeChecks(node) : []),
       verifyCandidate,
