@@ -5,3 +5,5 @@
 3. 全局可查的审计采用主键游标，不跨请求依赖 offset 或浏览器持有全量日志。旧 API 继续兼容。审计元数据与可能包含配置的运行事件分开处理。
 4. 桌面采用侧栏和可见健康、节点操作区；窄屏使用紧凑导航。保留中文术语与原交互深度，按真实数据提供故障和空态。所有候选配置来自实际服务。
 5. 可执行程序、安装和生产操作的验证遵守用户 Hyper-V 约束。可在本地运行的范围为真实浏览器测试、可信构建和隔离单测。无 broker 时不在宿主回退执行应用或安装器。
+
+6. [Fastify 的 requestTimeout](https://fastify.dev/docs/latest/Reference/Server/#requesttimeout) 限制接收完整请求，独立于处理时限。设置请求/头部上限并继续支持长轮询和分钟级提交。[默认 JSON 解析器](https://fastify.dev/docs/latest/Reference/ContentTypeParser/) 处理非空 JSON，兼容原无正文的注销/删除。审计积压限制在 2048 条，超载或写入失败计入指标并告警。

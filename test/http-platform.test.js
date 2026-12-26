@@ -1,0 +1,170 @@
+import assert from "node:assert/strict";
+import path from "node:path";
+import test from "node:test";
+import { setImmediate } from "node:timers/promises";
+
+import { parseAuditPageQuery } from "../packages/contracts/src/audit.js";
+import { MemoryDatabase } from "../src/database.js";
+import { createHttpApplication } from "../src/http/application.js";
+import { AttemptWindow } from "../src/http/auth-attempts.js";
+import { AuditWriter } from "../src/observability.js";
+
+async function fixture(t, overrides = {}) {
+  const database = new MemoryDatabase();
+  const app = await createHttpApplication({
+    publicDirectory: path.resolve("public"), appVersion: "test", database,
+    authStore: { isAuthenticated: async token => token === "authorized" }, secureCookieSetting: false,
+    mutationService: {}, agentBroker: {}, ping: async () => true, isDeploymentLocked: () => false,
+    addEvent: () => {}, getEvents: () => [], ...overrides,
+  });
+  t.after(() => app.close());
+  const headers = { host: "console.example:9000", cookie: "birdbox_session=authorized" };
+  return { app, database, headers, get: url => app.inject({ method: "GET", url, headers }) };
+}
+
+test("audit queries accept exact unsigned cursors and reject ambiguous filters", () => {
+  const before = "18446744073709551615";
+  assert.deepEqual(parseAuditPageQuery({ before, search: " 10%_ " }), { limit: 25, before, search: "10%_" });
+  for (const query of [
+    null, "bad", [], { before: "18446744073709551616" }, { before: "01" }, { before: 4 },
+    { limit: 0 }, { limit: "1e2" }, { limit: 101 }, { limit: ["2"] }, { actor: "unknown" },
+    { outcome: "failed" }, { search: "a\nb" }, { search: "x".repeat(121) }, { offset: 1 },
+  ]) assert.equal(parseAuditPageQuery(query), null, JSON.stringify(query));
+});
+
+test("the audit API serves a protected keyset page, redacts diagnostics and identifies requests", async t => {
+  const { app, database, headers, get } = await fixture(t);
+  const route = "/api/audit/page";
+  assert.equal((await app.inject({ url: route })).statusCode, 401);
+  for (const query of ["limit=1&limit=3", "before=0", "actor=x", "search=a%0Ab", "after=0"]) {
+    assert.equal((await get(route + "?" + query)).statusCode, 400);
+  }
+  const requests = [];
+  for (let i = 0; i < 3; i++) {
+    const response = await app.inject({
+      method: "PUT", url: "/api/unknown/" + i + "?token=not-for-audit", payload: {},
+      headers: { ...headers, "user-agent": "browser Bearer not-for-audit", "x-request-id": "client-provided" },
+    });
+    assert.equal(response.statusCode, 404);
+    requests.push(response.headers["x-request-id"]);
+  }
+  assert.equal(new Set(requests).size, requests.length);
+  assert.ok(requests.every(id => /^[a-f\d-]{36}$/.test(id)));
+  await setImmediate();
+  const first = await get(route + "?search=UNKNOWN&outcome=error&actor=anonymous&limit=2");
+  assert.equal(first.headers["cache-control"], "no-store");
+  assert.doesNotMatch(first.body, /not-for-audit|client-provided/);
+  const { events, nextBefore } = first.json();
+  assert.deepEqual(events.map(event => event.requestId), [requests[2], requests[1]]);
+  assert.equal(nextBefore, events[1].id);
+  assert.equal(typeof nextBefore, "string");
+
+  await database.appendAuditEvent({ ...events[0], requestId: "newer" });
+  const last = (await get(route + "?before=" + nextBefore)).json();
+  assert.deepEqual(last.events.map(event => event.requestId), [requests[0]]);
+  assert.equal(last.nextBefore, null);
+  const matching = (await get(route + "?search=" + requests[0])).json();
+  assert.deepEqual(matching.events.map(event => event.path), ["/api/unknown/0"]);
+  assert.equal((await get("/api/audit/events?limit=1")).json().events[0].requestId, "newer");
+  assert.equal((await get("/api/audit/events?limit=1e1")).statusCode, 400);
+});
+
+test("readiness distinguishes recovery, storage failures and graceful shutdown from agent liveness", async t => {
+  let recovery = "idle", stopping = false, online = true;
+  const { get } = await fixture(t, {
+    ping: async () => online, recoveryState: () => recovery, stopping: () => stopping,
+  });
+  assert.equal((await get("/api/ready")).statusCode, 200);
+  for (recovery of ["pending", "failed"]) {
+    assert.equal((await get("/api/health")).statusCode, 200);
+    assert.equal((await get("/api/ready")).statusCode, 503);
+  }
+  recovery = "idle";
+  stopping = true;
+  assert.equal((await get("/api/ready")).statusCode, 503);
+  stopping = false;
+  online = false;
+  assert.equal((await get("/api/ready")).statusCode, 503);
+  assert.equal((await get("/api/health")).statusCode, 503);
+});
+
+test("JSON parsing, query validation and origin checks precede application actions", async t => {
+  let calls = 0;
+  const { app, headers, get } = await fixture(t, {
+    mutationService: { createPeer: async () => { calls++; return { status: 201, payload: { ok: true } }; } },
+  });
+  const post = (payload, extra) => app.inject({
+    method: "POST", url: "/api/nodes/one/peers", payload,
+    headers: { ...headers, "content-type": "application/json", ...extra },
+  });
+  for (const body of [
+    "[1]", '{"level":1e1000}', '{"nested":{"__proto__":{}}}', '{"constructor":{"prototype":{}}}',
+    '{"child":' + "[".repeat(65) + "]".repeat(65) + "}",
+  ]) assert.equal((await post(body)).statusCode, 400);
+  assert.equal((await post(JSON.stringify({ data: "x".repeat(132000) }))).statusCode, 413);
+  assert.equal((await get("/api/dashboard?nodeId=a&nodeId=b")).statusCode, 400);
+  for (const origin of ["null", "https://console.example", "https://console.example:9000/path", "ftp://console.example:9000"]) {
+    assert.equal((await post({}, { origin })).statusCode, 403);
+  }
+  assert.equal((await post({}, { "sec-fetch-site": "cross-site" })).statusCode, 403);
+  assert.equal(calls, 0);
+  assert.equal((await post({}, { origin: "https://console.example:9000" })).statusCode, 201);
+  assert.equal(calls, 1);
+});
+
+test("concurrent reservations survive a different successful login and expire independently", () => {
+  const attempts = new AttemptWindow();
+  const pending = attempts.reserve("a", 500);
+  const failed = attempts.reserve("a", 501);
+  failed.finish("failure");
+  attempts.reserve("a", 502).finish("success");
+  for (let i = 0; i < 4; i++) attempts.reserve("a", 510 + i).finish("failure");
+  assert.equal(attempts.reserve("a", 550).retryAfter, 300);
+  pending.finish("cancel");
+  attempts.reserve("a", 570).finish("failure");
+  assert.equal(attempts.reserve("a", 300509).retryAfter, 1);
+  assert.equal(attempts.reserve("a", 300510).retryAfter, undefined);
+  assert.equal(attempts.reserve("b", 300510).retryAfter, undefined);
+});
+
+test("setup, login and password checks reserve separate quotas and report retry time", async t => {
+  const { app, headers } = await fixture(t, {
+    setupToken: "fixture",
+    authStore: {
+      login: async () => null,
+      changePassword: async () => { throw Object.assign(new Error("invalid"), { code: "CURRENT_PASSWORD_INVALID", status: 403 }); },
+    },
+  });
+  for (const [name, status] of [["setup", 403], ["login", 401], ["password", 403]]) {
+    const post = () => app.inject({ method: "POST", url: "/api/auth/" + name, headers, payload: {} });
+    for (let i = 0; i < 5; i++) assert.equal((await post()).statusCode, status);
+    const denied = await post();
+    assert.equal(denied.statusCode, 429);
+    assert.ok(Number(denied.headers["retry-after"]) > 0);
+  }
+});
+
+test("audit backpressure is bounded, flushable and observable after a failed write", async t => {
+  const gate = Promise.withResolvers();
+  const errors = [];
+  t.mock.method(console, "error", entry => errors.push(entry));
+  let calls = 0;
+  const writer = new AuditWriter({
+    async appendAuditEvent() {
+      calls++;
+      if (calls === 1) await gate.promise;
+      if (calls === 2) throw new Error("database unavailable");
+    },
+  });
+  const item = { path: "/api/auth/logout", actor: "admin", method: "POST", outcome: "success", status: 200 };
+  for (let i = 0; i < 2050; i++) writer.record({ ...item, requestId: String(i) });
+  assert.deepEqual(writer.stats(), { pending: 2048, dropped: 2, failed: 0 });
+  gate.resolve();
+  await writer.flush();
+  assert.deepEqual(writer.stats(), { pending: 0, dropped: 2, failed: 1 });
+  assert.equal(calls, 2048);
+  assert.equal(errors.length, 2);
+  writer.record({ ...item, requestId: "restored" });
+  await writer.flush();
+  assert.equal(calls, 2049);
+});

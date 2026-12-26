@@ -170,6 +170,8 @@ async function initializeController(options: ControllerOptions): Promise<Running
     secureCookieSetting,
     ping: () => database.ping(),
     isDeploymentLocked: () => coordinator.locked,
+    stopping: () => coordinator.stopping,
+    production: settings.production,
     recoveryState: () => coordinator.recoveryState,
     loadDashboard: async (nodeId, peerId) => dashboardService.load(await store.read(), nodeId, peerId),
     withNodeOperationLock: coordinator.withRuntimeLock,

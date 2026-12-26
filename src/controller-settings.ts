@@ -62,6 +62,7 @@ export function controllerSettings(root: string, env: NodeJS.ProcessEnv) {
   const controllerSshDirectory = path.join(dataDirectory, "ssh");
   return {
     host, port, publicUrl, trustProxy, secureCookieSetting, dataDirectory, controllerSshDirectory, warnings,
+    production: env.NODE_ENV === "production",
     publicDirectory: path.join(root, "public"),
     nodesPath: env.BIRDBOX_NODES_FILE ?? path.join(root, "config", "nodes.json"),
     controllerSshKeyPath: env.BIRDBOX_SSH_KEY_PATH ?? path.join(controllerSshDirectory, "id_ed25519"),

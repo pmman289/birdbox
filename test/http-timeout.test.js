@@ -42,7 +42,11 @@ test("HTTP server keeps long-running deployment requests beyond the old 60 secon
   });
   await app.listen({ port: 0, host: "127.0.0.1" });
   context.after(() => app.close());
-  assert.equal(app.server.requestTimeout, 0);
+  // Only receiving headers and the body is time-limited. Once a complete
+  // request has arrived, neither the handler nor the response may time out.
+  assert.equal(app.server.headersTimeout, 30_000);
+  assert.equal(app.server.requestTimeout, 120_000);
+  assert.equal(app.initialConfig.handlerTimeout ?? 0, 0);
   assert.equal(app.server.timeout, 0);
   const address = app.server.address();
   assert.ok(address && typeof address === "object");
