@@ -18,3 +18,7 @@
 生成 Agent 重装脚本保留现有凭据。新凭据第一次注册才转移接单权，以持久化的发行位置防止重启后旧凭据反向接管。旧凭据可发送兼容心跳、完成已接受的任务和重试回执。新任务、待确认任务、连接在线时间和后续安装链接均核对所属凭据。回迁需再次生成安装脚本。新旧主机使用同一凭据副本仍不可区分，操作员应当为不同主机单独生成凭据。恢复失败时允许在重试间隙完成交接，不得与正在切换或回滚的部署并行。
 
 SSH 默认身份禁用控制套接字复用。托管身份初始化时在私有目录分配新前缀。按 [OpenSSH 配置](https://man.openbsd.org/ssh_config.5#ControlPath)、[连接标识计算](https://github.com/openssh/openssh-portable/blob/master/readconf.c)、[监听临时文件](https://github.com/openssh/openssh-portable/blob/master/mux.c) 和 [Linux 套接字路径限制](https://man7.org/linux/man-pages/man7/unix.7.html) 预留长度，较深目录采用普通 SSH 会话。连接名中的 %C 无法区分登录地址相同的私钥和 known_hosts。
+
+## MySQL 连接身份
+
+依据 [mysql2 的 TLS 连接实现](https://github.com/sidorares/node-mysql2/blob/master/lib/base/connection.js)、[Node 身份检查](https://nodejs.org/api/tls.html#tlscheckserveridentityhostname-cert)，结合所安装 3.27.0 驱动与 Node 24.24.0 的 TLS、net 实现核对。开启 TLS 时显式设置 rejectUnauthorized 与 verifyIdentity。驱动在 IP 字面量路径不传 servername，Node 可能使用 localhost 作为后备身份，因此只接受与证书匹配的主机名，保留原生 IPv4 和 IPv6 解析。拒绝拼写错误和 URL 内未解析的 TLS 设置。单元测试读取真实连接池配置，未验证外部 TLS 握手。

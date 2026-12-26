@@ -62,6 +62,7 @@ FROM birdbox_state WHERE state_key = 'deployment_journal';
 | `STATE_CONFLICT` | 刷新库存和草稿，在当前版本重新预检 |
 | `DATABASE_BUSY`、`DATABASE_TIMEOUT` | 核对连接容量、长事务和数据库状态。写入结果请结合恢复状态判断 |
 | `INVENTORY_ARCHIVE_CONFLICT`、`INVENTORY_FORMAT_INVALID` | 保留源数据及归档，核对来源版本和备份，避免强行覆盖 |
+| `AUTH_COMMIT_OUTCOME_UNKNOWN` | 刷新登录状态。若已设置或更改密码，先尝试新密码并复核登录会话，不要盲目重放改密或注销 |
 | `COMMIT_OUTCOME_UNKNOWN` | 等待数据库恢复并核对库存、部署日志和节点结果，避免重复提交 |
 | `DEPLOYMENT_CLEANUP_PENDING` | 库存已经提交，系统将重试凭据撤销及日志清理 |
 | `DEPLOYMENT_RECOVERY_CONFLICT`、`DEPLOYMENT_CURSOR_INVALID` | 暂停写入，核对同一部署 ID、库存版本和完整备份，保留节点文件及本地标记 |
@@ -70,7 +71,11 @@ FROM birdbox_state WHERE state_key = 'deployment_journal';
 
 ## 连接与审计
 
-控制器接受 `BIRDBOX_DATABASE_URL` 或 `BIRDBOX_DB_HOST`、`BIRDBOX_DB_PORT`、`BIRDBOX_DB_NAME`、`BIRDBOX_DB_USER`、`BIRDBOX_DB_PASSWORD`。URL 优先，支持 IPv6 和显式绝对路径 `socketPath`。使用受信任证书的 TLS 连接时设置 `BIRDBOX_DB_SSL=true`。自定义 Compose 配置需将相应变量传入控制器容器。
+控制器接受 `BIRDBOX_DATABASE_URL` 或 `BIRDBOX_DB_HOST`、`BIRDBOX_DB_PORT`、`BIRDBOX_DB_NAME`、`BIRDBOX_DB_USER`、`BIRDBOX_DB_PASSWORD`。URL 优先，支持 IPv6 和显式绝对路径 `socketPath`。
+
+内置 Compose 只在私有网络连接 `db`，没有发布 MySQL 端口。跨主机部署应先配置证书，再开启 `BIRDBOX_DB_SSL=true`。控制器检查信任链和主机名。使用与证书匹配的 DNS 名称，名称可以解析到 IPv4 或 IPv6。使用私有 CA 时将 CA 文件只读挂载至控制器，通过 `NODE_EXTRA_CA_CERTS` 指定容器内路径并重启控制器。不要用关闭校验的方式消除证书错误。
+
+升级时检查变量值。未设置时 TLS 默认关闭，显式取值仅允许小写 `true` 或 `false`。URL 中的 SSL 或 TLS 参数、开启 TLS 时直接填写 IP 地址或 Unix 套接字都会在连接前报错。若原配置使用 IP 与 TLS，应先为数据库设置可解析的证书主机名，并在隔离环境检查连接及就绪探针。
 
 | 变量 | 默认值 | 范围与作用 |
 | --- | ---: | --- |

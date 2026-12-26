@@ -6,7 +6,7 @@ import { MemoryDatabase } from "./memory-database.js";
 import { appendAuditEvent, listAuditEvents, listAuditPage } from "./mysql-audit.js";
 import { migrateMySqlSchema } from "./mysql-schema.js";
 import { MySqlSessions, type MySqlExecutor } from "./mysql-session.js";
-import { mysqlConfiguration, positiveInteger } from "./mysql-settings.js";
+import { mysqlConfiguration, mysqlTlsEnabled, mysqlTlsOptions, positiveInteger } from "./mysql-settings.js";
 import {
   replacements, revisionNumber, stateConflict, stateKey,
   type AuditEventRecord, type LockOptions, type ReadOptions, type StateDatabase,
@@ -85,7 +85,7 @@ export class MySqlDatabase implements StateDatabase {
       supportBigNumbers: true,
       bigNumberStrings: true,
       jsonStrings: true,
-      ssl: options.ssl ? {} : configuration.ssl,
+      ssl: mysqlTlsOptions(configuration, options.ssl),
     });
     this.sessions = new MySqlSessions(this.pool, acquireTimeoutMs, queryTimeoutMs);
   }
@@ -215,6 +215,6 @@ export function createDatabaseFromEnvironment(env: NodeJS.ProcessEnv = process.e
     connectRetryMs: env.BIRDBOX_DB_CONNECT_RETRY_MS,
     acquireTimeoutMs: env.BIRDBOX_DB_ACQUIRE_TIMEOUT_MS,
     queryTimeoutMs: env.BIRDBOX_DB_QUERY_TIMEOUT_MS,
-    ssl: env.BIRDBOX_DB_SSL === "true",
+    ssl: mysqlTlsEnabled(env.BIRDBOX_DB_SSL),
   });
 }

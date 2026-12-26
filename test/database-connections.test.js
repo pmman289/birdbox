@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { mysqlConfiguration } from "../src/mysql-settings.js";
-import { MySqlDatabase } from "../src/database.js";
+import { createDatabaseFromEnvironment, MySqlDatabase } from "../src/database.js";
 
 function databaseWithConnections(t, handlers) {
   const database = new MySqlDatabase({});
@@ -258,4 +258,46 @@ test("MySQL startup diagnostics never echo credentials from an underlying driver
     assert.doesNotMatch(error.stack + JSON.stringify(error), /fixture-key/);
     return true;
   });
+});
+
+test("MySQL TLS is explicit and validates the server identity for URL and split DNS settings", async t => {
+  for (const env of [
+    { BIRDBOX_DATABASE_URL: "mysql://app:fixture@database.example.test/birdbox" },
+    { BIRDBOX_DB_HOST: "database.example.test" },
+  ]) {
+    for (const setting of [undefined, "true", "false"]) {
+      const db = createDatabaseFromEnvironment({ ...env, BIRDBOX_DB_SSL: setting });
+      t.after(() => db.close());
+      const configuration = db.pool.pool.config.connectionConfig;
+      assert.equal(configuration.host, "database.example.test");
+      if (setting === "true") {
+        assert.equal(configuration.ssl.rejectUnauthorized, true);
+        assert.equal(configuration.ssl.verifyIdentity, true);
+      } else assert.equal(configuration.ssl, false);
+    }
+  }
+  const ssl = { ca: "fixture-root", verifyIdentity: false, rejectUnauthorized: false };
+  const db = new MySqlDatabase({ host: "db.example.test", ssl }, { ssl: true });
+  t.after(() => db.close());
+  assert.deepEqual(db.pool.pool.config.connectionConfig.ssl, {
+    ca: "fixture-root", rejectUnauthorized: true, verifyIdentity: true,
+  });
+  assert.equal(ssl.verifyIdentity, false);
+});
+
+test("MySQL TLS mistakes fail before any connection is opened and never expose the DSN", () => {
+  const base = "mysql://app:fixture-sensitive@db.example.test/birdbox";
+  const cases = [
+    ...["", "tru", "yes", "0", "TRUE"].map(BIRDBOX_DB_SSL => ({ BIRDBOX_DB_SSL })),
+    ...["ssl=true", "ssl-mode=required", "tls=on"].map(query => ({ BIRDBOX_DATABASE_URL: base + "?" + query })),
+    ...["127.0.0.1", "[::1]"].map(BIRDBOX_DB_HOST => ({ BIRDBOX_DB_HOST, BIRDBOX_DB_SSL: "true" })),
+    { BIRDBOX_DATABASE_URL: base + "?socketPath=/run/mysql.sock", BIRDBOX_DB_SSL: "true" },
+  ];
+  for (const env of cases) {
+    assert.throws(() => createDatabaseFromEnvironment(env), error => {
+      assert.match(error.message, /BIRDBOX_DB_SSL/);
+      assert.doesNotMatch(error.message, /fixture-sensitive/);
+      return true;
+    });
+  }
 });
