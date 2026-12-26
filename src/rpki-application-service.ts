@@ -3,12 +3,13 @@ import { resourceSingleNodeId } from "../packages/contracts/src/resource-scope.j
 import type { MutationService } from "./application-contracts.js";
 import { normalizeRPKI, rpkiReferences } from "./bird-rpki.js";
 import { validateInventory } from "./bird.js";
-import { enabledResourceProbe, resourcePreview } from "./config-preflight.js";
+import { commitResourceChange, previewResourceChange, resourceDraft, resourceReceipt } from "./resource-change.js";
+import { ResourceReviews } from "./resource-review.js";
 import { fail } from "./errors.js";
 import { putResource } from "./inventory-domain.js";
 import { resolveSubmittedSecrets } from "./inventory-redaction.js";
-import { assertInventoryRevision, PreviewCache, previewHash } from "./preview-cache.js";
-import { resourceChangeNodeIds, resourceNodeIds } from "./resource-impact.js";
+import { assertInventoryRevision, previewHash } from "./preview-cache.js";
+import { resourceNodeIds } from "./resource-impact.js";
 import type { ResourceOperations } from "./resource-operations.js";
 
 type Operations = Pick<MutationService,
@@ -28,37 +29,30 @@ function checkReferences(current: Inventory, previous: RpkiSource, next?: RpkiSo
 }
 
 export function createRpkiApplicationService(operations: ResourceOperations): Operations {
-  const { store, makeId, mutateResources, assertPrepared, previewConfigs, checkDisabled, event, events } = operations;
-  const rpkiPreviews = new PreviewCache<{ resource: RpkiSource }>();
+  const { store, makeId, mutateResources, event } = operations;
+  const rpkiPreviews = new ResourceReviews<RpkiSource>({ label: "RPKI", staleCode: "RPKI_PREVIEW_STALE", requireRevision: true });
   function prepareRpki(current: Inventory, body: Record<string, unknown>, resourceId?: string) {
-    assertInventoryRevision(body, store.revisionOf(current), "RPKI");
+    const revision = store.revisionOf(current);
+    const review = rpkiPreviews.open(body, revision, resourceId);
     const previous = resourceId ? current.rpki.find(item => item.id === resourceId) : undefined;
     if (resourceId && !previous) fail(404, "RPKI 资源不存在");
-    const token = rpkiPreviews.get(body.previewId);
-    if (body.mode !== undefined && body.mode !== "apply") fail(400, "RPKI 保存模式不合法");
-    if ((body.mode === "apply" || body.previewId !== undefined) && (!token || body.inventoryRevision !== token.revision || body.candidateHash !== token.hash)) fail(409, "预检已失效，请重新预检当前 RPKI 草稿", "RPKI_PREVIEW_STALE");
-    if (token && token.revision !== store.revisionOf(current)) fail(409, "RPKI 库存已变化，请加载最新版本并对比", "STATE_CONFLICT");
-    const id = resourceId ?? token?.resource.id ?? makeId("rpki");
+    const id = resourceId ?? review?.id ?? makeId("rpki");
     if (!resourceId && current.rpki.some(item => item.id === id)) fail(409, "RPKI 资源已存在，请重新加载", "STATE_CONFLICT");
-    const input = { ...previous, ...resolveSubmittedSecrets(body, token?.resource ?? previous), ...(Object.hasOwn(body, "nodeId") && !Object.hasOwn(body, "nodeIds") ? { nodeIds: body.nodeId } : {}), id };
+    const input = { ...previous, ...resolveSubmittedSecrets(body, review?.data ?? previous), ...(Object.hasOwn(body, "nodeId") && !Object.hasOwn(body, "nodeIds") ? { nodeIds: body.nodeId } : {}), id };
     const resource = normalizeRPKI(input);
-    if (token && (token.resource.id !== id || previewHash(resource) !== token.hash)) fail(409, "RPKI 草稿已变化，请重新预检", "RPKI_PREVIEW_STALE");
+    review?.verify(resource.id, previewHash(resource));
     if (previous) checkReferences(current, previous, resource);
-    return { previous, resource, revision: store.revisionOf(current) };
+    return { previous, resource, revision, review };
   }
 
   async function save(body: Record<string, unknown>, id?: string) {
-    const { resource, previous, revision } = prepareRpki(await store.read(), body, id);
-    const { state, deployment } = await mutateResources(async (draft, before) => {
-      assertPrepared(revision, before);
-      putResource(draft.rpki, resource);
-      if (!resource.enabled) await checkDisabled(validateInventory(draft), "rpki", resource.id);
-      return resourceChangeNodeIds(before, previous ?? resource, resource);
-    }, scope => scope);
+    const prepared = prepareRpki(await store.read(), body, id);
+    const { resource, previous } = prepared;
+    const { state, deployment } = await commitResourceChange(operations, "rpki", prepared);
     event("success", `已${previous ? "更新" : "添加"} RPKI 资源 ${resource.name}`, resourceSingleNodeId(resource));
     return {
       status: previous ? 200 : 201,
-      payload: { resource, inventory: state, inventoryRevision: store.revisionOf(state), deployment, events: events() },
+      payload: { resource, ...resourceReceipt(operations, state, deployment) },
     };
   }
 
@@ -71,17 +65,14 @@ export function createRpkiApplicationService(operations: ResourceOperations): Op
 
     async previewRpki(body, signal) {
       const current = await store.read();
-      const { previous, resource, revision } = prepareRpki(current, body, body.id ? String(body.id) : undefined);
-      const candidate = structuredClone(current);
+      const prepared = prepareRpki(current, body, body.id ? String(body.id) : undefined);
+      const { resource, revision } = prepared;
+      const candidate = resourceDraft(current, "rpki");
       putResource(candidate.rpki, resource);
       const inventory = validateInventory(candidate);
-      const affected = previous ? resourceChangeNodeIds(inventory, previous, resource) : resourceNodeIds(inventory, resource);
-      const probeInventory = enabledResourceProbe(inventory, "rpki", resource.id);
-      const configs = (await previewConfigs(current, inventory, affected, { signal, probe: probeInventory, style: "compact" })).map(resourcePreview);
-      const valid = configs.length > 0 && configs.every(item => item.validation.ok);
-      const candidateHash = previewHash(resource);
-      const previewId = rpkiPreviews.issue(valid ? { resource, hash: candidateHash, revision } : null);
-      return { status: 200, payload: { valid, previewId, candidateHash, resource, inventoryRevision: revision, references: rpkiReferences(inventory, resource), configs } };
+      const { valid, configs } = await previewResourceChange(operations, "rpki", current, inventory, prepared, { signal, style: "compact" });
+      const ticket = rpkiPreviews.issue(valid, resource.id, revision, previewHash(resource), resource);
+      return { status: 200, payload: { ...ticket, resource, references: rpkiReferences(inventory, resource), configs } };
     },
 
     createRpki: body => save(body),
@@ -98,7 +89,7 @@ export function createRpkiApplicationService(operations: ResourceOperations): Op
         return target;
       }, (item, _draft, before) => resourceNodeIds(before, item));
       event("success", `已删除 RPKI 资源 ${resource.name}`, resourceSingleNodeId(resource));
-      return { status: 200, payload: { inventory: state, inventoryRevision: store.revisionOf(state), deployment, events: events() } };
+      return { status: 200, payload: resourceReceipt(operations, state, deployment) };
     },
   };
 }

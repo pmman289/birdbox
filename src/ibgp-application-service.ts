@@ -6,9 +6,10 @@ import type { MutationService } from "./application-contracts.js";
 import { ibgpCandidate } from "./ibgp-candidate.js";
 import type { DomainOperations } from "./resource-operations.js";
 import { fail } from "./errors.js";
-import { assertInventoryRevision, PreviewCache, topologyHash } from "./preview-cache.js";
+import { assertInventoryRevision, topologyHash } from "./preview-cache.js";
+import { ResourceReviews } from "./resource-review.js";
 import { uniqueNodeIds } from "./resource-impact.js";
-import { resourcePreview } from "./config-preflight.js";
+import { passedPreflight, resourcePreview } from "./config-preflight.js";
 import { logger } from "./logger.js";
 
 type Operations = Pick<MutationService,
@@ -51,31 +52,27 @@ export function createIbgpApplicationService(operations: DomainOperations): Oper
     return { ...domain, layout };
   }
 
-  const ibgpPreviews = new PreviewCache<{ domain: IbgpDomain; sessions: BgpSession[] }>();
+  const ibgpPreviews = new ResourceReviews<BgpSession[], string>({
+    label: "iBGP", staleCode: "IBGP_PREVIEW_STALE", requireRevision: true,
+  });
   function ibgpHash(domain: IbgpDomain, sessions: BgpSession[]): string {
     return topologyHash({ domain, sessions });
   }
   async function saveIbgp(body: Record<string, unknown>, domainId?: string) {
-    let affected: string[] = [];
-    const { state, result: domain, deployment } = await mutateResources((draft, current) => {
-      const token = ibgpPreviews.get(body.previewId);
-      assertInventoryRevision(body, store.revisionOf(current), "iBGP");
-      if (body.mode !== undefined && body.mode !== "apply") fail(400, "iBGP 保存模式不合法");
-      const id = domainId ?? token?.domain.id ?? (body.id ? String(body.id) : makeId("ibgp"));
+    const { state, result, deployment } = await mutateResources((draft, current) => {
+      const review = ibgpPreviews.open(body.id === "" ? { ...body, id: undefined } : body, store.revisionOf(current), domainId);
+      const id = domainId ?? review?.id ?? (body.id ? String(body.id) : makeId("ibgp"));
       const previous = draft.ibgpDomains.find(item => item.id === id);
       if (domainId && !previous) fail(404, "iBGP 域不存在");
       if (!domainId && previous) fail(409, "iBGP 域已存在，请重新加载", "STATE_CONFLICT");
-      if (body.mode === "apply" || body.previewId !== undefined) {
-        if (!token || token.domain.id !== id || body.candidateHash !== token.hash || body.inventoryRevision !== token.revision) fail(409, "iBGP 预检已失效，请重新预检当前草稿", "IBGP_PREVIEW_STALE");
-        if (token.revision !== store.revisionOf(current)) fail(409, "iBGP 库存已变化，请加载最新版本并对比", "STATE_CONFLICT");
-      }
-      if (body.id && body.id !== id) fail(409, "iBGP 域 ID 与提交目标不一致", "IBGP_PREVIEW_STALE");
-      const candidate = ibgpCandidate(draft, body, makeId, previous, id, token?.sessions);
-      if (token && ibgpHash(candidate.domain, candidate.sessions) !== token.hash) fail(409, "iBGP 草稿已变化，请重新预检", "IBGP_PREVIEW_STALE");
-      affected = candidate.scope;
+      const candidate = ibgpCandidate(draft, body, makeId, previous, id, review?.data);
+      review?.verify(candidate.domain.id, ibgpHash(candidate.domain, candidate.sessions));
+      review?.assertActive();
       Object.assign(draft, candidate.inventory);
-      return candidate.domain;
-    }, () => affected);
+      return { domain: candidate.domain, affected: candidate.scope, review };
+    }, change => change.affected);
+    const { domain, review } = result;
+    review?.complete();
     event("success", `已${domainId ? "更新" : "创建"} iBGP 域 ${domain.name}`);
     let saved = domain;
     try {
@@ -94,10 +91,10 @@ export function createIbgpApplicationService(operations: DomainOperations): Oper
       const domains = state.ibgpDomains.map(domain =>
         withIbgpLayout(domainWithCurrentNodes(domain, state.nodes), layouts[`domain:${domain.id}`]));
       const inventoryRevision = store.revisionOf(state);
-      const comparison = ibgpPreviews.comparison(previewId, inventoryRevision, ticket => {
-        const domain = state.ibgpDomains.find(item => item.id === ticket.domain.id);
-        const sessions = state.sessions.filter(item => item.managedBy?.domainId === ticket.domain.id);
-        return !!domain && ibgpHash(domain, sessions) === ticket.hash;
+      const comparison = ibgpPreviews.comparison(previewId, inventoryRevision, (id, hash) => {
+        const domain = state.ibgpDomains.find(item => item.id === id);
+        const sessions = state.sessions.filter(item => item.managedBy?.domainId === id);
+        return !!domain && ibgpHash(domain, sessions) === hash;
       });
       // The domain list includes selectable cards. Keep the embedded inventory
       // authoritative so clients can distinguish stored and available members.
@@ -127,10 +124,10 @@ export function createIbgpApplicationService(operations: DomainOperations): Oper
           validation: entry.validation,
         };
       });
-      const valid = configs.every(item => item.validation.ok);
+      const valid = passedPreflight(candidate.scope, previews);
       const candidateHash = ibgpHash(candidate.domain, candidate.sessions);
-      const previewId = ibgpPreviews.issue(valid ? { domain: candidate.domain, sessions: candidate.sessions, hash: candidateHash, revision } : null);
-      return { status: 200, payload: { valid, domain: candidate.domain, sessions: candidate.sessions, affectedNodeIds: configs.map(item => item.nodeId), sides, configs, inventoryRevision: revision, previewId, candidateHash } };
+      const ticket = ibgpPreviews.issue(valid, candidate.domain.id, revision, candidateHash, candidate.sessions, candidate.domain.id);
+      return { status: 200, payload: { ...ticket, domain: candidate.domain, sessions: candidate.sessions, affectedNodeIds: configs.map(item => item.nodeId), sides, configs } };
     },
 
     createIbgpDomain(body) {

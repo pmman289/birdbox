@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { validateInventory } from "../src/bird.js";
-import { createConfigPreflight, enabledResourceProbe } from "../src/config-preflight.js";
+import { createConfigPreflight, enabledResourceProbe, passedPreflight } from "../src/config-preflight.js";
 
 function scenario(preflight) {
   const current = validateInventory({
@@ -93,4 +93,28 @@ test("per-node failures retain usable diagnostics without reflecting credentials
   assert.match(results[1].stderr, /SSH unset/);
   assert.match(results[2].stderr, /line 5/);
   assert.doesNotMatch(JSON.stringify(results), /fixture-value|implementation detail/);
+});
+
+test("malformed node responses fail closed and extra fields never enter the public validation", async () => {
+  const { run, ids } = scenario(async node => {
+    if (node.id === "edge_0") return { ok: "yes", stdout: "", stderr: "" };
+    if (node.id === "edge_1") return null;
+    if (node.id === "edge_2") return { ok: true, stdout: { detail: "private-result" } };
+    return { ok: true, stdout: "", stderr: "", privateDebug: "private-result", rollbackPrepared: true };
+  });
+  const checks = await run(ids.slice(0, 4));
+  assert.deepEqual(checks.map(({ validation }) => validation.ok), [false, false, false, true]);
+  assert.ok(checks.slice(0, 3).every(({ validation }) => validation.code === "NODE_PREFLIGHT_INVALID"));
+  assert.deepEqual(checks[3].validation, { ok: true, stdout: "", stderr: "", rollbackPrepared: true });
+  assert.doesNotMatch(JSON.stringify(checks), /private-result/);
+});
+
+test("node coverage rejects missing, duplicate, failed and unexpected results", () => {
+  const scope = ["one", "two", "one"];
+  const check = (nodeId, ok = true) => ({ nodeId, validation: { ok } });
+  assert.ok(passedPreflight(scope, [check("one"), check("two")]));
+  for (const results of [
+    [], [check("one")], [check("one"), check("one")], [check("one"), check("three")],
+    [check("one"), check("two", false)], [check("one"), check("two"), check("three")],
+  ]) assert.equal(passedPreflight(scope, results), false);
 });

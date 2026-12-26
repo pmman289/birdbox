@@ -55,7 +55,7 @@ export async function preflightDisabledResource(
   for (const nodeId of resourceNodeIds(probe, resource)) {
     const node = findNode(probe, nodeId);
     const bundle = configBundleForNode(probe, node);
-    const validation = await deploy.preflight(node, bundle, undefined, owners);
+    const validation = publicValidation(await deploy.preflight(node, bundle, undefined, owners));
     if (validation.ok) continue;
     const detail = redactDiagnostic(validation.stderr || validation.stdout);
     const label = "name" in resource ? resource.name : resource.label;
@@ -103,8 +103,20 @@ async function previewNodes(
   return results;
 }
 
-function publicValidation(result: NodeCommandResult): NodeCommandResult {
-  return { ...result, stdout: redactDiagnostic(result.stdout ?? ""), stderr: redactDiagnostic(result.stderr ?? "") };
+/** Only the public result fields cross the review boundary. A malformed
+ * agent response cannot be treated as a successful syntax check. */
+export function publicValidation(result: NodeCommandResult): NodeCommandResult {
+  if (!result || typeof result.ok !== "boolean"
+    || (result.stdout != null && typeof result.stdout !== "string")
+    || (result.stderr != null && typeof result.stderr !== "string")) {
+    return { ok: false, stdout: "", stderr: "节点预检未返回有效结果", code: "NODE_PREFLIGHT_INVALID" };
+  }
+  return {
+    ok: result.ok, stdout: redactDiagnostic(result.stdout ?? ""), stderr: redactDiagnostic(result.stderr ?? ""),
+    ...(typeof result.code === "number" && { code: result.code }),
+    ...(typeof result.code === "string" && { code: redactDiagnostic(result.code) }),
+    ...(result.rollbackPrepared === true && { rollbackPrepared: true }),
+  };
 }
 
 export function createConfigPreflight({ store, deploymentService }: PreflightContext) {
@@ -154,4 +166,11 @@ export function createConfigPreflight({ store, deploymentService }: PreflightCon
 
 export function resourcePreview({ nodeId, config, changes, validation, checked }: ConfigPreview) {
   return { nodeId, config, diff: changes.unified, validation, checked };
+}
+
+/** A missing, duplicated or out-of-scope response cannot approve a change. */
+export function passedPreflight(scope: string[], results: Pick<ConfigPreview, "nodeId" | "validation">[]): boolean {
+  const ids = uniqueNodeIds(scope);
+  return ids.length === results.length
+    && results.every((result, i) => result.nodeId === ids[i] && result.validation.ok === true);
 }

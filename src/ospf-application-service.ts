@@ -4,7 +4,9 @@ import type { MutationService } from "./application-contracts.js";
 import { validateInventory } from "./bird.js";
 import type { DomainOperations } from "./resource-operations.js";
 import { fail } from "./errors.js";
-import { assertInventoryRevision, PreviewCache, topologyHash } from "./preview-cache.js";
+import { assertInventoryRevision, topologyHash } from "./preview-cache.js";
+import { ResourceReviews } from "./resource-review.js";
+import { passedPreflight } from "./config-preflight.js";
 import { uniqueNodeIds } from "./resource-impact.js";
 import { configBundleText } from "./config-bundle.js";
 import { configBundleForNode, findNode } from "./inventory-domain.js";
@@ -64,7 +66,9 @@ export function createOspfApplicationService(operations: DomainOperations): Oper
     return { domain, inventory, affected, current, draftSavedAt: storedDraft?.savedAt ?? null };
   }
 
-  const ospfPreviews = new PreviewCache<{ domain: OspfDomain; draftSavedAt: string | null }>(100);
+  const ospfPreviews = new ResourceReviews<{ domain: OspfDomain; draftSavedAt: string | null }, string>({
+    label: "OSPF", staleCode: "OSPF_PREVIEW_STALE", capacity: 100,
+  });
   function ospfCandidateHash(domain: OspfDomain): string {
     return topologyHash(normalizeOspfDomain(toOspfDomainModel(domain)));
   }
@@ -79,34 +83,32 @@ export function createOspfApplicationService(operations: DomainOperations): Oper
     });
   }
   async function saveOspf(body: Record<string, unknown>, domainId?: string) {
-    let affected: string[] = [];
-    const id = domainId ?? (body.id ? String(body.id) : ospfPreviews.get(body.previewId)?.domain.id ?? makeId("ospf"));
+    let id = domainId ?? "";
     let draftSavedAt = body.draftSavedAt;
-    const { state, result: domain, deployment } = await mutateResources((draft, current) => {
-      const token = ospfPreviews.get(body.previewId);
-      const revision = assertInventoryRevision(body, store.revisionOf(current), "OSPF");
-      if (body.mode !== undefined && body.mode !== "apply") fail(400, "无效的 OSPF 保存模式");
+    const { state, result, deployment } = await mutateResources((draft, current) => {
+      const review = ospfPreviews.open(body.id === "" ? { ...body, id: undefined } : body, store.revisionOf(current), domainId);
+      id = domainId ?? review?.id ?? (body.id ? String(body.id) : makeId("ospf"));
       const previous = draft.ospfDomains.find(item => item.id === id) ?? null;
-      if (domainId && body.id && body.id !== domainId) fail(409, "OSPF 域 ID 与提交目标不一致", "OSPF_PREVIEW_STALE");
       if (domainId && !previous) fail(404, "OSPF 域不存在");
       if (!domainId && previous) fail(409, "OSPF 域已存在，请重新加载", "STATE_CONFLICT");
-      if (body.mode === "apply" || body.previewId !== undefined) {
-        if (!token || token.domain.id !== id || body.candidateHash !== token.hash) fail(409, "预检已失效，请重新预检当前草稿", "OSPF_PREVIEW_STALE");
-        if (token.revision !== revision) fail(409, "库存已变化，请对比后重新预检", "STATE_CONFLICT");
-        if (draftSavedAt !== undefined && draftSavedAt !== token.draftSavedAt) {
+      if (review) {
+        if (draftSavedAt !== undefined && draftSavedAt !== review.data.draftSavedAt) {
           fail(409, "OSPF 草稿版本与预检不一致，请重新预检", "STATE_CONFLICT");
         }
-        draftSavedAt = token.draftSavedAt;
+        draftSavedAt = review.data.draftSavedAt;
       }
-      const updated = materializeOspf({ ...body, id }, previous, token?.domain);
-      if (token && ospfCandidateHash(updated) !== token.hash) fail(409, "草稿已变化，请重新预检", "OSPF_PREVIEW_STALE");
+      const updated = materializeOspf({ ...body, id }, previous, review?.data.domain);
+      review?.verify(updated.id, ospfCandidateHash(updated));
+      review?.assertActive();
       if (draft.ospfDomains.some(item => item.id !== id && item.name === updated.name)) fail(409, "OSPF 域名称已存在");
-      affected = uniqueNodeIds(previous ? ospfDomainNodeIds(previous) : [], ospfDomainNodeIds(updated));
+      const affected = uniqueNodeIds(previous ? ospfDomainNodeIds(previous) : [], ospfDomainNodeIds(updated));
       const index = draft.ospfDomains.findIndex(item => item.id === id);
       if (index < 0) draft.ospfDomains.push(updated);
       else draft.ospfDomains[index] = updated;
-      return updated;
-    }, () => affected, { prepareState: () => store.prepareOspfDraftRemoval(id, draftSavedAt) });
+      return { domain: updated, affected, review };
+    }, change => change.affected, { prepareState: () => store.prepareOspfDraftRemoval(id, draftSavedAt) });
+    const { domain, review } = result;
+    review?.complete();
     event("success", `已${domainId ? "更新" : "创建"} OSPF 域 ${domain.name}`);
     return { status: domainId ? 200 : 201, payload: { domain: toOspfDomainModel(domain), inventory: state, inventoryRevision: store.revisionOf(state), deployment, events: events() } };
   }
@@ -120,9 +122,9 @@ export function createOspfApplicationService(operations: DomainOperations): Oper
       for (const { domain } of Object.values(drafts)) if (!liveIds.has(domain.id)) domains.push(toOspfDomainModel(domain));
       const layout = normalizeLayout({ ...state.ospfLayout, ...layouts.global }, new Set(state.nodes.map(node => node.id)), "global");
       const inventoryRevision = store.revisionOf(state);
-      const comparison = ospfPreviews.comparison(previewId, inventoryRevision, ticket => {
-        const domain = state.ospfDomains.find(item => item.id === ticket.domain.id);
-        return !!domain && ospfCandidateHash(domain) === ticket.hash;
+      const comparison = ospfPreviews.comparison(previewId, inventoryRevision, (id, hash) => {
+        const domain = state.ospfDomains.find(item => item.id === id);
+        return !!domain && ospfCandidateHash(domain) === hash;
       });
       return { status: 200, payload: { domains, drafts, layout, inventoryRevision, inventory: state, ...comparison } };
     },
@@ -146,13 +148,13 @@ export function createOspfApplicationService(operations: DomainOperations): Oper
       // both independently before issuing a ticket after remote preflight.
       await store.readOspfDraft(domain.id, draftSavedAt);
       signal?.throwIfAborted();
-      const valid = configs.every((item) => item.validation.ok);
+      const valid = passedPreflight(affected, configs);
       const candidateHash = ospfCandidateHash(domain);
-      const previewId = ospfPreviews.issue(valid ? { domain, draftSavedAt, hash: candidateHash, revision: store.revisionOf(current) } : null);
+      const ticket = ospfPreviews.issue(valid, domain.id, store.revisionOf(current), candidateHash, { domain, draftSavedAt }, domain.id);
       return {
         status: 200,
         payload: {
-          valid, previewId, candidateHash, inventoryRevision: store.revisionOf(current),
+          ...ticket,
           diagnostics: configs.flatMap((item) => item.validation.ok ? [] : [{ nodeId: item.nodeId, message: item.validation.stderr || item.validation.stdout || "节点预检失败", code: item.validation.code ?? null }]),
           domain: toOspfDomainModel(domain),
           configs,

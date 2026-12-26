@@ -7,11 +7,12 @@ import {
   sourcePolicyManagedRulesForNode, sourcePolicyManualPlan, type SourcePolicyGatewayConflict,
 } from "./bird-source-policy.js";
 import { validateInventory } from "./bird.js";
-import { enabledResourceProbe, resourcePreview } from "./config-preflight.js";
+import { commitResourceChange, previewResourceChange, resourceDraft, resourceReceipt } from "./resource-change.js";
+import { ResourceReviews } from "./resource-review.js";
 import { fail } from "./errors.js";
 import { putResource } from "./inventory-domain.js";
-import { assertInventoryRevision, PreviewCache, previewHash } from "./preview-cache.js";
-import { resourceChangeNodeIds, resourceNodeIds } from "./resource-impact.js";
+import { assertInventoryRevision, previewHash } from "./preview-cache.js";
+import { resourceNodeIds } from "./resource-impact.js";
 import type { ResourceOperations } from "./resource-operations.js";
 
 type Operations = Pick<MutationService,
@@ -86,41 +87,34 @@ function validateCandidate(before: Inventory, draft: Inventory, resource: Source
 }
 
 export function createSourcePolicyService(operations: ResourceOperations): Operations {
-  const { store, makeId, mutateResources, assertPrepared, previewConfigs, checkDisabled, event, events } = operations;
-  const sourcePreviews = new PreviewCache<{ resourceId: string }>();
+  const { store, makeId, mutateResources, event } = operations;
+  const sourcePreviews = new ResourceReviews({ label: "源地址出口", staleCode: "SOURCE_POLICY_PREVIEW_STALE", requireRevision: true });
   async function prepareSourceCandidate(body: Record<string, unknown>, resourceId?: string, planning = false) {
     const current = await store.read();
-    assertInventoryRevision(body, store.revisionOf(current), "源地址出口");
+    const revision = store.revisionOf(current);
+    const review = sourcePreviews.open(planning && body.mode === "plan" ? { ...body, mode: undefined } : body, revision, resourceId);
     const previous = resourceId ? current.sourcePolicies.find(item => item.id === resourceId) ?? null : null;
     if (resourceId && !previous) fail(404, "源地址出口映射不存在");
-    if (body.mode !== undefined && body.mode !== "apply" && !(planning && body.mode === "plan")) fail(400, "源地址出口保存模式不合法");
-    const token = sourcePreviews.get(body.previewId);
-    if ((body.mode === "apply" || body.previewId !== undefined) && (!token || token.hash !== body.candidateHash || token.revision !== body.inventoryRevision)) fail(409, "源地址出口预检已失效，请重新预检当前草稿", "SOURCE_POLICY_PREVIEW_STALE");
-    if (token && token.revision !== store.revisionOf(current)) fail(409, "库存在预检后已变化，请对比后重新预检", "STATE_CONFLICT");
-    const id = resourceId ?? token?.resourceId ?? makeId("source_policy");
+    const id = resourceId ?? review?.id ?? makeId("source_policy");
     if (!resourceId && current.sourcePolicies.some(item => item.id === id)) {
       fail(409, "源地址出口映射已存在，请重新加载", "STATE_CONFLICT");
     }
     const resource = prepareSourcePolicyEgress({ ...body, id }, previous, current.sourcePolicies, makeId, current.kernelProtocols);
-    if (token && (token.resourceId !== id || previewHash(resource) !== token.hash)) fail(409, "源地址出口草稿已变化，请重新预检", "SOURCE_POLICY_PREVIEW_STALE");
-    return { current, previous, resource, revision: store.revisionOf(current) };
+    review?.verify(resource.id, previewHash(resource));
+    return { current, previous, resource, revision, review };
   }
 
   async function save(body: Record<string, unknown>, id?: string) {
-    const { resource, previous, revision } = await prepareSourceCandidate(body, id);
-    const { state, deployment } = await mutateResources(async (draft, before) => {
-      assertPrepared(revision, before);
-      putResource(draft.sourcePolicies, resource);
-      const candidate = validateCandidate(before, draft, resource, previous);
-      if (!resource.enabled) await checkDisabled(candidate, "sourcePolicies", resource.id);
-      return resourceChangeNodeIds(before, previous ?? resource, resource);
-    }, scope => scope);
+    const prepared = await prepareSourceCandidate(body, id);
+    const { resource, previous } = prepared;
+    const { state, deployment } = await commitResourceChange(operations, "sourcePolicies", prepared,
+      (before, draft) => validateCandidate(before, draft, resource, previous));
     const applied = state.sourcePolicies.find(item => item.id === resource.id) ?? resource;
     const manualPlans = sourcePolicyPlans(state, applied, previous, previous ? "update" : "create");
     event("success", `已${previous ? "更新" : "添加"}源地址出口映射 ${applied.label}`);
     return {
       status: previous ? 200 : 201,
-      payload: { resource: applied, inventory: state, inventoryRevision: store.revisionOf(state), deployment, manualPlans, events: events() },
+      payload: { resource: applied, ...resourceReceipt(operations, state, deployment), manualPlans },
     };
   }
 
@@ -143,19 +137,15 @@ export function createSourcePolicyService(operations: ResourceOperations): Opera
     async previewSourcePolicy(body, signal) {
       const prepared = await prepareSourceCandidate(body, body.id ? String(body.id) : undefined, true);
       const { current, previous, resource, revision } = prepared;
-      const candidate = structuredClone(current);
+      const candidate = resourceDraft(current, "sourcePolicies");
       putResource(candidate.sourcePolicies, resource);
       const inventory = validateCandidate(current, candidate, resource, previous);
       const manualPlans = sourcePolicyPlans(inventory, resource, previous, previous ? "update" : "create");
       // Automatic sketches never stage configuration or apply system rules.
       if (body.mode === "plan") return { status: 200, payload: { resource, inventoryRevision: revision, manualPlans } };
-      const enabledProbe = enabledResourceProbe(inventory, "sourcePolicies", resource.id);
-      const affected = previous ? resourceChangeNodeIds(inventory, previous, resource) : resourceNodeIds(inventory, resource);
-      const configs = (await previewConfigs(current, inventory, affected, { signal, probe: enabledProbe })).map(resourcePreview);
-      const valid = configs.length > 0 && configs.every(item => item.validation.ok);
-      const candidateHash = previewHash(resource);
-      const previewId = sourcePreviews.issue(valid ? { resourceId: resource.id, hash: candidateHash, revision } : null);
-      return { status: 200, payload: { valid, resource, inventoryRevision: revision, previewId, candidateHash, configs, manualPlans } };
+      const { valid, configs } = await previewResourceChange(operations, "sourcePolicies", current, inventory, prepared, { signal });
+      const ticket = sourcePreviews.issue(valid, resource.id, revision, previewHash(resource), undefined);
+      return { status: 200, payload: { ...ticket, resource, configs, manualPlans } };
     },
 
     createSourcePolicy: body => save(body),
@@ -170,7 +160,7 @@ export function createSourcePolicyService(operations: ResourceOperations): Opera
       }, (item, _draft, before) => resourceNodeIds(before, item));
       const manualPlans = sourcePolicyPlans(state, null, resource, "delete");
       event("warning", `已删除源地址出口映射 ${resource.label}；请完成待办的系统规则清理`);
-      return { status: 200, payload: { inventory: state, inventoryRevision: store.revisionOf(state), deployment, manualPlans, events: events() } };
+      return { status: 200, payload: { ...resourceReceipt(operations, state, deployment), manualPlans } };
     },
   };
 }

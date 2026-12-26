@@ -245,3 +245,44 @@ test('IRR synchronization rejects a response from the old node scope and leaves 
  const current = (await h.store.read()).defines[0]; assert.deepEqual(current.nodeIds, ['two']); assert.deepEqual(current.entries, ['203.0.113.0/24']);
  assert.equal(h.calls.some(c => c.method === 'bird.apply'), false);
 });
+
+test("Define rejects malformed source selectors and an IRR snapshot cannot be supplied by the browser", async t => {
+  const h = await irrFixture(t);
+  const source = { kind: "irr-as-set", asSet: "AS-LAB", server: "rr.example" };
+  const untrusted = define({ entrySource: { ...source, kind: ["irr-as-set"] }, sync: { status: "ready", contentHash: "client-owned" } });
+  await assert.rejects(h.service.createPolicy("defines", untrusted), { status: 400 });
+  assert.deepEqual(h.registry.calls, []);
+  assert.deepEqual(h.calls, []);
+  const preview = (await h.service.previewDefine({ ...untrusted, entrySource: source })).payload;
+  assert.equal(h.registry.calls.length, 1);
+  assert.deepEqual(preview.resource.entries, ["203.0.113.0/24"]);
+  const result = await h.service.createPolicy("defines", { ...previewBody(preview), sync: untrusted.sync });
+  assert.equal(result.status, 201);
+  const saved = (await h.store.read()).defines[0];
+  assert.equal(saved.sync.contentHash, preview.resource.sync.contentHash);
+  assert.notEqual(saved.sync.contentHash, "client-owned");
+  assert.equal(h.registry.calls.length, 1);
+});
+
+test("Define discards an IRR response arriving after cancellation or a concurrent inventory edit", async t => {
+  const h = await irrFixture(t);
+  const input = define({ entrySource: { kind: "irr-as-set", asSet: "AS-LAB", server: "rr.example" } });
+  for (const cancel of [true, false]) {
+    const gate = Promise.withResolvers(), started = Promise.withResolvers();
+    h.registry.onLookup = started.resolve;
+    h.registry.prefix = gate.promise;
+    const controller = new AbortController();
+    const pending = h.service.previewDefine(input, controller.signal);
+    await started.promise;
+    try {
+      if (cancel) controller.abort();
+      else await h.store.mutate(draft => { draft.nodes[0].name = "Other writer"; });
+    } finally {
+      gate.resolve("203.0.113.0/24");
+    }
+    await assert.rejects(pending, cancel ? { name: "AbortError" } : { code: "STATE_CONFLICT" });
+    assert.deepEqual((await h.store.read()).defines, []);
+    assert.deepEqual(h.calls, []);
+  }
+  assert.equal(h.registry.calls.length, 2);
+});
