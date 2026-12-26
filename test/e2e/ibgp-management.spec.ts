@@ -523,7 +523,7 @@ test('iBGP 断开后只移除指定孤立成员，支持取消、恢复与重新
   page.once('dialog', dialog => dialog.accept());
   await removeA.click();
   await expect(members).toContainText('3 个域成员');
-  await expect(page.locator('[data-topology-node="local"]')).toContainText('待移除');
+  await expect(page.locator('.ibgp-node[data-topology-node="local"]')).toContainText('待移除');
   await restoreA.click();
   await expect(members).toContainText('4 个域成员');
   page.once('dialog', dialog => dialog.accept());

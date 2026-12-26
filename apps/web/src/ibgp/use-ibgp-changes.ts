@@ -3,6 +3,7 @@ import type {
   DeploymentReport, IbgpDomainListResponse, IbgpDomainMutationResponse, IbgpDomainPreviewResponse,
 } from "@birdbox/contracts/api";
 import type { IbgpDomain } from "@birdbox/contracts/inventory";
+import { positiveInteger } from "../shared/receipt-shapes";
 import { api, ApiError } from "../shared/api-client";
 import { dispatchToast } from "../shared/events";
 import { needsReconciliation, reconcileDomain } from "../shared/reconcile-write";
@@ -52,7 +53,7 @@ export function useIbgpChanges(options: ChangeOptions) {
   onScopeDispose(() => lifetime.abort());
 
   function blocked() {
-    return saving.value || state.conflict.value || state.loading.value || lifetime.signal.aborted || options.blocked();
+    return !positiveInteger(state.inventoryRevision.value) || saving.value || state.conflict.value || state.loading.value || lifetime.signal.aborted || options.blocked();
   }
 
   function fail(cause: unknown, message: string) {

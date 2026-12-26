@@ -3,7 +3,7 @@ import type { BgpSession, IbgpDomain, Inventory } from "@birdbox/contracts/inven
 import { extractBgpProtocolConfig } from "../../../../packages/contracts/src/config-snippet.js";
 import { isCredentialField, SECRET_PLACEHOLDER } from "../../../../packages/contracts/src/credential-fields.js";
 import { isBirdSourceField, redactBirdSource } from "../../../../packages/contracts/src/credential-text.js";
-import { object, text, validDomain } from "../shared/receipt-shapes";
+import { object, text, validDomain, positiveInteger } from "../shared/receipt-shapes";
 import { matchingScope } from "../shared/review-scope";
 
 type Review = IbgpDomainPreviewResponse;
@@ -96,7 +96,7 @@ function matchesSessions(input: ReviewInput, result: Review, configs: Map<string
 }
 
 export function completeReview(input: ReviewInput, result: Review): boolean {
-  if (result?.valid !== true || !Number.isSafeInteger(input.revision) || result.inventoryRevision !== input.revision
+  if (result?.valid !== true || !positiveInteger(input.revision) || result.inventoryRevision !== input.revision
       || !text(result.previewId) || !text(result.candidateHash) || !sameDomain(input.domain, result.domain, true)) return false;
   const { configs, affectedNodeIds, unchangedNodeIds = [] } = result;
   const all = new Set([...input.previousIds, ...input.domain.members.map(member => member.nodeId)]);

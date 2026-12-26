@@ -238,7 +238,7 @@ test("OSPF 失败保存后恢复交互并可再次操作", async ({ page }) => {
   page.on("pageerror", (error) => pageErrors.push(error.message));
   await page.route("**/api/dashboard*", async (route) => await route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(dashboardPayload()) }));
   await page.route("**/api/ospf", async (route) => {
-    if (route.request().method() === "GET") return route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ domains: [domain], layout: domain.layout, inventory }) });
+    if (route.request().method() === "GET") return route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ inventoryRevision: 9, domains: [domain], layout: domain.layout, inventory }) });
     saveAttempts += 1;
     return route.fulfill({ status: 422, contentType: "application/json", body: JSON.stringify({ error: "OSPF 链路 link_ab 接口不合法", events: [] }) });
   });
@@ -280,12 +280,12 @@ test("OSPF Area 与节点草稿独立，重复选择节点保留未保存参数"
   secondLink.area = "0.0.0.2";
   let submitted: typeof domain | null = null;
   await page.route("**/api/dashboard*", (route) => route.fulfill({ json: dashboardPayload() }));
-  await page.route("**/api/ospf", (route) => route.fulfill({ json: { domains: [isolated], layout: isolated.layout, inventory } }));
+  await page.route("**/api/ospf", (route) => route.fulfill({ json: { inventoryRevision: 9, domains: [isolated], layout: isolated.layout, inventory } }));
   await page.route("**/api/ospf/*/runtime", (route) => route.fulfill({ json: runtime }));
   await page.route("**/api/nodes/*/interfaces", (route) => route.fulfill({ json: { interfaces: ["bbtest23", "bbtest24"] } }));
   await page.route("**/api/ospf/preview", (route) => {
     submitted = route.request().postDataJSON();
-    return route.fulfill({ headers: reviewHeaders(route), json: { valid: true, previewId: "preview_area", candidateHash: "hash_area", domain: submitted, configs: isolated.nodeConfigs.map(({ nodeId }) => ({ nodeId, config: "candidate", validation: { ok: true }, checked: false, diff: { changed: false, added: 0, removed: 0, unified: "" } })) } });
+    return route.fulfill({ headers: reviewHeaders(route), json: { valid: true, inventoryRevision: 9, previewId: "preview_area", candidateHash: "hash_area", domain: submitted, configs: isolated.nodeConfigs.map(({ nodeId }) => ({ nodeId, config: "candidate", validation: { ok: true }, checked: false, diff: { changed: false, added: 0, removed: 0, unified: "" } })) } });
   });
   await authenticate(page);
   await openOspfWorkspace(page);
@@ -309,7 +309,7 @@ test("OSPF Area 与节点草稿独立，重复选择节点保留未保存参数"
 test("OSPF 域切换和新建保护未保存草稿，取消恢复原选择", async ({ page }) => {
   const other = { ...structuredClone(domain), id: "ospf_other", name: "Other OSPF" };
   await page.route("**/api/dashboard*", (route) => route.fulfill({ json: dashboardPayload() }));
-  await page.route("**/api/ospf", (route) => route.fulfill({ json: { domains: [domain, other], layout: domain.layout, inventory } }));
+  await page.route("**/api/ospf", (route) => route.fulfill({ json: { inventoryRevision: 9, domains: [domain, other], layout: domain.layout, inventory } }));
   await page.route("**/api/ospf/*/runtime", (route) => route.fulfill({ json: runtime }));
   await page.route("**/api/nodes/*/interfaces", (route) => route.fulfill({ json: { interfaces: ["bbtest23", "bbtest24"] } }));
   await authenticate(page);
@@ -398,7 +398,7 @@ test("OSPF 20 节点 100 链路拓扑保持可交互", async ({ page }, testInfo
   };
   const largeRuntime = { nodes: largeNodes.map((node) => ({ nodeId: node.id, name: node.name, runtime: { v2: { state: "Full/PtP", neighbors: 5, routes: 10 }, v3: { state: "Full/PtP", neighbors: 5, routes: 10 }, neighbors: [], routes: [], routesTruncated: false } })) };
   await page.route("**/api/dashboard*", async (route) => await route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(largeDashboard) }));
-  await page.route("**/api/ospf", async (route) => await route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ domains: [largeDomain], layout: largeLayout, inventory: largeInventory }) }));
+  await page.route("**/api/ospf", async (route) => await route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ inventoryRevision: 9, domains: [largeDomain], layout: largeLayout, inventory: largeInventory }) }));
   await page.route("**/api/ospf/*/runtime", async (route) => await route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(largeRuntime) }));
   await page.route("**/api/nodes/*/interfaces", async (route) => await route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ interfaces: ["eth0", "large0"] }) }));
   await authenticate(page);
@@ -431,7 +431,7 @@ test("OSPF 节点运行态错误在高缩放下仍可见且页面可继续操作
     })),
   };
   await page.route("**/api/dashboard*", async (route) => await route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(dashboardPayload()) }));
-  await page.route("**/api/ospf", async (route) => await route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ domains: [domain], layout: domain.layout, inventory }) }));
+  await page.route("**/api/ospf", async (route) => await route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ inventoryRevision: 9, domains: [domain], layout: domain.layout, inventory }) }));
   await page.route("**/api/ospf/*/runtime", async (route) => await route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(runtimeWithError) }));
   await page.route("**/api/nodes/*/interfaces", async (route) => await route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ interfaces: ["bbtest23", "bbtest24"] }) }));
   // A narrow CSS viewport models 200% browser zoom without the non-standard
@@ -450,7 +450,7 @@ test("OSPF 节点运行态错误在高缩放下仍可见且页面可继续操作
 
 test("OSPF 320/375/390/430px 移动布局不重叠且关键操作可见", async ({ page }, testInfo) => {
   await page.route("**/api/dashboard*", async (route) => await route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(dashboardPayload()) }));
-  await page.route("**/api/ospf", async (route) => await route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ domains: [domain], layout: domain.layout, inventory }) }));
+  await page.route("**/api/ospf", async (route) => await route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ inventoryRevision: 9, domains: [domain], layout: domain.layout, inventory }) }));
   await page.route("**/api/ospf/*/runtime", async (route) => await route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(runtime) }));
   await page.route("**/api/nodes/*/interfaces", async (route) => await route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ interfaces: ["bbtest23", "bbtest24", "eth0"] }) }));
   await page.setViewportSize({ width: 320, height: 844 });
@@ -651,7 +651,7 @@ test("OSPF 两个窗口并发保存时可对比生效配置和新草稿，保留
 
 test("离开 OSPF 工作区可取消长时间预检，迟到的结果不会打开应用确认框", async ({ page }) => {
   await page.route("**/api/dashboard*", route => route.fulfill({ json: dashboardPayload() }));
-  await page.route("**/api/ospf", route => route.fulfill({ json: { domains: [domain], layout: domain.layout, inventory } }));
+  await page.route("**/api/ospf", route => route.fulfill({ json: { inventoryRevision: 9, domains: [domain], layout: domain.layout, inventory } }));
   await page.route("**/api/ospf/*/runtime", route => route.fulfill({ json: runtime }));
   await page.route("**/api/nodes/*/interfaces", route => route.fulfill({ json: { interfaces: ["bbtest23"] } }));
   let resume!: () => void;
@@ -684,7 +684,7 @@ test("离开 OSPF 工作区可取消长时间预检，迟到的结果不会打�
 
 test("OSPF 查询路径切换目标会取消旧查询，保留中途失败前的每一跳", async ({ page }, testInfo) => {
   await page.route("**/api/dashboard*", route => route.fulfill({ json: dashboardPayload() }));
-  await page.route("**/api/ospf", route => route.fulfill({ json: { domains: [domain], layout: domain.layout, inventory } }));
+  await page.route("**/api/ospf", route => route.fulfill({ json: { inventoryRevision: 9, domains: [domain], layout: domain.layout, inventory } }));
   await page.route("**/api/ospf/*/runtime", route => route.fulfill({ json: runtime }));
   await page.route("**/api/nodes/*/interfaces", route => route.fulfill({ json: { interfaces: ["bbtest23"] } }));
   const calls: string[] = [];
@@ -770,7 +770,7 @@ test("OSPF 只查询编辑中的端点，慢速接口发现保留手动输入，
   const calls: string[] = [];
   const local = Promise.withResolvers<void>();
   await page.route("**/api/dashboard*", route => route.fulfill({ json: dashboardPayload() }));
-  await page.route("**/api/ospf", route => route.fulfill({ json: { domains: [domain], layout: domain.layout, inventory } }));
+  await page.route("**/api/ospf", route => route.fulfill({ json: { inventoryRevision: 9, domains: [domain], layout: domain.layout, inventory } }));
   await page.route("**/api/ospf/*/runtime", route => route.fulfill({ json: runtime }));
   await page.route("**/api/nodes/*/interfaces", async route => {
     const id = new URL(route.request().url()).pathname.split("/").at(-2)!;
@@ -819,7 +819,7 @@ test("OSPF 切域保留待确认和保存失败的位置，重试只发送拖动
   let release = () => {};
   const held = new Promise<void>(resolve => { release = resolve; });
   await page.route("**/api/dashboard*", route => route.fulfill({ json: dashboardPayload() }));
-  await page.route("**/api/ospf", route => route.fulfill({ json: { domains: [domain, other], layout: domain.layout, inventory } }));
+  await page.route("**/api/ospf", route => route.fulfill({ json: { inventoryRevision: 9, domains: [domain, other], layout: domain.layout, inventory } }));
   await page.route("**/api/ospf/*/runtime", route => route.fulfill({ json: runtime }));
   await page.route("**/api/ospf/layout", async route => {
     const payload = route.request().postDataJSON();

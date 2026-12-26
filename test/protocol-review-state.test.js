@@ -29,6 +29,7 @@ test('OSPF review checks revision, required checks, duplicate results and comple
   const review = validReview();
   assert.equal(projectOspfReview(review, 4, expected).error, '');
   assert.match(projectOspfReview(review, 5, expected).error, /版本/);
+  assert.match(projectOspfReview(review, null, expected).error, /版本/);
   assert.match(projectOspfReview({ ...review, candidateHash: '' }, 4, expected).error, /凭据/);
   assert.match(projectOspfReview({ ...review, configs: [review.configs[0], review.configs[0]] }, 4, expected).error, /重复/);
   assert.equal(projectOspfReview({ ...review, configs: [] }, 4, { ...expected, nodeIds: [] }).error, '');

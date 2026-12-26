@@ -2,6 +2,7 @@ import { ref, watch } from "vue";
 import type { IbgpDomainListResponse } from "@birdbox/contracts/api";
 import type { IbgpDomain, Inventory } from "@birdbox/contracts/inventory";
 
+import { positiveInteger } from "../shared/receipt-shapes";
 import { api } from "../shared/api-client";
 import { useLatestRead } from "../shared/use-latest-read";
 
@@ -23,7 +24,11 @@ export function useIbgpDomainList({ active, canReload, select, read }: DomainOpt
   const conflict = ref(false);
   const reloadKey = ref(0);
   const get = read ?? (signal => api<IbgpDomainListResponse>("/api/ibgp-domains", { signal }));
-  const comparison = useLatestRead(get);
+  function checked(response: IbgpDomainListResponse) {
+    if (!positiveInteger(response.inventoryRevision)) throw new Error("未取得有效库存版本，请重新加载");
+    return response;
+  }
+  const comparison = useLatestRead(async signal => checked(await get(signal)));
 
   function clearConflict() {
     comparison.reset();
@@ -32,7 +37,7 @@ export function useIbgpDomainList({ active, canReload, select, read }: DomainOpt
   }
 
   function adopt(response: IbgpDomainListResponse) {
-    inventoryRevision.value = response.inventoryRevision;
+    inventoryRevision.value = checked(response).inventoryRevision;
     inventorySnapshot.value = response.inventory;
     domains.value = response.domains;
     clearConflict();

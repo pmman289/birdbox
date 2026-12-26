@@ -14,7 +14,7 @@ export function matchesId(item: unknown, id: unknown): item is Fields & { id: st
   return object(item) && text(item.id) && (!text(id) || item.id === id);
 }
 
-function positiveInteger(value: unknown): value is number {
+export function positiveInteger(value: unknown): value is number {
   return typeof value === "number" && Number.isSafeInteger(value) && value > 0;
 }
 

@@ -48,6 +48,9 @@ test('Static direct routes, independent ECMP next hops, preflight/apply confirma
  await page.locator('#staticTableSource').selectOption('managed'); await page.locator('#staticTable').fill('business4');
  await page.locator('#saveStaticButton').click(); await expect(page.locator('#staticServerPreview')).toContainText('预检通过'); expect(h.writes).toHaveLength(0);
  const afterPreview = await dialog.evaluate(e => ({ top: e.getBoundingClientRect().top, bottom: e.getBoundingClientRect().bottom, header: e.querySelector('.dialog-head')!.getBoundingClientRect().top, footer: e.querySelector('.dialog-actions')!.getBoundingClientRect().bottom })); expect(afterPreview.header).toBeGreaterThanOrEqual(afterPreview.top); expect(Math.abs(afterPreview.bottom - afterPreview.footer)).toBeLessThan(3);
+ await page.locator('#staticLabel').press('Enter');
+ await expect(page.locator('#saveStaticButton')).toHaveText('保存并应用');
+ expect(h.writes).toHaveLength(0);
  h.fail(true); await page.locator('#saveStaticButton').click(); await expect(page.locator('#staticLabel')).toHaveValue('业务静态路由'); await expect(page.locator('#staticServerPreview')).toHaveCount(0);
  h.fail(false);
  await expect(page.locator('#saveStaticButton')).toBeDisabled();

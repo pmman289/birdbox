@@ -225,13 +225,23 @@ test("automatic iBGP reloads respect edits during flight and comparisons never a
   state.conflict.value = true;
   state.compareLatest();
   requests[2].resolve(snapshot(5));
-  await nextTick();
+  await comparisonSettled();
   assert.equal(state.inventoryRevision.value, 4);
   assert.equal(state.latestContext.value.inventoryRevision, 5);
+  assert.throws(() => state.adopt(snapshot(undefined)), /库存版本/);
+  assert.equal(state.inventoryRevision.value, 4);
   state.adopt(state.latestContext.value);
   assert.equal(state.conflict.value, false);
   assert.equal(state.inventoryRevision.value, 5);
   assert.equal(state.latestContext.value, null);
+  state.conflict.value = true;
+  state.compareLatest();
+  requests[3].resolve(snapshot(0));
+  await comparisonSettled();
+  assert.equal(state.latestContext.value, null);
+  assert.match(state.comparisonError.value, /库存版本/);
+  assert.equal(state.inventoryRevision.value, 5);
+  function comparisonSettled() { return new Promise(resolve => setImmediate(resolve)); }
 });
 
 test("iBGP preflight rejects duplicate, incomplete and stale evidence even with a current ticket and target", () => {

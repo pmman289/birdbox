@@ -8,6 +8,7 @@ import { nodeHealth, type NodeHealth } from "./runtime-summary";
 import { activeTopology, absentMembers, removeAbsentMembers } from "./domain-topology";
 import { useOspfRuntime } from "./use-ospf-runtime";
 import { useLinkInterfaces } from "./use-link-interfaces";
+import { positiveInteger } from "../shared/receipt-shapes";
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, useTemplateRef, watch } from "vue";
 import PolicyEditor from "../sessions/PolicyEditor.vue";
 import {
@@ -230,6 +231,7 @@ async function compareOspfConflict(): Promise<void> {
   try {
     const snapshot = readDomains(await api<OspfDomainListResponse>("/api/ospf", { signal: controller.signal }));
     if (controller.signal.aborted || id !== (ospfDomainId.value ?? draftDomainId.value)) return;
+    if (!positiveInteger(snapshot.inventoryRevision)) throw new Error("未取得有效库存版本，请重新对比");
     conflictComparison.value = { snapshot, ...domainSelection(snapshot, id, true) };
   } catch (error) {
     if (!controller.signal.aborted) conflictError.value = handleOspfError(error);
@@ -623,7 +625,7 @@ const {
   validate: validatePreview, invalidatePreview, scheduleDraftPreview,
 } = useOspfPreview({
   active: () => props.active,
-  ready: () => ospfDomainsReady.value && !conflictError.value,
+  ready: () => ospfDomainsReady.value && positiveInteger(inventoryRevision.value) && !conflictError.value,
   pending: () => !!ospfActionPending.value,
   revision: () => inventoryRevision.value,
   serialize: () => JSON.stringify(domainPayload()),
@@ -637,7 +639,7 @@ const {
   prepare: preparePlan, close: closeApplyDialog, saveDraft: saveDraftOspf, apply: applyOspf, remove: deleteOspfDomain,
 } = useOspfChanges({
   pending: ospfActionPending,
-  ready: () => ospfDomainsReady.value && !conflictError.value,
+  ready: () => ospfDomainsReady.value && positiveInteger(inventoryRevision.value) && !conflictError.value,
   draft: () => domainPayload(true),
   selectedId: () => ospfDomainId.value,
   active: id => !!domainSnapshot.value?.activeIds.has(id),

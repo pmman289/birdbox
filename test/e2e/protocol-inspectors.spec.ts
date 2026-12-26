@@ -80,7 +80,7 @@ async function open(page: Page, h = state()) {
     const snapshot = h.saved ?? h.live;
     const inventory = h.legacy ? { ospfDomains: active } : { ospfDomains: active, nodes: h.nodes, filters: [], functions: [], defines: [] };
     return route.fulfill({ json: {
-      domains: snapshot ? [snapshot] : [], inventory, inventoryRevision: h.legacy ? null : h.revision, layout: {},
+      domains: snapshot ? [snapshot] : [], inventory, inventoryRevision: h.revision, layout: {},
       drafts: h.saved ? { backhaul: { domain: h.saved, inventoryRevision: h.revision, savedAt: new Date(stamp).toISOString() } } : {},
     } });
   });

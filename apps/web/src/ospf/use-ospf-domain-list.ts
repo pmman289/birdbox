@@ -1,7 +1,7 @@
 import { onScopeDispose, ref, shallowRef } from "vue";
 import type { OspfDomainListResponse } from "@birdbox/contracts/api";
 import { api } from "../shared/api-client";
-import { validDomain, object } from "../shared/receipt-shapes";
+import { validDomain, object, positiveInteger } from "../shared/receipt-shapes";
 import { readDomains, type DomainSnapshot } from "./domain-draft";
 
 export type OspfReadback = { id: string; inventoryRevision: number; operation: "draft" | "apply" | "delete"; savedAt?: string };
@@ -46,6 +46,7 @@ export function useOspfDomainList(options: DomainListOptions) {
       if (controller.signal.aborted) return false;
       const response = saved ?? await read(controller.signal);
       if (controller.signal.aborted) return false;
+      if (!positiveInteger(response.inventoryRevision)) throw new Error("未取得有效库存版本，请重新加载");
       if (commit && !matchesCommit(response, commit)) throw new Error("读回的域或版本与提交回执不一致");
       snapshot.value = readDomains(response);
       status.value = "ready";

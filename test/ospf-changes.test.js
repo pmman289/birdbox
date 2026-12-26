@@ -118,3 +118,15 @@ test("OSPF keeps the current selection when a readback is older or belongs to an
   assert.equal(await state.load(response, false, commit), true);
   assert.deepEqual(selections, [[7, false], [8, false]]);
 });
+
+test("an incomplete OSPF list cannot replace a versioned workspace or authorize a write", async t => {
+  const { state, selections } = domainFixture(t);
+  await state.load(domainList(4));
+  for (const value of [null, undefined, 0, -1, "4", 4.5]) {
+    assert.equal(await state.load(domainList(value)), false);
+    assert.match(state.error.value, /库存版本/);
+    assert.equal(state.snapshot.value.inventoryRevision, 4);
+    assert.equal(state.status.value, "error");
+  }
+  assert.deepEqual(selections, [[4, false]]);
+});
