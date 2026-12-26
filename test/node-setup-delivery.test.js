@@ -16,7 +16,7 @@ async function fixture(node, overrides = {}) {
   await broker.initialize();
   const inventory = validateInventory({ nodes: [node] });
   const service = new NodeOnboardingService({
-    store: { read: async () => inventory }, withDeploymentLock: async operation => operation(),
+    store: { read: async () => inventory, revisionOf: state => state === inventory ? 1 : null }, withDeploymentLock: async operation => operation(),
     deploymentService: { runWithNodeLocks: async (_ids, operation) => operation() },
     controllerPublicKey: () => controllerKey,
     agentControllerUrl: "https://controller.example/prefix///", agentBroker: broker,
@@ -97,7 +97,9 @@ for (const committed of [false, true]) {
       },
     });
     const setup = await service.createReinstallScript(sshNode.id);
-    await assert.rejects(service.promoteToAgent(sshNode.id), /cleanup failed/);
+    await assert.rejects(service.promoteToAgent(sshNode.id, { inventoryRevision: 2 }), { code: "STATE_CONFLICT" });
+    assert.equal(await service.getSetupScript(ticket(setup)), setup.payload.script);
+    await assert.rejects(service.promoteToAgent(sshNode.id, { inventoryRevision: 1 }), /cleanup failed/);
     if (committed) await assert.rejects(service.getSetupScript(ticket(setup)), { status: 404 });
     else assert.equal(await service.getSetupScript(ticket(setup)), setup.payload.script);
   });

@@ -449,11 +449,11 @@ test("MySQL binds manual rule tasks to inventory commits and confirms each task 
   assert.deepEqual(removed.state.sourcePolicies, []);
   const proof = { taskRevision: task.taskRevision, inventoryRevision: removed.inventoryRevision };
   const originalLedger = await db.readState(ledger);
-  await assert.rejects(first.sourcePolicyTasks.confirm(task.id, { ...proof, inventoryRevision: pending.inventoryRevision }),
+  await assert.rejects(first.sourcePolicyTasks.confirm(first, task.id, { ...proof, inventoryRevision: pending.inventoryRevision }),
     { code: "STATE_CONFLICT" });
   assert.deepEqual(await second.readState(ledger), originalLedger);
 
-  const attempts = await Promise.allSettled([first, concurrent].map(owner => owner.sourcePolicyTasks.confirm(task.id, proof)));
+  const attempts = await Promise.allSettled([first, concurrent].map(owner => owner.sourcePolicyTasks.confirm(owner, task.id, proof)));
   assert.equal(attempts.filter(result => result.status === "fulfilled").length, 1);
   assert.deepEqual(attempts.flatMap(result => result.status === "rejected" ? [result.reason.code] : []), ["STATE_CONFLICT"]);
   const restarted = store(db);
