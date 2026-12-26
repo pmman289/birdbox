@@ -5,39 +5,61 @@ import { ApiError } from "../apps/web/src/shared/api-client.ts";
 import { useIbgpReview } from "../apps/web/src/ibgp/use-ibgp-review.ts";
 import { ibgpApplyRequest } from "../apps/web/src/ibgp/use-ibgp-changes.ts";
 import { useIbgpDomainList } from "../apps/web/src/ibgp/use-ibgp-domain-list.ts";
+import { completeReview, matchesCommittedReview } from "../apps/web/src/ibgp/review-evidence.ts";
+import { defaultBgpOptions, defaultChannel } from "../apps/web/src/sessions/session-draft.ts";
+import { normalizeSession } from "../src/bird-session.ts";
 import { useIbgpLayout } from "../apps/web/src/ibgp/use-ibgp-layout.ts";
 
 function domain() {
   return {
-    id: "core", name: "Core", members: [{ nodeId: "a" }, { nodeId: "b" }, { nodeId: "free" }],
+    id: "core", name: "Core", asn: 64512,
+    members: [{ nodeId: "a", address: "10.0.0.1" }, { nodeId: "b", address: "10.0.0.2" }, { nodeId: "free", address: "10.0.0.3" }],
     layout: { a: { x: 10, y: 20 }, free: { x: 70, y: 80 } },
-    adjacencies: [{ leftNodeId: "a", rightNodeId: "b" }],
+    adjacencies: [{ id: "ab", leftNodeId: "a", rightNodeId: "b", leftSessionId: "left", rightSessionId: "right", enabled: true }],
   };
+}
+
+function pair(password = "typed") {
+  return ["left", "right"].map((side, index) => ({
+    id: side, nodeId: index ? "b" : "a", protocolName: "ibgp_" + side, peerId: "peer_" + side,
+    localAddress: "10.0.0." + (index + 1), localPort: 179, localAsn: 64512, enabled: true, sessionType: "ibgp",
+    managedBy: { kind: "ibgp-domain", adjacencyId: "ab", domainId: "core" },
+    bgp: { ...defaultBgpOptions(), connectionMode: "multihop", authentication: "md5", password },
+    channels: { ipv4: defaultChannel(), ipv6: defaultChannel() },
+  }));
 }
 
 function candidate() {
   const normalized = domain();
   normalized.members.pop();
+  delete normalized.layout.free;
+  const sessions = pair("********").map(item => normalizeSession(item));
+  const sides = sessions.map(session => ({
+    session: structuredClone(session), nodeId: session.nodeId, nodeName: session.nodeId, side: session.id,
+    config: "protocol bgp " + session.protocolName + " {}", validation: { ok: true, stdout: "", stderr: "" },
+  }));
+  const { nodeName, nodeId, config, validation } = sides[0];
   return {
     inventoryRevision: 7, previewId: "p", candidateHash: "hash", domain: normalized, valid: true,
-    sessions: [{ id: "left", bgp: { password: "masked" } }], affectedNodeIds: ["a"],
-    configs: [{ nodeId: "a", checked: true, validation: { ok: true } }], sides: [{ side: "left" }],
+    sessions, affectedNodeIds: ["a"], unchangedNodeIds: ["b"], sides,
+    configs: [{ nodeName, nodeId, checked: true, config, previousConfig: "# old", diff: "+ " + config, validation: { ...validation } }],
   };
 }
 
-function fixture(t) {
+function fixture(t, saved) {
   const scope = effectScope();
   t.after(() => scope.stop());
   const requests = [];
   const active = ref(true);
   const revision = ref(7);
   const draft = ref(domain());
-  const sessions = ref({ left: { id: "left", bgp: { password: "typed" } } });
+  const sessions = ref(Object.fromEntries(pair().map(session => [session.id, session])));
   const conflict = ref(false);
+  const removed = ref(new Set());
   const review = scope.run(() => useIbgpReview({
     active: () => active.value, blocked: () => conflict.value, revision: () => revision.value,
     draft: () => draft.value, sessions: () => sessions.value, selectedId: () => draft.value.id,
-    stored: () => undefined,
+    stored: () => saved, removed: () => removed.value,
     conflict: () => { conflict.value = true; },
     read(body, signal) {
       const task = Promise.withResolvers();
@@ -45,23 +67,23 @@ function fixture(t) {
       return task.promise;
     },
   }));
-  return { review, active, sessions, revision, conflict, draft, requests, dispose: () => scope.stop() };
+  return { review, active, removed, sessions, revision, conflict, draft, requests, dispose: () => scope.stop() };
 }
 
 test("iBGP preflight keeps typed credentials and ignores layout changes, while a revision or session edit revokes approval", async t => {
   const { review, requests, sessions, revision, draft } = fixture(t);
   const first = review.run();
-  assert.deepEqual(requests[0].body.members, [{ nodeId: "a" }, { nodeId: "b" }]);
+  assert.deepEqual(requests[0].body.members, candidate().domain.members);
   assert.equal(requests[0].body.sessionUpdates[0].bgp.password, "typed");
   draft.value.layout.a.x = 99;
   requests[0].resolve(candidate());
   await first;
   assert.equal(sessions.value.left.bgp.password, "typed");
-  assert.deepEqual(review.sides.value, [{ side: "left" }]);
+  assert.deepEqual(review.sides.value, candidate().sides);
   const request = ibgpApplyRequest("core", review.accepted.value, draft.value.layout);
   assert.equal(request.path, "/api/ibgp-domains/core");
   assert.equal(request.method, "PUT");
-  assert.equal(request.payload.sessionUpdates[0].bgp.password, "masked");
+  assert.equal(request.payload.sessionUpdates[0].bgp.password, "********");
   assert.deepEqual(request.payload.layout, { a: { x: 99, y: 20 } });
   assert.equal(request.saveExtraPositions, false);
   assert.equal(ibgpApplyRequest(null, review.accepted.value, draft.value.layout).saveExtraPositions, true);
@@ -210,4 +232,148 @@ test("automatic iBGP reloads respect edits during flight and comparisons never a
   assert.equal(state.conflict.value, false);
   assert.equal(state.inventoryRevision.value, 5);
   assert.equal(state.latestContext.value, null);
+});
+
+test("iBGP preflight rejects duplicate, incomplete and stale evidence even with a current ticket and target", () => {
+  const input = { domain: candidate().domain, sessions: pair(), previousIds: ["a", "b"], revision: 7 };
+  assert.equal(completeReview(input, candidate()), true);
+  const corruptions = {
+    wrongType: item => { item.valid = 1; },
+    oldName: item => { item.domain.name = "Older"; },
+    oldAsn: item => { item.domain.asn++; },
+    otherEndpoint: item => { item.domain.members[1].address = "10.0.0.99"; },
+    repeatedMember: item => { item.domain.members[1] = item.domain.members[0]; },
+    wrongPair: item => { item.domain.adjacencies[0].enabled = false; },
+    duplicateChanged: item => { item.affectedNodeIds.push("a"); },
+    repeatedNode: item => { item.unchangedNodeIds.push("a"); },
+    missingNode: item => { delete item.unchangedNodeIds; },
+    foreignNode: item => { item.unchangedNodeIds[0] = "outside"; },
+    missingDiff: item => { delete item.configs[0].diff; },
+    emptyDiff: item => { item.configs[0].diff = "  "; },
+    repeatedConfig: item => { item.configs.push(item.configs[0]); },
+    unchecked: item => { delete item.configs[0].checked; },
+    noPrevious: item => { delete item.configs[0].previousConfig; },
+    unexpectedConfig: item => { item.configs[0].nodeId = "b"; },
+    otherConfig: item => { item.configs[0].config = "protocol bgp obsolete {}"; },
+    incompleteConfigResult: item => { delete item.configs[0].validation.stdout; },
+    missingSession: item => { item.sessions.pop(); },
+    repeatedSession: item => { item.sessions[1] = item.sessions[0]; },
+    wrongOwner: item => { item.sessions[0].managedBy.domainId = "other"; },
+    missingSide: item => { item.sides.pop(); },
+    repeatedSide: item => { item.sides[1] = item.sides[0]; },
+    otherSide: item => { item.sides[0].side = "right"; },
+    otherNode: item => { item.sides[0].nodeId = "b"; },
+    otherProtocol: item => { item.sides[1].config = "protocol bgp other {}"; },
+    sideFailure: item => { item.sides[1].validation.ok = false; },
+    oldPort: item => { item.sides[1].session.localPort = item.sessions[1].localPort = 1179; },
+    oldPolicy: item => {
+      item.sides[1].session.channels.ipv4.enabled = item.sessions[1].channels.ipv4.enabled = false;
+    },
+    oldKeyState: item => {
+      item.sides[0].session.bgp.password = item.sessions[0].bgp.password = null;
+    },
+  };
+  for (const [name, corrupt] of Object.entries(corruptions)) {
+    const item = candidate();
+    corrupt(item);
+    assert.equal(completeReview(input, item), false, name);
+  }
+});
+
+test("iBGP evidence covers old and new members once and accepts omitted unchanged lists only for full checks", () => {
+  const input = { domain: candidate().domain, sessions: pair(), previousIds: ["retired", "a"], revision: 7 };
+  const result = candidate();
+  assert.equal(completeReview(input, result), false);
+  result.unchangedNodeIds.push("retired");
+  assert.equal(completeReview(input, result), true);
+  result.affectedNodeIds.push("b", "retired");
+  result.configs.push({ ...result.configs[0], nodeId: "b", nodeName: "b", config: result.sides[1].config },
+    { ...result.configs[0], nodeId: "retired", nodeName: "Retired", config: "# no sessions" });
+  assert.equal(completeReview(input, result), false);
+  delete result.unchangedNodeIds;
+  assert.equal(completeReview(input, result), true);
+  result.configs.reverse();
+  result.sides.reverse();
+  result.sessions.reverse();
+  assert.equal(completeReview(input, result), true);
+});
+
+test("iBGP accepts metadata-only changes and normalized session values for disabled pairs", () => {
+  const input = { domain: candidate().domain, sessions: pair(), previousIds: ["a", "b"], revision: 7 };
+  const result = candidate();
+  result.domain.asn = input.domain.asn = 64513;
+  result.domain.adjacencies[0].enabled = input.domain.adjacencies[0].enabled = false;
+  result.affectedNodeIds = [];
+  result.configs = [];
+  result.unchangedNodeIds = ["a", "b"];
+  for (const session of result.sessions) {
+    session.enabled = false;
+    session.localAsn = 64513;
+  }
+  result.sides.forEach((side, i) => {
+    side.config = "";
+    side.session = structuredClone(result.sessions[i]);
+  });
+  assert.equal(completeReview(input, result), true);
+  result.sides[0].config = "protocol bgp ibgp_left {}";
+  assert.equal(completeReview(input, result), false);
+});
+
+test("iBGP failed node validation preserves the diagnostic and diff even with a contradictory success flag", async t => {
+  const { review, requests } = fixture(t);
+  for (const valid of [true, false]) {
+    const result = candidate();
+    result.valid = valid;
+    result.configs[0].validation = { ok: false, stderr: "syntax line 20", stdout: "" };
+    const pending = review.run();
+    requests.at(-1).resolve(result);
+    await pending;
+    assert.equal(review.accepted.value, null);
+    assert.equal(review.reviewed.value.valid, false);
+    assert.equal(review.reviewed.value.configs[0].validation.stderr, "syntax line 20");
+    assert.equal(review.reviewed.value.configs[0].diff, result.configs[0].diff);
+  }
+});
+
+test("iBGP review signature follows saved membership removals and ignores unused canvas fields", async t => {
+  const { review, draft, removed, requests } = fixture(t, domain());
+  assert.equal(review.configured.value.members.length, 3);
+  removed.value.add("free");
+  const first = review.run();
+  const result = candidate();
+  result.unchangedNodeIds.push("free");
+  assert.deepEqual(requests[0].body.members, result.domain.members);
+  requests[0].resolve(result);
+  await first;
+  assert.equal(review.accepted.value, result);
+  draft.value.members[2].address = "192.0.2.44";
+  await nextTick();
+  assert.equal(review.accepted.value, result);
+  removed.value.clear();
+  assert.equal(review.accepted.value, null);
+  const restored = review.run();
+  assert.equal(requests[1].body.members.length, 3);
+  requests[1].resolve(result);
+  await restored;
+  assert.equal(review.accepted.value, null);
+  assert.match(review.error.value, /预检凭据/);
+});
+
+test("iBGP commit evidence requires exactly the reviewed domain and all edited endpoint sessions", () => {
+  const preview = candidate();
+  const inventory = { ibgpDomains: [preview.domain], sessions: [...preview.sessions].reverse() };
+  assert.equal(matchesCommittedReview(preview, inventory), true);
+  assert.equal(matchesCommittedReview(preview, { ...inventory, sessions: [...inventory.sessions, { id: "ebgp" }] }), true);
+  for (const mutate of [
+    item => { delete item.sessions; }, item => { item.sessions.pop(); },
+    item => { item.sessions.push(item.sessions[0]); },
+    item => { item.sessions.push({ ...item.sessions[0], id: "unexpected" }); },
+    item => { item.sessions[0].managedBy.domainId = "other"; },
+    item => { item.sessions[0].protocolName = "stale"; }, item => { item.sessions[1].localPort = 2179; },
+    item => { item.ibgpDomains[0].members.pop(); }, item => { item.ibgpDomains.length = 0; },
+  ]) {
+    const edited = structuredClone(inventory);
+    mutate(edited);
+    assert.equal(matchesCommittedReview(preview, edited), false);
+  }
 });

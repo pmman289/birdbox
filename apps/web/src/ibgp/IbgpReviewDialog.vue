@@ -5,6 +5,7 @@ import FormHeader from "../shared/FormHeader.vue";
 
 const props = defineProps<{
   reviewed: IbgpDomainPreviewResponse | null;
+  removals: string[];
   pending: boolean;
   error: string;
   saving: boolean;
@@ -34,13 +35,17 @@ defineExpose({
       <template v-else-if="reviewed">
         <div class="ibgp-review-affected">
           <strong>受影响节点 {{ reviewed.affectedNodeIds.length }}</strong>
+          <span v-if="reviewed.valid && reviewed.unchangedNodeIds?.length"> · 配置无变化 {{ reviewed.unchangedNodeIds.length }}</span>
+          <p v-if="reviewed.valid && removals.length" class="field-help">
+            将从域中移除 {{ removals.length }} 个成员，保留受管节点。{{ removals.join("、") }}
+          </p>
           <div v-if="reviewed.configs?.length" class="ibgp-review-node-list">
             <span v-for="item in reviewed.configs" :key="item.nodeId">{{ item.nodeName }}</span>
           </div>
-          <p v-else>未检测到节点配置变化，本次只保存 iBGP 域元数据。</p>
+          <p v-else-if="reviewed.valid">未检测到节点配置变化，本次只保存 iBGP 域元数据。</p>
         </div>
         <div v-if="reviewed.configs?.length" class="ibgp-review-list">
-          <details v-for="item in reviewed.configs" :key="item.nodeId">
+          <details v-for="item in reviewed.configs" :key="item.nodeId" :open="!item.validation.ok">
             <summary>{{ item.nodeName }} · {{ item.validation.ok ? '预检通过' : '预检失败' }}</summary>
             <p v-if="!item.validation.ok" class="form-error">{{ item.validation.stderr || item.validation.stdout }}</p>
             <pre>{{ item.diff || "配置无变化" }}</pre>

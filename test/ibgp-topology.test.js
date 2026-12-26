@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 
 import { defaultLayoutFor, projectIbgpPosition, savedIbgpPosition } from "../apps/web/src/ibgp/use-ibgp-canvas.ts";
-import { canvasMembers, configuredDomain, setMemberAddress } from "../apps/web/src/ibgp/domain-draft.ts";
+import { canvasMembers, configuredDomain, configuredSessions, isolatedMembers, setMemberAddress } from "../apps/web/src/ibgp/domain-draft.ts";
 
 test("compact iBGP projection is reversible and keeps the first four nodes legible on a phone", () => {
   for (const compact of [true, false]) {
@@ -58,4 +58,25 @@ test("editing an iBGP endpoint propagates its address only to sessions using the
   assert.equal(sessions.first.localAddress, member.address);
   assert.equal(sessions.independent.localAddress, "192.0.2.1");
   assert.equal(sessions.remote.localAddress, "10.0.0.1");
+});
+
+test("retiring one disconnected iBGP member preserves the other isolated nodes and reconnection restores the same sessions", () => {
+  const members = ["a", "b", "c", "d"].map((nodeId, index) => ({ nodeId, address: "10.0.0." + (index + 1) }));
+  const ab = { id: "ab", leftNodeId: "a", rightNodeId: "b", leftSessionId: "aa", rightSessionId: "ba" };
+  const bc = { id: "bc", leftNodeId: "b", rightNodeId: "c", leftSessionId: "bb", rightSessionId: "cb", enabled: false };
+  const stored = { members, adjacencies: [ab, bc], layout: { a: { x: 10, y: 20 } } };
+  const draft = { ...stored, members: canvasMembers([{ id: "free" }], members), adjacencies: [bc] };
+  const edits = Object.fromEntries(["aa", "ba", "bb", "cb"].map(id => [id, { id }]));
+  const pending = new Set(["a"]);
+  assert.deepEqual(isolatedMembers(draft, stored).map(item => item.nodeId), ["a", "d"]);
+  assert.deepEqual(configuredDomain(draft, stored, pending).members, members.slice(1));
+  assert.deepEqual(configuredDomain(draft, stored, pending).layout, {});
+  assert.deepEqual(configuredSessions(draft, edits), [edits.bb, edits.cb]);
+  assert.deepEqual(configuredDomain(draft, stored, new Set()).members, members);
+  draft.adjacencies.push(ab);
+  const connected = configuredDomain(draft, stored, pending);
+  assert.deepEqual(connected.members, members);
+  assert.deepEqual(connected.layout, stored.layout);
+  assert.deepEqual(configuredSessions(connected, edits), [edits.bb, edits.cb, edits.aa, edits.ba]);
+  assert.deepEqual(isolatedMembers(draft, stored), [members[3]]);
 });

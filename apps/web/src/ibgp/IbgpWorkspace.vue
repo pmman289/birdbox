@@ -30,7 +30,8 @@ import { useDashboardStore } from "../dashboard/dashboard-store";
 import { dispatchToast } from "../shared/events";
 import { cloneReactive } from "../shared/clone-reactive";
 import { uniqueBirdName } from "../shared/resource-names";
-import { canvasMembers, configuredDomain, setMemberAddress } from "./domain-draft";
+import IbgpIsolatedMembers from "./IbgpIsolatedMembers.vue";
+import { canvasMembers, isolatedMembers, setMemberAddress } from "./domain-draft";
 import { ibgpNeighborAddress } from "@birdbox/contracts/ibgp-address";
 import { useIbgpCanvas } from "./use-ibgp-canvas";
 import IbgpCandidatePreview from "./IbgpCandidatePreview.vue";
@@ -52,6 +53,9 @@ const workspace = ref<HTMLElement | null>(null);
 const reviewDialog = useTemplateRef<InstanceType<typeof IbgpReviewDialog>>("reviewDialog");
 const draft = ref<IbgpDomain | null>(null);
 const sessionDrafts = ref<Record<string, BgpSession>>({});
+const removedMemberIds = ref(new Set<string>());
+const removedConnections = new Map<string, IbgpAdjacency>();
+const pairKey = (a: string, b: string) => JSON.stringify([a, b].sort());
 const saving = ref(false);
 const draftDirty = ref(false);
 const leftSideColumn = ref<HTMLElement | null>(null);
@@ -91,7 +95,7 @@ const {
   compareLatest, comparisonError, comparing, reloadKey,
 } = domainState;
 const comparedDomain = computed(() =>
-  latestContext.value?.domains.find(item => item.id === (selectedDomainId.value || draft.value?.id)));
+  latestContext.value?.inventory.ibgpDomains.find(item => item.id === (selectedDomainId.value || draft.value?.id)));
 const review = useIbgpReview({
   active: () => props.active,
   blocked: () => saving.value || loading.value || conflict.value,
@@ -100,12 +104,13 @@ const review = useIbgpReview({
   revision: () => inventoryRevision.value,
   sessions: () => sessionDrafts.value,
   stored: storedDomain,
+  removed: () => removedMemberIds.value,
   conflict() {
     conflict.value = true;
     closeReview();
   },
 });
-const { reviewed, pending: previewPending, error: previewError, sides: previewSides } = review;
+const { configured, reviewed, pending: previewPending, error: previewError, sides: previewSides } = review;
 const previewValid = computed(() => reviewed.value?.valid ?? (previewError.value ? false : null));
 const { apply: applyReviewedDomain, remove: removeDomain, deploymentResult } = useIbgpChanges({
   saving, state: domainState, review,
@@ -258,7 +263,19 @@ async function focusPairSide(side: "left" | "right"): Promise<void> {
   if ((workspace.value?.clientWidth ?? 0) < 1100) panel?.scrollIntoView({ block: "start" });
 }
 
-const configured = computed(() => draft.value ? configuredDomain(draft.value, appliedDomain.value) : null);
+const isolated = computed(() => draft.value ? isolatedMembers(draft.value, appliedDomain.value) : []);
+const pendingRemovals = computed(() => {
+  if (!removedMemberIds.value.size) return [];
+  const names = new Map(nodes.value.map(node => [node.id, node.name]));
+  return isolated.value.filter(item => removedMemberIds.value.has(item.nodeId))
+    .map(({ nodeId }) => names.has(nodeId) ? names.get(nodeId) + " (" + nodeId + ")" : nodeId);
+});
+
+function toggleRemoval(id: string) {
+  if (saving.value || !isolated.value.some(member => member.nodeId === id)) return;
+  if (!removedMemberIds.value.delete(id)) removedMemberIds.value.add(id);
+  markDraftDirty();
+}
 const memberIds = computed(() => new Set(configured.value?.members.map(member => member.nodeId)));
 const configuredMemberCount = computed(() => memberIds.value.size);
 const workflowSteps = computed(() => [
@@ -407,14 +424,15 @@ function selectDomain(domainId: string, reload = false): void {
   if (domain.id === selectedDomainId.value && !reload) return;
   if (!confirmDiscardDraft()) return;
   const sameDomain = selectedDomainId.value === domainId;
-  const keepPair = sameDomain ? domain.adjacencies.find(edge => edge.id === selectedAdjacencyId.value) : undefined;
+  const keepPair = sameDomain ? (storedDomain(domain.id) ?? domain).adjacencies.find(edge => edge.id === selectedAdjacencyId.value) : undefined;
   resetReview();
   selectedDomainId.value = domainId;
-  draft.value = clone(domain);
-  draft.value.members = canvasMembers(nodes.value, storedDomain(domain.id)?.members ?? domain.members);
+  const saved = storedDomain(domain.id) ?? domain;
+  draft.value = clone({ ...saved, layout: domain.layout });
+  draft.value.members = canvasMembers(nodes.value, saved.members);
   // After applying a new connection, read both of its newly published
   // endpoints. Picking the first edge would switch the user to another pair.
-  const initial = keepPair ?? domain.adjacencies[0];
+  const initial = keepPair ?? saved.adjacencies[0];
   selectedNodeId.value = keepPair && selectedNodeId.value === keepPair.rightNodeId
     ? keepPair.rightNodeId : initial?.leftNodeId ?? draft.value.members[0]?.nodeId ?? null;
   selectedAdjacencyId.value = initial?.id ?? null;
@@ -452,6 +470,8 @@ function newDomain(): void {
 }
 
 function resetReview(): void {
+  removedMemberIds.value.clear();
+  removedConnections.clear();
   domainState.clearConflict();
   review.invalidate();
   deploymentResult.value = null;
@@ -462,6 +482,7 @@ function rebaseDraft(useLatest: boolean): void {
   const context = latestContext.value;
   if (!context || !draft.value) return;
   const latest = comparedDomain.value;
+  const previousMembers = memberIds.value;
   domainState.adopt(context);
   review.invalidate();
   if (useLatest) {
@@ -470,17 +491,27 @@ function rebaseDraft(useLatest: boolean): void {
     else newDomain();
   } else if (latest) {
     selectedDomainId.value = latest.id;
-    // Keep edited endpoints while making newly managed nodes selectable.
-    const known = new Set(draft.value.members.map(member => member.nodeId));
-    for (const member of canvasMembers(nodes.value, storedDomain(latest.id)?.members ?? latest.members)) {
-      if (known.has(member.nodeId)) continue;
+    const retained = new Set(latest.members.map(member => member.nodeId));
+    removedMemberIds.value = new Set([...removedMemberIds.value].filter(id => retained.has(id)));
+    // A previously unused card may have acquired a real member address.
+    // Keep local endpoints and explicit removals, refresh other candidates.
+    const layout = context.domains.find(item => item.id === latest.id)?.layout ?? latest.layout;
+    const known = new Map(draft.value.members.map(member => [member.nodeId, member]));
+    for (const member of canvasMembers(nodes.value, latest.members)) {
+      const existing = known.get(member.nodeId);
+      if (existing) {
+        if (!previousMembers.has(member.nodeId) && !removedMemberIds.value.has(member.nodeId)) existing.address = member.address;
+        continue;
+      }
       draft.value.members.push(clone(member));
-      const position = latest.layout[member.nodeId];
+      const position = layout[member.nodeId];
       if (position) draft.value.layout[member.nodeId] = clone(position);
     }
   } else if (selectedDomainId.value || draft.value.id) {
     selectedDomainId.value = null;
     draft.value.id = "";
+    removedMemberIds.value.clear();
+    removedConnections.clear();
     // A deleted session cannot restore masked credentials from the server.
     for (const session of Object.values(sessionDrafts.value)) {
       if (session.bgp.password === SECRET_PLACEHOLDER) session.bgp.password = "";
@@ -582,9 +613,14 @@ function connectPair(source: string, target: string): void {
     revealPair();
     return;
   }
-  const id = makeClientAdjacencyId();
+  const key = pairKey(source, target);
+  const undo = removedConnections.get(key);
+  const id = undo?.id ?? makeClientAdjacencyId();
+  removedConnections.delete(key);
+  removedMemberIds.value.delete(source);
+  removedMemberIds.value.delete(target);
   markDraftDirty();
-  const adjacency: IbgpAdjacency = {
+  const adjacency: IbgpAdjacency = undo ?? {
     id,
     leftNodeId: source,
     rightNodeId: target,
@@ -595,7 +631,7 @@ function connectPair(source: string, target: string): void {
   draft.value.adjacencies.push(adjacency);
   ensureAdjacencySessions(adjacency);
   selectedAdjacencyId.value = adjacency.id;
-  endpointView.value = "left";
+  endpointView.value = adjacency.rightNodeId === source ? "right" : "left";
   revealPair();
 }
 
@@ -606,8 +642,7 @@ function removeConnection(adjacency: IbgpAdjacency): void {
   draft.value.adjacencies = draft.value.adjacencies.filter(
     (item) => item.id !== adjacency.id,
   );
-  delete sessionDrafts.value[adjacency.leftSessionId];
-  delete sessionDrafts.value[adjacency.rightSessionId];
+  removedConnections.set(pairKey(adjacency.leftNodeId, adjacency.rightNodeId), adjacency);
   if (selectedAdjacencyId.value === adjacency.id)
     selectedAdjacencyId.value = draft.value.adjacencies[0]?.id ?? null;
 }
@@ -727,7 +762,7 @@ onBeforeUnmount(() => window.removeEventListener("beforeunload", beforeUnload));
       <IbgpConflictComparison v-if="latestContext && configured" :pending="comparing" :local="configured"
         :latest="comparedDomain" :sessions="sessionDrafts" :saved="latestContext.inventory.sessions" @rebase="rebaseDraft" />
     </section>
-    <IbgpReviewDialog ref="reviewDialog" :reviewed="reviewed" :pending="previewPending" :error="previewError"
+    <IbgpReviewDialog ref="reviewDialog" :reviewed="reviewed" :removals="pendingRemovals" :pending="previewPending" :error="previewError"
       :saving="saving" :conflict="conflict" @close="closeReview" @apply="applyReviewedDomain" />
     <p v-if="saving" class="ibgp-status-notice" role="status">正在串行检查并应用各节点配置，请保持页面打开；单个节点失败会明确标记并尝试回滚。</p>
     <section v-if="deploymentResult" class="ibgp-status-notice" role="status">
@@ -831,7 +866,7 @@ onBeforeUnmount(() => window.removeEventListener("beforeunload", beforeUnload));
               <span v-else-if="secondNode === node.id" class="ibgp-node-endpoint-badge ibgp-node-endpoint-b">B</span>
               <strong>{{ node.name }}</strong>
               <small>{{ node.address || "待设置 IGP 地址" }}</small>
-              <span>{{ memberIds.has(node.id) ? node.connectionCount + ' 条连接' : '未加入' }}</span>
+              <span>{{ memberIds.has(node.id) ? node.connectionCount + ' 条连接' : removedMemberIds.has(node.id) ? '待移除' : '未加入' }}</span>
             </button>
             <TopologyConnector :nodes="canvasNodes" :position="position" :offset="72" :half-height="34" :from="choosing ? firstNode : null"
               :disabled="!active || saving || !!dragging" @choose="connection.port" @connect="connection.connect" />
@@ -841,9 +876,11 @@ onBeforeUnmount(() => window.removeEventListener("beforeunload", beforeUnload));
         </div>
         <div v-if="inspectedNode" class="ibgp-node-detail" aria-live="polite">
           <strong>{{ inspectedNode.name }}</strong>
-          <span>{{ memberIds.has(inspectedNode.id) ? '域成员' : '未加入' }}</span>
+          <span>{{ memberIds.has(inspectedNode.id) ? '域成员' : removedMemberIds.has(inspectedNode.id) ? '待移除' : '未加入' }}</span>
           <code>{{ inspectedNode.address || '待设置 IGP 地址' }}</code>
         </div>
+        <IbgpIsolatedMembers :members="isolated" :nodes="nodes" :removed="removedMemberIds"
+          :domain="appliedDomain?.name ?? draft.name" @toggle="toggleRemoval" />
       </section>
 
       <section v-if="selectedAdjacency" class="ibgp-pair-workspace" tabindex="-1" aria-label="双端会话配置">

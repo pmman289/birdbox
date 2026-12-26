@@ -1,21 +1,40 @@
 import { expect, test, type Page } from '@playwright/test';
-import { deploymentReport } from "./review-fixtures";
-import type { BgpSession } from '../../packages/contracts/src/inventory';
+import { deploymentReport, reviewHeaders } from "./review-fixtures";
+import type { BgpSession, IbgpAdjacency, IbgpMember } from '../../packages/contracts/src/inventory';
 import { defaultBgpOptions, defaultChannel } from '../../apps/web/src/sessions/session-draft';
 test.afterEach(async ({ page }) => { await page.unrouteAll({ behavior: 'ignoreErrors' }); await page.request.post('/api/auth/logout'); });
-async function fixture(page: Page, disconnectedMember = false) {
+async function fixture(page: Page, disconnectedMember = false, chain = false) {
   let revision = 1, failure = '', held = false, release = () => {}, barrier = Promise.resolve();
   let inventory: any, saved: any = { id: 'core', name: 'Core', asn: 64512, members: [{ nodeId: 'local', address: '192.0.2.1' }, { nodeId: 'edge', address: '192.0.2.22' }], adjacencies: [{ id: 'pair', leftNodeId: 'local', rightNodeId: 'edge', leftSessionId: 'left', rightSessionId: 'right', enabled: true }], layout: {} };
   let sessions: any[] = saved.members.map((m: any, i: number) => ({ id: i ? 'right' : 'left', nodeId: m.nodeId, peerId: `pair_peer_${i ? 'right' : 'left'}`, protocolName: `core_${i}`, localAddress: m.address, localAsn: 64512, localPort: 179, enabled: true, sessionType: 'ibgp', bgp: { ...defaultBgpOptions(), connectionMode: 'multihop' }, channels: { ipv4: defaultChannel(), ipv6: defaultChannel() }, managedBy: { kind: 'ibgp-domain', domainId: 'core', adjacencyId: 'pair' } }));
   if (disconnectedMember) saved.members.push({ nodeId: 'spare', address: '192.0.2.33' });
+  if (chain) {
+    saved.members.push({ nodeId: 'third', address: '192.0.2.44' });
+    saved.adjacencies.push({ id: 'bc', leftNodeId: 'edge', rightNodeId: 'third', leftSessionId: 'edge_bc', rightSessionId: 'third_bc', enabled: true });
+    for (const [nodeId, localAddress] of [['edge', '192.0.2.22'], ['third', '192.0.2.44']]) {
+      sessions.push({ ...sessions[0], id: nodeId + '_bc', nodeId, localAddress, protocolName: nodeId + '_to_bc',
+        peerId: nodeId + '_peer_bc', managedBy: { ...sessions[0].managedBy, adjacencyId: 'bc' } });
+    }
+  }
   const writes: any[] = [], previews: any[] = [], errors: string[] = [];
+  let previousReview: Record<string, unknown> | undefined;
+  let incompleteReceipt = false;
   page.on('pageerror', e => errors.push(e.message));
   await page.route('**/api/ibgp-domains**', async r => {
     const method = r.request().method(), url = r.request().url();
     if (method === 'GET') {
-      if (!inventory) { const response = await r.fetch(); inventory = (await response.json()).inventory; if (disconnectedMember) inventory.nodes.push({ ...inventory.nodes[0], id: 'spare', name: 'Spare Router', routerId: '192.0.2.33' }); }
+      if (!inventory) {
+        const response = await r.fetch();
+        inventory = (await response.json()).inventory;
+        if (disconnectedMember) inventory.nodes.push({ ...inventory.nodes[0], id: 'spare', name: 'Spare Router', routerId: '192.0.2.33' });
+        if (chain) inventory.nodes.push({ ...inventory.nodes[0], id: 'third', name: 'Third Router', routerId: '192.0.2.44' });
+      }
       const previewId = new URL(url).searchParams.get('previewId');
-      return r.fulfill({ json: { ...(previewId ? { matchesPreview: previewId === 'reviewed' && revision > 1 } : {}), domains: saved ? [saved] : [], inventoryRevision: revision, inventory: { ...inventory, sessions, ibgpDomains: saved ? [saved] : [] } } });
+      const cards = saved ? { ...saved, members: [...saved.members] } : null;
+      if (cards) for (const node of inventory.nodes) {
+        if (!cards.members.some((m: IbgpMember) => m.nodeId === node.id)) cards.members.push({ nodeId: node.id, address: node.igpAddress ?? node.routerId });
+      }
+      return r.fulfill({ json: { ...(previewId ? { matchesPreview: previewId === 'reviewed' && revision > 1 } : {}), domains: cards ? [cards] : [], inventoryRevision: revision, inventory: { ...inventory, sessions: incompleteReceipt ? sessions.slice(1) : sessions, ibgpDomains: saved ? [saved] : [] } } });
     }
     const b = r.request().postDataJSON() ?? {};
     if (url.endsWith('/preview')) {
@@ -25,11 +44,34 @@ async function fixture(page: Page, disconnectedMember = false) {
       if (b.inventoryRevision !== revision) return r.fulfill({ status: 409, json: { error: '库存已变化', code: 'STATE_CONFLICT' } });
       const domain = { ...b, id: b.id || 'new_core' }; for (const key of ['inventoryRevision', 'sessionUpdates']) delete domain[key];
       const updates: BgpSession[] = b.sessionUpdates ?? [];
+      const pairs: IbgpAdjacency[] = domain.adjacencies;
       const normalized = updates.map(session => ({
-        ...session, managedBy: { ...session.managedBy, domainId: domain.id },
+        ...session, localAsn: domain.asn,
+        enabled: pairs.find(edge => edge.id === session.managedBy?.adjacencyId)?.enabled ?? true,
+        managedBy: { ...session.managedBy, domainId: domain.id },
       }));
-      const affectedNodeIds = [...new Set(normalized.map(session => session.nodeId))];
-      return r.fulfill({ json: { valid: true, domain, sessions: normalized, affectedNodeIds, inventoryRevision: revision, previewId: 'reviewed', candidateHash: 'hash', configs: affectedNodeIds.map((nodeId: string) => ({ nodeId, nodeName: nodeId, config: '', previousConfig: '', diff: '+ REVIEWED_DIFF', validation: { ok: true } })), sides: normalized.map((s: any, i: number) => ({ side: i ? 'right' : 'left', nodeId: s.nodeId, nodeName: s.nodeId, session: s, config: `protocol bgp ${s.protocolName} {}`, validation: { ok: true } })) } });
+      const before: IbgpMember[] = b.id === saved?.id ? saved.members : [];
+      const previousSessions: BgpSession[] = b.id === saved?.id ? sessions : [];
+      const affectedNodeIds = [...new Set([...previousSessions, ...normalized].map(session => session.nodeId))];
+      const unchangedNodeIds = [...new Set([...before, ...domain.members].map(m => m.nodeId))]
+        .filter(id => !affectedNodeIds.includes(id));
+      const validation = { ok: true, stdout: '', stderr: '' };
+      const sides = normalized.map(session => ({
+        side: pairs.some(edge => edge.leftSessionId === session.id) ? 'left' : 'right',
+        nodeId: session.nodeId, nodeName: session.nodeId, session, validation,
+        config: session.enabled ? `protocol bgp ${session.protocolName} {}` : '',
+      }));
+      const configs = affectedNodeIds.map(nodeId => ({
+        nodeId, nodeName: nodeId, checked: true, previousConfig: '# previous', diff: '+ REVIEWED_DIFF', validation,
+        config: ['# reviewed', ...sides.filter(side => side.nodeId === nodeId).map(side => side.config)].join('\n'),
+      }));
+      const result = {
+        valid: true, domain, sessions: normalized, affectedNodeIds, unchangedNodeIds, inventoryRevision: revision,
+        previewId: 'reviewed', candidateHash: 'hash', configs, sides,
+      };
+      if (failure === 'REPLAY') return r.fulfill({ headers: reviewHeaders(r), json: previousReview });
+      previousReview = result;
+      return r.fulfill({ headers: reviewHeaders(r), json: result });
     }
     if (url.endsWith('/layout')) {
       saved.layout = { ...saved.layout, ...b.layout };
@@ -42,16 +84,18 @@ async function fixture(page: Page, disconnectedMember = false) {
     else { saved = { ...b }; sessions = b.sessionUpdates; for (const key of ['sessionUpdates', 'mode', 'inventoryRevision', 'previewId', 'candidateHash']) delete saved[key]; }
     revision++;
     if (failure === 'LOST_RESPONSE') { failure = ''; return r.abort('connectionreset'); }
-    return r.fulfill({ json: { domain: saved, inventoryRevision: revision, inventory: { ...inventory, sessions, ibgpDomains: saved ? [saved] : [] }, deployment: deploymentReport(['local', 'edge']) } });
+    return r.fulfill({ json: { domain: saved, inventoryRevision: revision, inventory: { ...inventory, sessions: incompleteReceipt ? sessions.slice(1) : sessions, ibgpDomains: saved ? [saved] : [] }, deployment: deploymentReport(['local', 'edge']) } });
   });
   await page.goto('/'); await expect(page.locator('#authTitle')).toHaveText(/^(设置管理密码|登录 Birdbox)$/);
   await page.locator('#authPassword').fill('playwright-admin-password'); if (await page.locator('#authTitle').textContent() === '设置管理密码') await page.locator('#authConfirmation').fill('playwright-admin-password');
   await page.locator('#authSubmitButton').click(); await expect(page.locator('#appMain')).toBeVisible(); await page.locator('#ibgpWorkspaceTab').click(); await expect(page.locator('#ibgpName')).toHaveValue('Core');
   return { writes, previews, errors,
+    replay() { failure = 'REPLAY'; },
+    truncateReceipt() { incompleteReceipt = true; },
     onboardNode() {
       revision++;
       inventory.nodes.push({ ...inventory.nodes[0], id: 'spare', name: 'New Router', routerId: '192.0.2.33', igpAddress: '10.0.0.33' });
-      saved.members.push({ nodeId: 'spare', address: '10.0.0.33' });
+      // A newly managed router is a canvas candidate until explicitly connected.
     },
     changeBothEnds() {
       revision++;
@@ -287,6 +331,7 @@ test("iBGP 真实预检允许空域，只使用两个端点明确填写的 IGP �
     const data = await response.json();
     expect(response.status(), data.error).toBe(200);
     expect(data.valid).toBe(true);
+    await expect(page.getByRole("button", { name: /^确认应用/ })).toBeEnabled();
     await page.getByRole("dialog", { name: "保存前预检" }).getByRole("button", { name: "取消", exact: true }).click();
     return data;
   }
@@ -454,6 +499,100 @@ test('iBGP 删除核对已保存名称、会话范围和未保存草稿，取消
   expect(message).toContain('未保存的本地修改');
   expect(message).not.toContain('Pending name');
   await expect(page.locator('#ibgpName')).toHaveValue('Pending name');
+  expect(h.writes).toHaveLength(0);
+  expect(h.errors).toEqual([]);
+});
+
+test('iBGP 断开后只移除指定孤立成员，支持取消、恢复与重新连接，保留其他孤立成员', async ({ page }) => {
+  const h = await fixture(page, true, true);
+  const isolated = page.getByRole('region', { name: '无连接的域成员' });
+  const removeA = isolated.getByRole('button', { name: '从域移除 E2E Router' });
+  const restoreA = isolated.getByRole('button', { name: '恢复成员 E2E Router' });
+  const removePair = page.getByRole('button', { name: '移除连接', exact: true });
+  const members = page.locator('.ibgp-workspace .protocol-context-strip');
+  await expect(removeA).toHaveCount(0);
+  await expect(isolated.getByRole('button', { name: '从域移除 Spare Router' })).toBeVisible();
+  await protocol(page).fill('keep_a_draft');
+  await removePair.click();
+  await expect(members).toContainText('4 个域成员');
+  const prompt = page.waitForEvent('dialog');
+  page.once('dialog', dialog => dialog.dismiss());
+  await removeA.click();
+  expect((await prompt).message()).toContain('Core');
+  await expect(removeA).toBeVisible();
+  page.once('dialog', dialog => dialog.accept());
+  await removeA.click();
+  await expect(members).toContainText('3 个域成员');
+  await expect(page.locator('[data-topology-node="local"]')).toContainText('待移除');
+  await restoreA.click();
+  await expect(members).toContainText('4 个域成员');
+  page.once('dialog', dialog => dialog.accept());
+  await removeA.click();
+  await page.getByRole('button', { name: '添加连接', exact: true }).click();
+  await page.locator('.ibgp-node[data-topology-node="edge"]').click();
+  await page.locator('.ibgp-node[data-topology-node="local"]').click();
+  await expect(members).toContainText('4 个域成员');
+  await expect(restoreA).toHaveCount(0);
+  await review(page);
+  expect(h.previews.at(-1).sessionUpdates).toContainEqual(expect.objectContaining({ id: 'left', protocolName: 'keep_a_draft' }));
+  await page.getByRole('dialog', { name: '保存前预检' }).getByRole('button', { name: '取消', exact: true }).click();
+  await removePair.click();
+  await expect(removeA).toBeVisible();
+  page.once('dialog', dialog => dialog.accept());
+  await removeA.click();
+  await review(page);
+  const pending = h.previews.at(-1);
+  expect(pending.members.map((item: IbgpMember) => item.nodeId)).toEqual(['edge', 'spare', 'third']);
+  expect(pending.sessionUpdates.map((item: BgpSession) => item.id)).toEqual(['edge_bc', 'third_bc']);
+  await expect(page.locator('.ibgp-review-affected')).toContainText('配置无变化 1');
+  await expect(page.locator('.ibgp-review-affected')).toContainText('将从域中移除 1 个成员');
+  await expect(page.locator('.ibgp-review-affected')).toContainText('E2E Router (local)');
+  await apply(page);
+  expect(h.writes).toHaveLength(1);
+  expect(h.writes[0].members).toEqual(pending.members);
+  await expect(page.locator('.ibgp-node[data-topology-node="local"]')).toContainText('未加入');
+  await expect(isolated.getByRole('button', { name: '从域移除 Spare Router' })).toBeVisible();
+  expect(h.errors).toEqual([]);
+});
+
+test('iBGP 同版本同目标的旧预检内容不允许提交', async ({ page }) => {
+  const h = await fixture(page);
+  await review(page);
+  await page.getByRole('dialog', { name: '保存前预检' }).getByRole('button', { name: '取消', exact: true }).click();
+  h.replay();
+  await protocol(page).fill('newer_draft');
+  await page.getByRole('button', { name: /^保存域/ }).last().click();
+  await expect(page.getByRole('dialog', { name: '保存前预检' })).toContainText('预检凭据');
+  await expect(page.getByRole('button', { name: /^确认应用/ })).toBeDisabled();
+  expect(h.writes).toHaveLength(0);
+  expect(h.errors).toEqual([]);
+});
+
+test('iBGP 应用与读回都缺少一端时保留原草稿并进入核对', async ({ page }) => {
+  const h = await fixture(page);
+  await protocol(page).fill('verify_both_sides');
+  await review(page);
+  h.truncateReceipt();
+  await apply(page);
+  await expect(page.getByRole('button', { name: '加载最新版本并对比' })).toBeVisible();
+  await expect(protocol(page)).toHaveValue('verify_both_sides');
+  expect(h.writes).toHaveLength(1);
+  expect(h.errors).toEqual([]);
+});
+
+test('iBGP 冲突按已保存成员核对，忽略新增候选节点', async ({ page }) => {
+  const h = await fixture(page);
+  await protocol(page).fill('local_change');
+  h.onboardNode();
+  await page.getByRole('button', { name: /^保存域/ }).last().click();
+  await page.getByRole('button', { name: '加载最新版本并对比' }).click();
+  const comparison = page.locator('.ibgp-comparison');
+  const count = comparison.locator('dl > div').filter({ hasText: '成员数' });
+  await expect(count.locator('dd')).toHaveText(['本地草稿2', '服务端最新2']);
+  await expect(comparison).not.toContainText('成员 spare');
+  await page.getByRole('button', { name: '保留本地草稿并重新预检' }).click();
+  await expect(page.getByRole('button', { name: /^确认应用/ })).toBeEnabled();
+  expect(h.previews.at(-1).members).toHaveLength(2);
   expect(h.writes).toHaveLength(0);
   expect(h.errors).toEqual([]);
 });

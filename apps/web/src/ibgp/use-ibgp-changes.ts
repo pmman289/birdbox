@@ -7,6 +7,7 @@ import { api, ApiError } from "../shared/api-client";
 import { dispatchToast } from "../shared/events";
 import { needsReconciliation, reconcileDomain } from "../shared/reconcile-write";
 import { deleteIbgpPrompt } from "./domain-comparison";
+import { matchesCommittedReview } from "./review-evidence";
 import { memberLayout } from "./domain-draft";
 import type { useIbgpDomainList } from "./use-ibgp-domain-list";
 import type { useIbgpReview } from "./use-ibgp-review";
@@ -70,7 +71,7 @@ export function useIbgpChanges(options: ChangeOptions) {
       candidate ? { kind: "apply", previewId: candidate.previewId } : { kind: "delete" }, lifetime.signal,
     );
     if (lifetime.signal.aborted) return null;
-    if (saved) {
+    if (saved && (!candidate || matchesCommittedReview(candidate, saved.inventory))) {
       dispatchToast(cause.committed ? cause.message : candidate
         ? "已确认服务端 iBGP 配置与预检一致，请查看节点运行态" : "已确认服务端不再包含该 iBGP 域");
       return saved;
@@ -101,6 +102,9 @@ export function useIbgpChanges(options: ChangeOptions) {
           method, body: JSON.stringify(payload),
         });
         if (lifetime.signal.aborted) return;
+        if (!matchesCommittedReview(candidate, response.inventory)) {
+          throw new ApiError("应用回执缺少与预检一致的域或双端会话，请加载最新版本核对。", { unknownOutcome: true });
+        }
         const byId = new Map(state.domains.value.map(item => [item.id, item]));
         byId.set(response.domain.id, response.domain);
         saved = { ...response, domains: [...byId.values()] };

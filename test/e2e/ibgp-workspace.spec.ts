@@ -1,3 +1,4 @@
+import { reviewHeaders } from "./review-fixtures";
 import { expect, test } from "@playwright/test";
 test.afterEach(async ({ page }) => { await page.unrouteAll({ behavior: 'ignoreErrors' }); await page.request.post('/api/auth/logout'); });
 
@@ -90,8 +91,17 @@ test("iBGP 工作区提供拓扑连接、双端配置和保存前预检", async 
         managedBy: { ...session.managedBy, domainId: domain.id },
       }),
     );
+    const sides = sessions.map((session: Record<string, any>, index: number) => ({
+      side: index === 0 ? "left" : "right",
+      nodeId: session.nodeId,
+      nodeName: index === 0 ? "E2E Router" : "E2E Edge",
+      session,
+      config: `protocol bgp ${session.protocolName} {\n  local as 64512;\n  neighbor 192.0.2.${index + 1} as 64512;\n}`,
+      validation: { ok: true, stdout: "", stderr: "", code: 0 },
+    }));
     await route.fulfill({
       status: 200,
+      headers: reviewHeaders(route),
       contentType: "application/json",
       body: JSON.stringify({
         valid: true,
@@ -99,20 +109,13 @@ test("iBGP 工作区提供拓扑连接、双端配置和保存前预检", async 
         previewId: "review",
         candidateHash: "hash",
         affectedNodeIds: ["local", "edge"],
-        configs: sessions.map((session: { nodeId: string }) => ({
-          nodeId: session.nodeId, nodeName: session.nodeId, diff: "+ protocol bgp",
-          validation: { ok: true, stdout: "", stderr: "" },
+        unchangedNodeIds: [],
+        configs: sides.map(({ nodeId, nodeName, config, validation }: typeof sides[number]) => ({
+          nodeId, nodeName, config, validation, previousConfig: "# previous", checked: true, diff: "+ protocol bgp",
         })),
         domain,
         sessions,
-        sides: sessions.map((session: Record<string, any>, index: number) => ({
-          side: index === 0 ? "left" : "right",
-          nodeId: session.nodeId,
-          nodeName: index === 0 ? "E2E Router" : "E2E Edge",
-          session,
-          config: `protocol bgp ${session.protocolName} {\n  local as 64512;\n  neighbor 192.0.2.${index + 1} as 64512;\n}`,
-          validation: { ok: true, stdout: "", stderr: "", code: 0 },
-        })),
+        sides,
       }),
     });
   });
