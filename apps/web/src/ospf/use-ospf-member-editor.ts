@@ -46,6 +46,19 @@ export function useOspfMemberEditor(nodes: () => readonly PathNode[]) {
     nodeConfigs.value = { ...nodeConfigs.value, [selectedNodeId.value]: selectedNodeConfigDraft() };
   }
 
+  /** Join both endpoints in one reactive update. Mutating individual keys
+   * can leave a cached membership check stale when the first endpoint was
+   * already selected. Start with the unsaved fields of the active editor. */
+  function joinLinkEndpoints(from: string, to: string): void {
+    const current = memberDrafts.value;
+    const available = nodes();
+    const endpoint = (id: string) => enableEndpoint(
+      id, available.find(node => node.id === id)?.routerId ?? null, Object.hasOwn(current, id) ? current[id] : undefined,
+    );
+    nodeConfigs.value = { ...current, [from]: endpoint(from), [to]: endpoint(to) };
+    if (selectedNodeId.value === from || selectedNodeId.value === to) loadNodeConfig(selectedNodeId.value);
+  }
+
   function updateImportPolicy(version: OspfVersion, policy: ChannelPolicy): void {
     ospfImportPolicies.value = { ...ospfImportPolicies.value, [version]: policy };
     // Persist the active editor draft immediately. This keeps each node's
@@ -145,7 +158,7 @@ export function useOspfMemberEditor(nodes: () => readonly PathNode[]) {
     selectedNodeId: readonly(selectedNodeId),
     enabledVersions, enabled, routerId, bfd, gracefulRestart, redistributeStatic,
     protocolOptions, areaOptions, virtualLinks, ospfImportPolicies, ospfExportPolicies, ospfExportDefineIds,
-    nodeConfigs, selectedMember, memberDrafts, joinDomain, loadNodeConfig, selectMember, saveSelectedNodeConfig,
+    nodeConfigs, selectedMember, memberDrafts, joinDomain, joinLinkEndpoints, loadNodeConfig, selectMember, saveSelectedNodeConfig,
     updateImportPolicy, updateExportPolicy, updateExportDefine, toggleVersion,
   };
 }

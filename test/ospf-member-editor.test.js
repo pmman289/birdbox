@@ -35,6 +35,28 @@ test('only explicitly joined OSPF members appear in the domain, disabled members
   assert.deepEqual(Object.keys(editor.memberDrafts.value), ['a']);
 });
 
+for (const selected of ["a", "b"]) {
+  test(`creating a new OSPF link immediately joins selected endpoint ${selected} and preserves edits`, () => {
+    const editor = useOspfMemberEditor(() => nodes);
+    editor.loadNodeConfig(selected);
+    assert.equal(editor.selectedMember.value, false);
+    assert.deepEqual(editor.memberDrafts.value, {});
+    editor.joinLinkEndpoints("a", "b");
+    assert.equal(editor.selectedMember.value, true);
+    assert.equal(editor.enabled.value, true);
+    editor.toggleVersion("ospfv3", true);
+    editor.routerId.value = "192.0.2.81";
+    editor.joinLinkEndpoints("b", "a");
+    assert.deepEqual(editor.enabledVersions.value, ["ospfv2", "ospfv3"]);
+    assert.equal(editor.routerId.value, "192.0.2.81");
+    editor.selectMember(selected === "a" ? "b" : "a");
+    assert.equal(editor.selectedMember.value, true);
+    assert.deepEqual(editor.enabledVersions.value, ["ospfv2"]);
+    assert.deepEqual(editor.memberDrafts.value[selected].versions, ["ospfv2", "ospfv3"]);
+    assert.equal(Object.keys(editor.memberDrafts.value).length, 2);
+  });
+}
+
 test('switching or removing the selected node cannot write A settings back under B', () => {
   let available = nodes;
   const editor = useOspfMemberEditor(() => available);

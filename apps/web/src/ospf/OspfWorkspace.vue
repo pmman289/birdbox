@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import OspfCreateLinkDialog from "./OspfCreateLinkDialog.vue";
-import { appendOspfLink, enableEndpoint, type LinkDraft } from "./link-draft";
+import { appendOspfLink, type LinkDraft } from "./link-draft";
 import { scrollBehavior } from "../shared/motion";
 import UiIcon from "../shared/UiIcon.vue";
 import OspfConflictPanel from "./OspfConflictPanel.vue";
@@ -57,7 +57,7 @@ const {
   selectedNodeId,
   enabledVersions, enabled, routerId, bfd, gracefulRestart, redistributeStatic,
   protocolOptions, areaOptions, virtualLinks, ospfImportPolicies, ospfExportPolicies, ospfExportDefineIds,
-  nodeConfigs, selectedMember, memberDrafts, joinDomain, loadNodeConfig, selectMember, saveSelectedNodeConfig,
+  nodeConfigs, selectedMember, memberDrafts, joinDomain, joinLinkEndpoints, loadNodeConfig, selectMember, saveSelectedNodeConfig,
   updateImportPolicy, updateExportPolicy, updateExportDefine, toggleVersion,
 } = useOspfMemberEditor(() => managedNodes.value);
 const ospfDomainId = ref<string | null>(null);
@@ -748,13 +748,8 @@ function addLink(draft: LinkDraft): void {
   if (from !== linkSelectionFromNode.value?.id || to !== linkSelectionToNode.value?.id) return;
   const id = `ospf_link_${Date.now()}_${links.value.length + 1}`;
   const next = appendOspfLink(links.value, id, draft, interfaceSource);
-  if (selectedNodeId.value) saveSelectedNodeConfig();
+  joinLinkEndpoints(from, to);
   links.value = next;
-  for (const nodeId of [from, to]) {
-    const node = nodes.value.find(item => item.id === nodeId);
-    nodeConfigs.value[nodeId] = enableEndpoint(nodeId, node?.routerId ?? null, nodeConfigs.value[nodeId]);
-  }
-  if (selectedNodeId.value === from || selectedNodeId.value === to) loadNodeConfig(selectedNodeId.value);
   selectedLinkId.value = id;
   selectedLinkEndpoint.value = "from";
   inspectorTarget.value = { kind: "link", linkId: id };
