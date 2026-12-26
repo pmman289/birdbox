@@ -92,7 +92,7 @@ async function exerciseTopology(page: Page, testInfo: TestInfo, rounds: number, 
   await page.route("**/api/ospf/render", route => route.fulfill({ json: { configs: [] } }));
   await page.route("**/api/ospf/*/runtime", async (route) => route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ nodes: nodes.map((node) => ({ nodeId: node.id, name: node.name, runtime: { reachable: true, error: null, v2: { state: "Full/PtP", neighbors: 5, routes: 10 }, v3: { state: "Full/PtP", neighbors: 5, routes: 10 }, neighbors: [], routes: [], routesTruncated: false, interfaces: [] } })) }) }));
   await page.route("**/api/nodes/*/interfaces", async (route) => route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ interfaces: ["eth0", "pressure0"] }) }));
-  await page.route("**/api/ospf/layout", async (route) => route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ layout, inventory }) }));
+  await page.route("**/api/ospf/layout", async (route) => route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ layout, inventory, inventoryRevision: 1 }) }));
   await page.goto("/");
   const title = page.locator("#authTitle");
   await expect(title).toHaveText(/^(设置管理密码|登录 Birdbox)$/);

@@ -90,7 +90,7 @@ onBeforeUnmount(() => {
         <div>
           <p class="eyebrow">OSPF PATH</p>
           <h2 id="ospfPathDialogTitle">OSPF 路径查询</h2>
-          <span>{{ names.get(startNodeId) ?? "未选择开始节点" }} · 位置继承自 OSPF 拓扑</span>
+          <span>{{ names.get(startNodeId) ?? "未选择开始节点" }} · 按已生效的 OSPF 拓扑查询，草稿链路不参与</span>
         </div>
         <button class="icon-button" type="button" title="关闭" aria-label="关闭 OSPF 路径查询" @click="emit('close')">×</button>
       </header>

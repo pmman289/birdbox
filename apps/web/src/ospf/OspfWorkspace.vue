@@ -1,10 +1,11 @@
 <script setup lang="ts">
 import OspfCreateLinkDialog from "./OspfCreateLinkDialog.vue";
-import { appendOspfLink, defaultExportPolicy, defaultImportPolicy, enableEndpoint, type LinkDraft } from "./link-draft";
+import { appendOspfLink, enableEndpoint, type LinkDraft } from "./link-draft";
 import { scrollBehavior } from "../shared/motion";
 import UiIcon from "../shared/UiIcon.vue";
-import { credentialSafeSummary } from "@birdbox/contracts/credential-fields";
-import { runtimeStateClass } from "./runtime-summary";
+import OspfConflictPanel from "./OspfConflictPanel.vue";
+import { nodeHealth, type NodeHealth } from "./runtime-summary";
+import { activeTopology, absentMembers, removeAbsentMembers } from "./domain-topology";
 import { useOspfRuntime } from "./use-ospf-runtime";
 import { useLinkInterfaces } from "./use-link-interfaces";
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, useTemplateRef, watch } from "vue";
@@ -14,7 +15,8 @@ import {
   TOPOLOGY_HEIGHT, TOPOLOGY_WIDTH,
 } from "./topology-geometry";
 import { deleteDomainPrompt, domainLink, domainSelection, editorLink, readDomains, rebaseDomain, type DomainSnapshot, type EditorLink as OspfLink } from "./domain-draft";
-import { defaultProtocolOptions, domainSignature, emptyInterfaceOptions } from "./domain-signature";
+import { useOspfMemberEditor } from "./use-ospf-member-editor";
+import { domainSignature, emptyInterfaceOptions } from "./domain-signature";
 import { useOspfPreview } from "./use-ospf-preview";
 import { useOspfCanvas } from "./use-ospf-canvas";
 import { useConnectionSelection } from "../topology/use-connection-selection";
@@ -36,14 +38,9 @@ import { domainAreaCount, planAreaRemoval } from "./area-draft";
 import OspfVirtualLinks from "./OspfVirtualLinks.vue";
 import OspfPasswordFields from "./OspfPasswordFields.vue";
 import type {
-  ChannelPolicy,
   PolicyDefine,
   OspfVersion,
-  OspfNodeConfig,
   OspfInterfaceOptions,
-  OspfProtocolOptions,
-  OspfAreaOptions,
-  OspfVirtualLink,
   OspfPasswordOptions,
 } from "@birdbox/contracts/inventory";
 import { resourceAppliesToNode, type NodeScopedResource } from "@birdbox/contracts/resource-scope";
@@ -52,16 +49,17 @@ import { api, ApiError } from "../shared/api-client";
 import { dispatchToast } from "../shared/events";
 import type { OspfDomainListResponse } from "@birdbox/contracts/api";
 
-interface OspfNode extends PathNode {
-  v2: string;
-  v3: string;
-  neighbors: number;
-  routes: number;
-}
+interface OspfNode extends PathNode { health: NodeHealth }
 
 const { dashboard } = useDashboardStore();
 const props = defineProps<{ active: boolean }>();
-const selectedNodeId = ref("");
+const {
+  selectedNodeId,
+  enabledVersions, enabled, routerId, bfd, gracefulRestart, redistributeStatic,
+  protocolOptions, areaOptions, virtualLinks, ospfImportPolicies, ospfExportPolicies, ospfExportDefineIds,
+  nodeConfigs, selectedMember, memberDrafts, joinDomain, loadNodeConfig, selectMember, saveSelectedNodeConfig,
+  updateImportPolicy, updateExportPolicy, updateExportDefine, toggleVersion,
+} = useOspfMemberEditor(() => managedNodes.value);
 const ospfDomainId = ref<string | null>(null);
 const {
   snapshot: domainSnapshot, status: ospfDomainsState, error: ospfLoadError, load: loadOspfDomains,
@@ -81,6 +79,7 @@ const {
   () => props.active,
   () => ospfDomainId.value && domainSnapshot.value?.activeIds.has(ospfDomainId.value) ? ospfDomainId.value : null,
   selectedNodeId,
+  () => applied.value.members,
 );
 const runtimeDetailKind = ref<"neighbors" | "routes" | "areas" | null>(null);
 const pathStart = ref<string | null>(null);
@@ -97,30 +96,22 @@ const currentInventory = computed(() => {
   const snapshot = domainSnapshot.value?.inventory;
   return snapshot?.nodes ? snapshot : dashboard.value?.inventory;
 });
-const nodes = computed<OspfNode[]>(
-  () =>
-    currentInventory.value?.nodes.map((node) => ({
-      id: node.id,
-      name: node.name,
-      routerId: node.routerId,
-      igpAddress: node.igpAddress,
-      v2: runtimeByNode.value[node.id]?.v2 ?? "未检查",
-      v3: runtimeByNode.value[node.id]?.v3 ?? "未检查",
-      neighbors: runtimeByNode.value[node.id]?.neighbors ?? 0,
-      routes: runtimeByNode.value[node.id]?.routes ?? 0,
-    })) ?? [],
-);
-const overviewNodes = computed(() => nodes.value.filter((node) => nodeConfigs.value[node.id]).map((node) => ({
-  id: node.id,
-  name: node.name,
-  v2: nodeConfigs.value[node.id]?.versions.includes("ospfv2") ? node.v2 : "未启用",
-  v3: nodeConfigs.value[node.id]?.versions.includes("ospfv3") ? node.v3 : "未启用",
-  neighbors: node.neighbors,
-  routes: node.routes,
-  error: runtimeLoadError.value || runtimeByNode.value[node.id]?.error || null,
+const managedNodes = computed<PathNode[]>(() => currentInventory.value?.nodes.map(({ id, name, routerId, igpAddress }) =>
+  ({ id, name, routerId, igpAddress })) ?? []);
+const applied = computed(() => {
+  const id = ospfDomainId.value;
+  const snapshot = domainSnapshot.value;
+  const domain = id && snapshot?.activeIds.has(id) ? domainSelection(snapshot, id, true).domain : undefined;
+  return activeTopology(domain, managedNodes.value);
+});
+const nodes = computed<OspfNode[]>(() => managedNodes.value.map(node => ({
+  ...node, health: nodeHealth(node, applied.value.members.get(node.id), runtimeByNode.value[node.id], runtimeLoadError.value),
 })));
-const selectedRuntimeError = computed(() => runtimeLoadError.value || selectedRuntime.value.error);
-const hasSelectedRuntime = computed(() => !!runtimeByNode.value[selectedNodeId.value] && !selectedRuntimeError.value);
+const overviewNodes = computed(() => nodes.value
+  .filter(node => applied.value.members.has(node.id))
+  .map(node => node.health));
+const selectedRuntimeError = computed(() => selectedNode.value?.health.reason || null);
+const hasSelectedRuntime = computed(() => !!selectedNode.value?.health.counts);
 type OspfInspectorTarget =
   | { kind: "domain" }
   | { kind: "node"; nodeId: string }
@@ -133,30 +124,19 @@ async function revealInspector(): Promise<void> {
   await nextTick();
   const inspector = inspectorElement.value;
   inspector?.querySelector<HTMLElement>(".ospf-inspector-body")?.scrollTo({ top: 0 });
-  if (window.matchMedia("(max-width: 760px)").matches) inspector?.scrollIntoView({ block: "start" });
+  if (!inspector) return;
+  inspector.querySelector<HTMLElement>(".ospf-inspector-head h3")?.focus({ preventScroll: true });
+  const rect = inspector.getBoundingClientRect();
+  if (rect.top < 0 || rect.top + 200 > window.innerHeight || window.matchMedia("(max-width: 760px)").matches)
+    inspector.scrollIntoView({ block: "start" });
 }
 const selectedAreaId = computed(() => inspectorTarget.value.kind === "area" ? inspectorTarget.value.areaId : null);
-const enabledVersions = ref<OspfVersion[]>(["ospfv2"]);
-const enabled = ref(true);
-const routerId = ref("172.20.177.7");
-const bfd = ref(false);
-const gracefulRestart = ref(false);
-const redistributeStatic = ref(false);
-const protocolOptions = ref<OspfProtocolOptions>(defaultProtocolOptions());
-const areaOptions = ref<Record<string, OspfAreaOptions>>({});
-const virtualLinks = ref<OspfVirtualLink[]>([]);
 const configuredAreas = computed(() => [...new Set([
   ...selectedNodeLinks.value.map((link) => link.area),
   ...Object.keys(areaOptions.value),
   ...virtualLinks.value.map((link) => link.area),
 ])].sort());
-const selectedMember = computed(() => !!selectedNodeId.value && !!nodeConfigs.value[selectedNodeId.value]);
 const areaCount = computed(() => domainAreaCount(memberDrafts.value, links.value));
-function joinDomain(): void {
-  if (!selectedNodeId.value || selectedMember.value) return;
-  enabled.value = true;
-  saveSelectedNodeConfig();
-}
 function addArea(): void {
   if (!selectedMember.value) return;
   const used = new Set(configuredAreas.value);
@@ -206,19 +186,6 @@ const {
   from: linkSelectionFromNode, to: linkSelectionToNode, choosing: linkConnectMode,
 } = connection;
 const showAddLink = computed(() => linkSelectionStep.value !== "idle");
-const ospfImportPolicies = ref<Record<OspfVersion, ChannelPolicy>>({
-  ospfv2: defaultImportPolicy(),
-  ospfv3: defaultImportPolicy(),
-});
-const ospfExportPolicies = ref<Record<OspfVersion, ChannelPolicy>>({
-  ospfv2: defaultExportPolicy(),
-  ospfv3: defaultExportPolicy(),
-});
-const ospfExportDefineIds = ref<Record<OspfVersion, string | null>>({
-  ospfv2: null,
-  ospfv3: null,
-});
-const nodeConfigs = ref<Record<string, OspfNodeConfig>>({});
 const ospfDomainName = ref("默认 OSPF 域");
 const inventoryRevision = ref<number | null>(null);
 const ospfDomains = computed(() => domainSnapshot.value?.domains ?? []);
@@ -228,6 +195,14 @@ const storedDraft = ref(false);
 const conflictError = ref("");
 const conflictComparison = shallowRef<(ReturnType<typeof domainSelection> & { snapshot: DomainSnapshot }) | null>(null);
 const conflictBase = computed(() => conflictComparison.value && rebaseDomain(conflictComparison.value, storedDraft.value));
+const conflictPanel = useTemplateRef<InstanceType<typeof OspfConflictPanel>>("conflictPanel");
+const conflictNames = computed(() => new Map(managedNodes.value.map(node => [node.id, node.name])));
+const missingMembers = computed(() => absentMembers(nodeConfigs.value, links.value, conflictComparison.value?.snapshot.managedIds));
+async function reviewConflict(): Promise<void> {
+  closeApplyDialog();
+  await nextTick();
+  conflictPanel.value?.focus();
+}
 let comparisonController: AbortController | null = null;
 const conflictPending = ref(false);
 function handleOspfError(error: unknown): string {
@@ -264,8 +239,18 @@ async function compareOspfConflict(): Promise<void> {
 async function keepOspfConflictDraft(): Promise<void> {
   const comparison = conflictComparison.value;
   const base = conflictBase.value;
-  if (!comparison || !base) return;
+  if (!comparison || !base || conflictPending.value) return;
+  const missing = missingMembers.value;
+  if (missing.ids.size && !window.confirm(`从本地草稿移除 ${missing.ids.size} 个缺失节点的配置和 ${missing.links.length} 条关联链路？其余修改将保留并重新预检。`)) return;
   saveSelectedNodeConfig();
+  if (missing.ids.size) {
+    const remaining = removeAbsentMembers(nodeConfigs.value, links.value, missing.ids);
+    nodeConfigs.value = remaining.members;
+    links.value = remaining.links;
+    selectedLinkId.value = null;
+    inspectorTarget.value = { kind: "domain" };
+    connection.clear();
+  }
   domainSnapshot.value = comparison.snapshot;
   hydrateLayout(comparison.snapshot);
   inventoryRevision.value = comparison.revision;
@@ -276,6 +261,9 @@ async function keepOspfConflictDraft(): Promise<void> {
   storedDraft.value = base.stored;
   useActiveCredentials.value = base.useActiveCredentials;
   resetConflict();
+  resetRuntime();
+  void refreshRuntime();
+  await nextTick();
   await previewOspf();
 }
 function adoptOspfRemote(source: "active" | "draft"): void {
@@ -454,9 +442,7 @@ function startNextOspfStep(): void {
 watch(() => nodes.value.map(node => node.id).join(","), (_, previous) => {
   const next = nodes.value;
   if (!next.some(node => node.id === selectedNodeId.value)) {
-    saveSelectedNodeConfig();
-    selectedNodeId.value = next.find(node => nodeConfigs.value[node.id])?.id ?? next[0]?.id ?? "";
-    loadNodeConfig(selectedNodeId.value);
+    selectMember(next.find(node => nodeConfigs.value[node.id])?.id ?? next[0]?.id ?? "");
     inspectorTarget.value = { kind: "domain" };
     selectedLinkId.value = null;
   }
@@ -494,58 +480,6 @@ function setLinkCost(link: OspfLink, value: number): void {
   for (const sibling of parallelLinks(link))
     sibling.cost = Math.max(1, Math.min(65535, Math.round(value)));
 }
-function updateImportPolicy(version: OspfVersion, policy: ChannelPolicy): void {
-  ospfImportPolicies.value = { ...ospfImportPolicies.value, [version]: policy };
-  // Persist the active editor draft immediately. This keeps each node's
-  // policy isolated even when another reactive update (link/runtime refresh)
-  // happens before the user switches nodes.
-  saveSelectedNodeConfig();
-}
-function updateExportPolicy(version: OspfVersion, policy: ChannelPolicy): void {
-  ospfExportPolicies.value = { ...ospfExportPolicies.value, [version]: policy };
-  saveSelectedNodeConfig();
-}
-function updateExportDefine(
-  version: OspfVersion,
-  defineId: string | null,
-): void {
-  ospfExportDefineIds.value = {
-    ...ospfExportDefineIds.value,
-    [version]: defineId,
-  };
-  saveSelectedNodeConfig();
-}
-function copyPolicy(policy: ChannelPolicy): ChannelPolicy {
-  return { ...policy, steps: (policy.steps ?? (policy.mode === "form" ? [{ type: "form" as const }] : [])).map(step => ({ ...step })) };
-}
-function selectedNodeConfigDraft(): OspfNodeConfig {
-  return {
-      nodeId: selectedNodeId.value,
-      enabled: enabled.value,
-      versions: [...enabledVersions.value],
-      routerId: routerId.value || null,
-      importPolicies: {
-        ospfv2: copyPolicy(ospfImportPolicies.value.ospfv2),
-        ospfv3: copyPolicy(ospfImportPolicies.value.ospfv3),
-      },
-      exportPolicies: {
-        ospfv2: copyPolicy(ospfExportPolicies.value.ospfv2),
-        ospfv3: copyPolicy(ospfExportPolicies.value.ospfv3),
-      },
-      exportDefineIds: { ...ospfExportDefineIds.value },
-      bfd: bfd.value,
-      gracefulRestart: gracefulRestart.value,
-      redistributeStatic: redistributeStatic.value,
-      protocolOptions: { ...protocolOptions.value },
-      areaOptions: JSON.parse(JSON.stringify(areaOptions.value)) as Record<string, OspfAreaOptions>,
-      virtualLinks: JSON.parse(JSON.stringify(virtualLinks.value)) as OspfVirtualLink[],
-  };
-}
-function saveSelectedNodeConfig(): void {
-  if (!selectedNodeId.value) return;
-  if (!nodeConfigs.value[selectedNodeId.value] && !enabled.value) return;
-  nodeConfigs.value = { ...nodeConfigs.value, [selectedNodeId.value]: selectedNodeConfigDraft() };
-}
 function currentDomainSignature(): string {
   return domainSignature(domainPayload());
 }
@@ -559,19 +493,6 @@ function handleDomainSelectionById(nextDomainId: string): void {
   if (!confirmDiscardDomainDraft()) return;
   selectOspfDomain(nextDomainId);
 }
-
-const memberDrafts = computed(() => {
-  // New endpoint drafts are enabled when they are first materialized. Existing
-  // endpoint settings remain authoritative, including an intentional disable.
-  // Domain membership is explicit. Sending a disabled config for every
-  // managed node makes deployment, runtime polling, and topology state scale
-  // with the whole inventory and silently turns every node into a member.
-  // Enabling a node or creating a link materializes its config in nodeConfigs;
-  // untouched nodes stay outside this domain.
-  const drafts = { ...nodeConfigs.value };
-  if (selectedNodeId.value && (drafts[selectedNodeId.value] || enabled.value)) drafts[selectedNodeId.value] = selectedNodeConfigDraft();
-  return drafts;
-});
 
 function domainPayload(includeLayout = false) {
   return {
@@ -605,8 +526,7 @@ function clearOspfDraft(): void {
   nodeConfigs.value = {};
   nodePosition.value = cloneDraft(restoreLayout());
   ensureNodePositions();
-  selectedNodeId.value = nodes.value[0]?.id ?? "";
-  loadNodeConfig(selectedNodeId.value);
+  loadNodeConfig(nodes.value[0]?.id ?? "");
   savedDomainSignature.value = currentDomainSignature();
 }
 function selectOspfDomain(domainId: string, latest = false): void {
@@ -634,8 +554,7 @@ function selectOspfDomain(domainId: string, latest = false): void {
   nodePosition.value = cloneDraft(restoreLayout(domain.layout));
   resetRuntime();
   ensureNodePositions();
-  if (!preserveNode) selectedNodeId.value = nodes.value.find(node => nodeConfigs.value[node.id])?.id ?? nodes.value[0]?.id ?? "";
-  loadNodeConfig(selectedNodeId.value);
+  loadNodeConfig(preserveNode ? selectedNodeId.value : nodes.value.find(node => nodeConfigs.value[node.id])?.id ?? nodes.value[0]?.id ?? "");
   savedDomainSignature.value = currentDomainSignature();
   void refreshRuntime();
 }
@@ -656,8 +575,21 @@ function prepareApplyDialog() {
   closeOspfPreview();
   preparePlan(previewDiffByNode.value, new Map(nodes.value.map(node => [node.id, node.name])));
 }
-function focusRuntime(): void {
+function focusRuntime(nodeId?: string): void {
+  const target = nodeId ?? (applied.value.members.has(selectedNodeId.value) ? selectedNodeId.value
+    : applied.value.nodes[0]?.id ?? overviewNodes.value[0]?.id);
+  const node = nodes.value.find(item => item.id === target);
+  if (!node) return;
+  if (node.id !== selectedNodeId.value) {
+    selectMember(node.id);
+    selectedLinkId.value = null;
+    inspectorTarget.value = { kind: "node", nodeId: node.id };
+  }
   openRuntimeDetails("neighbors");
+}
+function showRuntimeNode(): void {
+  closeRuntimeDetails();
+  openNodeInspector();
 }
 async function saveOspf(): Promise<void> {
   if (!previewValidated.value) await previewOspf();
@@ -684,62 +616,6 @@ async function previewOspf(): Promise<void> {
   } finally {
     ospfActionPending.value = null;
   }
-}
-function loadNodeConfig(nodeId: string): void {
-  const config = nodeConfigs.value[nodeId];
-  if (!config) {
-    enabled.value = false;
-    enabledVersions.value = ["ospfv2"];
-    routerId.value = nodes.value.find((node) => node.id === nodeId)?.routerId ?? "";
-    bfd.value = false;
-    gracefulRestart.value = false;
-    redistributeStatic.value = false;
-    protocolOptions.value = defaultProtocolOptions();
-    areaOptions.value = {};
-    virtualLinks.value = [];
-    // A node without a saved config must start from its own independent
-    // policy draft. Otherwise switching from a configured node leaks that
-    // node's import/export policy into the new node's editor.
-    ospfImportPolicies.value = {
-      ospfv2: defaultImportPolicy(),
-      ospfv3: defaultImportPolicy(),
-    };
-    ospfExportPolicies.value = {
-      ospfv2: defaultExportPolicy(),
-      ospfv3: defaultExportPolicy(),
-    };
-    ospfExportDefineIds.value = { ospfv2: null, ospfv3: null };
-    return;
-  }
-  enabled.value = config.enabled;
-  enabledVersions.value = [...config.versions];
-  routerId.value = config.routerId ?? "";
-  bfd.value = config.bfd === true;
-  gracefulRestart.value = config.gracefulRestart === true;
-  redistributeStatic.value = config.redistributeStatic === true;
-  // Do not merge into the previous node's draft. Empty or legacy protocol
-  // options must still reset to defaults before applying this node's values.
-  protocolOptions.value = { ...defaultProtocolOptions(), ...(config.protocolOptions ?? {}) };
-  areaOptions.value = JSON.parse(JSON.stringify(config.areaOptions ?? {})) as Record<string, OspfAreaOptions>;
-  virtualLinks.value = JSON.parse(JSON.stringify(config.virtualLinks ?? [])) as OspfVirtualLink[];
-  ospfImportPolicies.value = {
-    ospfv2: copyPolicy(config.importPolicies.ospfv2),
-    ospfv3: copyPolicy(config.importPolicies.ospfv3),
-  };
-  ospfExportPolicies.value = {
-    ospfv2: copyPolicy(config.exportPolicies.ospfv2),
-    ospfv3: copyPolicy(config.exportPolicies.ospfv3),
-  };
-  ospfExportDefineIds.value = { ...config.exportDefineIds };
-}
-function toggleVersion(version: OspfVersion, checked: boolean): void {
-  const current = enabledVersions.value;
-  if (!checked && current.length === 1) return;
-  enabledVersions.value = checked
-    ? current.includes(version)
-      ? current
-      : [...current, version]
-    : current.filter((item) => item !== version);
 }
 const {
   configs: serverPreviewByNode, reviewed, previewValidated, previewDiffByNode, previewError, previewLoading,
@@ -777,18 +653,18 @@ const displayedConfigPreview = computed(() => serverPreviewByNode.value[selected
 
 function selectNode(node: OspfNode): void {
   if (ospfActionPending.value) return;
-  if (node.id === selectedNodeId.value && inspectorTarget.value.kind === "node") return;
+  if (node.id === selectedNodeId.value && inspectorTarget.value.kind === "node") {
+    void revealInspector();
+    return;
+  }
   pathStart.value = null;
-  saveSelectedNodeConfig();
-  selectedNodeId.value = node.id;
+  selectMember(node.id);
   // An Inspector can show exactly one object editor at a time. Leaving the
   // previous link selected here caused the link editor to stay mounted below
   // the node editor, which made the sidebar overflow or appear to disappear
   // after clicking a topology node.
   selectedLinkId.value = null;
   inspectorTarget.value = { kind: "node", nodeId: node.id };
-  routerId.value = node.routerId;
-  loadNodeConfig(node.id);
   void revealInspector();
 }
 function removeSelectedNodeFromDomain(): void {
@@ -806,8 +682,7 @@ function removeSelectedNodeFromDomain(): void {
   // Do not leave the Inspector pointing at a node that was just removed.
   // Keeping that stale id made the header and draft controls look empty until
   // the user manually selected another node.
-  selectedNodeId.value = nodes.value.find((item) => next[item.id])?.id ?? nodes.value[0]?.id ?? "";
-  if (selectedNodeId.value) loadNodeConfig(selectedNodeId.value);
+  loadNodeConfig(nodes.value.find((item) => next[item.id])?.id ?? nodes.value[0]?.id ?? "");
   selectDomainInspector();
 }
 function selectLink(link: OspfLink): void {
@@ -947,19 +822,9 @@ onBeforeUnmount(() => {
       @draft="saveDraftOspf"
       @save="saveOspf"
     />
-    <section v-if="conflictError" class="ospf-conflict-panel" role="alert" aria-label="OSPF 版本冲突">
-      <p>{{ conflictError }} 本地草稿仍保留。</p>
-      <button class="secondary-button" :disabled="conflictPending" type="button" @click="compareOspfConflict">{{ conflictPending ? '正在读取…' : '加载最新版本并对比' }}</button>
-      <div v-if="conflictComparison" class="ospf-conflict-comparison">
-        <details v-if="conflictComparison.applied || !conflictComparison.draft" open><summary>服务端最新配置</summary><pre>{{ conflictComparison.domain ? credentialSafeSummary(conflictComparison.domain) : '此域尚未应用或已被删除' }}</pre></details>
-        <details v-if="conflictComparison.draft" open><summary>服务端已保存草稿</summary><pre>{{ credentialSafeSummary(conflictComparison.draft.domain) }}</pre></details>
-        <details><summary>我的草稿</summary><pre>{{ credentialSafeSummary(domainPayload()) }}</pre></details>
-        <p v-if="conflictBase?.baseline">保留本地修改时，未重新输入的密码将沿用{{ conflictBase.stored ? '服务端已保存草稿' : '最新生效配置' }}中的值。</p>
-        <button v-if="conflictComparison.applied || !conflictComparison.draft" class="secondary-button" type="button" @click="adoptOspfRemote('active')">采用最新配置</button>
-        <button v-if="conflictComparison.draft" class="secondary-button" type="button" @click="adoptOspfRemote('draft')">采用已保存草稿</button>
-        <button class="secondary-button" type="button" @click="keepOspfConflictDraft">保留草稿并重新预检</button>
-      </div>
-    </section>
+    <OspfConflictPanel v-if="conflictError" ref="conflictPanel" :message="conflictError" :pending="conflictPending"
+      :comparison="conflictComparison" :baseline="conflictBase" :local="domainPayload()" :missing="missingMembers"
+      :names="conflictNames" @compare="compareOspfConflict" @adopt="adoptOspfRemote" @keep="keepOspfConflictDraft" />
     <div class="ospf-workbench">
     <section class="ospf-topology-panel" :inert="ospfActionPending !== null || !ospfDomainsReady">
       <div v-if="!showAddLink" class="panel-head">
@@ -982,8 +847,9 @@ onBeforeUnmount(() => {
           <button
             class="secondary-button compact-button"
             type="button"
-            @click="pathStart = selectedNodeId"
-            :disabled="!selectedNodeId"
+            @click="pathStart = applied.nodes.find(node => node.id === selectedNodeId)?.id ?? applied.nodes[0]?.id ?? null"
+            :disabled="!applied.nodes.length"
+            :title="applied.nodes.length ? '使用已生效的链路查询' : '需先应用启用 OSPF 的域成员'"
           >
             查询路径
           </button>
@@ -1063,14 +929,12 @@ onBeforeUnmount(() => {
         >
           <span v-if="showAddLink && linkSelectionFromId === node.id" class="ospf-node-endpoint-badge ospf-node-endpoint-a">A</span>
           <span v-else-if="showAddLink && !linkConnectMode && linkSelectionToId === node.id" class="ospf-node-endpoint-badge ospf-node-endpoint-b">B</span>
-          <span class="ospf-node-status" :class="{ enabled: nodeConfigs[node.id]?.enabled, error: runtimeLoadError || runtimeByNode[node.id]?.error }" />
+          <span class="ospf-node-status" :class="{ enabled: node.health.tone === 'up', error: node.health.tone === 'warn' }" />
           <strong>{{ node.name }}</strong>
           <small>{{ node.routerId }}</small>
-          <em v-if="!nodeConfigs[node.id]">未加入域</em>
-          <em v-else-if="!nodeConfigs[node.id]?.enabled">已停用</em>
-          <em v-else-if="runtimeLoadError || runtimeByNode[node.id]?.error">运行态获取失败</em>
-          <em v-else-if="!runtimeByNode[node.id]">等待运行数据</em>
-          <em v-else>{{ node.neighbors }} 邻居 · {{ node.routes }} 路由</em>
+          <em v-if="!nodeConfigs[node.id]">{{ applied.members.has(node.id) ? '草稿中已移除' : '未加入域' }}</em>
+          <em v-else-if="node.health.tone !== 'up'">{{ node.health.label }}</em>
+          <em v-else>{{ node.health.counts?.neighbors }} 邻居 · {{ node.health.counts?.routes ?? '—' }} 路由</em>
         </button>
         <TopologyConnector :nodes="nodes" :position="topologyPosition" :offset="89" :half-height="40"
           :from="linkConnectMode ? linkSelectionFromId : null"
@@ -1087,7 +951,7 @@ onBeforeUnmount(() => {
     <aside id="ospf-inspector" ref="inspectorElement" class="ospf-inspector" :inert="ospfActionPending !== null || !ospfDomainsReady">
       <div class="ospf-inspector-head">
         <div>
-          <h3>{{ inspectorTarget.kind === 'link' ? '链路配置' : inspectorTarget.kind === 'node' ? '节点配置' : inspectorTarget.kind === 'area' ? 'Area 配置' : 'OSPF 域' }}</h3>
+          <h3 tabindex="-1">{{ inspectorTarget.kind === 'link' ? '链路配置' : inspectorTarget.kind === 'node' ? '节点配置' : inspectorTarget.kind === 'area' ? 'Area 配置' : 'OSPF 域' }}</h3>
           <p class="ospf-object-name">{{ inspectorTarget.kind === 'node' ? selectedNode?.name : inspectorTarget.kind === 'link' && selectedLink ? `${nodes.find(node => node.id === selectedLink!.from)?.name} ↔ ${nodes.find(node => node.id === selectedLink!.to)?.name}` : inspectorTarget.kind === 'area' ? `Area ${selectedAreaId}` : ospfDomainName }}</p>
           <small v-if="hasUnsavedDomainChanges" class="ospf-draft-badge">有未保存修改</small>
           <small v-else-if="storedDraft" class="ospf-draft-badge">草稿已保存，尚未应用</small>
@@ -1109,7 +973,7 @@ onBeforeUnmount(() => {
       <section v-if="selectedNode && showNodePanel" v-show="inspectorTarget.kind === 'node'"
         class="ospf-runtime ospf-inspector-runtime-summary" aria-label="当前节点运行态摘要">
         <button type="button" class="runtime-summary-card" @click="openRuntimeDetails('neighbors')"><strong>{{ hasSelectedRuntime ? selectedRuntime.neighbors : "—" }}</strong><span>邻居</span></button>
-        <button type="button" class="runtime-summary-card" @click="openRuntimeDetails('routes')"><strong>{{ hasSelectedRuntime ? selectedRuntime.routes : "—" }}</strong><span>OSPF 路由</span></button>
+        <button type="button" class="runtime-summary-card" @click="openRuntimeDetails('routes')"><strong>{{ selectedNode.health.counts?.routes ?? "—" }}</strong><span>OSPF 路由</span></button>
         <button type="button" class="runtime-summary-card" @click="openRuntimeDetails('areas')"><strong>{{ hasSelectedRuntime ? runtimeAreaCount : "未知" }}</strong><span>实际 Area</span></button>
         <p v-if="selectedRuntimeError" class="field-error ospf-runtime-error" role="alert">
           {{ selectedRuntimeError }}
@@ -1286,18 +1150,22 @@ onBeforeUnmount(() => {
           >
             <span class="ospf-node-main"
               ><strong>{{ node.name }}</strong
-              ><small>{{ node.routerId }} · {{ nodeConfigs[node.id]?.enabled ? '已启用' : '未启用' }}</small></span
+              ><small>{{ node.routerId }} · {{ !nodeConfigs[node.id] ? '未加入域' : nodeConfigs[node.id]?.enabled ? '已启用' : '已停用' }}</small></span
             ><span class="ospf-node-stats"
-              ><em :class="runtimeStateClass(node.v2)">v2 {{ node.v2 }}</em
-              ><em :class="runtimeStateClass(node.v3)">v3 {{ node.v3 }}</em
-              ><small v-if="runtimeLoadError || runtimeByNode[node.id]?.error">运行态获取失败</small>
-              <small v-else-if="runtimeByNode[node.id]">{{ node.neighbors }} 邻居 · {{ node.routes }} 路由</small>
-              <small v-else>暂无运行数据</small></span
-            >
+              ><template v-if="runtimeByNode[node.id]">
+                <em v-for="(version, key) in runtimeByNode[node.id]?.versions" :key="key" :class="version.tone">{{ key }} {{ version.label }}</em>
+              </template>
+              <small v-if="node.health.counts">{{ node.health.counts.neighbors }} 邻居 · {{ node.health.counts.routes ?? '—' }} 路由</small>
+              <small v-else>{{ node.health.label }}</small></span>
           </button>
         </div>
       </aside>
-      <section v-show="inspectorTarget.kind === 'node'" class="ospf-editor">
+      <section v-if="!selectedMember && inspectorTarget.kind === 'node' && selectedNode" class="ospf-join-member">
+        <h3>{{ selectedNode.name }} · 未加入本域</h3>
+        <p>加入后可设置 Router ID、协议版本和路由策略。也可以先创建链路，将两端加入草稿。确认应用后才会下发。</p>
+        <button class="primary-button" type="button" @click="joinDomain">加入本域并启用 OSPF</button>
+      </section>
+      <section v-if="selectedMember" v-show="inspectorTarget.kind === 'node'" class="ospf-editor">
         <div class="ospf-editor-head">
           <div>
             <h3>{{ selectedNode?.name }}</h3>
@@ -1393,7 +1261,7 @@ onBeforeUnmount(() => {
             <label class="field">重启等待（秒）<input v-model.number="protocolOptions.gracefulRestartTime" type="number" inputmode="numeric" min="1" placeholder="120" /></label>
           </div>
           <template v-if="inspectorTarget.kind === 'node'">
-            <div v-if="selectedMember" class="ospf-area-advanced">
+            <div class="ospf-area-advanced">
               <div class="ospf-subheading"><h4>当前节点的 Area</h4><button class="secondary-button compact-button" type="button" @click="addArea">＋ 添加 Area</button></div>
               <p class="field-hint">选项和前缀仅修改当前节点，删除 Area 会影响整个域。</p>
               <div v-for="area in configuredAreas" :key="area" class="ospf-area-card">
@@ -1403,7 +1271,6 @@ onBeforeUnmount(() => {
               <OspfVirtualLinks v-model="virtualLinks" @add="addVirtualLink" />
               <p class="field-hint">未填写的项目使用 BIRD 默认值。Networks、External 和 Stubnet 支持按 OSPFv2/v3 地址族填写 IPv4 或 IPv6 前缀。</p>
             </div>
-            <p v-else class="field-hint">请先为此节点启用 OSPF，再编辑 Area 和虚链路。</p>
           </template>
         </details>
       </section>
@@ -1434,7 +1301,7 @@ onBeforeUnmount(() => {
       :protocols="selectedRuntime.protocols"
       :error="selectedRuntimeError"
       @close="closeRuntimeDetails"
-      @select-node="selectNode(selectedNode ?? nodes[0]!)"
+      @select-node="showRuntimeNode"
     />
     <OspfPreviewDialog ref="previewDialog" :nodes="nodes" :configs="serverPreviewByNode" :diffs="previewDiffByNode"
       :validated="previewValidated" :error="previewError" @apply="prepareApplyDialog" />
@@ -1445,13 +1312,15 @@ onBeforeUnmount(() => {
       :pending="ospfActionPending === 'save'"
       :error="applyDialogError"
       :completed="applyCompleted"
+      :conflict="!!conflictError"
+      @compare="reviewConflict"
       @close="closeApplyDialog"
       @confirm="applyOspf"
       @retry="invalidatePreview(); closeApplyDialog(); saveOspf()"
     />
     <OspfRoutePathDialog
       v-if="pathStart"
-      :initial-node-id="pathStart" :nodes="nodes" :positions="nodePosition" :links="topologyLinks"
+      :initial-node-id="pathStart" :nodes="applied.nodes" :positions="nodePosition" :links="applied.links"
       @close="pathStart = null"
     />
   </section>

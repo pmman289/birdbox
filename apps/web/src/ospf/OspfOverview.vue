@@ -1,20 +1,11 @@
 <script setup lang="ts">
 import { computed, ref } from "vue";
 import UiIcon from "../shared/UiIcon.vue";
+import type { NodeHealth } from "./runtime-summary";
 
 interface DomainSummary {
   id: string;
   name: string;
-}
-
-interface NodeHealth {
-  id: string;
-  name: string;
-  v2: string;
-  v3: string;
-  neighbors: number;
-  routes: number;
-  error?: string | null;
 }
 
 const props = defineProps<{
@@ -40,7 +31,7 @@ const emit = defineEmits<{
   remove: [];
   retry: [];
   preview: [];
-  runtime: [];
+  runtime: [nodeId?: string];
   draft: [];
   save: [];
 } >();
@@ -55,25 +46,26 @@ function requestDomainChange(event: Event) {
 }
 
 const expanded = ref(false);
-const checkedNodes = computed(() => props.nodes.filter((node) =>
-  !node.error && ![node.v2, node.v3].includes("未检查"),
-));
-const warningCount = computed(() => props.nodes.filter((node) => node.error
-  || [node.v2, node.v3].some((state) => /未配置|down|idle|init|loading|error|timeout/i.test(state))).length);
-const neighborCount = computed(() => checkedNodes.value.reduce((total, node) => total + node.neighbors, 0));
-const routeCount = computed(() => checkedNodes.value.reduce((total, node) => total + node.routes, 0));
+const warnings = computed(() => props.nodes.filter(node => node.tone === "warn"));
+const warningCount = computed(() => warnings.value.length);
+const enabledNodes = computed(() => props.nodes.filter(node => node.tone !== "off"));
+const checkedNodes = computed(() => enabledNodes.value.filter(node => node.counts));
+const neighborCount = computed(() => checkedNodes.value.reduce((total, node) => total + (node.counts?.neighbors ?? 0), 0));
+const routeCount = computed(() => checkedNodes.value.some(node => node.counts?.routes != null)
+  ? checkedNodes.value.reduce((total, node) => total + (node.counts?.routes ?? 0), 0) : null);
 const hasRuntime = computed(() => props.ready && checkedNodes.value.length > 0);
 const runtimeNote = computed(() => {
   if (!hasRuntime.value) return "暂无运行数据";
-  if (checkedNodes.value.length < props.nodeCount) return `已统计 ${checkedNodes.value.length} / ${props.nodeCount} 个节点`;
+  if (checkedNodes.value.length < enabledNodes.value.length) return `已统计 ${checkedNodes.value.length} / ${enabledNodes.value.length} 个启用节点`;
   return null;
 });
 const statusLabel = computed(() => {
   if (props.loadingState === "loading") return "正在加载";
   if (props.loadingState === "error") return "加载失败";
   if (warningCount.value) return `${warningCount.value} 个节点需要关注`;
-  if (!props.nodeCount) return "等待添加节点";
-  if (checkedNodes.value.length < props.nodeCount) return "等待运行数据";
+  if (!props.nodes.length) return props.nodeCount ? "尚未应用" : "等待添加节点";
+  if (!enabledNodes.value.length) return "成员已停用";
+  if (enabledNodes.value.some(node => node.tone === "waiting")) return "等待采集运行态";
   return "运行正常";
 });
 const configLabel = computed(() => {
@@ -92,7 +84,7 @@ const configLabel = computed(() => {
         <p class="section-note">添加链路，选择两个端点，再配置接口和 Area。</p>
       </div>
       <div class="ospf-actions" :aria-busy="actionPending !== null">
-        <button class="secondary-button" type="button" aria-label="查看运行态" :disabled="!ready || !nodeCount" @click="emit('runtime')">
+        <button class="secondary-button" type="button" aria-label="查看运行态" :disabled="!ready || !nodes.length || actionPending !== null" @click="emit('runtime')">
           <UiIcon name="activity" :size="16" /><span>查看</span>运行态
         </button>
         <button class="secondary-button" type="button" :disabled="actionPending !== null || !ready || conflicted" @click="emit('draft')">
@@ -143,15 +135,15 @@ const configLabel = computed(() => {
     <div id="ospfHealth" class="ospf-health-grid" aria-label="OSPF 健康总览">
       <article class="ospf-health-card" :class="{ warning: warningCount > 0 || loadingState === 'error' }">
         <span><UiIcon name="activity" :size="16" />域状态</span>
-        <strong>{{ statusLabel }}</strong><small>{{ nodeCount }} 个节点 · {{ linkCount }} 条链路</small>
+        <strong>{{ statusLabel }}</strong><small>已生效 {{ nodes.length }} 个成员 · 启用 {{ enabledNodes.length }} 个</small>
       </article>
       <article class="ospf-health-card">
         <span><UiIcon name="network" :size="16" />邻居</span>
-        <strong>{{ hasRuntime ? neighborCount.toLocaleString("zh-CN") : "—" }}</strong><small>{{ runtimeNote ?? "当前运行态汇总" }}</small>
+        <strong>{{ hasRuntime ? neighborCount.toLocaleString("zh-CN") : "—" }}</strong><small>{{ runtimeNote ?? "已生效节点汇总" }}</small>
       </article>
       <article class="ospf-health-card">
         <span><UiIcon name="routes" :size="16" />OSPF 路由</span>
-        <strong>{{ hasRuntime ? routeCount.toLocaleString("zh-CN") : "—" }}</strong><small>{{ runtimeNote ?? "v2 / v3 合计" }}</small>
+        <strong>{{ hasRuntime && routeCount !== null ? routeCount.toLocaleString("zh-CN") : "—" }}</strong><small>{{ runtimeNote ?? "v2 / v3 合计" }}</small>
       </article>
       <article class="ospf-health-card" :class="{ warning: dirty || storedDraft }">
         <span><UiIcon name="layers" :size="16" />配置状态</span>
@@ -159,6 +151,14 @@ const configLabel = computed(() => {
         <small>{{ !ready ? "等待域数据" : dirty || storedDraft ? "预检后再应用" : domainId ? "与已保存配置一致" : "新建域" }}</small>
       </article>
     </div>
+    <section v-if="warnings.length" class="ospf-warning-list" aria-label="需要关注的 OSPF 节点">
+      <button v-for="node in warnings" :key="node.id" type="button" :disabled="actionPending !== null"
+        @click="emit('runtime', node.id)">
+        <strong>{{ node.name }}</strong>
+        <span>{{ node.reason }}</span>
+        <UiIcon name="next" :size="16" />
+      </button>
+    </section>
   </div>
 </template>
 

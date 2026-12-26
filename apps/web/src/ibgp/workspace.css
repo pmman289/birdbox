@@ -41,6 +41,22 @@
 .ibgp-pair-workspace > .protocol-help { margin: 0 0 16px; }
 .ibgp-domain-strip { grid-template-columns: minmax(0, 1.4fr) minmax(0, 1fr); width: 100%; }
 .ibgp-map-hint { min-height: 42px; }
+.ibgp-heading .ibgp-toolbar select { width: min(320px, 100%); max-width: 100%; }
+.ibgp-node { grid-template-columns: minmax(0, 1fr); line-height: 1.25; }
+.ibgp-node strong { font-size: 14px; }
+.ibgp-node small, .ibgp-node span { font-size: 12px; }
+.ibgp-node small { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.ibgp-node.ibgp-candidate { border-style: dashed; }
+.ibgp-node.ibgp-candidate > span:last-child { color: var(--muted); }
+.ibgp-node-detail { margin-top: 10px; color: var(--muted); display: flex; flex-wrap: wrap; gap: 4px 10px; align-items: baseline; font-size: 12px; line-height: 1.5; overflow-wrap: anywhere; }
+.ibgp-node-detail > strong { color: var(--ink); }
+.ibgp-node-detail > code { user-select: all; color: var(--ink-soft); }
+.ibgp-choice-list > button span, .ibgp-choice-list > button small { min-width: 0; overflow-wrap: anywhere; white-space: normal; }
+.ibgp-live-title { font-size: 12px; color: var(--ink-soft); font-weight: 600; }
+.ibgp-pair-status .ibgp-status { flex-wrap: wrap; }
+.ibgp-pair-status .ibgp-status code { color: var(--muted); font-size: 12px; }
+.ibgp-runtime-draft { display: flex; flex-wrap: wrap; gap: 4px 12px; padding: 8px 10px; border-radius: 6px; background: var(--surface-soft); font-size: 12px; line-height: 1.5; overflow-wrap: anywhere; }
+.ibgp-runtime-draft > strong { color: var(--amber); }
 .ibgp-touch-hint { display: none; }
 .ibgp-connection-panel .connection-bar { padding: 3px; }
 @media (max-width: 820px) {
@@ -53,7 +69,11 @@
   .ibgp-heading .section-note { display: none; }
   .ibgp-heading:not(:has(select)) { align-items: center; }
   .ibgp-heading .ibgp-toolbar:not(:has(select)) { width: auto; }
-  .ibgp-toolbar select { min-width: 100px; }
+  .ibgp-heading .ibgp-toolbar:has(select) { display: grid; width: 100%; grid-template-columns: 1fr auto 1fr; }
+  .ibgp-heading .ibgp-toolbar:has(select):not(:has(.text-danger-button)) { grid-template-columns: 1fr 1fr; }
+  .ibgp-heading .ibgp-toolbar select { grid-column: 1 / -1; min-width: 0; width: 100%; }
+  .ibgp-canvas-panel .ibgp-canvas { height: clamp(450px, 56svh, 550px); }
+  .ibgp-toolbar .text-danger-button { min-width: 62px; }
   .ibgp-toolbar button { padding-inline: 8px; font-size: 12px; }
   .ibgp-toolbar .text-danger-button { padding-inline: 4px; }
   .ibgp-map-actions button { font-size: 12px; padding-inline: 7px; }
@@ -65,6 +85,9 @@
   .ibgp-connection-panel .connection-bar .connection-hint { padding: 3px 32px 3px 7px; }
   .ibgp-connection-panel .connection-bar { padding: 6px; }
   .ibgp-pair-jump button { flex: 1; }
+}
+@media (max-width: 455px) {
+  .ibgp-canvas-panel .ibgp-domain-strip { grid-template-columns: minmax(0, 1fr); gap: 8px; }
 }
 @media (max-width: 369px) {
   .ibgp-toolbar .ui-icon, .ibgp-stage .protocol-step-number { display: none; }

@@ -11,7 +11,7 @@ import ConnectionBar from "../topology/ConnectionBar.vue";
 import TopologyConnector from "../topology/TopologyConnector.vue";
 import TopologyControls from "../topology/TopologyControls.vue";
 import { SECRET_PLACEHOLDER } from "@birdbox/contracts/credential-fields";
-import { useIbgpRuntime } from "./use-ibgp-runtime";
+import { appliedAdjacency, appliedSession, useIbgpRuntime } from "./use-ibgp-runtime";
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, useTemplateRef, watch } from "vue";
 
 import type { IbgpDomainListResponse, IbgpPreviewSide } from "@birdbox/contracts/api";
@@ -38,6 +38,7 @@ import ProtocolWorkflow from "../shared/ProtocolWorkflow.vue";
 import { insertFunction } from "../sessions/channel-policy";
 import PolicyActionDialog from "../sessions/PolicyActionDialog.vue";
 import { defaultBgpOptions, defaultChannel } from "../sessions/session-draft";
+import IbgpConflictComparison from "./IbgpConflictComparison.vue";
 import IbgpSessionSideEditor from "./IbgpSessionSideEditor.vue";
 
 const { dashboard } = useDashboardStore();
@@ -108,6 +109,7 @@ const { reviewed, pending: previewPending, error: previewError, sides: previewSi
 const previewValid = computed(() => reviewed.value?.valid ?? (previewError.value ? false : null));
 const { apply: applyReviewedDomain, remove: removeDomain, deploymentResult } = useIbgpChanges({
   saving, state: domainState, review,
+  dirty: () => draftDirty.value,
   draft: () => draft.value,
   selectedId: () => selectedDomainId.value,
   blocked: () => layoutSaving.value || !props.active,
@@ -145,8 +147,10 @@ watch(() => props.active, active => {
   }
 });
 
+const appliedDomain = computed(() => selectedDomainId.value ? storedDomain(selectedDomainId.value) : undefined);
+const liveAdjacency = computed(() => appliedAdjacency(appliedDomain.value, selectedAdjacency.value));
 const { refresh: refreshEndpoints, status: endpointStatus, pending: endpointsPending, failures: endpointFailures } =
-  useIbgpRuntime(() => props.active && !loading.value, selectedAdjacency);
+  useIbgpRuntime(() => props.active && !loading.value, liveAdjacency);
 
 const selectedPairSessions = computed(() => {
   const adjacency = selectedAdjacency.value;
@@ -200,6 +204,17 @@ const leftNode = computed(() =>
 const rightNode = computed(() =>
   nodes.value.find((node) => node.id === selectedAdjacency.value?.rightNodeId) ?? null,
 );
+const endpointRows = computed(() => (["left", "right"] as const).map(side => {
+  const live = appliedSession(appliedDomain.value?.id ?? "", liveAdjacency.value, currentInventory.value?.sessions ?? [], side);
+  const edited = selectedPairSessions.value[side];
+  const node = side === "left" ? leftNode.value : rightNode.value;
+  const notes: string[] = [];
+  if (edited && live) {
+    if (edited.protocolName !== live.protocolName) notes.push("协议名改为 " + (edited.protocolName || "空"));
+    if (edited.enabled !== live.enabled) notes.push(edited.enabled ? "启用会话" : "停用会话");
+  }
+  return { side, node, protocol: live?.protocolName, state: endpointStatus(live), changes: notes.join(" · ") };
+}));
 const selectedPreviewSides = computed(() =>
   previewSides.value.filter(
     (item) => item.session.managedBy?.adjacencyId === selectedAdjacencyId.value,
@@ -243,10 +258,9 @@ async function focusPairSide(side: "left" | "right"): Promise<void> {
   if ((workspace.value?.clientWidth ?? 0) < 1100) panel?.scrollIntoView({ block: "start" });
 }
 
-const configuredMemberCount = computed(() => {
-  const domain = draft.value;
-  return domain ? configuredDomain(domain, storedDomain(domain.id)).members.length : 0;
-});
+const configured = computed(() => draft.value ? configuredDomain(draft.value, appliedDomain.value) : null);
+const memberIds = computed(() => new Set(configured.value?.members.map(member => member.nodeId)));
+const configuredMemberCount = computed(() => memberIds.value.size);
 const workflowSteps = computed(() => [
   { id: "domain", title: "域与节点", detail: `${configuredMemberCount.value} 个成员 · AS${draft.value?.asn ?? '未设置'}` },
   { id: "connections", title: "连接与双端", detail: draft.value?.adjacencies.length ? `${draft.value.adjacencies.length} 条连接 · 分端编辑` : "在拓扑中选择端点 A 和端点 B" },
@@ -276,7 +290,17 @@ const {
   nodeId => void saveLayout(nodeId),
 );
 
+// Keep a full, selectable address outside the scaled canvas, including when
+// a node is located via the keyboard or the node selector.
+const inspectedNodeId = ref<string | null>(null);
+const inspectedNode = computed(() => {
+  const id = inspectedNodeId.value ?? firstNode.value ?? selectedNodeId.value;
+  return canvasNodes.value.find(node => node.id === id) ?? canvasNodes.value[0];
+});
+watch([draft, selectedNodeId, firstNode], () => { inspectedNodeId.value = null; });
+
 function locateNode(id: string): void {
+  inspectedNodeId.value = id;
   if (choosing.value) connection.choose(id);
   else focusPoint(position(id));
 }
@@ -382,12 +406,17 @@ function selectDomain(domainId: string, reload = false): void {
   if (!domain) return;
   if (domain.id === selectedDomainId.value && !reload) return;
   if (!confirmDiscardDraft()) return;
+  const sameDomain = selectedDomainId.value === domainId;
+  const keepPair = sameDomain ? domain.adjacencies.find(edge => edge.id === selectedAdjacencyId.value) : undefined;
   resetReview();
   selectedDomainId.value = domainId;
   draft.value = clone(domain);
   draft.value.members = canvasMembers(nodes.value, storedDomain(domain.id)?.members ?? domain.members);
-  const initial = domain.adjacencies[0];
-  selectedNodeId.value = initial?.leftNodeId ?? draft.value.members[0]?.nodeId ?? null;
+  // After applying a new connection, read both of its newly published
+  // endpoints. Picking the first edge would switch the user to another pair.
+  const initial = keepPair ?? domain.adjacencies[0];
+  selectedNodeId.value = keepPair && selectedNodeId.value === keepPair.rightNodeId
+    ? keepPair.rightNodeId : initial?.leftNodeId ?? draft.value.members[0]?.nodeId ?? null;
   selectedAdjacencyId.value = initial?.id ?? null;
   const authoritativeSessions = inventorySnapshot.value?.sessions
     ?? dashboard.value?.inventory.sessions
@@ -695,11 +724,8 @@ onBeforeUnmount(() => window.removeEventListener("beforeunload", beforeUnload));
       <p>库存已变化，当前双端草稿已保留。请读取最新配置，对比后重新预检。</p>
       <button class="secondary-button" type="button" :disabled="comparing" @click="compareLatest">{{ comparing ? "正在读取最新版本…" : "加载最新版本并对比" }}</button>
       <p v-if="comparisonError" class="form-error" role="alert">{{ comparisonError }}</p>
-      <template v-if="latestContext">
-        <p>本地：{{ draft?.name }} · {{ draft?.adjacencies.length }} 条邻接；最新：{{ comparedDomain?.name ?? '域已删除' }} · {{ comparedDomain?.adjacencies.length ?? 0 }} 条邻接</p>
-        <button class="secondary-button" type="button" @click="rebaseDraft(true)">采用最新配置</button>
-        <button class="secondary-button" type="button" @click="rebaseDraft(false)">保留本地草稿并重新预检</button>
-      </template>
+      <IbgpConflictComparison v-if="latestContext && configured" :pending="comparing" :local="configured"
+        :latest="comparedDomain" :sessions="sessionDrafts" :saved="latestContext.inventory.sessions" @rebase="rebaseDraft" />
     </section>
     <IbgpReviewDialog ref="reviewDialog" :reviewed="reviewed" :pending="previewPending" :error="previewError"
       :saving="saving" :conflict="conflict" @close="closeReview" @apply="applyReviewedDomain" />
@@ -752,7 +778,7 @@ onBeforeUnmount(() => window.removeEventListener("beforeunload", beforeUnload));
           <div class="panel-head">
             <div>
               <h3><UiIcon name="network" :size="18" />iBGP 拓扑</h3>
-              <small>{{ canvasNodes.length }} 个节点 · {{ draft.adjacencies.length }} 条连接</small>
+              <small>{{ canvasNodes.length }} 个可用节点 · {{ draft.adjacencies.length }} 条连接</small>
             </div>
             <div class="ibgp-map-actions">
               <button v-if="selectedDomainId" class="secondary-button" type="button" :disabled="layoutSaving" @click="saveLayout()">
@@ -788,14 +814,16 @@ onBeforeUnmount(() => window.removeEventListener("beforeunload", beforeUnload));
             </svg>
             <button v-for="node in canvasNodes" :key="node.id"
               class="ibgp-node" :data-topology-node="node.id"
-              :title="node.name + (choosing ? ' · 选择端点' : ' · 点击查看，拖动移位')"
+              :title="node.name + ' · ' + (node.address || '待设置 IGP 地址') + (choosing ? ' · 选择端点' : ' · 点击查看，拖动移位')"
               :class="{
                 selected: !choosing && selectedNodeId === node.id,
+                'ibgp-candidate': !memberIds.has(node.id),
                 'connect-source': choosing && firstNode === node.id,
                 'connect-target': choosing && firstNode !== node.id,
               }"
               type="button"
               :style="{ left: layoutForId(node.id).x + 'px', top: layoutForId(node.id).y + 'px' }"
+              @focus="inspectedNodeId = node.id"
               @pointerdown.stop="startDrag($event, node.id)" @pointermove.stop="dragNode"
               @pointerup.stop="stopDrag" @pointercancel.stop="stopDrag" @lostpointercapture.stop="stopDrag"
               @click="shouldSelect($event, node.id) && selectNode(node.id)">
@@ -803,13 +831,18 @@ onBeforeUnmount(() => window.removeEventListener("beforeunload", beforeUnload));
               <span v-else-if="secondNode === node.id" class="ibgp-node-endpoint-badge ibgp-node-endpoint-b">B</span>
               <strong>{{ node.name }}</strong>
               <small>{{ node.address || "待设置 IGP 地址" }}</small>
-              <span>{{ node.connectionCount }} 条连接</span>
+              <span>{{ memberIds.has(node.id) ? node.connectionCount + ' 条连接' : '未加入' }}</span>
             </button>
             <TopologyConnector :nodes="canvasNodes" :position="position" :offset="72" :half-height="34" :from="choosing ? firstNode : null"
               :disabled="!active || saving || !!dragging" @choose="connection.port" @connect="connection.connect" />
           </div>
           <TopologyControls :minimum="minimumScale" protocol="ibgp" :scale="scale" :nodes="canvasNodes" :choosing="choosing" :first="firstNode" :links="linkChoices"
             @zoom="zoom" @center="center" @locate="locateNode" @edit="selectEdge" />
+        </div>
+        <div v-if="inspectedNode" class="ibgp-node-detail" aria-live="polite">
+          <strong>{{ inspectedNode.name }}</strong>
+          <span>{{ memberIds.has(inspectedNode.id) ? '域成员' : '未加入' }}</span>
+          <code>{{ inspectedNode.address || '待设置 IGP 地址' }}</code>
         </div>
       </section>
 
@@ -824,11 +857,20 @@ onBeforeUnmount(() => window.removeEventListener("beforeunload", beforeUnload));
             <button class="text-danger-button" type="button" @click="removeConnection(selectedAdjacency)">移除连接</button>
           </div>
           <div class="ibgp-pair-status">
-            <span :class="['ibgp-status', endpointStatus(leftSession).tone]"><i />{{ leftNode?.name }}：{{ endpointStatus(leftSession).label }}</span>
-            <span :class="['ibgp-status', endpointStatus(rightSession).tone]"><i />{{ rightNode?.name }}：{{ endpointStatus(rightSession).label }}</span>
-            <button class="secondary-button compact-button" type="button" :disabled="endpointsPending" @click="refreshEndpoints">
+            <span class="ibgp-live-title">{{ liveAdjacency ? "已应用会话" : "新连接" }}</span>
+            <span v-for="row in endpointRows" :key="row.side" :class="['ibgp-status', row.state.tone]">
+              <i />{{ row.node?.name }} · {{ row.state.label }}<code v-if="row.protocol">{{ row.protocol }}</code>
+            </span>
+            <button class="secondary-button compact-button" type="button" :disabled="endpointsPending || !liveAdjacency?.enabled" @click="refreshEndpoints">
               {{ endpointsPending ? "正在读取" : "刷新双端状态" }}
             </button>
+          </div>
+          <div v-if="draftDirty || !liveAdjacency" class="ibgp-runtime-draft" role="status">
+            <strong>草稿尚未应用</strong>
+            <span v-if="liveAdjacency && selectedAdjacency.enabled !== liveAdjacency.enabled">{{ selectedAdjacency.enabled ? "将启用连接" : "将停用连接" }}</span>
+            <template v-for="row in endpointRows" :key="row.side">
+              <span v-if="row.changes">{{ row.node?.name }} · {{ row.changes }}</span>
+            </template>
           </div>
           <ul v-if="endpointFailures.length" class="ibgp-runtime-errors" aria-label="双端读取失败" role="status">
             <li v-for="item in endpointFailures" :key="item.nodeId">

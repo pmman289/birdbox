@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { ospfNeighborState } from "../../../../packages/contracts/src/ospf-neighbor.js";
 import { computed, nextTick, ref, watch } from "vue";
 
 import type {
@@ -51,7 +52,7 @@ watch(() => props.open, async (open) => {
       <div v-if="protocolDetails.length" class="ospf-runtime-protocol-status" aria-label="OSPF 实际协议状态"><details v-for="protocol in protocolDetails" :key="protocol.label"><summary>{{ protocol.label }} 协议 · {{ protocolState[protocol.data!.state] }}</summary><p v-if="protocol.data?.error" class="field-error">{{ protocol.data.error }}</p><pre>{{ protocol.data?.raw || '没有可用协议详情' }}</pre></details></div>
       <div v-if="error" class="ospf-runtime-drawer-error" role="alert">
         <span>{{ error }}</span>
-        <button class="secondary-button compact-button" type="button" @click="emit('select-node')">跳转到节点配置</button>
+        <button class="secondary-button compact-button" type="button" @click="dialog?.close(); emit('select-node')">跳转到节点配置</button>
       </div>
       <div v-if="kind === 'neighbors'" class="ospf-runtime-detail-body">
         <div v-if="neighbors.length === 0" class="route-dialog-state">{{ neighborDetailsUnavailable ? `运行状态显示 ${neighborCount} 个邻居，但当前实例未返回明细，请刷新服务后重试` : "当前没有邻居信息" }}</div>
@@ -62,7 +63,7 @@ watch(() => props.open, async (open) => {
               <tr v-for="(neighbor, index) in neighbors" :key="`${neighbor.version}-${neighbor.routerId}-${neighbor.address}-${index}`" role="row">
                 <td role="cell"><small aria-hidden="true">{{ columns[0] }}</small>{{ neighbor.version === 'ospfv2' ? 'OSPFv2' : 'OSPFv3' }}</td>
                 <td role="cell"><small aria-hidden="true">{{ columns[1] }}</small>{{ neighbor.routerId }}</td>
-                <td role="cell"><small aria-hidden="true">{{ columns[2] }}</small><span :class="neighbor.state.toLowerCase().startsWith('full') ? 'runtime-state-up' : 'runtime-state-warn'">{{ neighbor.state }}</span></td>
+                <td role="cell"><small aria-hidden="true">{{ columns[2] }}</small><span :class="ospfNeighborState(neighbor.state) !== 'pending' ? 'runtime-state-up' : 'runtime-state-warn'">{{ neighbor.state }}</span></td>
                 <td role="cell"><small aria-hidden="true">{{ columns[3] }}</small>{{ neighbor.interface }}</td>
                 <td role="cell"><small aria-hidden="true">{{ columns[4] }}</small>{{ neighbor.address }}</td>
                 <td role="cell"><small aria-hidden="true">{{ columns[5] }}</small>{{ neighbor.deadTime ?? '-' }}</td>

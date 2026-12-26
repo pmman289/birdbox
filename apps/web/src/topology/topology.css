@@ -39,7 +39,7 @@
 .connector-layer { position: absolute; inset: 0; z-index: 3; pointer-events: none; }
 .connector-port {
   display: grid; place-items: center; position: absolute; height: 28px; width: 28px; padding: 0;
-  transform: translate(-50%, -50%); pointer-events: auto; touch-action: none; cursor: crosshair;
+  transform: translate(-50%, -50%) scale(var(--topology-port-scale, 1)); pointer-events: auto; touch-action: none; cursor: crosshair;
   border-radius: 50%; border: 1px solid var(--accent-border); background: var(--surface); color: var(--accent);
   box-shadow: 0 2px 6px rgb(15 48 100 / 10%);
 }
@@ -47,7 +47,7 @@
 .connector-port:is(:hover, :focus-visible, .source, .target) {
   box-shadow: var(--focus-ring); background: var(--accent-action); border-color: var(--accent-action); color: white;
 }
-.connector-port.target { transform: translate(-50%, -50%) scale(1.15); }
+.connector-port.target { transform: translate(-50%, -50%) scale(calc(var(--topology-port-scale, 1) * 1.12)); }
 .connector-port:disabled { pointer-events: none; }
 .connector-wire { position: absolute; inset: 0; pointer-events: none; overflow: visible; stroke: var(--accent); }
 .connector-wire path { animation: wire-flow .6s linear infinite; }
@@ -77,6 +77,7 @@
   .topology-controls select { padding-inline: 4px; max-width: 106px; }
   .topology-zoom { gap: 0; }
   .connector-port { width: 34px; height: 34px; }
+  .topology-zoom button { width: 34px; height: 34px; }
   .connection-bar { position: relative; padding: 10px; }
   .connection-hint { width: 100%; padding: 4px 34px 4px 0; }
   .connection-bar button:has(b) { flex-basis: 68px; }

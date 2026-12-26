@@ -6,6 +6,7 @@ import type { IbgpDomain } from "@birdbox/contracts/inventory";
 import { api, ApiError } from "../shared/api-client";
 import { dispatchToast } from "../shared/events";
 import { needsReconciliation, reconcileDomain } from "../shared/reconcile-write";
+import { deleteIbgpPrompt } from "./domain-comparison";
 import { memberLayout } from "./domain-draft";
 import type { useIbgpDomainList } from "./use-ibgp-domain-list";
 import type { useIbgpReview } from "./use-ibgp-review";
@@ -20,6 +21,7 @@ interface ChangeOptions {
   draft: () => IbgpDomain | null;
   selectedId: () => string | null;
   blocked: () => boolean;
+  dirty: () => boolean;
   accept: (response: IbgpDomainListResponse, selectedId?: string) => void;
   saveLayout: () => Promise<void>;
   close: () => void;
@@ -126,7 +128,8 @@ export function useIbgpChanges(options: ChangeOptions) {
 
   async function remove() {
     const id = options.selectedId();
-    if (blocked() || !id || !window.confirm("删除该 iBGP 域及其全部双向会话？")) return;
+    const savedDomain = state.domains.value.find(item => item.id === id);
+    if (blocked() || !id || !savedDomain || !window.confirm(deleteIbgpPrompt(savedDomain, options.dirty()))) return;
     saving.value = true;
     state.error.value = "";
     deploymentResult.value = null;

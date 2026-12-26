@@ -14,6 +14,9 @@ export function useTopologyViewport(
   const position = (id: string) => projected.value.get(id) ?? { x: 0, y: 0 };
   const worldStyle = computed(() => ({
     width: TOPOLOGY_WIDTH + "px", height: TOPOLOGY_HEIGHT + "px",
+    // Preserve connector hit areas at common zoom levels. At extreme fit
+    // scales, cap the compensation so neighboring cards stay selectable.
+    "--topology-port-scale": Math.min(1.55, Math.max(1, 1 / scale.value)),
     transform: `translate(-50%, -50%) translate(${pan.value.x}px, ${pan.value.y}px) scale(${scale.value})`,
   }));
   let panning: { pointerId: number; x: number; y: number } | null = null;

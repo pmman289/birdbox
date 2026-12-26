@@ -87,10 +87,10 @@ async function open(page: Page, h = state()) {
     h.writes.push(body);
     if (route.request().method() === "DELETE") {
       h.live = h.saved = null;
-      return route.fulfill({ json: { inventoryRevision: ++h.revision } });
+      return route.fulfill({ json: { inventoryRevision: ++h.revision, inventory: { ospfDomains: [] } } });
     }
     h.saved = body;
-    return route.fulfill({ json: { domain: body, inventoryRevision: h.revision } });
+    return route.fulfill({ json: { domain: body, draft: true, inventoryRevision: h.revision } });
   });
   await page.route("**/api/ospf/render", route => route.fulfill({ json: { configs: [] } }));
   await page.route("**/api/ospf/preview", route => {
@@ -349,7 +349,9 @@ for (const applied of [true, false]) {
 }
 
 test("OSPF neighbor details keep a semantic table and wrap long IPv6 zones inside narrow cells", async ({ page }, info) => {
-  const h = await open(page);
+  const h = state();
+  h.live?.nodeConfigs[0]?.versions.push("ospfv3");
+  await open(page, h);
   await nav(page, "节点").click();
   const button = page.locator(".ospf-inspector-runtime-summary .runtime-summary-card").first();
   // The same remote Router ID on two physical interfaces is two adjacencies.
@@ -412,4 +414,90 @@ test("iBGP neighbor previews use opposite session overrides and the dialing rout
   await expect(left.locator(".ibgp-side-heading")).toContainText("fe80::22%uplink1");
   await right.getByLabel(/本端 BGP 地址/).fill("192.0.2.88");
   await expect(left.locator(".ibgp-side-heading")).toContainText("192.0.2.88");
+});
+
+test("OSPF 未入域节点先加入再编辑，已停用成员仍能修改并保存参数", async ({ page }) => {
+  const h = await open(page);
+  const spare = page.locator(".ospf-node-row").filter({ hasText: "Router spare" });
+  await spare.click();
+  const editor = page.locator(".ospf-editor");
+  await expect(editor).toHaveCount(0);
+  await expect(page.locator(".ospf-join-member")).toContainText("未加入本域");
+  await page.getByRole("button", { name: "加入本域并启用 OSPF" }).click();
+  await expect(editor.getByLabel("启用 OSPF")).toBeChecked();
+  await page.locator("#ospf-router-id").fill("192.0.2.240");
+  await editor.getByLabel("启用 OSPF").uncheck();
+  await page.locator("#ospf-router-id").fill("192.0.2.241");
+  await page.locator(".ospf-node-row").filter({ hasText: "Router local" }).click();
+  await spare.click();
+  await expect(page.locator("#ospf-router-id")).toHaveValue("192.0.2.241");
+  await expect(editor.getByLabel("启用 OSPF")).not.toBeChecked();
+  const submitted = await save(page, h);
+  expect(submitted.nodeConfigs.find(config => config.nodeId === "spare")).toMatchObject({
+    enabled: false, routerId: "192.0.2.241",
+  });
+});
+
+function divergingTopologies() {
+  const h = state();
+  const saved = sampleDomain();
+  const member = saved.nodeConfigs[0], link = saved.links[0];
+  if (!member || !link) throw new Error("Missing local fixture");
+  saved.nodeConfigs.push({ ...member, nodeId: "spare", routerId: "192.0.2.4" });
+  link.toNodeId = "spare";
+  link.remoteInterface = "draft-wan";
+  h.saved = saved;
+  return h;
+}
+
+test("OSPF 路径查询沿已生效的链路，忽略同一接口在草稿中的新对端", async ({ page }) => {
+  const calls: string[] = [];
+  await page.route("**/api/nodes/*/route-path?*", route => {
+    const url = new URL(route.request().url());
+    const nodeId = url.pathname.split("/").at(-2);
+    if (!nodeId) throw new Error("Missing path endpoint");
+    calls.push(nodeId);
+    const via = nodeId === "local";
+    return route.fulfill({ json: {
+      node: { id: nodeId }, target: url.searchParams.get("target"), reachable: true, error: null,
+      routes: [{ prefix: "192.0.2.200/32", summary: via ? "unicast" : "dev lo", details: "",
+        nextHops: [{ address: via ? "10.0.0.2" : null, interface: via ? "eth0" : "lo" }] }],
+    } });
+  });
+  const h = await open(page, divergingTopologies());
+  await page.getByRole("button", { name: "查询路径" }).click();
+  const dialog = page.locator(".ospf-path-dialog");
+  await expect(dialog).toContainText("已生效");
+  await expect(dialog.locator("option[value=spare]")).toHaveCount(0);
+  await dialog.locator("select").selectOption("local");
+  await dialog.locator("input").fill("192.0.2.200");
+  await dialog.locator("button[type=submit]").click();
+  await expect.poll(() => calls).toEqual(["local", "edge"]);
+  expect(h.writes).toHaveLength(0);
+  expect(h.errors).toEqual([]);
+});
+
+test("OSPF 库存移除草稿端点后对照关联接口，明确同意后才剔除并重验", async ({ page }) => {
+  const h = await open(page, divergingTopologies());
+  await nameField(page).fill("Preserve my edit");
+  await page.locator("#resourceWorkspaceTab").click();
+  h.nodes = h.dashboardNodes = managed.slice(0, 3);
+  h.dashboardRevision = ++h.revision;
+  await refreshResources(page);
+  await page.getByRole("button", { name: "加载最新版本并对比" }).click();
+  const missing = page.locator(".ospf-missing-members");
+  await expect(missing).toContainText("Router spare");
+  await expect(missing).toContainText("draft-wan");
+  const remove = () => page.getByRole("button", { name: "移除缺失节点和关联链路并重新预检" }).click();
+  expect(await confirmMessage(page, remove, false)).toContain("1 条关联链路");
+  await expect(missing).toBeVisible();
+  expect(h.previews).toHaveLength(0);
+  await confirmMessage(page, remove, true);
+  await expect(page.locator(".ospf-preview-dialog")).toBeVisible();
+  const preview = h.previews.at(-1);
+  expect(preview?.nodeConfigs.map(node => node.nodeId)).toEqual(["local", "edge", "standby"]);
+  expect(preview?.links.map(link => link.id)).toEqual(["backup"]);
+  expect(preview?.name).toBe("Preserve my edit");
+  expect(h.writes).toHaveLength(0);
+  expect(h.errors).toEqual([]);
 });

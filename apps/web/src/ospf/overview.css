@@ -92,3 +92,52 @@
   outline: 2px solid var(--accent); background: color-mix(in srgb, var(--accent) 9%, transparent);
 }
 .ospf-topology-node { z-index: 2; }
+
+.ospf-warning-list {
+  min-width: 0;
+  margin: -4px 0 0;
+  border: 1px solid color-mix(in srgb, var(--amber) 32%, var(--line));
+  border-radius: var(--radius);
+  overflow: auto;
+  max-height: 152px;
+}
+.ospf-warning-list button {
+  display: grid; grid-template-columns: minmax(110px, 22%) minmax(0, 1fr) 18px; gap: 6px 14px;
+  width: 100%; min-width: 0; min-height: 44px; align-items: center; text-align: left;
+  background: color-mix(in srgb, var(--amber) 4%, var(--surface));
+  border: none; color: var(--ink-soft); padding: 9px 14px; font-size: 13px; overflow-wrap: anywhere;
+}
+.ospf-warning-list button + button { border-top: 1px solid var(--line); }
+.ospf-warning-list button strong { color: var(--amber); }
+.ospf-warning-list button:is(:focus-visible, :hover) { background: var(--accent-soft); outline-offset: -2px; }
+.ospf-join-member {
+  display: grid; gap: 12px; padding: 16px; min-width: 0; background: var(--surface);
+  border-radius: var(--radius); color: var(--ink); overflow-wrap: anywhere;
+}
+.ospf-join-member h3, .ospf-join-member p { margin: 0; }
+.ospf-join-member p { font-size: 13px; line-height: 1.7; color: var(--muted); }
+.ospf-join-member button { justify-self: start; }
+.ospf-inspector-head h3:focus-visible { outline-offset: 2px; border-radius: 3px; }
+.ospf-topology-panel { container-type: inline-size; }
+.ospf-topology-panel h3 { white-space: nowrap; }
+@container (max-width: 495px) {
+  .ospf-topology-panel > .panel-head { flex-wrap: wrap; align-items: flex-start; row-gap: 10px; }
+  .ospf-topology-panel > .panel-head > div:first-child { width: 100%; }
+  .ospf-topology-panel .ospf-topology-actions {
+    display: grid; width: 100%; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) minmax(0, 1.2fr); gap: 6px;
+  }
+  .ospf-topology-panel .ospf-topology-actions > button { padding-inline: 2px; min-height: 38px; font-size: 12px; }
+}
+@media (max-width: 700px) {
+  .ospf-overview .ospf-domain-controls { display: grid; grid-template-columns: minmax(0, 1fr) auto auto; gap: 7px; }
+  .ospf-overview .ospf-domain-controls .ospf-domain-picker, .ospf-overview .ospf-action-help { grid-column: 1 / -1; }
+  .ospf-overview .ospf-edit-name { grid-column: 1; }
+  .ospf-overview .ospf-domain-picker select { width: 100%; padding-inline: 10px; }
+  .ospf-warning-list { max-height: 128px; }
+  .ospf-warning-list button { grid-template-columns: minmax(0, 1fr) 18px; font-size: 12px; gap: 2px 6px; padding: 8px 10px; }
+  .ospf-warning-list button svg { grid-row: 1 / 3; grid-column: 2; }
+}
+@media (max-width: 420px) {
+  .ospf-overview .ospf-domain-controls { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .ospf-overview .ospf-domain-controls .ospf-edit-name { grid-column: 1 / -1; }
+}

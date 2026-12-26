@@ -1,4 +1,5 @@
 import type { OspfProtocolRuntime, OspfRuntimeResult, OspfNeighborRuntime } from "../packages/contracts/src/api.js";
+import { representativeOspfState } from "../packages/contracts/src/ospf-neighbor.js";
 import type { ManagedNode } from "../packages/contracts/src/inventory.js";
 import { normalizeId, normalizeNode } from "./bird-normalize-common.js";
 import { parseRouteDetails } from "./bird-runtime-parser.js";
@@ -21,8 +22,7 @@ export function parseOspfSectionByTable(raw: string, protocolName: string): { st
   const states = rows
     .map((line) => line.trim().match(/^\S+\s+\d+\s+(\S+)/)?.[1] ?? "")
     .filter(Boolean);
-  const full = states.filter((value) => value.toLowerCase().startsWith("full")).length;
-  return { state: states[0] ?? null, neighbors: full || states.length };
+  return { state: representativeOspfState(states), neighbors: states.length };
 }
 
 export function parseOspfNeighborDetails(raw: string, protocolName: string, version: "ospfv2" | "ospfv3"): OspfNeighborRuntime[] {

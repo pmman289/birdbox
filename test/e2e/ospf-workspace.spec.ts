@@ -119,15 +119,19 @@ test("OSPF 桌面工作区覆盖拓扑、链路、策略、预览、详情和失
   await page.route("**/api/dashboard*", async (route) => await route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(dashboardPayload()) }));
   await page.route("**/api/ospf", async (route) => {
     if (route.request().method() === "GET") return route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ domains: [domain], layout: domain.layout, inventory }) });
-    return route.fulfill({ status: 201, contentType: "application/json", body: JSON.stringify({ domain, inventory, deployment: { applied: true, nodeIds: nodes.map((node) => node.id), nodes, sessions: [] }, events: [] }) });
+    const body = route.request().postDataJSON();
+    if (body.mode === "draft") return route.fulfill({ json: { domain: body, inventoryRevision: 1, draft: true } });
+    return route.fulfill({ status: 201, contentType: "application/json", body: JSON.stringify({ domain, inventory: { ...inventory, ospfDomains: [domain] }, inventoryRevision: 1, deployment: { applied: true, nodeIds: nodes.map((node) => node.id), nodes, sessions: [] }, events: [] }) });
   });
   await page.route("**/api/ospf/ospf_e2e", async (route) => {
-    if (route.request().method() === "PUT") return route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ domain, inventory, deployment: { applied: true, nodeIds: nodes.map((node) => node.id), nodes, sessions: [], nodeResults: nodes.map((node) => ({ nodeId: node.id, status: "success" })), transactionId: "tx_e2e" }, events: [] }) });
+    const body = route.request().postDataJSON();
+    if (body?.mode === "draft") return route.fulfill({ json: { domain: body, inventoryRevision: 1, draft: true } });
+    if (route.request().method() === "PUT") return route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ domain, inventory: { ...inventory, ospfDomains: [domain] }, inventoryRevision: 1, deployment: { applied: true, nodeIds: nodes.map((node) => node.id), nodes, sessions: [], nodeResults: nodes.map((node) => ({ nodeId: node.id, status: "success" })), transactionId: "tx_e2e" }, events: [] }) });
     return route.continue();
   });
   await page.route("**/api/ospf/*/runtime", async (route) => await route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(runtime) }));
   await page.route("**/api/ospf/preview", async (route) => await route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ valid: true, previewId: "preview_e2e", candidateHash: "hash_e2e", domain, configs: nodes.map((node) => ({ nodeId: node.id, config: `protocol ospf v2 ospf_e2e_v2 {\n  router id ${node.routerId};\n}`, validation: { ok: true, stdout: "", stderr: "" } })) }) }));
-  await page.route("**/api/ospf/layout", async (route) => await route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ layout: domain.layout, inventory }) }));
+  await page.route("**/api/ospf/layout", async (route) => await route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ layout: domain.layout, inventory, inventoryRevision: 1 }) }));
   await page.route("**/api/nodes/*/interfaces", async (route) => {
     const id = new URL(route.request().url()).pathname.split("/").at(-2) as NodeId;
     const interfaces: Record<NodeId, string[]> = { local: ["bbtest23", "eth0"], edge: ["bbtest23", "bbtest24"], core: ["bbtest34", "eth0"], backup: ["bbtest24"] };
@@ -509,7 +513,7 @@ test("OSPF 切换域独立恢复版本，移动节点不撤销预检，应用仅
     requests.push(route.request().postDataJSON());
     return route.fulfill({ json: reviewedOspfResponse() });
   });
-  await page.route("**/api/ospf/layout", route => route.fulfill({ json: route.request().postDataJSON() }));
+  await page.route("**/api/ospf/layout", route => route.fulfill({ json: { ...route.request().postDataJSON(), inventoryRevision: 9 } }));
   await authenticate(page);
   await openOspfWorkspace(page);
   const picker = page.locator(".ospf-domain-picker select");
@@ -817,7 +821,7 @@ test("OSPF 切域保留待确认和保存失败的位置，重试只发送拖动
       await held;
       return route.fulfill({ status: 503, json: { error: "保存位置失败" } });
     }
-    return route.fulfill({ json: payload });
+    return route.fulfill({ json: { ...payload, inventoryRevision: 1 } });
   });
   await authenticate(page);
   await openOspfWorkspace(page);

@@ -52,6 +52,15 @@ async function fixture(page: Page, disconnectedMember = false) {
       inventory.nodes.push({ ...inventory.nodes[0], id: 'spare', name: 'New Router', routerId: '192.0.2.33', igpAddress: '10.0.0.33' });
       saved.members.push({ nodeId: 'spare', address: '10.0.0.33' });
     },
+    changeBothEnds() {
+      revision++;
+      saved.asn = 64515;
+      saved.adjacencies[0].enabled = false;
+      sessions[0].protocolName = 'remote_left';
+      sessions[1].localPort = 5179;
+      sessions[1].bgp.password = 'PRIVATE_REMOTE';
+      sessions[1].bgp.raw = 'password "PRIVATE_SOURCE"';
+    },
     loseResponse() { failure = 'LOST_RESPONSE'; }, remoteChange() { revision++; saved.name = 'Remote Core'; }, fail() { failure = 'DEPLOYMENT_FAILED'; }, holdError() { held = true; failure = 'OLD_PREVIEW'; barrier = new Promise(r => { release = r; }); }, release() { held = false; failure = ''; release(); } };
 }
 const protocol = (page: Page, side = 0) => page.locator('.ibgp-side-editor').nth(side).locator('input[pattern]').first();
@@ -218,12 +227,23 @@ test('iBGP refreshes an existing domain on return and never polls disconnected c
   await page.getByRole('button', { name: '添加连接', exact: true }).click();
   await page.locator('.ibgp-node').filter({ hasText: 'E2E Router' }).click();
   await spare.click();
-  await expect.poll(() => reads.includes('spare')).toBe(true);
+  await expect(page.locator('.ibgp-pair-status .ibgp-status')).toHaveCount(2);
+  await expect(page.locator('.ibgp-pair-status .ibgp-status')).toHaveText([/尚未应用/, /尚未应用/]);
+  await expect(page.getByRole('button', { name: '刷新双端状态' })).toBeDisabled();
+  expect(reads).not.toContain('spare');
   await review(page);
   expect(h.previews.at(-1)).toMatchObject({ inventoryRevision: 2, adjacencies: [
     { id: 'pair' }, { leftNodeId: 'local', rightNodeId: 'spare' },
   ] });
   expect(h.writes).toHaveLength(0);
+  expect(reads).not.toContain('spare');
+  reads.length = 0;
+  await apply(page);
+  await expect.poll(() => reads.includes('spare')).toBe(true);
+  await expect.poll(() => reads.includes('local')).toBe(true);
+  await expect(page.locator('.ibgp-pair-status')).toContainText('New Router');
+  await expect(page.locator('.ibgp-pair-status')).not.toContainText('尚未应用');
+  expect(h.writes).toHaveLength(1);
   expect(h.errors).toEqual([]);
 });
 
@@ -308,9 +328,22 @@ test('iBGP 双端状态独立呈现，重试和停用草稿不会掩盖另一端
   await expect(states.nth(1)).toContainText('已建立');
   await expect(page.locator('.ibgp-runtime-errors')).toHaveCount(0);
   await page.locator('.pair-title label').filter({ hasText: '启用当前连接' }).click();
+  await protocol(page).fill('pending_name');
+  const note = page.locator('.ibgp-runtime-draft');
+  await expect(note).toContainText('将停用连接');
+  await expect(note).toContainText('pending_name');
+  await page.getByRole('button', { name: '刷新双端状态' }).click();
+  for (const [i, name] of ['core_0', 'core_1'].entries()) {
+    await expect(states.nth(i)).toContainText('已建立');
+    await expect(states.nth(i)).toContainText(name);
+  }
+  expect(h.writes).toHaveLength(0);
+  await review(page);
+  await apply(page);
   await expect(states.nth(0)).toContainText('已停用');
   await expect(states.nth(1)).toContainText('已停用');
-  expect(h.writes).toHaveLength(0);
+  await expect(note).toHaveCount(0);
+  expect(h.writes).toHaveLength(1);
   expect(h.errors).toEqual([]);
 });
 
@@ -387,4 +420,39 @@ test('iBGP 预检会恢复另一端的无效地址族并定位到具体输入框
   expect(h.previews).toHaveLength(0);
   expect(h.writes).toHaveLength(0);
   expect(h.errors).toHaveLength(0);
+});
+
+test('iBGP 同名同连接数的冲突对照显示 ASN、两端协议和端口，隐藏凭据与手写源', async ({ page }) => {
+  const h = await fixture(page);
+  await protocol(page).fill('pending_left');
+  h.changeBothEnds();
+  await page.getByRole('button', { name: /^保存域/ }).last().click();
+  await page.getByRole('button', { name: '加载最新版本并对比', exact: true }).click();
+  const comparison = page.getByRole('region', { name: 'iBGP 草稿与最新配置对比' });
+  await expect(comparison).toBeVisible();
+  const asn = comparison.locator('dl > div').filter({ hasText: '内部 ASN' });
+  await expect(asn).toContainText('64512');
+  await expect(asn).toContainText('64515');
+  const edge = comparison.locator('details').filter({ hasText: '邻接 pair' });
+  for (const text of ['已启用', '已停用', 'pending_left', 'remote_left', 'core_1', '5179']) {
+    await expect(edge).toContainText(text);
+  }
+  await expect(comparison).not.toContainText('PRIVATE_');
+  expect(h.writes).toHaveLength(0);
+  expect(h.errors).toEqual([]);
+});
+
+test('iBGP 删除核对已保存名称、会话范围和未保存草稿，取消后保留编辑', async ({ page }) => {
+  const h = await fixture(page);
+  await page.locator('#ibgpName').fill('Pending name');
+  let message = '';
+  page.once('dialog', async dialog => { message = dialog.message(); await dialog.dismiss(); });
+  await page.locator('.ibgp-toolbar').getByRole('button', { name: '删除', exact: true }).click();
+  expect(message).toContain('“Core”');
+  expect(message).toContain('2 个会话配置');
+  expect(message).toContain('未保存的本地修改');
+  expect(message).not.toContain('Pending name');
+  await expect(page.locator('#ibgpName')).toHaveValue('Pending name');
+  expect(h.writes).toHaveLength(0);
+  expect(h.errors).toEqual([]);
 });
