@@ -18,7 +18,6 @@ type Draft = Pick<OspfDomain, "id" | "name" | "nodeConfigs" | "links"> & {
 };
 type Operation = "draft" | "apply" | "delete";
 interface ChangeResult {
-  domain?: { id: string; name?: string };
   inventoryRevision: number;
   savedAt?: string;
   deployment?: DeploymentReport;
@@ -31,7 +30,6 @@ interface ChangeOptions {
   active: (id: string) => boolean;
   deletionPrompt: (id: string) => string | null;
   reviewed: () => Ticket | null;
-  accept: (id: string, result: Partial<ChangeResult>) => void;
   reload: (saved?: OspfDomainListResponse, preferActive?: boolean, commit?: OspfReadback) => Promise<boolean>;
   refreshDashboard: () => Promise<unknown>;
   onError: (error: unknown) => string;
@@ -92,7 +90,6 @@ export function useOspfChanges(options: ChangeOptions) {
     );
     if (lifetime.signal.aborted) return true;
     if (!saved) return false;
-    if (operation === "apply") options.accept(draft.id, {});
     if (!await options.reload(saved, operation === "apply")) return false;
     if (lifetime.signal.aborted) return true;
     open.value = false;
@@ -114,7 +111,6 @@ export function useOspfChanges(options: ChangeOptions) {
   }
 
   async function accept(operation: Operation, id: string, result: ChangeResult) {
-    if (operation !== "delete") options.accept(id, result);
     if (operation === "apply") {
       nodes.value = deploymentResults(nodes.value, result.deployment, "applied");
       completed.value = true;

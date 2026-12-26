@@ -69,9 +69,11 @@ const {
   flushLayout: () => flushLayout(),
   select(snapshot, preferActive) {
     hydrateLayout(snapshot);
-    const selected = snapshot.domains.find(item => item.id === ospfDomainId.value) ?? snapshot.domains[0];
+    // A newly saved draft keeps its local ID until a verified list contains it.
+    const wanted = ospfDomainId.value ?? draftDomainId.value;
+    const selected = snapshot.domains.find(item => item.id === wanted) ?? snapshot.domains[0];
     if (!selected) clearOspfDraft();
-    else selectOspfDomain(selected.id, preferActive && selected.id === ospfDomainId.value);
+    else selectOspfDomain(selected.id, preferActive && selected.id === wanted);
   },
 });
 const {
@@ -224,6 +226,7 @@ function resetConflict(): void {
 }
 async function compareOspfConflict(): Promise<void> {
   comparisonController?.abort();
+  conflictComparison.value = null;
   const controller = new AbortController();
   comparisonController = controller;
   const id = ospfDomainId.value ?? draftDomainId.value;
@@ -233,6 +236,7 @@ async function compareOspfConflict(): Promise<void> {
     if (controller.signal.aborted || id !== (ospfDomainId.value ?? draftDomainId.value)) return;
     if (!positiveInteger(snapshot.inventoryRevision)) throw new Error("未取得有效库存版本，请重新对比");
     conflictComparison.value = { snapshot, ...domainSelection(snapshot, id, true) };
+    conflictError.value = "已读取最新版本，请核对差异后选择要保留的内容。";
   } catch (error) {
     if (!controller.signal.aborted) conflictError.value = handleOspfError(error);
   } finally {
@@ -646,13 +650,6 @@ const {
   deletionPrompt: id => domainSnapshot.value
     ? deleteDomainPrompt(domainSnapshot.value, id, hasUnsavedDomainChanges.value) : null,
   reviewed: () => reviewed.value,
-  accept(id, result) {
-    ospfDomainId.value = result.domain?.id ?? id;
-    if (result.domain?.name) ospfDomainName.value = result.domain.name;
-    if (result.savedAt) draftSavedAt.value = result.savedAt;
-    if (result.inventoryRevision !== undefined) inventoryRevision.value = result.inventoryRevision;
-    savedDomainSignature.value = currentDomainSignature();
-  },
   reload: loadOspfDomains,
   refreshDashboard: () => loadDashboard(selectedNodeId.value || null, dashboard.value?.selectedPeer?.id ?? null),
   onError: handleOspfError,

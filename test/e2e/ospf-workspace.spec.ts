@@ -591,6 +591,33 @@ test("OSPF 保留内容相同的旧版草稿后切换域无需丢弃修改", asy
   await expect(picker).toHaveValue(domain.id);
 });
 
+test("OSPF 保存回执与读回草稿不符时保留本地编辑和离开确认", async ({ page }) => {
+  await page.route("**/api/dashboard*", route => route.fulfill({ json: dashboardPayload() }));
+  await page.route("**/api/ospf", route => route.fulfill({ json: {
+    inventoryRevision: 9, domains: [domain], layout: domain.layout, drafts: {},
+    inventory: { ...inventory, ospfDomains: [domain] },
+  } }));
+  await page.route("**/api/ospf/ospf_e2e", route => route.fulfill({ json: {
+    domain: { ...domain, ...route.request().postDataJSON() }, inventoryRevision: 9,
+    savedAt: "2026-01-21T12:00:00.008Z", draft: true, deployment: skippedDeployment,
+  } }));
+  await page.route("**/api/ospf/*/runtime", route => route.fulfill({ json: runtime }));
+  await page.route("**/api/nodes/*/interfaces", route => route.fulfill({ json: { interfaces: ["bbtest23"] } }));
+  await authenticate(page);
+  await openOspfWorkspace(page);
+  const name = page.locator(".ospf-domain-name");
+  await expect(name).toHaveValue(domain.name);
+  await name.fill("仅本地可见");
+  await page.getByRole("button", { name: "保存草稿", exact: true }).click();
+  await expect(page.locator(".ospf-conflict-panel")).toContainText("无法核对最新版本");
+  await expect(page.locator(".ospf-health-grid")).toContainText("有待应用修改");
+  const prompts: string[] = [];
+  page.on("dialog", async dialog => { prompts.push(dialog.message()); await dialog.dismiss(); });
+  await page.getByRole("button", { name: "新建域" }).click();
+  expect(prompts).toEqual([expect.stringContaining("未保存修改")]);
+  await expect(name).toHaveValue("仅本地可见");
+});
+
 test("OSPF 两个窗口并发保存时可对比生效配置和新草稿，保留本地编辑后重新预检", async ({ page, context }) => {
   const stamp = "2026-01-21T12:00:00.008Z";
   let draft: ReviewedOspfRequest | undefined;
@@ -638,6 +665,14 @@ test("OSPF 两个窗口并发保存时可对比生效配置和新草稿，保留
   await expect(comparison).toContainText("沿用最新生效配置");
   await expect(comparison).toContainText("********");
   await expect(comparison).not.toContainText("typed-in-window-one");
+  await page.route("**/api/ospf", route => route.fulfill({ json: { domains: [domain] } }), { times: 1 });
+  const retry = page.getByRole("button", { name: "加载最新版本并对比" });
+  await retry.click();
+  await expect(page.locator(".ospf-conflict-panel")).toContainText("未取得有效库存版本");
+  await expect(comparison).toHaveCount(0);
+  await retry.click();
+  await expect(comparison).toContainText("窗口二的草稿");
+  await expect(page.locator(".ospf-conflict-panel")).not.toContainText("未取得有效库存版本");
   await expect(page.locator(".ospf-domain-name")).toHaveValue("窗口一的编辑");
   await comparison.getByRole("button", { name: "保留草稿并重新预检" }).click();
   await expect(page.locator(".ospf-preview-dialog")).toBeVisible();
