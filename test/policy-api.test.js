@@ -35,6 +35,9 @@ for (const kind of ['functions', 'filters']) test(`${kind}: metadata-only update
  const h = await setupResourceApi(t);
  const created = await h.request('POST', `/api/${kind}`, accepted(await preview(h, kind, body(kind))));
  assert.equal(created.statusCode, 201, created.body);
+ const committed = await h.store.read();
+ assert.equal(created.json().inventoryRevision, h.store.revisionOf(committed));
+ assert.ok(Number.isSafeInteger(created.json().inventoryRevision));
  h.calls.length = 0;
  const metadata = await preview(h, kind, { ...created.json().resource, label: '仅修改备注' });
  assert.equal(metadata.valid, true);
@@ -99,3 +102,36 @@ for (const collection of ["defines", "functions"]) {
     assert.deepEqual((await h.store.read())[collection].map(item => item.id), ids);
   });
 }
+
+test("unterminated Function and Filter bodies are public input errors before staging", async t => {
+  const h = await setupResourceApi(t);
+  for (const kind of ["functions", "filters"]) {
+    const resource = body(kind);
+    resource.source = resource.source.slice(0, -1) + ' # literal }';
+    for (const path of ["/api/" + kind, "/api/" + kind + "/preview"]) {
+      const response = await h.request("POST", path, resource);
+      assert.equal(response.statusCode, 400, response.body);
+      assert.match(response.json().error, /缺少结束花括号/);
+    }
+    assert.deepEqual((await h.store.read())[kind], []);
+  }
+  assert.deepEqual(h.calls, []);
+});
+
+test("policy source credentials never leak through preview, receipt or editor and cannot be copied with masks", async t => {
+  const h = await setupResourceApi(t);
+  const source = '# password "fixture-policy"\n' + body("filters").source;
+  const p = await preview(h, "filters", { ...body("filters"), source });
+  assert.doesNotMatch(JSON.stringify(p), /fixture-policy/);
+  const created = await h.request("POST", "/api/filters", accepted(p));
+  assert.equal(created.statusCode, 201);
+  assert.doesNotMatch(created.body, /fixture-policy/);
+  assert.equal((await h.store.read()).filters[0].source, source);
+  const context = await h.request("GET", "/api/filters/editor-context?id=" + p.resource.id);
+  assert.doesNotMatch(context.body, /fixture-policy/);
+  const edited = await h.request("PUT", "/api/filters/" + p.resource.id, { ...context.json().resource, label: "New" });
+  assert.equal(edited.statusCode, 200);
+  assert.equal((await h.store.read()).filters[0].source, source);
+  const rejected = await h.request("POST", "/api/filters", { ...body("filters"), source: p.resource.source });
+  assert.equal(rejected.json().code, "CREDENTIAL_SOURCE_MISSING");
+});

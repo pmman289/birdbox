@@ -1,3 +1,5 @@
+import { createHash } from "node:crypto";
+import { ibgpNeighborAddress } from "../packages/contracts/src/ibgp-address.js";
 import { normalizeLayout } from "./topology-layout.js";
 import type {
   BgpSession,
@@ -27,6 +29,8 @@ function record(value: unknown, label: string): RecordValue {
 
 export function normalizeIbgpDomain(inputValue: unknown): IbgpDomain {
   const input = record(inputValue, "iBGP 域参数不能为空");
+  assertValidation(input.members === undefined || Array.isArray(input.members), "iBGP 域成员必须是数组");
+  assertValidation(input.adjacencies === undefined || Array.isArray(input.adjacencies), "iBGP 邻接必须是数组");
   const membersInput = Array.isArray(input.members) ? input.members : [];
   const members: IbgpMember[] = membersInput.map((value, index) => {
     const member = record(value, `iBGP 成员 ${index + 1}`);
@@ -79,6 +83,15 @@ export function normalizeIbgpDomain(inputValue: unknown): IbgpDomain {
   };
 }
 
+/** Preserve existing short IDs, including the suffix. Avoid truncating away
+ * the side or remote node when a user supplies a long but valid ID. */
+export function derivedIbgpId(base: string, suffix: string): string {
+  const full = base + suffix;
+  if (full.length <= 64) return full;
+  const digest = createHash("sha256").update(full).digest("hex").slice(0, 12);
+  return `${base.slice(0, 64 - suffix.length - digest.length - 1)}_${digest}${suffix}`;
+}
+
 function identifierPart(value: string, fallback: string): string {
   const normalized = value.toLowerCase().replace(/[^a-z0-9]+/g, "_").replace(/^_+|_+$/g, "");
   return (normalized || fallback.replace(/[^A-Za-z0-9_]/g, "_")).slice(0, 22) || "peer";
@@ -102,6 +115,7 @@ export function expandIbgpDomain(
   const members = new Map(domain.members.map((member) => [member.nodeId, member]));
   const nodeMap = new Map(nodes.map((node) => [node.id, node]));
   const existing = new Map(existingSessions.filter((session) => session.managedBy?.domainId === domain.id).map((session) => [session.id, session]));
+  const occupied = new Set(existingSessions.map((session) => `${session.nodeId}:${session.protocolName}`));
   const peers: Peer[] = [];
   const sessions: BgpSession[] = [];
   for (const adjacency of domain.adjacencies) {
@@ -110,8 +124,8 @@ export function expandIbgpDomain(
     assertValidation(left && right, `iBGP 邻接 ${adjacency.id} 成员不存在`);
     assertValidation(nodeMap.has(adjacency.leftNodeId) && nodeMap.has(adjacency.rightNodeId), `iBGP 邻接 ${adjacency.id} 节点不存在`);
     const sides = [
-      { side: "left" as const, local: left, remote: right, sessionId: adjacency.leftSessionId, peerId: `${adjacency.id}_peer_left` },
-      { side: "right" as const, local: right, remote: left, sessionId: adjacency.rightSessionId, peerId: `${adjacency.id}_peer_right` },
+      { side: "left" as const, local: left, remote: right, sessionId: adjacency.leftSessionId },
+      { side: "right" as const, local: right, remote: left, sessionId: adjacency.rightSessionId },
     ];
     const oldLeft = existing.get(adjacency.leftSessionId);
     const oldRight = existing.get(adjacency.rightSessionId);
@@ -121,35 +135,36 @@ export function expandIbgpDomain(
       assertValidation(localNode, "iBGP 成员节点不存在");
       assertValidation(remoteNode, "iBGP 对端节点不存在");
       const remoteSession = item.side === "left" ? oldRight : oldLeft;
+      const old = existing.get(item.sessionId);
+      const localAddress = old?.localAddress ?? item.local.address;
       const peer = {
-        id: item.peerId,
+        id: old?.peerId ?? derivedIbgpId(adjacency.id, `_peer_${item.side}`),
         nodeId: item.local.nodeId,
         name: peerName(domain, item.remote.nodeId),
-        address: item.remote.address,
+        address: ibgpNeighborAddress(remoteSession?.localAddress ?? item.remote.address, localAddress, old?.bgp.interface),
         asn: domain.asn,
-        port: normalizePort(
-          item.remote.nodeId === item.local.nodeId
-            ? null
-            : remoteSession?.localPort ?? nodeMap.get(item.remote.nodeId)?.listenPort,
-          "远端 BGP 端口",
-          179,
-        ),
+        port: normalizePort(remoteSession?.localPort ?? remoteNode.listenPort, "远端 BGP 端口", 179),
         managedBy: { kind: "ibgp-domain" as const, domainId: domain.id, adjacencyId: adjacency.id },
       } satisfies Peer;
-      const old = existing.get(item.sessionId);
       // Session templates include local addresses, policy and credentials. An
       // explicit ID must still refer to the same endpoint before we reuse it.
       assertValidation(
         !old || (old.nodeId === item.local.nodeId && old.managedBy?.adjacencyId === adjacency.id),
         `iBGP 会话 ${item.sessionId} 已属于其他节点或邻接，请为新端点使用独立的会话 ID`,
       );
+      let name = old?.protocolName ?? protocolName(domain, remoteNode);
+      if (!old && occupied.has(`${item.local.nodeId}:${name}`)) {
+        const suffix = createHash("sha256").update(item.sessionId).digest("hex").slice(0, 10);
+        name = derivedIbgpId(name, `_${suffix}`);
+      }
+      occupied.add(`${item.local.nodeId}:${name}`);
       const session = normalizeSession({
         ...(old ?? {}),
         id: item.sessionId,
         nodeId: item.local.nodeId,
         peerId: peer.id,
-        protocolName: old?.protocolName ?? protocolName(domain, remoteNode),
-        localAddress: old?.localAddress ?? item.local.address,
+        protocolName: name,
+        localAddress,
         localAsn: domain.asn,
         localPort: old?.localPort ?? localNode.listenPort,
         sessionType: "ibgp",
@@ -174,5 +189,5 @@ export function expandIbgpDomain(
 }
 
 export function makeIbgpAdjacencyId(domainId: string, leftNodeId: string, rightNodeId: string): string {
-  return normalizeId(`ibgp_${domainId}_${leftNodeId}_${rightNodeId}`.slice(0, 64), "iBGP 邻接 ID");
+  return normalizeId(derivedIbgpId(`ibgp_${domainId}_${leftNodeId}_${rightNodeId}`, ""), "iBGP 邻接 ID");
 }

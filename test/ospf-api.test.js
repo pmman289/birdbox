@@ -99,8 +99,36 @@ test('OSPF saved-only drafts can be resumed, applied or deleted without changing
  const response = await h.request('POST', '/api/ospf', { ...candidate(), mode: 'draft' }); assert.equal(response.statusCode, 200);
  const listed = (await h.request('GET', '/api/ospf')).json(); assert.ok(listed.drafts.core); assert.equal(listed.domains[0].id, 'core');
  assert.deepEqual(await h.store.read(), initial);
- assert.equal((await h.request('DELETE', '/api/ospf/core', { inventoryRevision: listed.inventoryRevision })).statusCode, 200);
+ assert.equal(response.json().savedAt, listed.drafts.core.savedAt);
+ const version = { inventoryRevision: listed.inventoryRevision, draftSavedAt: listed.drafts.core.savedAt };
+ const wrong = await h.request("DELETE", "/api/ospf/core", { ...version, draftOnly: false });
+ assert.equal(wrong.statusCode, 409);
+ assert.equal(wrong.json().code, "STATE_CONFLICT");
+ const removed = await h.request("DELETE", "/api/ospf/core", { ...version, draftOnly: true });
+ assert.equal(removed.statusCode, 200, removed.body);
+ assert.equal(removed.json().draft, true);
+ assert.equal(removed.json().deletedDraftId, "core");
+ assert.equal(removed.json().inventoryRevision, listed.inventoryRevision);
+ assert.deepEqual(removed.json().deployment, { applied: false, nodeIds: [], nodes: [], sessions: [] });
  assert.deepEqual(await h.store.readOspfDrafts(), {}); assert.equal(h.calls.length, 0); assert.deepEqual(await h.store.read(), initial);
+});
+
+test("draft-only deletion cannot remove an applied OSPF domain even at the current revision", async t => {
+ const h = await setupResourceApi(t);
+ const reviewed = await preview(h, candidate());
+ const created = await h.request("POST", "/api/ospf", accepted(reviewed));
+ assert.equal(created.statusCode, 201, created.body);
+ const version = { inventoryRevision: created.json().inventoryRevision };
+ const calls = h.calls.length;
+ const wrong = await h.request("DELETE", "/api/ospf/core", { ...version, draftOnly: true });
+ assert.equal(wrong.statusCode, 409);
+ assert.equal(wrong.json().code, "STATE_CONFLICT");
+ assert.equal(h.calls.length, calls);
+ assert.equal((await h.store.read()).ospfDomains[0].id, "core");
+ const removed = await h.request("DELETE", "/api/ospf/core", { ...version, draftOnly: false });
+ assert.equal(removed.statusCode, 200, removed.body);
+ assert.equal(removed.json().inventoryRevision, version.inventoryRevision + 1);
+ assert.equal(removed.json().deployment.applied, true);
 });
 
 test('OSPF saved draft credentials survive masked reload and bind to the reviewed candidate', async t => {

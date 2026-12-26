@@ -8,6 +8,7 @@ import { fail, isPublicError } from "./errors.js";
 import { configBundleForNode, findNode, staticValidationError } from "./inventory-domain.js";
 import type { NodeCommandResult } from "./node-executor.js";
 import { resourceNodeIds, uniqueNodeIds } from "./resource-impact.js";
+import { redactDiagnostic } from "./secret-redaction.js";
 import type { InventoryStore } from "./store.js";
 
 interface ConfigPreview {
@@ -54,9 +55,9 @@ export async function preflightDisabledResource(
   for (const nodeId of resourceNodeIds(probe, resource)) {
     const node = findNode(probe, nodeId);
     const bundle = configBundleForNode(probe, node);
-    const validation = await deploy.preflight(node, bundle, undefined, owners);
+    const validation = publicValidation(await deploy.preflight(node, bundle, undefined, owners));
     if (validation.ok) continue;
-    const detail = validation.stderr || validation.stdout;
+    const detail = redactDiagnostic(validation.stderr || validation.stdout);
     const label = "name" in resource ? resource.name : resource.label;
     const fallback = `${label} 的 BIRD 语法检查失败`;
     const message = collection === "staticProtocols" ? staticValidationError(bundle.main, detail, fallback) : detail || fallback;
@@ -76,27 +77,55 @@ export async function assertPreviewRevision(store: InventoryStore, revision: num
 const PREVIEW_CONCURRENCY = 8;
 
 async function previewNodes(
-  ids: string[], preview: (nodeId: string) => Promise<ConfigPreview>,
+  ids: string[], parent: AbortSignal | undefined, preview: (nodeId: string, signal: AbortSignal) => Promise<ConfigPreview>,
 ): Promise<ConfigPreview[]> {
+  parent?.throwIfAborted();
+  const group = new AbortController();
+  const signal = parent ? AbortSignal.any([parent, group.signal]) : group.signal;
   const nodeIds = uniqueNodeIds(ids);
   const results = new Array<ConfigPreview>(nodeIds.length);
   let next = 0;
   async function worker() {
-    while (next < nodeIds.length) {
+    while (!signal.aborted && next < nodeIds.length) {
       const index = next++;
-      results[index] = await preview(nodeIds[index]!);
+      try {
+        results[index] = await preview(nodeIds[index]!, signal);
+      } catch (error) {
+        // A broken draft invalidates the entire response. Stop submitting
+        // work, cancel active transfers and drain their locks before returning.
+        if (!signal.aborted) group.abort(error);
+        return;
+      }
     }
   }
   await Promise.all(Array.from({ length: Math.min(nodeIds.length, PREVIEW_CONCURRENCY) }, worker));
+  signal.throwIfAborted();
   return results;
+}
+
+/** Only the public result fields cross the review boundary. A malformed
+ * agent response cannot be treated as a successful syntax check. */
+export function publicValidation(result: NodeCommandResult): NodeCommandResult {
+  if (!result || typeof result.ok !== "boolean"
+    || (result.stdout != null && typeof result.stdout !== "string")
+    || (result.stderr != null && typeof result.stderr !== "string")) {
+    return { ok: false, stdout: "", stderr: "节点预检未返回有效结果", code: "NODE_PREFLIGHT_INVALID" };
+  }
+  return {
+    ok: result.ok, stdout: redactDiagnostic(result.stdout ?? ""), stderr: redactDiagnostic(result.stderr ?? ""),
+    ...(typeof result.code === "number" && { code: result.code }),
+    ...(typeof result.code === "string" && { code: redactDiagnostic(result.code) }),
+    ...(result.rollbackPrepared === true && { rollbackPrepared: true }),
+  };
 }
 
 export function createConfigPreflight({ store, deploymentService }: PreflightContext) {
   return async function previewConfigs(current: Inventory, candidate: Inventory, ids: string[], options: PreviewOptions): Promise<ConfigPreview[]> {
-    const { probe, signal } = options;
+    const { probe } = options;
+    options.signal?.throwIfAborted();
     const revision = store.revisionOf(current);
     const owners = new SshTargets(probe ?? candidate, current);
-    const configs = await previewNodes(ids, async nodeId => {
+    const configs = await previewNodes(ids, options.signal, async (nodeId, signal) => {
       signal?.throwIfAborted();
       const node = findNode(candidate, nodeId);
       const before = configBundleForNode(current, findNode(current, nodeId));
@@ -113,14 +142,15 @@ export function createConfigPreflight({ store, deploymentService }: PreflightCon
         try {
           for (const target of targets) {
             signal?.throwIfAborted();
-            validation = await deploymentService.preflight(node, target, signal, owners);
+            validation = publicValidation(await deploymentService.preflight(node, target, signal, owners));
+            signal.throwIfAborted();
             if (!validation.ok) break;
           }
         } catch (error) {
           signal?.throwIfAborted();
           validation = {
             ok: false, stdout: "", code: isPublicError(error) && error.code ? error.code : "NODE_PREFLIGHT_ERROR",
-            stderr: error instanceof Error ? error.message : "节点预检失败",
+            stderr: isPublicError(error) ? redactDiagnostic(error.message) : "节点预检失败",
           };
         }
       }
@@ -129,11 +159,18 @@ export function createConfigPreflight({ store, deploymentService }: PreflightCon
       const changes = configChanges(previousConfig, config, options.style);
       return { nodeId, nodeName: node.name, checked, config, previousConfig, changes, validation };
     });
-    await assertPreviewRevision(store, revision, signal);
+    await assertPreviewRevision(store, revision, options.signal);
     return configs;
   };
 }
 
 export function resourcePreview({ nodeId, config, changes, validation, checked }: ConfigPreview) {
   return { nodeId, config, diff: changes.unified, validation, checked };
+}
+
+/** A missing, duplicated or out-of-scope response cannot approve a change. */
+export function passedPreflight(scope: string[], results: Pick<ConfigPreview, "nodeId" | "validation">[]): boolean {
+  const ids = uniqueNodeIds(scope);
+  return ids.length === results.length
+    && results.every((result, i) => result.nodeId === ids[i] && result.validation.ok === true);
 }

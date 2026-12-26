@@ -227,7 +227,7 @@ export function demoInventory(fixture: unknown, snapshot?: unknown) {
       ...sourceSamples.filter((sample) => !inventory.sourcePolicies.some((existing) => existing.id === sample.id)),
     ],
   });
-  const ebgpPeers = [
+  const configuredPeers = [
     {
       id: "demo_ebgp_peer_a",
       nodeId: "core_a",
@@ -245,12 +245,17 @@ export function demoInventory(fixture: unknown, snapshot?: unknown) {
       port: 179,
     },
   ];
+  // Keep an IPv6 endpoint free for trying the new-session flow without editing a live example.
+  const ebgpPeers = [
+    ...configuredPeers,
+    { id: "demo_ebgp_v6", nodeId: "core_a", name: "IPv6 互联", address: "2001:db8:1::99", asn: 64516, port: 179 },
+  ];
   inventory = validateInventory({
     ...inventory,
     peers: [...inventory.peers, ...ebgpPeers.filter((p) => !inventory.peers.some((existing) => existing.id === p.id))],
     sessions: [
       ...inventory.sessions,
-      ...ebgpPeers
+      ...configuredPeers
         .map((p, i) => ({
           id: `demo_ebgp_session_${i}`,
           peerId: p.id,

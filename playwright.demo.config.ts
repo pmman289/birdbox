@@ -6,7 +6,8 @@ import live from "./playwright.static.config.js";
 export default defineConfig({
   ...live,
   outputDir: "artifacts/demo-browser",
-  testMatch: ["**/*-live.spec.ts", "**/static-demo.spec.ts"],
+  testIgnore: [],
+  testMatch: ["**/*-live.spec.ts", "**/static-demo.spec.ts", "**/manual-source-demo.spec.ts"],
   use: { actionTimeout: 15_000, screenshot: "only-on-failure", trace: "retain-on-failure" },
   quiet: true,
   metadata: { isolatedDemo: true },

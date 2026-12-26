@@ -1,4 +1,6 @@
-import type { PoolConnection, RowDataPacket } from "mysql2/promise";
+import type { RowDataPacket } from "mysql2/promise";
+import type { MySqlExecutor } from "./mysql-session.js";
+import { logger } from "./logger.js";
 import { codedError, type BirdboxError } from "./errors.js";
 
 interface TableMetadataRow extends RowDataPacket {
@@ -60,8 +62,6 @@ interface SchemaTableContract {
   uniqueIndexes: SchemaIndexContract[];
 }
 
-const CURRENT_SCHEMA_VERSION = 2;
-
 const SCHEMA_MIGRATIONS = [
   {
     version: 1,
@@ -104,6 +104,8 @@ const SCHEMA_MIGRATIONS = [
     ],
   },
 ];
+
+export const CURRENT_SCHEMA_VERSION = SCHEMA_MIGRATIONS.length;
 
 const MYSQL_TABLE_CONTRACTS: Record<string, SchemaTableContract> = {
   birdbox_schema_migrations: {
@@ -248,7 +250,7 @@ export function validateMySqlTableContract(tableName: string, metadata: MySqlTab
   }
 }
 
-async function verifyTable(connection: PoolConnection, tableName: string): Promise<void> {
+async function verifyTable(connection: MySqlExecutor, tableName: string): Promise<void> {
   const [tables] = await connection.execute<TableMetadataRow[]>(
     `
       SELECT ENGINE, TABLE_COLLATION
@@ -288,7 +290,7 @@ async function verifyTable(connection: PoolConnection, tableName: string): Promi
 
 /** Use the MySQL session holding the migration lock for all DDL and checks.
  * A broken connection then stops the migration as it releases the lock. */
-export async function migrateMySqlSchema(connection: PoolConnection): Promise<void> {
+export async function migrateMySqlSchema(connection: MySqlExecutor): Promise<void> {
   await connection.query(`
     CREATE TABLE IF NOT EXISTS birdbox_schema_migrations (
       version INT UNSIGNED NOT NULL PRIMARY KEY,
@@ -309,6 +311,9 @@ export async function migrateMySqlSchema(connection: PoolConnection): Promise<vo
     if (version > CURRENT_SCHEMA_VERSION) {
       throw codedError(409, "DATABASE_SCHEMA_TOO_NEW", "数据库由更新版本的 Birdbox 初始化，当前版本拒绝继续运行");
     }
+    if (version !== applied.size + 1) {
+      throw invalidSchema("birdbox_schema_migrations", "迁移记录重复或不连续，拒绝自动补写");
+    }
     const expected = migrationsByVersion.get(version);
     if (!expected || String(row.name) !== expected.name) {
       throw invalidSchema("birdbox_schema_migrations", `迁移 ${version} 与当前程序不匹配`);
@@ -326,5 +331,6 @@ export async function migrateMySqlSchema(connection: PoolConnection): Promise<vo
       "INSERT INTO birdbox_schema_migrations (version, name) VALUES (?, ?)",
       [migration.version, migration.name],
     );
+    logger.info("数据库迁移已完成", { version: migration.version, migration: migration.name });
   }
 }

@@ -11,7 +11,10 @@ import type {
 } from "@birdbox/contracts/inventory";
 import { resourceAppliesToNode } from "@birdbox/contracts/resource-scope";
 
+import { firstInvalidControl, revealSessionField, sessionControl } from "../sessions/session-fields";
+import { firstSessionProblem } from "../sessions/session-validation";
 import BgpOptionsEditor from "../sessions/BgpOptionsEditor.vue";
+import AddressFamilyTabs from "../sessions/AddressFamilyTabs.vue";
 import ChannelEditor from "../sessions/ChannelEditor.vue";
 
 const props = defineProps<{
@@ -38,21 +41,35 @@ const localAddress = computed({
   set: (value: string) => { model.value = { ...model.value, localAddress: value }; },
 });
 const activeFamily = ref<AddressFamily>("ipv4");
+const editor = ref<HTMLElement | null>(null);
+
+function firstProblem() {
+  if (!editor.value) return null;
+  const invalid = firstInvalidControl(editor.value);
+  const problem = invalid ? null : firstSessionProblem(model.value, props.peer);
+  if (!invalid && !problem) return null;
+  const target = problem ? sessionControl(editor.value, problem.field, problem.family) : invalid;
+  return {
+    message: props.nodeName + " · " + (problem?.message || invalid?.validationMessage || "请检查输入"),
+    reveal: () => revealSessionField(target, activeFamily),
+  };
+}
+defineExpose({ firstProblem });
 const formId = useId();
 const families = ["ipv4", "ipv6"] as const satisfies readonly AddressFamily[];
 const clusterInputId = computed(
   () => `ibgpCluster_${model.value.nodeId}_${model.value.id}`,
 );
 
-const visibleDefines = computed(() => {
-  const type = activeFamily.value === "ipv4" ? "cidr4" : "cidr6";
+function visibleDefines(family: AddressFamily) {
+  const type = family === "ipv4" ? "cidr4" : "cidr6";
   return props.defines.filter(
     (resource) =>
       resource.enabled &&
       resource.type === type &&
       resourceAppliesToNode(resource, model.value.nodeId),
   );
-});
+}
 
 const visibleFunctions = computed(() =>
   props.functions.filter(
@@ -73,11 +90,11 @@ const visibleFilters = computed(() =>
 </script>
 
 <template>
-  <section class="ibgp-side-editor" :data-node-id="model.nodeId" @input="emit('dirty')" @change="emit('dirty')">
+  <section ref="editor" class="ibgp-side-editor" :data-node-id="model.nodeId" @input="emit('dirty')" @change="emit('dirty')">
     <div class="subsection-head ibgp-side-heading">
       <div>
         <div class="ibgp-side-title"><span class="ibgp-side-label">{{ side === "left" ? "端点 A" : "端点 B" }}</span><h3>{{ nodeName }}</h3></div>
-        <span>连接到 {{ peer.name }} · {{ peer.address }}</span>
+        <span>连接到 {{ peer.name }} · {{ peer.address || "待设置 IGP 地址" }}</span>
       </div>
       <span class="status-pill unconfigured">iBGP</span>
     </div>
@@ -89,18 +106,9 @@ const visibleFilters = computed(() =>
           :id="`${formId}-protocol`"
           v-model.trim="model.protocolName"
           pattern="[A-Za-z_][A-Za-z0-9_]*"
+          required
           maxlength="48"
         />
-      </div>
-      <div class="field ibgp-transport-field">
-        <label :for="`${formId}-local-address`">本端 BGP 地址（IGP / Loopback）</label>
-        <input
-          :id="`${formId}-local-address`"
-          v-model.trim="localAddress"
-          placeholder="IPv4 或 IPv6 地址"
-          autocomplete="off"
-        />
-        <small class="field-hint">同域内使用该节点原地址的会话会同步更新。</small>
       </div>
       <div class="field">
         <label :for="`${formId}-port`">本地端口</label
@@ -108,9 +116,22 @@ const visibleFilters = computed(() =>
           :id="`${formId}-port`"
           v-model.number="model.localPort"
           type="number"
+          inputmode="numeric"
           min="1"
           max="65535"
+          required
         />
+      </div>
+      <div class="field full-width ibgp-transport-field">
+        <label :for="`${formId}-local-address`">本端 BGP 地址（IGP / Loopback）</label>
+        <input
+          :id="`${formId}-local-address`"
+          v-model.trim="localAddress"
+          placeholder="IPv4 或 IPv6 地址"
+          autocomplete="off"
+          :aria-describedby="`${formId}-address-hint`"
+        />
+        <small :id="`${formId}-address-hint`" class="field-hint">同域内使用该节点原地址的会话会同步更新。</small>
       </div>
       <label class="compact-toggle"
         ><span>将对端作为 RR Client</span
@@ -118,37 +139,20 @@ const visibleFilters = computed(() =>
           aria-hidden="true"
         ></i
       ></label>
-      <div class="field full-width">
+      <div class="field">
         <label :for="clusterInputId">本端 RR Cluster ID</label
         ><input
           :id="clusterInputId"
           v-model.trim="model.bgp.rrClusterId"
-          placeholder="可选；同一 RR 集群通常保持一致"
+          placeholder="可选，同一集群保持一致"
         />
       </div>
     </div>
 
     <BgpOptionsEditor v-model="model.bgp" session-type="ibgp" />
 
-    <div class="channel-editors ibgp-channel-editors">
-      <nav class="afi-tabs" role="tablist" :aria-label="`${nodeName} Address Family`">
-        <button
-          v-for="family in families"
-          :key="family"
-          class="afi-tab"
-          :class="{
-            active: activeFamily === family,
-            disabled: !model.channels[family].enabled,
-          }"
-          type="button"
-          role="tab"
-          :aria-selected="activeFamily === family"
-          @click="activeFamily = family"
-        >
-          {{ family === "ipv4" ? "IPv4" : "IPv6" }}
-          <span>{{ model.channels[family].enabled ? "开启" : "关闭" }}</span>
-        </button>
-      </nav>
+    <div class="channel-editors ibgp-channel-editors" data-field="channels" tabindex="-1">
+      <AddressFamilyTabs v-model="activeFamily" :id-prefix="formId" :channels="model.channels" :label="nodeName + ' Address Family'" />
       <ChannelEditor
         v-for="family in families"
         :key="family"
@@ -158,7 +162,8 @@ const visibleFilters = computed(() =>
         :bgp="model.bgp"
         :functions="visibleFunctions"
         :filters="visibleFilters"
-        :defines="visibleDefines"
+        :defines="visibleDefines(family)"
+        :id-prefix="formId"
         :active="activeFamily === family"
         compact-policies
         @open-policy-action="

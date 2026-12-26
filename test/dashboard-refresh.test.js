@@ -7,7 +7,8 @@ import {
   editorSessionSnapshot, runtimeDashboardSnapshot, sessionProtocolEnabledSnapshot,
 } from "../apps/web/src/dashboard/session-control-state.ts";
 import {
-  clearDashboard, loadDashboard, refreshDashboardRuntime, setDashboardSnapshot, useDashboardStore,
+  adoptDashboardSnapshot, clearDashboard, loadDashboard, readDashboardSnapshot,
+  refreshDashboardRuntime, setDashboardSnapshot, useDashboardStore,
 } from "../apps/web/src/dashboard/dashboard-store.ts";
 
 function initial() {
@@ -20,10 +21,18 @@ function initial() {
   ];
   const protocol = { name: "ext", configured: true, established: true, disabled: false, imported: 14, state: "Established" };
   const peer = { id: "p", nodeId: "one", session, protocol };
-  const inventory = { nodes, sessions };
+  const collections = {
+    defines: [], functions: [], filters: [], rpki: [], staticProtocols: [],
+    directProtocols: [], kernelProtocols: [], pipeProtocols: [], sourcePolicies: [],
+  };
+  const inventory = {
+    version: 31, ...collections, nodes, sessions, peers: [peer], ospfDomains: [], ibgpDomains: [], ospfLayout: {},
+  };
   const runtime = { nodeId: "one", reachable: true, bird2: true, protocols: [protocol, { ...protocol, name: "internal" }] };
   const other = { ...runtime, nodeId: "two", protocols: [protocol] };
   const dashboard = {
+    ...collections, inventoryRevision: 1, selection: { nodeId: "one", peerId: "p" },
+    config: "", events: [], cidrDefines: { ipv4: [], ipv6: [] },
     node: nodes[0], inventory, selectedPeer: peer, peers: [peer], runtime, established: true,
     health: summarizeInventoryHealth(inventory, [runtime, other]),
   };
@@ -129,4 +138,133 @@ test("concurrent dashboards only share unfinished inspections from the same revi
   assert.equal(reads(), 2);
   assert.equal((await h.request("GET", "/api/dashboard")).statusCode, 200);
   assert.equal(reads(), 3);
+});
+
+test("a background health read merges with the latest live snapshot and never crosses revision boundaries", async t => {
+  const { dashboard, response } = initial();
+  const { refreshOtherNodeHealth } = await import("../apps/web/src/dashboard/dashboard-store.ts");
+  const original = globalThis.window;
+  globalThis.window = Object.assign(new EventTarget(), { setTimeout, clearTimeout });
+  t.after(() => { clearDashboard(); globalThis.window = original; });
+  const pending = [];
+  t.mock.method(globalThis, "fetch", (url, { signal }) => new Promise(resolve => pending.push({ url, signal, resolve })));
+  const partial = {
+    ...dashboard, inventoryRevision: 4, healthScope: "selected",
+    health: summarizeInventoryHealth({ ...dashboard.inventory, nodes: [dashboard.node] }, [dashboard.runtime]),
+  };
+  const store = useDashboardStore();
+  const open = loadDashboard("one", "p");
+  assert.match(pending[0].url, /health=selected/);
+  pending[0].resolve(Response.json(partial));
+  await open;
+  assert.equal(store.healthLoading.value, true);
+  assert.equal(pending[1].url, "/api/nodes/health?exclude=one");
+  const live = refreshDashboardRuntime();
+  pending[1].resolve(Response.json({ inventoryRevision: 4, nodeStatuses: dashboard.health.nodeStatuses.slice(1) }));
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(store.dashboard.value.health.totalNodes, 2);
+  assert.equal(store.dashboard.value.healthScope, undefined);
+  pending[2].resolve(Response.json({ ...response, inventoryRevision: 4 }));
+  await live;
+  assert.equal(store.dashboard.value.config, "live");
+  assert.equal(store.dashboard.value.health.totalNodes, 2);
+  const outdated = refreshOtherNodeHealth();
+  pending[3].resolve(Response.json({ inventoryRevision: 6, nodeStatuses: [] }));
+  await outdated;
+  assert.equal(store.inventoryChanged.value, true);
+  const mismatched = refreshDashboardRuntime();
+  pending[4].resolve(Response.json({ ...response, inventoryRevision: 6, config: "mismatch" }));
+  await mismatched;
+  assert.equal(store.dashboard.value.config, "live");
+  clearDashboard();
+  assert.equal(store.inventoryChanged.value, false);
+  assert.equal(store.healthError.value, "");
+});
+
+test("invalid success bodies never replace the active dashboard or dismiss a revision warning", async t => {
+  const { dashboard } = initial();
+  const previous = globalThis.window;
+  globalThis.window = Object.assign(new EventTarget(), { setTimeout, clearTimeout });
+  t.after(() => { clearDashboard(); globalThis.window = previous; });
+  setDashboardSnapshot(dashboard);
+  const store = useDashboardStore();
+  const generation = store.loadGeneration.value;
+  store.inventoryChanged.value = true;
+  let body;
+  t.mock.method(globalThis, "fetch", async () => Response.json(body));
+  for (body of [{}, null, { ...dashboard, peers: null }, { ...dashboard, health: {} },
+    { ...dashboard, selection: { nodeId: "other", peerId: "p" } },
+    { ...dashboard, inventory: { ...dashboard.inventory, sessions: [null] } }]) {
+    await assert.rejects(loadDashboard(), /控制器/);
+    assert.equal(store.dashboard.value, dashboard);
+    assert.equal(store.inventoryChanged.value, true);
+    assert.equal(store.loadGeneration.value, generation);
+    assert.equal(store.loading.value, false);
+  }
+  body = {};
+  await assert.rejects(refreshDashboardRuntime(), /运行信息/);
+  assert.equal(store.dashboard.value, dashboard);
+});
+
+test("reviewing a peer never publishes its dashboard before confirmation or across generations", async t => {
+  const { dashboard } = initial();
+  const previous = globalThis.window;
+  globalThis.window = Object.assign(new EventTarget(), { setTimeout, clearTimeout });
+  t.after(() => { clearDashboard(); globalThis.window = previous; });
+  setDashboardSnapshot(dashboard);
+  const store = useDashboardStore();
+  const generation = store.loadGeneration.value;
+  store.inventoryChanged.value = true;
+  t.mock.method(globalThis, "fetch", async url => {
+    assert.equal(url, "/api/dashboard?health=selected&nodeId=one&peerId=p");
+    return Response.json({ ...dashboard, inventoryRevision: 2, config: "new" });
+  });
+  const compared = await readDashboardSnapshot("one", "p");
+  assert.equal(store.dashboard.value, dashboard);
+  assert.equal(store.inventoryChanged.value, true);
+  assert.equal(adoptDashboardSnapshot(compared, generation), true);
+  assert.equal(store.dashboard.value.config, "new");
+  assert.equal(store.inventoryChanged.value, false);
+  assert.equal(store.loadGeneration.value, generation + 1);
+  assert.equal(adoptDashboardSnapshot(dashboard, generation + 1), false);
+  assert.equal(adoptDashboardSnapshot(compared, generation), false);
+  clearDashboard();
+  setDashboardSnapshot(dashboard);
+  assert.equal(adoptDashboardSnapshot(compared, generation + 1), false);
+  assert.equal(store.dashboard.value, dashboard);
+});
+
+test("a replacement Peer cannot take over an edited draft, including edits made after an earlier discard confirmation", async t => {
+  const previous = globalThis.window;
+  globalThis.window = Object.assign(new EventTarget(), { setTimeout, clearTimeout });
+  t.after(() => { clearDashboard(); globalThis.window = previous; });
+  const { dashboard } = initial();
+  const store = useDashboardStore();
+  setDashboardSnapshot(dashboard);
+  const generation = store.loadGeneration.value;
+  const replacement = structuredClone(dashboard);
+  replacement.inventoryRevision++;
+  replacement.selection.peerId = "other";
+  replacement.selectedPeer = { id: "other", nodeId: "one", session: null, protocol: null };
+  replacement.peers = [replacement.selectedPeer];
+  replacement.inventory.peers = replacement.peers;
+  replacement.inventory.sessions = [];
+  const first = Symbol("approved");
+  store.selectionLock.value = first;
+  let finish;
+  const input = new Promise(resolve => { finish = resolve; });
+  t.mock.method(globalThis, "fetch", async () => { await input; return Response.json(replacement); });
+  const pending = loadDashboard("one", "other", first);
+  store.selectionLock.value = Symbol("later edits");
+  finish();
+  assert.equal(await pending, null);
+  assert.equal(store.dashboard.value, dashboard);
+  assert.equal(store.loadGeneration.value, generation);
+  assert.equal(store.inventoryChanged.value, true);
+  assert.equal(store.selectionLost.value, true);
+  assert.equal(await loadDashboard("one", "p"), null);
+  assert.equal(adoptDashboardSnapshot(replacement, generation), false);
+  assert.deepEqual(await loadDashboard("one", "p", store.selectionLock.value), replacement);
+  assert.equal(store.selectionLost.value, false);
+  assert.equal(store.inventoryChanged.value, false);
 });

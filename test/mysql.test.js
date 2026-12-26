@@ -282,3 +282,183 @@ test("MySQL HTTP deployment rolls back a node failure and confirms a lost commit
   assert.equal((await save()).statusCode, 409);
   assert.equal(h.calls.length, 0);
 });
+
+test("MySQL audit keyset pagination is literal and precise above Number.MAX_SAFE_INTEGER", {
+  skip: !mysqlUrl,
+}, async t => {
+  const { appendAuditEvent, listAuditPage } = await import("../src/mysql-audit.js");
+  const db = await openDatabase(t);
+  // Shadow the table only on this connection. The test never writes to or
+  // advances the auto-increment counter of the ordinary audit table.
+  const connection = await db.pool.getConnection();
+  try {
+    const [[definition]] = await connection.query("SHOW CREATE TABLE birdbox_audit_events");
+    assert.match(definition["Create Table"], /^CREATE TABLE /);
+    await connection.query(definition["Create Table"].replace(/^CREATE TABLE /, "CREATE TEMPORARY TABLE "));
+    await connection.query("ALTER TABLE birdbox_audit_events AUTO_INCREMENT = 9007199254740993");
+    const write = (requestId, path, actor = "admin") => appendAuditEvent(connection, {
+      occurredAt: "2026-12-25T00:00:00.000Z", requestId, actor, method: "POST", path, status: 200, outcome: "success",
+      remoteAddress: null, userAgent: null, detail: "done",
+    });
+    await write("req-1", "/api/edge_%!");
+    await write("req-2", "/api/edgeXabc!");
+    await write("req-3", "/api/edge_%!", "anonymous");
+    await write("req-Edge_%!", "/api/other");
+    const query = { limit: 1, actor: "admin", outcome: "success", search: "EDGE_%!" };
+    const first = await listAuditPage(connection, query);
+    assert.deepEqual(first.events.map(item => item.id), ["9007199254740996"]);
+    assert.equal(first.events[0].detail, "done");
+    assert.equal(first.nextBefore, "9007199254740996");
+    await write("req-4", "/api/edge_%!");
+    const second = await listAuditPage(connection, { ...query, before: first.nextBefore });
+    assert.deepEqual(second.events.map(item => item.id), ["9007199254740993"]);
+    assert.equal(second.nextBefore, null);
+    assert.deepEqual(await listAuditPage(connection, { ...query, before: "9007199254740993" }), { events: [], nextBefore: null });
+    const rejected = {
+      occurredAt: "2026-12-25T00:00:00.000Z", requestId: "rejected", actor: "admin", method: "POST",
+      path: "/api/ospf/preview", status: 200, outcome: "error", result: "preflight_failed",
+      remoteAddress: null, userAgent: null, detail: null,
+    };
+    const committed = { ...rejected, path: "/api/ospf", action: "apply_ospf", result: "cleanup_pending",
+      requestId: "committed", status: 503, detail: "HTTP 503" };
+    await appendAuditEvent(connection, rejected);
+    await appendAuditEvent(connection, committed);
+    const failed = await listAuditPage(connection, { outcome: "error", limit: 25 });
+    assert.deepEqual(failed.events, [
+      { ...committed, id: "9007199254740999" }, { ...rejected, id: "9007199254740998" },
+    ]);
+    assert.equal(failed.nextBefore, null);
+  } finally {
+    connection.destroy(); // Releases only this session's temporary table.
+  }
+});
+
+test("MySQL concurrent initializers archive the original revision atomically and reject a reused backup key", {
+  skip: !mysqlUrl,
+}, async t => {
+  const { migrationArchiveKey } = await import("../src/inventory-migrations.js");
+  const database = await openDatabase(t);
+  const key = `it_upgrade_${process.pid}_${Date.now()}`;
+  const conflicting = key + "_alt";
+  const archive = migrationArchiveKey(key, 1);
+  const occupied = migrationArchiveKey(conflicting, 1);
+  const scalar = key + "_scalar";
+  const keys = [key, conflicting, archive, occupied, scalar];
+  const createStore = stateKey => new InventoryStore({
+    database, dataDir: "/unused", nodesPath: "/unused/nodes.json", legacySessionPath: "/unused/session.json", stateKey,
+  });
+  const original = {
+    version: 28,
+    nodes: [{ id: "old", name: "路由器", routerId: "192.0.2.4", transport: "agent", deploymentMode: "include" }],
+    peers: [], sessions: [], defines: [], directProtocols: [], kernelProtocols: [],
+  };
+  try {
+    await database.createState(key, original);
+    const states = await Promise.all(Array.from({ length: 4 }, () => createStore(key).read()));
+    assert.ok(states.every(state => state.version === 31 && state.nodes[0].name === "路由器"));
+    assert.deepEqual(await database.readState(archive), { revision: 1, value: original });
+    assert.equal((await database.readState(key)).revision, 2);
+    await createStore(key).initialize();
+    assert.equal((await database.readState(key)).revision, 2);
+
+    // The archive sorts after the primary row. A duplicate insert must undo
+    // the preceding UPDATE and leave both existing records byte-for-byte intact.
+    await database.createState(conflicting, original);
+    const saved = await database.createState(occupied, { preserved: true });
+    await assert.rejects(createStore(conflicting).initialize(), { code: "INVENTORY_ARCHIVE_CONFLICT" });
+    assert.deepEqual(await database.readState(conflicting), { revision: 1, value: original });
+    assert.deepEqual(await database.readState(occupied), saved);
+
+    // A JSON string is a valid scalar, not another document to parse.
+    assert.deepEqual(await database.createState(scalar, "not a JSON object"), { revision: 1, value: "not a JSON object" });
+  } finally {
+    await database.pool.execute("DELETE FROM birdbox_state WHERE state_key IN (?, ?, ?, ?, ?)", keys);
+  }
+});
+
+test("MySQL confirms authentication writes under a row lock after missing COMMIT replies", {
+  skip: !mysqlUrl,
+}, async t => {
+  const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), "birdbox-mysql-auth-"));
+  t.after(() => fs.rm(dataDir, { recursive: true, force: true }));
+  const database = await openDatabase(t);
+  const stateKey = "auth_ack_" + process.pid + "_" + Date.now();
+  const auth = new AuthStore({ database, dataDir, stateKey });
+  await auth.initialize();
+  const mutate = database.mutateState.bind(database);
+  const intercept = t.mock.method(database, "mutateState", async (...args) => {
+    const receipt = await mutate(...args);
+    if (args[0] === stateKey) throw new Error("test lost ack");
+    return receipt;
+  });
+  const first = "mysql-setup-example", second = "mysql-password-change";
+  const token = await auth.setup(first, first);
+  const other = await auth.login(first);
+  assert.notEqual(token, other);
+  assert.equal(await auth.isAuthenticated(other), true);
+  const rotated = await auth.changePassword(token, first, second, second);
+  assert.equal(await auth.isAuthenticated(other), false);
+  assert.equal(await auth.isAuthenticated(rotated), true);
+  assert.equal(await auth.logout(rotated), true);
+  assert.equal(await auth.isAuthenticated(rotated), false);
+  assert.equal(intercept.mock.callCount(), 4);
+});
+
+test("MySQL binds manual rule tasks to inventory commits and confirms each task once without advancing inventory", {
+  skip: !mysqlUrl, timeout: 30_000,
+}, async t => {
+  const { validateInventory } = await import("../src/bird-inventory.js");
+  const db = await openDatabase(t);
+  const second = await openDatabase(t);
+  const key = "manual_" + process.pid + "_" + Date.now();
+  const ledger = key + "_source_policy_tasks";
+  const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), "birdbox-manual-mysql-"));
+  t.after(() => fs.rm(dataDir, { recursive: true, force: true }));
+  const store = database => new InventoryStore({ database, stateKey: key, dataDir,
+    nodesPath: path.join(dataDir, "nodes.json"), legacySessionPath: path.join(dataDir, "session.json"),
+  });
+  const first = store(db);
+  const concurrent = store(second);
+  const node = { id: "manual", name: "Manual Router", transport: "local", routerId: "192.0.2.12" };
+  const mapping = {
+    id: "policy", label: "Manual egress", nodeIds: [node.id], enabled: true,
+    rulePriorityBase: 10000, copyInternalRoutes: false,
+    groups: [{ id: "gateway", sources: ["198.51.100.0/24"], egressAddress: "192.0.2.254", kernelTable: 500 }],
+  };
+  await db.createState(key, validateInventory({ nodes: [node] }));
+  const before = await first.read();
+  assert.equal(await second.readState(ledger), null);
+  const next = validateInventory({ ...before, sourcePolicies: [mapping] });
+  const change = await first.sourcePolicyTasks.prepare(before, next, first.revisionOf(before));
+  assert.equal(change.change.expectedRevision, 0);
+  await assert.rejects(first.replace(before, next, { ...change.change, expectedRevision: 9 }), { code: "STATE_CONFLICT" });
+  assert.deepEqual((await concurrent.read()).sourcePolicies, []);
+  assert.equal(await second.readState(ledger), null);
+
+  const installed = await first.replace(before, next, change.change);
+  const pending = await concurrent.sourcePolicyTasks.snapshot(concurrent);
+  assert.equal(pending.inventoryRevision, first.revisionOf(installed));
+  assert.deepEqual(pending.tasks.map(task => task.resourceId), [mapping.id]);
+  const retire = await first.sourcePolicyTasks.prepare(installed, before, pending.inventoryRevision);
+  await first.replace(installed, before, retire.change);
+  const removed = await concurrent.sourcePolicyTasks.snapshot(concurrent);
+  const [task] = removed.tasks;
+  assert.equal(task.id, pending.tasks[0].id);
+  assert.equal(task.operation, "delete");
+  assert.ok(task.previousRules.some(rule => rule.source === "198.51.100.0/24"));
+  assert.deepEqual(removed.state.sourcePolicies, []);
+  const proof = { taskRevision: task.taskRevision, inventoryRevision: removed.inventoryRevision };
+  const originalLedger = await db.readState(ledger);
+  await assert.rejects(first.sourcePolicyTasks.confirm(first, task.id, { ...proof, inventoryRevision: pending.inventoryRevision }),
+    { code: "STATE_CONFLICT" });
+  assert.deepEqual(await second.readState(ledger), originalLedger);
+
+  const attempts = await Promise.allSettled([first, concurrent].map(owner => owner.sourcePolicyTasks.confirm(owner, task.id, proof)));
+  assert.equal(attempts.filter(result => result.status === "fulfilled").length, 1);
+  assert.deepEqual(attempts.flatMap(result => result.status === "rejected" ? [result.reason.code] : []), ["STATE_CONFLICT"]);
+  const restarted = store(db);
+  const after = await restarted.sourcePolicyTasks.snapshot(restarted);
+  assert.equal(after.inventoryRevision, proof.inventoryRevision);
+  assert.equal((await second.readState(ledger)).revision, originalLedger.revision + 1);
+  assert.deepEqual(after.tasks, []);
+});

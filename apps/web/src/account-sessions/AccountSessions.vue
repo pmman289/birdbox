@@ -11,6 +11,7 @@ import type {
 import { dispatchAuthRequired, dispatchToast } from "../shared/events";
 import { api } from "../shared/api-client";
 
+const props = defineProps<{ confirmLogout: () => boolean }>();
 const sessions = ref<AuthSession[]>([]);
 const loading = ref(false);
 const errorMessage = ref("");
@@ -19,11 +20,12 @@ let loadSequence = 0;
 
 const countLabel = computed(() => {
   if (loading.value) return "正在加载";
-  if (errorMessage.value) return "加载失败";
+  if (errorMessage.value) return sessions.value.length ? "上次读取的记录" : "加载失败";
   return `${sessions.value.length} 个有效会话`;
 });
 
-const canRevokeOthers = computed(() => sessions.value.some((session) => !session.current));
+const unavailable = computed(() => loading.value || pendingAction.value !== null || Boolean(errorMessage.value));
+const canRevokeOthers = computed(() => !unavailable.value && sessions.value.some((session) => !session.current));
 
 function formatTime(timestamp: number): string {
   const value = new Date(timestamp);
@@ -59,7 +61,10 @@ async function loadSessions(): Promise<void> {
   try {
     const result = await api<AuthSessionsResponse>("/api/auth/sessions");
     if (sequence !== loadSequence) return;
-    sessions.value = Array.isArray(result.sessions) ? result.sessions.filter(isAuthSession) : [];
+    if (!Array.isArray(result?.sessions) || !result.sessions.every(isAuthSession)) {
+      throw new Error("登录会话列表不完整，请刷新重试");
+    }
+    sessions.value = result.sessions;
   } catch (error) {
     if (sequence !== loadSequence) return;
     errorMessage.value = errorText(error);
@@ -70,7 +75,7 @@ async function loadSessions(): Promise<void> {
 
 async function revokeSession(session: AuthSession): Promise<void> {
   const prompt = session.current ? "退出当前登录会话？" : "注销这个登录会话？对应设备将需要重新登录。";
-  if (!window.confirm(prompt)) return;
+  if (unavailable.value || !window.confirm(prompt) || (session.current && !props.confirmLogout())) return;
 
   pendingAction.value = session.id;
   errorMessage.value = "";
@@ -93,7 +98,7 @@ async function revokeSession(session: AuthSession): Promise<void> {
 }
 
 async function revokeOtherSessions(): Promise<void> {
-  if (!window.confirm("注销当前会话之外的全部登录会话？")) return;
+  if (!canRevokeOthers.value || !window.confirm("注销当前会话之外的全部登录会话？")) return;
 
   pendingAction.value = "others";
   errorMessage.value = "";
@@ -116,7 +121,10 @@ function handleOpen(): void {
 }
 
 onMounted(() => window.addEventListener("birdbox:account-sessions-open", handleOpen));
-onBeforeUnmount(() => window.removeEventListener("birdbox:account-sessions-open", handleOpen));
+onBeforeUnmount(() => {
+  loadSequence++;
+  window.removeEventListener("birdbox:account-sessions-open", handleOpen);
+});
 </script>
 
 <template>
@@ -129,14 +137,17 @@ onBeforeUnmount(() => window.removeEventListener("birdbox:account-sessions-open"
       <button
         class="secondary-button"
         type="button"
-        :disabled="!canRevokeOthers || pendingAction !== null || loading"
+        :disabled="!canRevokeOthers"
         @click="revokeOtherSessions"
       >
         {{ pendingAction === "others" ? "正在注销" : "注销其他会话" }}
       </button>
     </div>
 
-    <p v-if="errorMessage" class="auth-error" role="alert">{{ errorMessage }}</p>
+    <p v-if="errorMessage" class="auth-error" role="alert">
+      {{ errorMessage }}
+      <span v-if="sessions.length">列表可能已过期，请重新加载后再操作。</span>
+    </p>
     <button
       v-if="errorMessage && !loading"
       class="secondary-button account-session-retry"
@@ -162,14 +173,14 @@ onBeforeUnmount(() => window.removeEventListener("birdbox:account-sessions-open"
           <button
             class="text-danger-button"
             type="button"
-            :disabled="pendingAction !== null"
+            :disabled="unavailable"
             @click="revokeSession(session)"
           >
             {{ pendingAction === session.id ? (session.current ? "正在退出" : "正在注销") : (session.current ? "退出此会话" : "注销") }}
           </button>
         </div>
       </template>
-      <p v-else class="account-session-empty">没有有效登录会话</p>
+      <p v-else-if="!errorMessage" class="account-session-empty">没有有效登录会话</p>
     </div>
   </section>
 </template>

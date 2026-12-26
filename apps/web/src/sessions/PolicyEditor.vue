@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref } from "vue";
+import { computed, useId, ref, toRaw, watch } from "vue";
 
 import type {
   AddressFamily,
@@ -10,9 +10,11 @@ import type {
   PolicyFunctionStep,
 } from "@birdbox/contracts/inventory";
 
+import { insertFunction, MAX_FUNCTION_STEPS } from "./channel-policy";
 import type { ResourceWorkspaceTarget } from "../shared/events";
 import { resourceScopeShortLabel } from "../shared/resource-scope";
 
+const fieldId = useId();
 const props = withDefaults(defineProps<{
   family: AddressFamily;
   direction: "import" | "export";
@@ -60,19 +62,38 @@ const orderedSteps = computed(() => props.policy.steps.length
   ? props.policy.steps
   : [{ type: "form" as const }]);
 
-function updatePolicy(patch: Partial<ChannelPolicy>): void {
-  emit("update:policy", { ...props.policy, ...patch });
-}
+// Switching editor modes must not silently discard a typed Filter or
+// Function ordering. These alternatives never enter the submitted policy.
+let previousSteps: ChannelPolicy["steps"] = [];
+let previousFilter: string | null = null;
+let previousSource: string | null = null;
+let customInline = false;
+let emitted: ChannelPolicy | undefined;
+watch(() => props.policy, value => {
+  if (toRaw(value) === emitted) return;
+  previousSteps = [];
+  previousFilter = previousSource = null;
+  customInline = false;
+  selectedFunctionId.value = "";
+});
+const atLimit = computed(() => functionSteps.value.length >= MAX_FUNCTION_STEPS);
 
+function updatePolicy(patch: Partial<ChannelPolicy>): void {
+  emitted = { ...props.policy, ...patch };
+  emit("update:policy", emitted);
+}
 function setMode(mode: "combined" | "custom"): void {
-  updatePolicy({
-    mode,
-    steps: mode === "combined"
-      ? (props.policy.steps.some((step) => step.type === "form") ? props.policy.steps : [...props.policy.steps, { type: "form" }])
-      : [],
-    filterId: mode === "custom" ? props.policy.filterId : null,
-    inlineFilterSource: mode === "custom" ? props.policy.inlineFilterSource : null,
-  });
+  if (mode === "custom") {
+    previousSteps = props.policy.steps;
+    updatePolicy({ mode, steps: [], filterId: customInline ? null : previousFilter, inlineFilterSource: customInline ? previousSource : null });
+    return;
+  }
+  customInline = props.policy.inlineFilterSource != null;
+  if (customInline) previousSource = props.policy.inlineFilterSource;
+  else previousFilter = props.policy.filterId;
+  const steps = previousSteps.slice();
+  if (!steps.some(step => step.type === "form")) steps.push({ type: "form" });
+  updatePolicy({ mode, steps, filterId: null, inlineFilterSource: null });
 }
 
 function setFormAction(value: string): void {
@@ -92,11 +113,13 @@ function setInlineFilterSource(value: string): void {
 }
 
 function useInlineFilter(): void {
-  updatePolicy({ filterId: null, inlineFilterSource: props.policy.inlineFilterSource ?? "" });
+  previousFilter = props.policy.filterId;
+  updatePolicy({ filterId: null, inlineFilterSource: previousSource ?? "" });
 }
 
 function useResourceFilter(): void {
-  updatePolicy({ filterId: props.policy.filterId ?? "", inlineFilterSource: null });
+  previousSource = props.policy.inlineFilterSource;
+  updatePolicy({ filterId: previousFilter, inlineFilterSource: null });
 }
 
 const inlineFilterLineNumbers = computed(() => {
@@ -124,7 +147,7 @@ function replaceInlineFilterSource(start: number, end: number, text: string, cur
 
 function handleInlineFilterKeydown(event: KeyboardEvent): void {
   const editor = inlineFilterEditor.value;
-  if (!editor) return;
+  if (!editor || event.isComposing || event.shiftKey || event.altKey || event.ctrlKey || event.metaKey) return;
   if (event.key === "Tab") {
     event.preventDefault();
     replaceInlineFilterSource(editor.selectionStart, editor.selectionEnd, "  ", editor.selectionStart + 2);
@@ -147,13 +170,8 @@ function setFunctionAction(functionId: string, action: PolicyFunctionStep["actio
 }
 
 function addFunction(functionId: string): void {
-  if (!functionId || selectedFunctionIds.value.has(functionId) || functionSteps.value.length >= 16) return;
-  const formIndex = props.policy.steps.findIndex((step) => step.type === "form");
-  const step: PolicyFunctionStep = { type: "function", functionId, action: "execute" };
-  const steps = [...props.policy.steps];
-  steps.splice(formIndex < 0 ? steps.length : formIndex, 0, step);
-  if (!steps.some((item) => item.type === "form")) steps.push({ type: "form" });
-  updatePolicy({ mode: "combined", steps });
+  if (!availableFunctions.value.some(item => item.id === functionId) || atLimit.value) return;
+  updatePolicy(insertFunction(props.policy, functionId));
   selectedFunctionId.value = "";
 }
 
@@ -195,21 +213,21 @@ function openResource(target: ResourceWorkspaceTarget): void {
 </script>
 
 <template>
-  <section class="policy-block">
+  <section class="policy-block" :data-direction="direction">
     <div class="policy-heading">
       <div><span>{{ direction }}</span><h3>{{ directionLabel }}策略</h3></div>
       <small v-if="direction === 'export'">{{ disabled || policy.mode === "custom" ? "可视化配置已暂停" : "可视化配置生效" }}</small>
     </div>
     <div class="segmented-control" role="radiogroup" :aria-label="`${label} ${directionLabel}策略模式`">
-      <label><input type="radio" :name="`${family}-${direction}-mode`" value="combined" :checked="policy.mode !== 'custom'" :disabled="disabled" @change="setMode('combined')"><span>可视化</span></label>
-      <label><input type="radio" :name="`${family}-${direction}-mode`" value="custom" :checked="policy.mode === 'custom'" :disabled="disabled" @change="setMode('custom')"><span>自定义</span></label>
+      <label><input type="radio" :name="`${fieldId}-mode`" value="combined" :checked="policy.mode !== 'custom'" :disabled="disabled" @change="setMode('combined')"><span>可视化</span></label>
+      <label><input type="radio" :name="`${fieldId}-mode`" value="custom" :checked="policy.mode === 'custom'" :disabled="disabled" @change="setMode('custom')"><span>自定义</span></label>
     </div>
 
     <div v-if="policy.mode !== 'custom'" class="policy-mode-fields">
       <div class="field-label-row">
         <span>策略步骤</span>
         <span class="policy-step-actions">
-          <button v-if="showPolicyAction !== false" class="secondary-button compact-command compact-action-button" type="button" title="添加路由属性动作" :disabled="disabled" @click="emit('open-policy-action')">+ 属性动作</button>
+          <button v-if="showPolicyAction !== false" class="secondary-button compact-command compact-action-button" type="button" title="添加路由属性动作" :disabled="disabled || atLimit" @click="emit('open-policy-action')">+ 属性动作</button>
           <button class="compact-icon manage-hint" type="button" title="前往资源管理 Tab 管理 Function" aria-label="前往资源管理 Tab 管理 Function" @click="openResource('functions')">?</button>
         </span>
       </div>
@@ -228,26 +246,26 @@ function openResource(target: ResourceWorkspaceTarget): void {
             <button v-if="step.type === 'function'" type="button" title="移除" aria-label="移除 Function" :disabled="disabled" @click="removeFunction(step.functionId)">×</button>
           </span>
         </div>
+        <p v-if="atLimit" class="field-help" role="status">最多可组合 {{ MAX_FUNCTION_STEPS }} 个 Function。</p>
         <div class="function-step-add">
-          <select v-model="selectedFunctionId" aria-label="可用 Function" :disabled="disabled || availableFunctions.length === 0">
+          <select v-model="selectedFunctionId" aria-label="可用 Function" :disabled="disabled || atLimit || availableFunctions.length === 0">
             <option value="">选择可用 Function</option>
             <option v-for="resource in availableFunctions" :key="resource.id" :value="resource.id">{{ resource.label ?? resource.name }} · {{ resource.name }}()</option>
           </select>
-          <button type="button" title="添加 Function" aria-label="添加 Function" :disabled="disabled || !selectedFunctionId" @click="addFunction(selectedFunctionId)">+</button>
+          <button type="button" title="添加 Function" aria-label="添加 Function" :disabled="disabled || atLimit || !selectedFunctionId" @click="addFunction(selectedFunctionId)">+</button>
         </div>
       </div>
       <div class="policy-form-fields single-field">
-        <div class="field"><label>可视化策略动作</label>
-          <select :value="policy.formAction" :disabled="disabled" @change="setFormAction(($event.currentTarget as HTMLSelectElement).value)">
+        <div class="field"><label :for="fieldId + '-formAction'">可视化策略动作</label><select :id="fieldId + '-formAction'" :value="policy.formAction" :disabled="disabled" @change="setFormAction(($event.currentTarget as HTMLSelectElement).value)">
             <template v-if="direction === 'import'"><option value="all">导入所有</option><option value="none">不导入</option></template>
             <template v-else><option value="none">不导出</option><option value="all">导出所有</option><option v-if="allowExportCidr" value="cidr">导出指定 CIDR Define</option></template>
           </select>
         </div>
       </div>
       <div v-if="direction === 'export' && policy.formAction === 'cidr'" class="policy-form-fields">
-        <div class="field"><label>{{ label }} CIDR Define</label>
+        <div class="field"><label :for="fieldId + '-exportDefineId'">{{ label }} CIDR Define</label>
           <div class="select-actions prefix-select-actions">
-            <select :value="exportDefineId ?? ''" :disabled="disabled" required @change="emit('update:exportDefineId', ($event.currentTarget as HTMLSelectElement).value || null)">
+            <select :id="fieldId + '-exportDefineId'" :value="exportDefineId ?? ''" :disabled="disabled" required @change="emit('update:exportDefineId', ($event.currentTarget as HTMLSelectElement).value || null)">
               <option value="">不导出 CIDR</option>
               <option v-for="resource in defines" :key="resource.id" :value="resource.id">{{ resource.label }} · {{ resource.name }} · {{ resourceScopeShortLabel(resource) }}</option>
             </select>
@@ -259,18 +277,18 @@ function openResource(target: ResourceWorkspaceTarget): void {
 
     <div v-else class="policy-mode-fields">
       <div class="segmented-control" role="radiogroup" aria-label="Filter 来源">
-        <label><input type="radio" :name="`${family}-${direction}-filter-source`" :checked="policy.inlineFilterSource === null" :disabled="disabled" @change="useResourceFilter"><span>{{ resourceFilterLabel }}</span></label>
-        <label><input type="radio" :name="`${family}-${direction}-filter-source`" :checked="policy.inlineFilterSource !== null" :disabled="disabled" @change="useInlineFilter"><span>{{ inlineFilterLabel }}</span></label>
+        <label><input type="radio" :name="`${fieldId}-filter-source`" :checked="policy.inlineFilterSource == null" :disabled="disabled" @change="useResourceFilter"><span>{{ resourceFilterLabel }}</span></label>
+        <label><input type="radio" :name="`${fieldId}-filter-source`" :checked="policy.inlineFilterSource != null" :disabled="disabled" @change="useInlineFilter"><span>{{ inlineFilterLabel }}</span></label>
       </div>
-      <div v-if="policy.inlineFilterSource === null" class="field-label-row"><label>完整 Filter</label><button class="compact-icon manage-hint" type="button" title="前往资源管理 Tab 管理 Filter" aria-label="前往资源管理 Tab 管理 Filter" @click="openResource('filters')">?</button></div>
-      <select v-if="policy.inlineFilterSource === null" :value="policy.filterId ?? ''" :disabled="disabled" required @change="setFilter(($event.currentTarget as HTMLSelectElement).value)">
+      <div v-if="policy.inlineFilterSource == null" class="field-label-row"><label :for="fieldId + '-filterId'">完整 Filter</label><button class="compact-icon manage-hint" type="button" title="前往资源管理 Tab 管理 Filter" aria-label="前往资源管理 Tab 管理 Filter" @click="openResource('filters')">?</button></div>
+      <select :id="fieldId + '-filterId'" v-if="policy.inlineFilterSource == null" :value="policy.filterId ?? ''" :disabled="disabled" required @change="setFilter(($event.currentTarget as HTMLSelectElement).value)">
         <option value="">选择 Filter</option>
         <option v-for="resource in filters" :key="resource.id" :value="resource.id">{{ resource.label ?? resource.name }} · {{ resource.name }} · {{ resourceScopeShortLabel(resource) }}</option>
       </select>
-      <div v-else class="field"><label>{{ inlineFilterSourceLabel }}</label>
+      <div v-else class="field"><label :for="fieldId + '-inlineFilter'">{{ inlineFilterSourceLabel }}</label>
         <div class="code-input inline-filter-code-input">
           <pre class="code-input-lines" aria-hidden="true">{{ inlineFilterLineNumbers }}</pre>
-          <textarea ref="inlineFilterEditor" :data-policy-editor="editorKey || undefined" :value="policy.inlineFilterSource" class="policy-source-editor" :disabled="disabled" spellcheck="false" autocomplete="off" autocapitalize="off" wrap="off" placeholder="if net ~ [ 192.0.2.0/24 ] then accept;" @input="setInlineFilterSource(($event.currentTarget as HTMLTextAreaElement).value); updateInlineFilterCursor()" @keydown="handleInlineFilterKeydown" @click="updateInlineFilterCursor" @keyup="updateInlineFilterCursor"></textarea>
+          <textarea :id="fieldId + '-inlineFilter'" ref="inlineFilterEditor" :data-policy-editor="editorKey || undefined" :value="policy.inlineFilterSource" class="policy-source-editor" required :disabled="disabled" spellcheck="false" autocomplete="off" autocapitalize="off" wrap="off" placeholder="if net ~ [ 192.0.2.0/24 ] then accept;" @input="setInlineFilterSource(($event.currentTarget as HTMLTextAreaElement).value); updateInlineFilterCursor()" @keydown="handleInlineFilterKeydown" @click="updateInlineFilterCursor" @keyup="updateInlineFilterCursor"></textarea>
           <div class="code-input-status"><span>BIRD</span><span>Ln {{ inlineFilterLine }}, Col {{ inlineFilterColumn }}</span></div>
         </div>
         <small class="field-help">{{ inlineFilterHelp }}</small>

@@ -1,3 +1,4 @@
+import { reviewHeaders, scopeNodes, deploymentReport } from "./review-fixtures";
 import { expect, test, type Page } from '@playwright/test';
 test.afterEach(async ({ page }) => { await page.unrouteAll({ behavior: 'ignoreErrors' }); await page.request.post('/api/auth/logout'); });
 async function fixture(page: Page) {
@@ -7,18 +8,18 @@ async function fixture(page: Page) {
  let release=()=>{}, barrier=Promise.resolve(); const writes:any[]=[],previews:any[]=[],errors:string[]=[];
  page.on('pageerror',e=>errors.push(e.message));
  await page.route('**/api/dashboard**',async route=>{const response=await route.fetch();const data=await response.json();currentNodeId=data.node?.id??data.inventory.nodes[0]?.id;data.inventory.rpki=resources;await route.fulfill({response,json:data});});
- await page.route('**/api/rpki/editor-context*',route=>{const id=new URL(route.request().url()).searchParams.get('id');return route.fulfill({json:{inventoryRevision:revision,resource:resources.find(r=>r.id===id)??null,references:[]}});});
+ await page.route('**/api/rpki/editor-context*',route=>{const id=new URL(route.request().url()).searchParams.get('id');return route.fulfill({json:{scopeNodes,inventoryRevision:revision,resource:resources.find(r=>r.id===id)??null,references:[]}});});
  await page.route('**/api/rpki/preview',async route=>{
   const b=route.request().postDataJSON();previews.push(b);if(hold)await barrier;
-  if(b.inventoryRevision!==revision)return route.fulfill({status:409,json:{code:'STATE_CONFLICT',error:'库存已变化，草稿保留'}});
+  if(b.inventoryRevision!==revision)return route.fulfill({ headers: reviewHeaders(route),status:409,json:{code:'STATE_CONFLICT',error:'库存已变化，草稿保留'}});
   const resource={...source,...b,id:b.id??'rpki_new',...(b.authentication==='md5'?{password:'********'}:{password:null})};
-  await route.fulfill({json:{valid,previewId:'preflight',candidateHash:'candidate',inventoryRevision:revision,resource,references:[],configs:[{nodeId:'local',config:'SERVER_RPKI_CONFIG',diff:'+ SERVER_RPKI_DIFF',validation:{ok:valid,stdout:'',stderr:valid?'':'节点不支持此传输方式'}}]}});
+  await route.fulfill({ headers: reviewHeaders(route),json:{valid,previewId:'preflight',candidateHash:'candidate',inventoryRevision:revision,resource,references:[],configs:[{nodeId:'local',config:'SERVER_RPKI_CONFIG',diff:'+ SERVER_RPKI_DIFF',validation:{ok:valid,stdout:'',stderr:valid?'':'节点不支持此传输方式'}}]}});
  });
  await page.route(/\/api\/rpki(?:\/[^/?]+)?$/,async route=>{
   const path=new URL(route.request().url()).pathname;if(path.endsWith('/preview')||path.endsWith('/editor-context'))return route.fallback();
   const method=route.request().method(),b=route.request().postDataJSON();writes.push({method,...b});
   if(failure){const code=failure;failure='';if(code==='STATE_CONFLICT'){revision++;resources[0].label='服务端最新备注';}return route.fulfill({status:409,json:{code,error:code==='STATE_CONFLICT'?'库存已变化，草稿保留':'部署失败，已回滚'}});}
-  resources=method==='DELETE'?[]:[{...b,id:method==='POST'?'rpki_new':'rpki_demo'}];revision++;await route.fulfill({json:{deployment:{applied:true},resource:resources[0]}});
+  resources=method==='DELETE'?[]:[{...b,id:b.id}];revision++;await route.fulfill({json:{deployment:deploymentReport(),resource:resources[0],inventoryRevision:revision,inventory:{rpki:resources}}});
  });
  await page.route('**/api/rpki/*/runtime',route=>route.fulfill({json:{resourceId:'rpki_demo',nodes:[{nodeId:'local',lastCheckedAt:new Date().toISOString(),protocols:[{name:'demo_rtr',state:'start',rtrState:'Transport-Error',channels:[{family:'ipv4',table:'DEMO_ROA4',state:'DOWN',imported:7}],raw:'RPKI_RAW_DETAILS',error:null}]},{nodeId:'edge',lastCheckedAt:new Date().toISOString(),protocols:[{name:'demo_rtr',state:'error',channels:[],raw:'',error:'节点超时'}]}]}}));
  await page.route('**/api/rpki/*/roas*',route=>{const family=new URL(route.request().url()).searchParams.get('family');return route.fulfill({json:{resourceId:'rpki_demo',nodeId:'local',family,table:family==='ipv6'?'DEMO_ROA6':'DEMO_ROA4',entries:[{prefix:family==='ipv6'?'2001:db8::/32':'203.0.113.0/24',maxLength:family==='ipv6'?48:28,asn:64512,protocol:'demo_rtr',raw:'ROA_RAW'}],truncated:true,limit:200}});});

@@ -17,14 +17,31 @@ export function memberLayout(layout: IbgpDomain["layout"], members: readonly Ibg
 
 /** Keep previously configured isolated members. An unused card on the canvas
  * should not make a new node a routing dependency, or require it to have an IP. */
-export function configuredDomain(draft: IbgpDomain, stored?: IbgpDomain): IbgpDomain {
-  const ids = new Set(stored?.members.map(member => member.nodeId));
+export function configuredDomain(
+  draft: IbgpDomain, stored?: IbgpDomain, removed?: ReadonlySet<string>,
+): IbgpDomain {
+  const ids = new Set(stored?.members.map(member => member.nodeId).filter(id => !removed?.has(id)));
   for (const edge of draft.adjacencies) {
     ids.add(edge.leftNodeId);
     ids.add(edge.rightNodeId);
   }
   const members = draft.members.filter(member => ids.has(member.nodeId));
   return { ...draft, members, layout: memberLayout(draft.layout, members) };
+}
+
+/** A disconnected saved member remains configured until explicitly removed.
+ * Include pending removals so they can be reversed even without an edge. */
+export function isolatedMembers(draft: IbgpDomain, stored?: IbgpDomain): IbgpMember[] {
+  if (!stored) return [];
+  const linked = new Set(draft.adjacencies.flatMap(edge => [edge.leftNodeId, edge.rightNodeId]));
+  return stored.members.filter(member => !linked.has(member.nodeId));
+}
+
+/** Removed connections retain their unsaved endpoint edits for undo, but
+ * neither the preview signature nor its payload may include those sessions. */
+export function configuredSessions(domain: IbgpDomain, edits: Record<string, BgpSession>): BgpSession[] {
+  return domain.adjacencies.flatMap(edge => [edge.leftSessionId, edge.rightSessionId])
+    .map(id => edits[id]).filter((session): session is BgpSession => !!session);
 }
 
 /** Sessions using this member's address follow an explicit endpoint edit.

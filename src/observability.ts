@@ -1,9 +1,11 @@
+import { auditSemantics } from "../packages/contracts/src/audit.js";
 import type { AuditEventRecord, StateDatabase } from "./database.js";
 import { errorContext, logger } from "./logger.js";
 import { redactDiagnostic, redactPath } from "./secret-redaction.js";
 
 const MAX_COUNTERS = 500;
 const MAX_AUDIT_TEXT = 512;
+const MAX_PENDING_AUDITS = 2048;
 
 function safeText(value: unknown, limit = MAX_AUDIT_TEXT): string | null {
   if (value === null || value === undefined) return null;
@@ -65,12 +67,26 @@ export class MetricsRegistry {
 export class AuditWriter {
   readonly #database: StateDatabase;
   #queue: Promise<void> = Promise.resolve();
+  #pending = 0;
+  #failed = 0;
+  #dropped = 0;
 
   constructor(database: StateDatabase) {
     this.#database = database;
   }
 
+  stats() {
+    return { pending: this.#pending, failed: this.#failed, dropped: this.#dropped };
+  }
+
   record(input: Omit<AuditEventRecord, "occurredAt"> & { occurredAt?: string }): void {
+    if (this.#pending >= MAX_PENDING_AUDITS) {
+      this.#dropped += 1;
+      if (this.#dropped === 1 || this.#dropped % 100 === 0) {
+        logger.error("审计队列已满，部分记录未写入", { dropped: this.#dropped });
+      }
+      return;
+    }
     const event: AuditEventRecord = {
       occurredAt: input.occurredAt ?? new Date().toISOString(),
       requestId: safeText(input.requestId, 64) ?? "unknown",
@@ -79,17 +95,21 @@ export class AuditWriter {
       path: safeText(input.path, 255) ?? "/",
       status: Number.isSafeInteger(input.status) ? input.status : 500,
       outcome: input.outcome,
+      ...auditSemantics(input),
       remoteAddress: safeText(input.remoteAddress, 128),
       userAgent: safeText(input.userAgent, 512),
       detail: safeText(input.detail, MAX_AUDIT_TEXT),
     };
+    this.#pending += 1;
     this.#queue = this.#queue
       .then(() => this.#database.appendAuditEvent(event))
       .catch((error) => {
         // Audit persistence must not take down request handling, but its loss
         // must remain visible to operators.
-        logger.error("持久审计写入失败", errorContext(error));
-      });
+        this.#failed += 1;
+        logger.error("持久审计写入失败", { requestId: event.requestId, ...errorContext(error) });
+      })
+      .finally(() => { this.#pending -= 1; });
   }
 
   async flush(): Promise<void> {

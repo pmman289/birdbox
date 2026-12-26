@@ -88,11 +88,11 @@ async function exerciseTopology(page: Page, testInfo: TestInfo, rounds: number, 
   const errors: string[] = [];
   page.on("pageerror", (error) => errors.push(error.message));
   await page.route("**/api/dashboard*", async (route) => route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(dashboard) }));
-  await page.route("**/api/ospf", async (route) => route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ domains: [domain], layout, inventory }) }));
+  await page.route("**/api/ospf", async (route) => route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ domains: [domain], layout, inventory, inventoryRevision: 1 }) }));
   await page.route("**/api/ospf/render", route => route.fulfill({ json: { configs: [] } }));
   await page.route("**/api/ospf/*/runtime", async (route) => route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ nodes: nodes.map((node) => ({ nodeId: node.id, name: node.name, runtime: { reachable: true, error: null, v2: { state: "Full/PtP", neighbors: 5, routes: 10 }, v3: { state: "Full/PtP", neighbors: 5, routes: 10 }, neighbors: [], routes: [], routesTruncated: false, interfaces: [] } })) }) }));
   await page.route("**/api/nodes/*/interfaces", async (route) => route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ interfaces: ["eth0", "pressure0"] }) }));
-  await page.route("**/api/ospf/layout", async (route) => route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ layout, inventory }) }));
+  await page.route("**/api/ospf/layout", async (route) => route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ layout, inventory, inventoryRevision: 1 }) }));
   await page.goto("/");
   const title = page.locator("#authTitle");
   await expect(title).toHaveText(/^(设置管理密码|登录 Birdbox)$/);
@@ -134,13 +134,14 @@ async function exerciseTopology(page: Page, testInfo: TestInfo, rounds: number, 
     if (round % 10 === 0) await expect(zoom).toHaveText(`${initialZoom + 10}%`);
     await page.getByRole("button", { name: "缩小拓扑" }).click();
     // Scrolling a zoom button into view can move the canvas. Find real
-    // empty space after each zoom instead of dragging a node or the page.
+    // empty space after each zoom. The endpoint picker shares the bottom
+    // edge with the zoom bar and takes native pointer capture when pressed.
     const point = await canvas.evaluate(element => {
       const rect = element.getBoundingClientRect();
       for (let y = Math.min(innerHeight - 10, rect.bottom - 20); y > Math.max(0, rect.top); y -= 20) {
         for (let x = Math.ceil(rect.left + 60); x < rect.right - 60; x += 40) {
           const target = document.elementFromPoint(x, y);
-          if (target && element.contains(target) && !target.closest("button, .ospf-topology-zoom, .ospf-link-hit, .ospf-link-label")) {
+          if (target && element.contains(target) && !target.closest("button, input, select, .topology-controls, [data-edge], .ospf-topology-zoom, .ospf-link-hit, .ospf-link-label")) {
             return { x, y };
           }
         }

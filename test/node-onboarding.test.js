@@ -17,7 +17,9 @@ import { AgentBroker } from "../src/agent-broker.js";
 import { ensureAgentControllerUrl } from "../src/agent-setup-script.js";
 import { setupCommand } from "../packages/contracts/src/setup-command.js";
 import { DeploymentService } from "../src/deployment-service.js";
+import { nodeProcess } from "../src/node-process.js";
 import { MemoryDatabase } from "../src/database.js";
+import { InventoryStore } from "../src/store.js";
 
 const globalFileRpki = {
   id: "rpki_global_files",
@@ -208,6 +210,13 @@ test("an online Agent alone cannot certify a broken BIRD control socket, version
   await assert.rejects(h.service.test(node), /BIRD 2/);
   assert.equal(h.calls.some(call => call.method === "bird.stage"), false);
   h.outputs.set(node.id + ":bird.inspect", "BIRD version 2.17.5\n---BIRDBOX---\n");
+  h.outputs.set(node.id + ":bird.access", "BIRD 3.1 ready.\n");
+  await assert.rejects(h.service.test(node), /BIRD 2/);
+  h.outputs.set(node.id + ":bird.access", "BIRD 2.17.5 ready.\n");
+  h.outputs.set(node.id + ":bird.inspect", "BIRD version 2.17.5\n---BIRDBOX---\n0001 BIRD 3.1 ready.\n");
+  await assert.rejects(h.service.test(node), /BIRD 2/);
+  assert.equal(h.calls.some(call => call.method === "bird.stage"), false);
+  h.outputs.set(node.id + ":bird.inspect", "BIRD version 2.17.5\n---BIRDBOX---\n0001 BIRD 2.17.5 ready.\n");
   h.failures.set(node.id + ":bird.stage", "missing active include");
   await assert.rejects(h.service.test(node), /missing active include/);
   assert.equal((await h.store.read()).nodes.length, 2);
@@ -445,7 +454,8 @@ test("maps a missing global RPKI file validation error to its resource and remed
   assert.equal(onboardingValidationError(requirements, "unrelated failure"), "unrelated failure");
 });
 
-test("rejects onboarding before SSH when a global policy depends on scoped RPKI", async () => {
+test("rejects onboarding before SSH when a global policy depends on scoped RPKI", async t => {
+  const run = t.mock.method(nodeProcess, "run", async () => assert.fail("unexpected SSH process"));
   const inventory = validateInventory({
     nodes: [{ id: "existing", name: "Existing", transport: "ssh", sshHost: "existing.example", routerId: "192.0.2.1" }],
     peers: [],
@@ -479,16 +489,25 @@ test("rejects onboarding before SSH when a global policy depends on scoped RPKI"
     (error) => /作用域不兼容的 RPKI dn42_roa/.test(error.message)
       && /Function function_rpki -> RPKI dn42_roa/.test(error.message),
   );
+  assert.equal(run.mock.callCount(), 0);
 });
 
-function offlineRemovalService(inventory) {
-  const store = { read: async () => inventory, revisionOf: () => 1, replace: async (_current, next) => { inventory = next; return next; } };
+async function offlineRemovalService(inventory) {
+  // Forced removal still commits the recovery direction with the inventory.
+  // Use the same multi-row CAS as production, even without any remote target.
+  const database = new MemoryDatabase();
+  await database.createState("inventory", inventory);
+  const store = new InventoryStore({
+    database, dataDir: "/unused", nodesPath: "/unused/nodes.json", legacySessionPath: "/unused/session.json",
+  });
+  await store.initialize();
   const deploymentService = new DeploymentService({
-    store, database: new MemoryDatabase(),
+    store, database,
     withNodeOperationLock: async (_id, operation) => operation(),
     configForNode: () => assert.fail("offline removal must have no remote targets"),
     emptyConfigForNode: () => assert.fail("offline removal must have no remote targets"),
   });
+  await deploymentService.initialize();
   return new NodeOnboardingService({ store, deploymentService, withDeploymentLock: async operation => operation() });
 }
 
@@ -522,7 +541,7 @@ test("force-forgetting a node narrows multi-node Filter and RPKI scopes", async 
     sessions: [],
     ibgpDomains: [],
   });
-  const service = offlineRemovalService(inventory);
+  const service = await offlineRemovalService(inventory);
   const result = await service.decommission("left", true);
 
   assert.deepEqual(result.state.nodes.map((node) => node.id), ["right"]);
@@ -586,7 +605,7 @@ test("force-forgetting an OSPF node removes virtual links targeting it", async (
     staticProtocols: [], directProtocols: [], kernelProtocols: [], sourcePolicies: [], sessions: [],
     ibgpDomains: [], ospfDomains: [ospf], ospfLayout: {},
   });
-  const service = offlineRemovalService(inventory);
+  const service = await offlineRemovalService(inventory);
   const result = await service.decommission("offline", true);
   assert.equal(result.state.ospfDomains[0]?.nodeConfigs[0]?.virtualLinks?.length, 0);
 });
@@ -608,7 +627,8 @@ test("forced removal keeps structured OSPF members and virtual links consistent 
   }));
   const other = normalizeOspfDomain({ id: "independent", name: "Independent", nodeConfigs: [left], links: [] });
   const inventory = validateInventory({ nodes, ospfDomains: [domain, other] });
-  const result = await offlineRemovalService(inventory).decommission("offline", true);
+  const service = await offlineRemovalService(inventory);
+  const result = await service.decommission("offline", true);
   const [updated, unchanged] = validateInventory(result.state).ospfDomains;
   assert.deepEqual(updated.members.map(member => member.nodeId), ["left"]);
   assert.deepEqual(updated.nodeConfigs.map(member => member.nodeId), ["left"]);
@@ -635,7 +655,7 @@ test("force-forgetting an offline iBGP member detaches its domain resources atom
     staticProtocols: [], directProtocols: [], kernelProtocols: [], sourcePolicies: [], sessions: expanded.sessions,
     ibgpDomains: [domain], ospfDomains: [], ospfLayout: {},
   });
-  const service = offlineRemovalService(inventory);
+  const service = await offlineRemovalService(inventory);
   const result = await service.decommission("offline", true);
 
   assert.equal(result.forced, true);
@@ -650,9 +670,14 @@ test("node decommission acquires the node operation lock before remote cleanup",
   const nodes = [{ id: "locked", name: "Locked", transport: "agent", routerId: "192.0.2.1", deploymentMode: "include", mainConfigPath: "/etc/bird/bird.conf", generatedConfigPath: "/var/lib/birdbox/generated.conf", socketPath: "/run/bird/bird.ctl" }];
   let inventory = validateInventory({ version: 28, nodes, peers: [], defines: [], functions: [], filters: [], rpki: [], staticProtocols: [], directProtocols: [], kernelProtocols: [], sourcePolicies: [], sessions: [], ibgpDomains: [], ospfDomains: [], ospfLayout: {} });
   const locked = [];
-  const store = { read: async () => inventory, revisionOf: () => 1, replace: async () => assert.fail("unexpected commit") };
+  const database = new MemoryDatabase();
+  await database.createState("inventory", inventory);
+  const store = new InventoryStore({
+    database, dataDir: "/unused", nodesPath: "/unused/nodes.json", legacySessionPath: "/unused/session.json",
+  });
+  store.replace = async () => assert.fail("unexpected commit");
   const deploymentService = new DeploymentService({
-    store, database: new MemoryDatabase(),
+    store, database,
     withNodeOperationLock: async (id, operation) => { locked.push(id); return operation(); },
     configForNode: () => ({ main: "current", resources: [] }),
     emptyConfigForNode: () => ({ main: "", resources: [] }),
@@ -670,12 +695,16 @@ test("node decommission acquires the node operation lock before remote cleanup",
 async function agentOnboarding(t, credentials = new MemoryDatabase()) {
   const broker = new AgentBroker({ database: credentials });
   await broker.initialize();
-  const h = await setupResourceApi(t, { database: credentials, revokeAgent: id => broker.revokeRemovedNode(id) });
+  const nodeOnboarding = {};
+  const h = await setupResourceApi(t, { database: credentials, nodeOnboarding, revokeAgent: id => broker.revokeRemovedNode(id) });
   const service = new NodeOnboardingService({
     store: h.store, deploymentService: h.deploymentService, withDeploymentLock: h.lock,
     agentBroker: broker, agentControllerUrl: "https://controller.example",
     getEvents: () => [], addEvent: () => {},
   });
+  nodeOnboarding.promoteToAgent = service.promoteToAgent.bind(service);
+  nodeOnboarding.createReinstallScript = service.createReinstallScript.bind(service);
+  nodeOnboarding.createAgentUpgradeScript = service.createAgentUpgradeScript.bind(service);
   return { ...h, service, broker };
 }
 
@@ -725,21 +754,64 @@ test("failed Agent creation publishes no new credential and keeps existing setup
   assert.equal((await store.read()).nodes.length, 2);
 });
 
+test("an SSH promotion refuses a stale operator review before any remote action, even if only the SSH host changed", async t => {
+  const { broker, service, store, calls, outputs, request } = await agentOnboarding(t);
+  await store.mutate(draft => {
+    Object.assign(draft.nodes[0], { transport: "ssh", sshHost: "before.example", sshPort: 22, sshUser: "birdbox", sshIdentity: "managed" });
+  });
+  const inventoryRevision = store.revisionOf(await store.read());
+  const token = (await service.createAgentUpgradeScript("one")).payload.agentToken;
+  await broker.register({ nodeId: "one", token, agentVersion: "test", protocolVersion: 1 });
+  await store.mutate(draft => { draft.nodes[0].sshHost = "after.example"; });
+  for (const value of [inventoryRevision, null, String(inventoryRevision + 1)]) {
+    const response = await request("POST", "/api/nodes/one/promote-agent", { inventoryRevision: value });
+    assert.equal(response.statusCode, 409);
+    assert.equal(response.json().code, "STATE_CONFLICT");
+  }
+  assert.deepEqual(calls, []);
+  const current = await store.read();
+  assert.equal(current.nodes[0].transport, "ssh");
+  assert.equal(current.nodes[0].sshHost, "after.example");
+  outputs.set("one:bird.inspect", "BIRD version 2.17.5\n---BIRDBOX---\n");
+  for (const suffix of ["agent-upgrade-script", "reinstall-script"]) {
+    const stale = await request("POST", "/api/nodes/one/" + suffix, { inventoryRevision });
+    assert.equal(stale.statusCode, 409);
+    assert.equal(stale.json().code, "STATE_CONFLICT");
+    assert.equal(broker.authenticate("one", token), true);
+    assert.ok(broker.currentRegistration("one"));
+  }
+  const changed = await request("POST", "/api/nodes/one/promote-agent", { inventoryRevision: store.revisionOf(current) });
+  assert.equal(changed.statusCode, 409);
+  assert.equal(changed.json().code, "AGENT_MIGRATION_TARGET_CHANGED");
+  assert.deepEqual(calls, []);
+  const unbound = await broker.issueToken("one");
+  await broker.register({ nodeId: "one", token: unbound, agentVersion: "old", protocolVersion: 1 });
+  await assert.rejects(service.promoteToAgent("one"), { code: "AGENT_MIGRATION_TARGET_CHANGED" });
+  assert.deepEqual(calls, []);
+  const fresh = (await service.createAgentUpgradeScript("one")).payload.agentToken;
+  await broker.register({ nodeId: "one", token: fresh, agentVersion: "test", protocolVersion: 1 });
+  const promoted = await request("POST", "/api/nodes/one/promote-agent", { inventoryRevision: store.revisionOf(current) });
+  assert.equal(promoted.statusCode, 200);
+  assert.equal(promoted.json().node.transport, "agent");
+  assert.deepEqual(calls.map(call => call.method), ["bird.access", "bird.inspect", "bird.stage", "bird.apply"]);
+});
+
 test("promotion is based on a single locked inventory snapshot and is idempotent for Agents", async t => {
-  const { broker, store, service, calls } = await agentOnboarding(t);
+  const { broker, store, service, calls, outputs } = await agentOnboarding(t);
+  outputs.set("one:bird.inspect", "BIRD version 2.17.5\n---BIRDBOX---\n");
   await store.mutate(draft => {
     Object.assign(draft.nodes[0], { transport: "ssh", sshHost: "router.example", sshPort: 22, sshUser: "birdbox", sshIdentity: "managed" });
   });
-  const token = await broker.issueToken("one");
+  const token = (await service.createAgentUpgradeScript("one")).payload.agentToken;
   await broker.register({ nodeId: "one", token, agentVersion: "test", protocolVersion: 1 });
   const first = await service.promoteToAgent("one");
   assert.equal(first.payload.deployment.applied, true);
   assert.equal(first.payload.node.transport, "agent");
   assert.equal(first.payload.node.sshHost, null);
-  assert.deepEqual(calls.map(call => call.method), ["bird.stage", "bird.apply"]);
+  assert.deepEqual(calls.map(call => call.method), ["bird.access", "bird.inspect", "bird.stage", "bird.apply"]);
   const second = await service.promoteToAgent("one");
   assert.equal(second.payload.deployment.applied, false);
-  assert.equal(calls.length, 2);
+  assert.equal(calls.length, 4);
 });
 
 test("committed removal blocks all credentials and pending polls during a credential database failure", async t => {
@@ -878,4 +950,21 @@ test("a stale node editor cannot force deletion after the inventory changes", as
   assert.equal((await h.store.read()).nodes[0].name, "Another operator");
   assert.equal((await h.deploymentService.readJournal()).active, null);
   assert.deepEqual(h.calls, []);
+});
+
+test("Agent preview expiry is checked after a delayed inventory read and before committing", async t => {
+  const h = await agentOnboarding(t);
+  const { node } = await registerNewAgent(h);
+  const { onboardingPreviewId } = (await h.service.test(node)).payload;
+  t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
+  const read = h.store.read.bind(h.store);
+  const latest = await read();
+  t.mock.method(h.store, "read", async () => {
+    t.mock.timers.tick(5 * 60_000 + 1);
+    return latest;
+  });
+  t.mock.method(h.broker, "status", () => ({ connected: true }));
+  const apply = t.mock.method(h.deploymentService, "applyPrepared", async () => assert.fail("expired preview"));
+  await assert.rejects(h.service.create({ ...node, onboardingPreviewId }), { code: "ONBOARDING_PREVIEW_STALE" });
+  assert.equal(apply.mock.callCount(), 0);
 });

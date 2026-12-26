@@ -1,3 +1,4 @@
+import { testIdentity } from "./helpers/test-identity.js";
 import assert from "node:assert/strict";
 import { readFile, stat } from "node:fs/promises";
 import test from "node:test";
@@ -33,6 +34,10 @@ test("static demo snapshots keep edits and can be loaded twice without duplicati
   const inventory = demoInventory(fixture);
   assert.ok(inventory.staticProtocols.length > 28);
   assert.ok(inventory.ibgpDomains.length);
+  const unconfigured = inventory.peers.find(peer => peer.id === "demo_ebgp_v6");
+  assert.equal(unconfigured.nodeId, "core_a");
+  assert.equal(unconfigured.address, "2001:db8:1::99");
+  assert.equal(inventory.sessions.some(session => session.peerId === unconfigured.id), false);
   const saved = redactInventory(inventory);
   saved.nodes[0].name = "Edited";
   const snapshot = structuredClone(saved);
@@ -40,6 +45,7 @@ test("static demo snapshots keep edits and can be loaded twice without duplicati
   assert.deepEqual(reloaded.staticProtocols, inventory.staticProtocols);
   assert.equal(reloaded.nodes[0].name, "Edited");
   assert.deepEqual(reloaded.ibgpDomains, inventory.ibgpDomains);
+  assert.deepEqual(reloaded.peers, inventory.peers);
   assert.deepEqual(saved, snapshot);
   assert.deepEqual(fixture, original);
 });
@@ -71,7 +77,11 @@ test("a prepared demo has no open setup window and cleans its private identity o
   let server;
   try {
     assert.ok(!hint.includes(password));
-    server = await startController({ ...options, settings: { ...options.settings, port: 0 } });
+    server = await startController({
+        ...options,
+        settings: { ...options.settings, port: 0 },
+        adapters: { ...options.adapters, runSshKeygen: testIdentity(options.settings.controllerSshDirectory) },
+      });
     const post = (path, data) => fetch(server.address + path, {
       method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(data),
     });

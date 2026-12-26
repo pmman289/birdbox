@@ -228,3 +228,26 @@ test("migrations validate and record DDL on the session holding the named lock",
     "create:birdbox_audit_events", "verify:birdbox_audit_events", "record:2", "unlock",
   ]);
 });
+
+test("migration gaps and duplicate versions never trigger automatic repair or new application DDL", async () => {
+  const { migrateMySqlSchema } = await import("../src/mysql-schema.js");
+  const metadata = migrationTableMetadata();
+  const first = { version: 1, name: "initial_state_store" };
+  const second = { version: 2, name: "persistent_audit_events" };
+  for (const history of [[second], [first, first], [second, first], [{ ...first, name: "unknown" }]]) {
+    const connection = {
+      async query(sql) {
+        if (sql.startsWith("SELECT version")) return [history];
+        assert.match(sql, /CREATE TABLE IF NOT EXISTS birdbox_schema_migrations/);
+        return [[]];
+      },
+      async execute(sql) {
+        if (sql.includes("information_schema.TABLES")) return [metadata.tables];
+        if (sql.includes("information_schema.COLUMNS")) return [metadata.columns];
+        assert.match(sql, /information_schema.STATISTICS/);
+        return [metadata.indexes];
+      },
+    };
+    await assert.rejects(migrateMySqlSchema(connection), { code: "DATABASE_SCHEMA_INVALID" });
+  }
+});

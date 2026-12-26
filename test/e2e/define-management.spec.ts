@@ -1,3 +1,4 @@
+import { reviewHeaders, scopeNodes, deploymentReport } from "./review-fixtures";
 import { expect, test, type Page } from '@playwright/test';
 test.afterEach(async ({ page }) => {
  await page.unrouteAll({ behavior: 'ignoreErrors' });
@@ -13,24 +14,24 @@ async function fixture(page: Page, irr = false) {
  const writes: any[] = [], writeMethods: string[] = [], errors: string[] = [];
  page.on('pageerror', error => errors.push(error.message));
  await page.route('**/api/dashboard**', async route => { const response = await route.fetch(); const data = await response.json(); data.inventory.defines = resources; await route.fulfill({ response, json: data }); });
- await page.route('**/api/defines/editor-context*', route => { const id = new URL(route.request().url()).searchParams.get('id'); return route.fulfill({ json: { inventoryRevision: revision, resource: resources.find(r => r.id === id) ?? null, references } }); });
+ await page.route('**/api/defines/editor-context*', route => { const id = new URL(route.request().url()).searchParams.get('id'); return route.fulfill({ json: { scopeNodes, inventoryRevision: revision, resource: resources.find(r => r.id === id) ?? null, references } }); });
  await page.route('**/api/defines/preview', async route => {
   const b = route.request().postDataJSON();
-  if (b.inventoryRevision !== revision) return route.fulfill({ status: 409, json: { code: 'STATE_CONFLICT', error: '库存已变化，草稿保留' } });
+  if (b.inventoryRevision !== revision) return route.fulfill({ headers: reviewHeaders(route), status: 409, json: { code: 'STATE_CONFLICT', error: '库存已变化，草稿保留' } });
   const resource = { ...b, id: b.id ?? 'new_define', entries: b.type === 'expression' ? undefined : b.entrySource.kind === 'irr-as-set' ? ['198.51.100.0/24'] : String(b.entries).split('\n').filter(Boolean), sync };
   if (failPreflight) {
    failPreflight = false;
-   return route.fulfill({ json: { valid: false, resource, inventoryRevision: revision, references, changes: { added: [], removed: [], addedCount: 0, removedCount: 0 }, configs: [
+   return route.fulfill({ headers: reviewHeaders(route), json: { valid: false, resource, inventoryRevision: revision, references, changes: { added: [], removed: [], addedCount: 0, removedCount: 0 }, configs: [
     { nodeId: 'local', config: 'candidate', diff: '+ candidate', validation: { ok: true, stdout: '', stderr: '' } },
     { nodeId: 'edge', config: 'candidate', diff: '+ candidate', validation: { ok: false, stdout: '', stderr: '节点预检超时，当前配置保持不变' } },
    ] } });
   }
-  await route.fulfill({ json: { valid: true, previewId: 'preflight', candidateHash: 'candidate', inventoryRevision: revision, resource, references: [], changes: { added: resource.entries ?? [], removed: [], addedCount: resource.entries?.length ?? 0, removedCount: 0 }, configs: [{ nodeId: 'local', config: `define ${b.name} = SERVER_GENERATED;`, diff: '+ SERVER_GENERATED', validation: { ok: true, stdout: '', stderr: '' } }] } });
+  await route.fulfill({ headers: reviewHeaders(route), json: { valid: true, previewId: 'preflight', candidateHash: 'candidate', inventoryRevision: revision, resource, references: [], changes: { added: resource.entries ?? [], removed: [], addedCount: resource.entries?.length ?? 0, removedCount: 0 }, configs: (b.nodeIds ?? scopeNodes.map(node => node.id)).map((nodeId: string) => ({ nodeId, config: `define ${b.name} = SERVER_GENERATED;`, diff: '+ SERVER_GENERATED', validation: { ok: true, stdout: '', stderr: '' } })) } });
  });
  await page.route(/\/api\/defines(?:\/[^/?]+)?$/, async route => {
   const path = new URL(route.request().url()).pathname, method = route.request().method();
   if (path.endsWith('/preview') || path.endsWith('/editor-context')) return route.fallback();
-  if (method === 'DELETE') { resources = []; return route.fulfill({ json: {} }); }
+  if (method === 'DELETE') { resources = []; return route.fulfill({ json: { inventoryRevision: ++revision, inventory: { defines: resources }, deployment: deploymentReport() } }); }
   if (!['POST', 'PUT'].includes(method)) return route.continue();
   const body = route.request().postDataJSON(); writes.push(body); writeMethods.push(method);
   if (failApply) {
@@ -43,7 +44,7 @@ async function fixture(page: Page, irr = false) {
   if (fail) { fail = false; revision++; resources[0].label = '服务端新备注'; return route.fulfill({ status: 409, json: { code: 'STATE_CONFLICT', error: '库存已变化，草稿保留' } }); }
   resources = [{ ...body, id: body.id ?? 'new_define' }]; revision++;
   if (loseResponse) { loseResponse = false; return route.fulfill({ status: 200, contentType: 'text/plain', body: 'response interrupted' }); }
-  await route.fulfill({ json: { resource: resources[0], deployment: { applied: true, nodeIds: ['local'] } } });
+  await route.fulfill({ json: { resource: resources[0], inventoryRevision: revision, inventory: { defines: resources }, deployment: deploymentReport() } });
  });
  await page.goto('/'); await expect(page.locator('#authTitle')).toHaveText(/^(设置管理密码|登录 Birdbox)$/);
  await page.locator('#authPassword').fill('playwright-admin-password'); if (await page.locator('#authTitle').textContent() === '设置管理密码') await page.locator('#authConfirmation').fill('playwright-admin-password'); await page.locator('#authSubmitButton').click(); await expect(page.locator('#appMain')).toBeVisible();
@@ -186,7 +187,7 @@ test('Define discards stale preview responses and cancels IRR expansion after sw
  await page.locator('#policyResourceEntrySource').selectOption('manual'); await page.locator('#policyResourceSource').fill('192.0.2.0/24'); release();
  await expect(page.locator('#policyResourceSource')).toHaveValue('192.0.2.0/24');
  let unblock!: () => void; const wait = new Promise<void>(r => { unblock = r; });
- await page.route('**/api/defines/preview', async route => { await wait; await route.fulfill({ json: { valid: true, configs: [{ config: 'STALE' }] } }); });
+ await page.route('**/api/defines/preview', async route => { await wait; await route.fulfill({ headers: reviewHeaders(route), json: { valid: true, configs: [{ config: 'STALE' }] } }); });
  const preview = page.waitForRequest('**/api/defines/preview'); await page.getByRole('button', { name: '预检并查看变更', exact: true }).click(); await preview;
  await page.locator('#policyResourceLabel').fill('new draft'); unblock(); await expect(page.locator('#definePreview')).toHaveCount(0);
 });
@@ -245,4 +246,89 @@ for (const width of [375, 390, 430]) test(`Define editor has no overflow and kee
  await page.getByRole('button', { name: '预检并查看变更', exact: true }).click(); await expect(page.locator('#definePreview')).toBeVisible();
  const size = await dialog.evaluate(el => { const box = el.getBoundingClientRect(), actions = el.querySelector('.dialog-actions')!.getBoundingClientRect(); return { width: document.documentElement.clientWidth, scroll: document.documentElement.scrollWidth, left: box.left, right: box.right, bottom: actions.bottom, top: actions.top, height: window.innerHeight, contentScroll: el.querySelector('.policy-editor-content')!.scrollWidth, contentWidth: el.querySelector('.policy-editor-content')!.clientWidth }; });
  expect(size.scroll).toBeLessThanOrEqual(size.width); expect(size.left).toBeGreaterThanOrEqual(0); expect(size.right).toBeLessThanOrEqual(width); expect(size.bottom).toBeLessThanOrEqual(size.height); expect(size.top).toBeGreaterThan(0); expect(size.contentScroll).toBeLessThanOrEqual(size.contentWidth + 1);
+});
+
+test("Define 删除回执丢失后先核对服务端再保留副本，不重发删除", async ({ page }) => {
+  const h = await fixture(page);
+  await edit(page);
+  await page.locator("#policyResourceLabel").fill("保留我的修改");
+  let deletes = 0;
+  await page.route("**/api/defines/define_demo", async route => {
+    if (route.request().method() !== "DELETE") return route.fallback();
+    deletes++;
+    h.removeElsewhere();
+    await route.fulfill({ status: 200, contentType: "text/plain", body: "interrupted" });
+  });
+  page.once("dialog", dialog => dialog.accept());
+  await page.locator("#deletePolicyResourceButton").click();
+  await expect(page.locator(".policy-review-panels > [role='alert']")).toContainText("资源可能已删除");
+  await expect(page.locator("#deletePolicyResourceButton")).toBeDisabled();
+  await expect(page.locator("#savePolicyResourceButton")).toBeDisabled();
+  await page.getByRole("button", { name: "加载最新版本并对比" }).click();
+  await expect(page.locator(".define-comparison")).toContainText("已在服务端删除");
+  await page.getByRole("button", { name: "保留草稿并作为新 Define 预检" }).click();
+  await expect(page.locator("#policyResourceLabel")).toHaveValue("保留我的修改");
+  await expect(page.locator("#deletePolicyResourceButton")).toHaveCount(0);
+  await expect(page.locator("#savePolicyResourceButton")).toBeEnabled();
+  expect(deletes).toBe(1);
+  expect(h.writes).toHaveLength(0);
+  expect(h.errors).toEqual([]);
+});
+
+test("AS-SET 测试展开独立显示，原始前缀快照与预检输入保持一致", async ({ page }) => {
+  const h = await fixture(page, true);
+  await edit(page);
+  await page.route("**/api/defines/irr/resolve", route => route.fulfill({
+    json: { entries: ["198.51.100.0/24"], count: 1 },
+  }));
+  await page.getByRole("button", { name: "测试展开", exact: true }).click();
+  const snapshot = page.locator(".define-snapshot");
+  await expect(snapshot).toContainText("测试展开结果");
+  await expect(snapshot).toContainText("198.51.100.0/24");
+  await expect(page.locator(".define-heading-status")).toContainText("已保存配置");
+  const request = page.waitForRequest("**/api/defines/preview");
+  await page.locator("#savePolicyResourceButton").click();
+  expect((await request).postDataJSON()).toMatchObject({ entries: "203.0.113.0/24" });
+  await expect(page.locator("#definePreview")).toContainText("预检通过");
+  await page.locator("#policyResourceAsSet").fill("AS-OTHER");
+  await expect(snapshot).toContainText("203.0.113.0/24");
+  await expect(snapshot).not.toContainText("198.51.100.0/24");
+  await expect(page.locator("#definePreview")).toHaveCount(0);
+  expect(h.writes).toHaveLength(0);
+  expect(h.errors).toEqual([]);
+});
+
+test("策略源码键盘编辑支持块缩进和反向离开，输入法确认不插入换行", async ({ page }) => {
+  const h = await fixture(page);
+  await edit(page);
+  const input = page.locator("#policyResourceSource");
+  const lines = "192.0.2.0/24\n198.51.100.0/24";
+  await input.fill(lines);
+  await input.selectText();
+  await input.press("Tab");
+  await expect(input).toHaveValue("  192.0.2.0/24\n  198.51.100.0/24");
+  await input.press("Shift+Tab");
+  await expect(input).toHaveValue(lines);
+  await input.press("End");
+  const accepted = await input.evaluate(el => el.dispatchEvent(new KeyboardEvent("keydown", {
+    key: "Enter", isComposing: true, bubbles: true, cancelable: true,
+  })));
+  expect(accepted).toBe(true);
+  await expect(input).toHaveValue(lines);
+  await input.press("Shift+Tab");
+  await expect(input).not.toBeFocused();
+  expect(h.errors).toEqual([]);
+});
+
+test("removing a Define ignores a global draft and names only its saved scope", async ({ page }) => {
+  await fixture(page);
+  await edit(page);
+  await page.locator("#policyResourceNodeScope").getByText("所有节点", { exact: true }).click();
+  let message = "";
+  page.once("dialog", d => { message = d.message(); return d.dismiss(); });
+  await page.locator("#deletePolicyResourceButton").click();
+  expect(message).toContain("1 个节点");
+  expect(message).toContain("E2E Router");
+  expect(message).not.toContain("E2E Edge");
+  await expect(page.locator("#policyResourceNodeScope input[value=all]")).toBeChecked();
 });

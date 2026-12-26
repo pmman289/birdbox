@@ -4,6 +4,7 @@ import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { nativeBirdSkipReason, parseBirdConfig } from "./helpers/native-bird.js";
+import { withNodeConnections } from "../src/node-executor.js";
 
 import {
   checkIncludeNodeAccess,
@@ -1404,40 +1405,44 @@ test("rejects incomplete OSPF status markers from a new Agent", async () => {
   assert.equal(runtime.error, "节点 OSPF 运行态状态标记不完整");
 });
 
-test("keeps local OSPF reachability separate from per-version query failures", async () => {
-  const directory = await fs.mkdtemp(path.join(os.tmpdir(), "birdbox-ospf-runtime-"));
-  const birdc = path.join(directory, "birdc");
-  const ip = path.join(directory, "ip");
-  const bashEnv = path.join(directory, "bash.env");
-  await fs.writeFile(birdc, `#!/bin/sh
-case "$*" in
-  *"show ospf neighbors"*) printf '%s\\n' 'birdbox_ospf_x_ospfv2:' 'Router ID   Pri State      DTime Interface Router IP' '192.0.2.2  1 Full/PtP 30 eth0 192.0.2.2'; exit 0 ;;
-  *"show route protocol birdbox_ospf_x_ospfv2 count"*) printf '%s\\n' '1 of 1 routes for 1 networks'; exit 0 ;;
-  *"show route protocol birdbox_ospf_x_ospfv3 count"*) printf '%s\\n' 'CF_SYM_UNDEFINED'; exit 1 ;;
-  *"master4 protocol birdbox_ospf_x_ospfv2 all"*) printf '%s\\n' '192.0.2.0/24 unicast'; exit 0 ;;
-  *"master6 protocol birdbox_ospf_x_ospfv3 all"*) printf '%s\\n' 'CF_SYM_UNDEFINED'; exit 1 ;;
-esac
-exit 1
-`);
-  await fs.writeFile(ip, "#!/bin/sh\nprintf '%s\\n' '1: lo: <LOOPBACK>'\n");
-  await fs.writeFile(bashEnv, `export PATH=${directory}:$PATH\n`);
-  await fs.chmod(birdc, 0o755); await fs.chmod(ip, 0o755);
-  const previousPath = process.env.PATH;
-  const previousBashEnv = process.env.BASH_ENV;
-  process.env.PATH = `${directory}:${previousPath ?? ""}`;
-  process.env.BASH_ENV = bashEnv;
-  try {
-    const runtime = await inspectOspfRuntime(normalizeNode({ ...node, socketPath: "/tmp/birdbox-test.ctl" }), { v2: "birdbox_ospf_x_ospfv2", v3: "birdbox_ospf_x_ospfv3" });
-    assert.equal(runtime.reachable, true);
-    assert.equal(runtime.v2.configured, true);
-    assert.equal(runtime.v2.error, null);
-    assert.equal(runtime.v3.configured, false);
-    assert.equal(runtime.v3.error, null);
-  } finally {
-    if (previousPath === undefined) delete process.env.PATH; else process.env.PATH = previousPath;
-    if (previousBashEnv === undefined) delete process.env.BASH_ENV; else process.env.BASH_ENV = previousBashEnv;
-    await fs.rm(directory, { recursive: true, force: true });
-  }
+test("keeps local OSPF reachability separate from per-version query failures", async t => {
+  const names = { v2: "birdbox_ospf_x_ospfv2", v3: "birdbox_ospf_x_ospfv3" };
+  const inspect = t.mock.fn(async (executable, args) => {
+    assert.equal(executable, "bash");
+    const command = args.at(-1);
+    if (!command.includes("show ospf neighbors")) {
+      assert.match(command, /show protocols all "birdbox_ospf_x_ospfv[23]"/);
+      return { stdout: "8003 No such protocol", stderr: "" };
+    }
+    for (const query of [
+      "show route protocol " + names.v2 + " count", "show route protocol " + names.v3 + " count",
+      "master4 protocol " + names.v2 + " all", "master6 protocol " + names.v3 + " all",
+      "ip -o link show", "---BIRDBOX-OSPF-STATUS---",
+    ]) assert.ok(command.includes(query), query);
+    return {
+      stdout: [
+        names.v2 + ":", "Router ID   Pri State      DTime Interface Router IP",
+        "192.0.2.2  1 Full/PtP 30 eth0 192.0.2.2",
+        "---BIRDBOX-OSPF-V2-COUNT---", "1 of 1 routes for 1 networks",
+        "---BIRDBOX-OSPF-V2-ROUTES---", "192.0.2.0/24 unicast",
+        "---BIRDBOX-OSPF-V3-COUNT---", "CF_SYM_UNDEFINED",
+        "---BIRDBOX-OSPF-V3-ROUTES---", "CF_SYM_UNDEFINED",
+        "---BIRDBOX-OSPF-INTERFACES---", "lo",
+        "---BIRDBOX-OSPF-STATUS---", "neighbors=0", "v2count=0", "v2routes=0", "v3count=1", "v3routes=1", "interfaces=0",
+      ].join("\n"),
+      stderr: "",
+    };
+  });
+  const runtime = await withNodeConnections(() => inspectOspfRuntime(normalizeNode(node), names), inspect);
+  assert.equal(inspect.mock.callCount(), 3);
+  assert.equal(runtime.reachable, true);
+  assert.equal(runtime.v2.configured, true);
+  assert.equal(runtime.v2.error, null);
+  assert.equal(runtime.v3.configured, false);
+  assert.equal(runtime.v3.error, null);
+  assert.deepEqual(runtime.interfaces, ["lo"]);
+  assert.equal(runtime.v2.routes, 1);
+  assert.equal(runtime.neighbors[0].state, "Full/PtP");
 });
 
 test("surfaces legacy Agent generated-config errors without treating regular files as invalid locally", async () => {

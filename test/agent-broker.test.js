@@ -274,8 +274,8 @@ test("Agent broker runs batch upgrades strictly one node at a time", async () =>
   await broker.register({ nodeId: "batch_b", token: tokenB, agentVersion: "old", protocolVersion: 1, architecture: "amd64" });
 
   const job = broker.startBatchUpgrade([
-    { nodeId: "batch_a", params: { url: "https://controller/agent-a", sha256: "a" } },
-    { nodeId: "batch_b", params: { url: "https://controller/agent-b", sha256: "b" } },
+    { nodeId: "batch_a", params: { url: "https://controller/agent-a", sha256: "a", version: "new" } },
+    { nodeId: "batch_b", params: { url: "https://controller/agent-b", sha256: "b", version: "new" } },
   ]);
   assert.equal(job.status, "running");
   const first = await broker.poll("batch_a", tokenA, 1000);
@@ -284,10 +284,15 @@ test("Agent broker runs batch upgrades strictly one node at a time", async () =>
   assert.equal(broker.batchUpgradeStatus()?.items[1]?.status, "pending");
 
   broker.result({ taskId: first.taskId, nodeId: "batch_a", ok: true, stdout: "", stderr: "", result: { version: "new" } }, tokenA);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(broker.batchUpgradeStatus().items[0].status, "verifying");
+  assert.equal(broker.pendingTasks("batch_b").length, 0);
+  await broker.register({ nodeId: "batch_a", token: tokenA, agentVersion: "new", protocolVersion: 1, architecture: "amd64" });
   const second = await broker.poll("batch_b", tokenB, 1000);
   assert.equal(second?.method, "agent.self_upgrade");
   assert.equal(broker.batchUpgradeStatus()?.currentNodeId, "batch_b");
   broker.result({ taskId: second.taskId, nodeId: "batch_b", ok: true, stdout: "", stderr: "" }, tokenB);
+  await broker.register({ nodeId: "batch_b", token: tokenB, agentVersion: "new", protocolVersion: 1, architecture: "amd64" });
 
   for (let attempt = 0; attempt < 20 && broker.batchUpgradeStatus()?.status !== "completed"; attempt += 1) {
     await new Promise((resolve) => setTimeout(resolve, 5));
@@ -304,12 +309,13 @@ test("Agent broker skips offline nodes and continues batch upgrades", async () =
   await broker.register({ nodeId: "batch_online", token, agentVersion: "old", protocolVersion: 1 });
   const job = broker.startBatchUpgrade([
     { nodeId: "batch_offline", params: {} },
-    { nodeId: "batch_online", params: { url: "https://controller/agent", sha256: "a" } },
+    { nodeId: "batch_online", params: { url: "https://controller/agent", sha256: "a", version: "new" } },
   ]);
   assert.equal(job.items[0]?.status, "skipped");
   const task = await broker.poll("batch_online", token, 1000);
   assert.equal(task?.method, "agent.self_upgrade");
   broker.result({ taskId: task.taskId, nodeId: "batch_online", ok: true, stdout: "", stderr: "" }, token);
+  await broker.register({ nodeId: "batch_online", token, agentVersion: "new", protocolVersion: 1 });
   for (let attempt = 0; attempt < 20 && broker.batchUpgradeStatus()?.status !== "completed"; attempt += 1) {
     await new Promise((resolve) => setTimeout(resolve, 5));
   }
@@ -326,7 +332,7 @@ test("Agent broker rejects a second running batch upgrade", async () => {
   assert.equal(broker.beginSingleUpgrade(), false);
   assert.throws(() => broker.startBatchUpgrade([{ nodeId: "batch_busy", params: {} }]), /已有 Agent 批量升级任务正在执行/);
   broker.endSingleUpgrade();
-  broker.startBatchUpgrade([{ nodeId: "batch_busy", params: { url: "https://controller/agent", sha256: "a" } }]);
+  broker.startBatchUpgrade([{ nodeId: "batch_busy", params: { url: "https://controller/agent", sha256: "a", version: "new" } }]);
   assert.equal(broker.beginSingleUpgrade(), false);
   assert.throws(
     () => broker.startBatchUpgrade([{ nodeId: "batch_busy", params: {} }]),
@@ -334,6 +340,7 @@ test("Agent broker rejects a second running batch upgrade", async () => {
   );
   const task = await broker.poll("batch_busy", token, 1000);
   broker.result({ taskId: task.taskId, nodeId: "batch_busy", ok: true, stdout: "", stderr: "" }, token);
+  await broker.register({ nodeId: "batch_busy", token, agentVersion: "new", protocolVersion: 1 });
 });
 
 test("Agent broker serializes state-changing tasks and lets reads pass a busy node", async () => {

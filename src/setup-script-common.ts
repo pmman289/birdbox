@@ -25,14 +25,15 @@ fi
   return {
     includeLine,
     script: `#!/bin/sh
+set +x
 set -eu
 umask 077
 
-MAIN_CONFIG='${node.mainConfigPath}'
-GENERATED_CONFIG='${node.generatedConfigPath}'
-CONFIG_DIR='${directory}'
-SOCKET_PATH='${node.socketPath}'
-INCLUDE_LINE='${includeLine}'
+MAIN_CONFIG=${shellSingleQuote(node.mainConfigPath)}
+GENERATED_CONFIG=${shellSingleQuote(node.generatedConfigPath)}
+CONFIG_DIR=${shellSingleQuote(directory)}
+SOCKET_PATH=${shellSingleQuote(node.socketPath)}
+INCLUDE_LINE=${shellSingleQuote(includeLine)}
 
 if [ "$(id -u)" -ne 0 ]; then
   echo "请使用 root 身份执行此脚本" >&2
@@ -53,52 +54,76 @@ fi
 ${rpkiPreflight}
 test -f "$MAIN_CONFIG" || { echo "主配置不存在：$MAIN_CONFIG" >&2; exit 1; }
 test -S "$SOCKET_PATH" || { echo "BIRD Socket 不存在：$SOCKET_PATH" >&2; exit 1; }
+if command -v flock >/dev/null 2>&1; then
+  exec 9< "$MAIN_CONFIG"
+  flock -n 9 || { echo "另一个安装正在使用 $MAIN_CONFIG，请稍后重试" >&2; exit 1; }
+fi
 `,
   };
 }
 
-// The subshell isolates the rollback traps from download cleanup in the parent.
-export const applyBirdInclude = `(
-has_active_include() {
+// The caller owns the exit trap and commits only after its service or SSH
+// key has been published. Keep the backup if restoring the file itself fails.
+export const birdIncludeTransaction = `has_active_include() {
   awk -v target="$GENERATED_CONFIG" '${ACTIVE_BIRD_INCLUDE_AWK}' "$MAIN_CONFIG"
 }
 
 MAIN_BACKUP=''
+RELOAD_REQUIRED=0
 restore_main_config() {
-  if [ -n "$MAIN_BACKUP" ] && [ -f "$MAIN_BACKUP" ]; then
-    cp -p "$MAIN_BACKUP" "$MAIN_CONFIG"
-    rm -f "$MAIN_BACKUP"
-    MAIN_BACKUP=''
+  if [ -z "$MAIN_BACKUP" ]; then return 0; fi
+  if ! cp -p "$MAIN_BACKUP" "$MAIN_CONFIG"; then
+    echo "恢复 BIRD 主配置失败，请从 $MAIN_BACKUP 手动恢复" >&2
+    return 1
+  fi
+  if [ "$RELOAD_REQUIRED" -eq 1 ] && ! birdc -s "$SOCKET_PATH" configure >/dev/null 2>&1; then
+    echo "BIRD 主配置已还原，但重新加载失败。备份保留在 $MAIN_BACKUP" >&2
+    return 1
+  fi
+  rm -f "$MAIN_BACKUP" || echo "请清理旧配置备份 $MAIN_BACKUP" >&2
+  MAIN_BACKUP=''
+}
+
+apply_bird_include() {
+  if has_active_include; then
+    :
+  else
+    [ "$?" -eq 1 ] || { echo "无法检查 BIRD 主配置" >&2; return 1; }
+    if [ "\${1:-}" = existing ]; then
+      echo "旧运行实例缺少已准备的 Include，请先恢复拆分后的主配置" >&2
+      return 1
+    fi
+    BACKUP_CANDIDATE=$(mktemp "$MAIN_CONFIG.birdbox.XXXXXX")
+    if ! cp -p "$MAIN_CONFIG" "$BACKUP_CANDIDATE"; then
+      rm -f "$BACKUP_CANDIDATE"
+      echo "无法备份 BIRD 主配置" >&2
+      return 1
+    fi
+    MAIN_BACKUP="$BACKUP_CANDIDATE"
+    printf '\\n%s\\n' "$INCLUDE_LINE" >> "$MAIN_CONFIG"
+  fi
+  if ! birdc -s "$SOCKET_PATH" 'configure check'; then
+    echo "BIRD configure check 失败" >&2
+    return 1
+  fi
+  RELOAD_REQUIRED=1
+  if ! birdc -s "$SOCKET_PATH" configure; then
+    echo "BIRD configure 失败" >&2
+    return 1
   fi
 }
-trap 'restore_main_config' 0
-trap 'restore_main_config; exit 1' 1 2 15
 
-if ! has_active_include; then
-  BACKUP_CANDIDATE=$(mktemp "$MAIN_CONFIG.birdbox.XXXXXX")
-  if ! cp -p "$MAIN_CONFIG" "$BACKUP_CANDIDATE"; then
-    rm -f "$BACKUP_CANDIDATE"
-    echo "无法备份 BIRD 主配置" >&2
-    exit 1
+commit_main_config() {
+  if [ -n "$MAIN_BACKUP" ]; then
+    rm -f "$MAIN_BACKUP" || echo "请清理旧配置备份 $MAIN_BACKUP" >&2
+    MAIN_BACKUP=''
   fi
-  MAIN_BACKUP="$BACKUP_CANDIDATE"
-  printf '\\n%s\\n' "$INCLUDE_LINE" >> "$MAIN_CONFIG"
-fi
+}`;
 
-if ! birdc -s "$SOCKET_PATH" 'configure check'; then
-  restore_main_config
-  echo "BIRD configure check 失败，主配置已恢复" >&2
-  exit 1
-fi
-if ! birdc -s "$SOCKET_PATH" configure; then
-  restore_main_config
-  birdc -s "$SOCKET_PATH" configure >/dev/null 2>&1 || true
-  echo "BIRD configure 失败，主配置已恢复" >&2
-  exit 1
-fi
-if [ -n "$MAIN_BACKUP" ]; then
-  rm -f "$MAIN_BACKUP" || true
-  MAIN_BACKUP=''
-fi
-trap - 0 1 2 15
+export const applyBirdInclude = `(
+${birdIncludeTransaction}
+trap 'restore_main_config' 0
+trap 'exit 1' 1 2 15
+apply_bird_include
+commit_main_config
 )`;

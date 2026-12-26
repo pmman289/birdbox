@@ -1,4 +1,5 @@
 import { AsyncLocalStorage } from "node:async_hooks";
+import { randomBytes } from "node:crypto";
 import path from "node:path";
 
 import { nodeProcess, type NodeProcessError } from "./node-process.js";
@@ -51,16 +52,20 @@ export async function executeNodeRpc(
   assertValidation(input?.kind === "managed-node", "RPC 只能在受管节点执行");
   const node = normalizeNode(nodeInput);
   assertValidation(node.transport === "agent", "结构化 RPC 只能用于 Agent 节点");
+  if (method === "legacy.exec" && process.env.NODE_ENV === "production" && process.env.BIRDBOX_AGENT_LEGACY_EXEC !== "enabled") {
+    logger.warn("拒绝通过 legacy.exec 向 Agent 下发 shell 命令", { nodeId: node.id });
+    return { ok: false, stdout: "", stderr: "Agent 节点不支持 shell 命令，请使用结构化 RPC", code: "LEGACY_EXEC_DISABLED" };
+  }
   const { agentBroker } = connections();
   assertValidation(agentBroker !== null, "Agent 通信服务尚未初始化");
   const startedAt = Date.now();
+  const deploymentId = method === "bird.stage" ? params.deploymentId : undefined;
   logger.info("开始执行 Agent 操作", { nodeId: node.id, method, timeoutMs: timeout });
   try {
     const result = await agentBroker.dispatch(node.id, method, params, timeout, { signal });
     signal?.throwIfAborted();
-    const rollbackPrepared = method === "bird.stage" && result.ok
-      && typeof params.deploymentId === "string" && !!params.deploymentId
-      && (result.result as { rollbackPrepared?: unknown } | null)?.rollbackPrepared === params.deploymentId;
+    const rollbackPrepared = result.ok && typeof deploymentId === "string" && !!deploymentId
+      && (result.result as { rollbackPrepared?: unknown } | null)?.rollbackPrepared === deploymentId;
     const normalized: NodeCommandResult = {
       ok: result.ok,
       ...(rollbackPrepared && { rollbackPrepared: true }),
@@ -86,6 +91,7 @@ export async function executeNodeRpc(
 interface ManagedSshConfiguration {
   identityFile: string | null;
   knownHostsFile: string | null;
+  controlPath?: string;
 }
 
 const OPENSSH_INFORMATION_LINES = new Set([
@@ -123,6 +129,10 @@ export function withNodeConnections<Result>(operation: () => Result, runNodeProc
 /** Install the controller-side broker used by nodes configured with transport=agent. */
 export function configureAgentBroker(broker: AgentBroker | null): void { connections().agentBroker = broker; }
 
+export function agentSupports(nodeId: string, method: string): boolean {
+  return connections().agentBroker?.status?.(nodeId)?.capabilities?.includes(method) === true;
+}
+
 function commandStderr(node: ManagedNode, value: unknown): string {
   const stderr = String(value ?? "").replace(/\r\n/g, "\n");
   if (node.transport !== "ssh") return stderr.trim();
@@ -138,11 +148,11 @@ function commandStderr(node: ManagedNode, value: unknown): string {
 function validateExecutionOptions(command: string, options: NodeExecutorOptions): { timeout: number; maxBuffer: number } {
   assertValidation(typeof command === "string" && command.length > 0, "节点命令不能为空");
   assertValidation(!command.includes("\u0000"), "节点命令不能包含 NUL 字符");
-  assertValidation(command.length <= MAX_NODE_COMMAND_LENGTH, "节点命令长度超出限制");
+  assertValidation(Buffer.byteLength(command) <= MAX_NODE_COMMAND_LENGTH, "节点命令长度超出限制");
   if (options.input !== undefined) {
     assertValidation(typeof options.input === "string", "节点命令输入必须是字符串");
     assertValidation(!options.input.includes("\u0000"), "节点命令输入不能包含 NUL 字符");
-    assertValidation(options.input.length <= MAX_NODE_INPUT_LENGTH, "节点命令输入长度超出限制");
+    assertValidation(Buffer.byteLength(options.input) <= MAX_NODE_INPUT_LENGTH, "节点命令输入长度超出限制");
   }
   const timeout = options.timeout ?? 15_000;
   const maxBuffer = options.maxBuffer ?? 2 * 1024 * 1024;
@@ -163,12 +173,15 @@ function sshArgs(node: ManagedNode, remoteCommand: string): string[] {
     "-o", "HashKnownHosts=yes",
     "-o", "UpdateHostKeys=yes",
   ];
-  if (managedSshConfiguration.identityFile) {
+  if (node.sshIdentity === "managed" && managedSshConfiguration.controlPath) {
     args.push(
       "-o", "ControlMaster=auto",
       "-o", "ControlPersist=300",
-      "-o", `ControlPath=${path.join(path.dirname(managedSshConfiguration.identityFile), "cm-%C")}`,
+      "-o", `ControlPath=${managedSshConfiguration.controlPath}`,
     );
+  } else {
+    // ControlMaster=no by itself still permits reuse of a configured master.
+    args.push("-o", "ControlMaster=no", "-o", "ControlPath=none");
   }
   if (node.sshPort !== 22) args.push("-p", String(node.sshPort));
   if (node.sshIdentity === "managed") {
@@ -191,9 +204,18 @@ function sshArgs(node: ManagedNode, remoteCommand: string): string[] {
 }
 
 export function configureManagedSsh({ identityFile, knownHostsFile }: { identityFile: string; knownHostsFile: string }): void {
+  const directory = path.dirname(path.resolve(identityFile));
+  // %C identifies the target, not the private key or host-key database.
+  // Allocate a namespace per initialized identity, including after a restart.
+  const prefix = path.join(directory, randomBytes(6).toString("base64url") + "-cm-");
+  // Reserve room for the 40-byte expansion and OpenSSH's temporary ".<16>"
+  // suffix. Long paths still work through a normal, non-multiplexed session.
+  const capacity = process.platform === "linux" ? 108 : 104;
+  const share = Buffer.byteLength(prefix) + 40 + 17 < capacity && !/[\s%$"'#\\]/.test(directory);
   connections().ssh = {
     identityFile: path.resolve(identityFile),
     knownHostsFile: path.resolve(knownHostsFile),
+    ...(share && { controlPath: prefix + "%C" }),
   };
 }
 
@@ -215,17 +237,12 @@ export async function executeNodeCommand(
   const node = normalizeNode(nodeInput);
   const { timeout, maxBuffer } = validateExecutionOptions(command, options);
   if (node.transport === "agent") {
-    if (process.env.NODE_ENV === "production" && process.env.BIRDBOX_AGENT_LEGACY_EXEC !== "enabled") {
-      logger.warn("拒绝通过 legacy.exec 向 Agent 下发 shell 命令", { nodeId: node.id });
-      return { ok: false, stdout: "", stderr: "Agent 节点不支持 shell 命令，请使用结构化 RPC", code: "LEGACY_EXEC_DISABLED" };
-    }
-    const result = await executeNodeRpc(node, "legacy.exec", {
+    return executeNodeRpc(node, "legacy.exec", {
       command,
       input: options.input ?? null,
       timeoutMs: timeout,
       maxBuffer,
     }, timeout + 10_000, options.signal);
-    return result;
   }
   const startedAt = Date.now();
   logger.info("开始执行节点命令", { nodeId: node.id, transport: node.transport, timeoutMs: timeout });

@@ -1,275 +1,84 @@
 # Docker Hub 发布流程
 
-本文给维护者和发布 agent 使用。目标仓库是
-`pmman/birdbox`，发布镜像格式为 `pmman/birdbox:<tag>`。
+本页供发布维护者使用。当前源码版本 `0.39.0-alpha.1` 尚未发布。验证这份源码可用下文的 `--verify-only`。长期运行私有构建请按[部署流程](docker-deployment.md#选择镜像)使用 `compose.build.yml`。使用 Docker Hub 的环境应选择已发布、已验证的版本和摘要。
 
 ## 发布约定
 
-`package.json` 的 `version` 是默认发布 tag。版本 tag 必须是 Docker 合法的
-tag 字符串，例如 `0.02a`、`0.03a` 或 `2026.07.31`。当前发布流程每次都将
-该版本同步到 `latest`。
+- `package.json` 的 `version` 决定版本标签。同步更新 `Dockerfile` 的 `BIRDBOX_VERSION` 默认值、变更日志和交付记录。脚本拒绝非法标签及 `latest` 作为版本号。
+- 默认目标为 `pmman/birdbox:<version>`，**预发布和正式发布都会更新 `latest`**。如本次不应移动该标签，停在本地验证阶段。
+- 版本标签按不可变处理。修复时递增版本。发布时发现同名版本，或无法确认仓库中该版本是否存在，脚本会中止。正式验收不要使用 `--overwrite-version`、`ALLOW_VERSION_OVERWRITE=1`、`--skip-tests` 或 `--skip-smoke`。
 
-一个 tag 发布后视为不可变版本。修复同一版本时应递增版本号，而不是覆盖
-已有 tag。部署端也可以把 `BIRDBOX_IMAGE_TAG` 写成
-`<tag>@sha256:<digest>` 来锁定镜像内容。
+## 发布前检查
 
-## 一键发布脚本
+使用专用、可销毁的构建环境，隔离生产数据库、节点、凭据、代理配置和 Docker 上下文。要求工作树干净，包括未跟踪文件。检查被忽略的文件和构建上下文，避免把 `.env`、备份、SSH 身份、节点数据和下载链接放入构建目录。不要开启 Shell 命令跟踪。
 
-仓库根目录执行以下命令即可完成版本读取、依赖安装、测试、构建、本机 amd64
-冒烟测试、Agent 文件及下载摘要校验、多架构推送，以及 `latest` 同步：
+1. 准备 Bash、Git、Node.js 24、npm、Go 1.26、支持 Go 竞态检测的编译工具链、curl、sha256sum、awk、grep、tr 及常用 Linux 工具。预装与锁文件匹配的 Playwright 浏览器及系统依赖。真实 BIRD 2、SSH 和进程测试限在获准的隔离测试环境进行。
+2. 准备 Docker Engine、Compose v2 与 Buildx。构建机需要能运行 `linux/amd64` 冒烟镜像，正式构建还要支持 `linux/arm64`。确认构建与依赖源可达。脚本会创建或复用指定的 Buildx 构建器。
+3. 清除继承的部署变量，使用空闲的本地端口，确保没有并发任务复用临时项目名或本地镜像标签。数据库集成测试仅可通过受保护的环境变量 `BIRDBOX_TEST_MYSQL_URL` 指向专用、可写且允许销毁的测试库。记录实际执行和跳过的用例。生产准入还要完成[逐项验收](production-readiness-checklist.md)。
+
+## 本机镜像冒烟测试
+
+从仓库根目录执行第一条命令核对版本、提交和目标。`--dry-run` 会检查 Git 状态，随后退出，不进行依赖安装、容器操作或仓库查询。第二条才进行本地发布验证。
+
+```bash
+./scripts/docker-release.sh --verify-only --dry-run
+./scripts/docker-release.sh --verify-only
+```
+
+`--verify-only` 会加载本地镜像 `birdbox-verify:<version>`，跳过目标仓库的版本探测和发布。依赖安装、审计、拉取基础镜像和测试仍可能联网。脚本按以下顺序检查交付物。
+
+1. 执行 `npm ci`、`npm audit --audit-level=moderate`、`npm run typecheck`、`npm test`。在 `agent/` 执行 `go vet ./...` 和 `go test -race -shuffle=on ./...`。随后执行 `npm run build` 与 `npm run test:e2e`。
+2. 用 Buildx 构建并加载 amd64 镜像，核对 OCI 元数据和 10 个可执行 Agent 文件。
+3. 在回环地址创建独立 Compose 项目。脚本为两个数据库密码与初始化令牌分别生成随机值，叠加临时镜像配置，禁止拉取同名控制器镜像，并用 `docker compose config --quiet` 校验。检测到已有同项目容器、数据卷或网络时中止。`.env.example` 的数据库密码为空，不能单独用它启动服务。
+4. 等待两个容器均为 `healthy`。核对 `/api/health` 的 `ok`、`/api/ready` 的 `ready`、未登录且需要初始化令牌的认证状态、浏览器入口、匿名访问 Dashboard 返回 401，以及十种 Agent 下载文件与 SHA-256 摘要一致。
+5. 脚本只清理本次创建的冒烟项目和临时文件。清理报错同样算失败。若强制中断，先比对运行记录、Docker 上下文、项目标签和卷名，确认为本次临时资源后再单独处理。不要复制固定项目名或对业务项目批量删卷。
+
+| 环境变量 | 默认值与用途 |
+| --- | --- |
+| `RELEASE_BUILDER` | `birdbox-builder`，Buildx 构建器名称 |
+| `RELEASE_SMOKE_PORT` | `33100`，宿主机回环端口 |
+| `RELEASE_SMOKE_TIMEOUT` | `180`，等待健康状态的秒数 |
+| `RELEASE_SMOKE_PROJECT` | 由版本及进程 ID 生成，建议保持自动分配 |
+| `RELEASE_IMAGE` | 发布仓库默认为 `pmman/birdbox`。仅在明确授权的目标仓库使用 |
+
+## 构建并推送多架构镜像
+
+**以下操作会推送镜像并更新公开标签。** 仅在发布获批、目标仓库和版本已核对、隔离验收通过后进行。使用仅具所需写权限的发布凭据，通过凭据管理器或标准输入登录。避免在命令行、工单或日志中显示令牌。
 
 ```bash
 ./scripts/docker-release.sh
 ```
 
-脚本默认发布 `package.json` 当前版本到 `pmman/birdbox:<version>`，并推送
-`linux/amd64,linux/arm64`。工作区必须干净，已有版本 tag 默认拒绝覆盖。仅在
-明确需要替换版本 tag 时使用 `--overwrite-version`；调试时可使用
-`--skip-tests`、`--skip-smoke` 或 `--dry-run`。完整参数和环境变量说明可用
-以下命令查看：
+正式流程再次执行验证，生成 `linux/amd64` 和 `linux/arm64` 两种控制器镜像，携带 `--provenance=mode=max` 和 `--sbom=true`，先推送版本清单，再从该清单创建 `latest`。脚本核对两个标签的清单摘要相同，并检查两个目标平台。记录 Git 提交、版本、UTC 构建时间、清单摘要、各平台验收结果及回退方案。
 
-```bash
-./scripts/docker-release.sh --help
-```
-
-## 发布前检查
-
-在仓库根目录执行：
-
-```bash
-git status --short
-npm ci
-npm test
-docker buildx version
-docker compose version
-```
-
-如果需要验证真实 MySQL 集成测试，使用一个专用测试数据库，不要连接生产库：
-
-```bash
-export BIRDBOX_TEST_MYSQL_URL='mysql://user:password@127.0.0.1:3306/birdbox_test'
-npm test
-unset BIRDBOX_TEST_MYSQL_URL
-```
-
-确认 `package.json` 的版本、变更日志和待发布 Git commit 已经确定。不要把
-`.env`、`data/`、SSH 私钥、`known_hosts` 或真实路由凭据放进构建上下文。
-仓库的 `.dockerignore` 已排除这些目录，但发布前仍应检查 `git status`。
-
-## 登录 Docker Hub
-
-使用 Docker Hub access token，不要使用个人密码：
-
-```bash
-docker login
-```
-
-登录账号必须拥有 `pmman/birdbox` 的 push 权限。发布 agent 应通过环境或凭据
-管理器提供 token，命令历史中不应出现 token 明文。
-
-## 本机镜像冒烟测试
-
-先在当前架构加载镜像，验证容器能启动。下面的命令只创建临时 Compose 项目和
-临时卷：
-
-```bash
-VERSION="$(node -p "JSON.parse(require('fs').readFileSync('package.json')).version")"
-VCS_REF="$(git rev-parse --short=12 HEAD)"
-BUILD_DATE="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-IMAGE="pmman/birdbox:${VERSION}"
-
-docker buildx build \
-  --platform linux/amd64 \
-  --load \
-  --build-arg BIRDBOX_VERSION="$VERSION" \
-  --build-arg VCS_REF="$VCS_REF" \
-  --build-arg BUILD_DATE="$BUILD_DATE" \
-  --tag "$IMAGE" \
-  .
-
-BIRDBOX_PORT=33100 \
-BIRDBOX_IMAGE_TAG="$VERSION" \
-docker compose --env-file .env.example -p birdbox-release-smoke up -d
-
-docker compose --env-file .env.example -p birdbox-release-smoke ps
-curl --retry 15 --retry-all-errors --retry-delay 1 -fsS http://127.0.0.1:33100/api/health
-curl --retry 15 --retry-all-errors --retry-delay 1 -fsS http://127.0.0.1:33100/api/auth/status
-
-docker compose --env-file .env.example -p birdbox-release-smoke down -v
-```
-
-冒烟测试必须看到 `/api/health` 返回 `{"status":"ok",...}`，并且 Birdbox 与
-MySQL 容器均为 `healthy`。若宿主机不是 amd64，把 `--platform` 改成当前架构，
-或直接执行多架构构建后在目标平台验证。
-
-## 构建并推送多架构镜像
-
-首次使用时创建一个持久的 buildx builder：
-
-```bash
-docker buildx create --name birdbox-builder --driver docker-container --use
-docker buildx inspect --bootstrap
-```
-
-然后执行一次构建并直接推送 manifest list。每个控制器镜像同时携带全部 Agent
-架构的二进制，因此安装脚本不依赖构建主机架构：
-
-```bash
-VERSION="$(node -p "JSON.parse(require('fs').readFileSync('package.json')).version")"
-VCS_REF="$(git rev-parse --short=12 HEAD)"
-BUILD_DATE="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-
-docker buildx build \
-  --builder birdbox-builder \
-  --platform linux/amd64,linux/arm64 \
-  --build-arg BIRDBOX_VERSION="$VERSION" \
-  --build-arg VCS_REF="$VCS_REF" \
-  --build-arg BUILD_DATE="$BUILD_DATE" \
-  --tag "pmman/birdbox:${VERSION}" \
-  --provenance=mode=max \
-  --sbom=true \
-  --push \
-  .
-```
-
-推送完成后核对架构、digest 和镜像标签：
-
-```bash
-docker buildx imagetools inspect "pmman/birdbox:${VERSION}"
-```
-
-输出应包含 `linux/amd64` 和 `linux/arm64` 两种控制器平台。ARMv7 由镜像内的 Agent 支持。
-记录 digest，生产环境推荐将
-`.env` 中的 `BIRDBOX_IMAGE_TAG` 设置为例如
-`0.02a@sha256:...`，从而避免 tag 被意外替换。
-
-如果明确只发布当前宿主机架构，也可以使用传统 push 流程：
-
-```bash
-docker build --tag pmman/birdbox:tagname .
-docker push pmman/birdbox:tagname
-```
-
-这种方式不会生成 amd64/arm64 manifest list，不应替代正式的多架构发布流程。
-
-## 同步 latest 标签
-
-发布脚本对正式版和预发布版都会更新 `latest`。手工发布时，先完成冒烟验证并核对版本
-镜像的两个控制器平台。然后用相同的版本清单更新 `latest`。
-
-```bash
-docker buildx imagetools create \
-  --tag pmman/birdbox:latest \
-  pmman/birdbox:"$VERSION"
-```
-
-发布后检查版本标签和 `latest` 的 digest 是否相同。生产部署应记录具体版本和 digest。
+版本推送后，更新 `latest` 或验收仍可能失败。先只读检查目标仓库中两个标签各自的摘要、平台及构建记录，暂停推广，保留现场。不要在不确定状态下覆盖已存在的版本。发布完成后仍需单独安排控制器与节点的升级窗口。
 
 ## Agent 构建与发布
 
-前端资源和控制器 JS 在构建机上生成一次。Agent 使用仓库根目录 `Dockerfile` 的
-`agent-build` 阶段在同一构建机上交叉编译，最终复制到镜像的
-`/usr/local/lib/birdbox-agent` 目录下。服务端默认通过
-`/usr/local/lib/birdbox-agent/birdbox-agent-*` 查找对应架构的文件；当前发布的架构和下载参数如下：
+`Dockerfile` 用 `BIRDBOX_VERSION` 对照包版本并写入 Agent 和镜像标签，`VCS_REF` 与 `BUILD_DATE` 记录源码提交和 UTC 构建时间。`agent-build` 在构建机上运行 Go 检查并交叉编译 Linux 文件，每个控制器平台都携带完整的 `/usr/local/lib/birdbox-agent/birdbox-agent-<arch>` 集合。
 
-| 目标平台 | `arch` 参数 | Go 架构 | 镜像内文件 |
-| --- | --- | --- | --- |
-| x86_64 | `amd64` | `GOARCH=amd64` | `birdbox-agent-amd64` |
-| AArch64 | `arm64` | `GOARCH=arm64` | `birdbox-agent-arm64` |
-| ARMv7 | `arm` | `GOARCH=arm GOARM=7` | `birdbox-agent-arm` |
-| ARMv6 | `armv6` | `GOARCH=arm GOARM=6` | `birdbox-agent-armv6` |
-| ARMv5 | `armv5` | `GOARCH=arm GOARM=5` | `birdbox-agent-armv5` |
-| MIPS | `mips` | `GOARCH=mips` | `birdbox-agent-mips` |
-| MIPS little-endian | `mipsle` | `GOARCH=mipsle` | `birdbox-agent-mipsle` |
-| MIPS64 | `mips64` | `GOARCH=mips64` | `birdbox-agent-mips64` |
-| MIPS64 little-endian | `mips64le` | `GOARCH=mips64le` | `birdbox-agent-mips64le` |
-| RISC-V 64 | `riscv64` | `GOARCH=riscv64` | `birdbox-agent-riscv64` |
+| 节点平台 | 下载参数 `arch` | 编译设置 |
+| --- | --- | --- |
+| x86_64 | `amd64` | `GOARCH=amd64` |
+| AArch64 | `arm64` | `GOARCH=arm64` |
+| ARMv7 | `arm` | `GOARCH=arm GOARM=7` |
+| ARMv6 | `armv6` | `GOARCH=arm GOARM=6` |
+| ARMv5 | `armv5` | `GOARCH=arm GOARM=5` |
+| MIPS 大端、小端 | `mips`、`mipsle` | 对应 `GOARCH`，`GOMIPS=softfloat` |
+| MIPS64 大端、小端 | `mips64`、`mips64le` | 对应 `GOARCH`，`GOMIPS64=softfloat` |
+| RISC-V 64 | `riscv64` | `GOARCH=riscv64` |
 
-### 构建参数
-
-正式构建必须显式传入以下参数：
-
-- `BIRDBOX_VERSION`：写入 Agent `--version` 和 OCI image label，通常使用
-  `package.json` 的版本。
-- `VCS_REF`：Git commit 短 SHA，写入 OCI image label，便于追溯源码。
-- `BUILD_DATE`：UTC ISO 8601 时间，写入 OCI image label。
-
-示例：
-
-```bash
-VERSION="$(node -p "JSON.parse(require('fs').readFileSync('package.json')).version")"
-VCS_REF="$(git rev-parse --short=12 HEAD)"
-BUILD_DATE="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-
-docker buildx build \
-  --builder birdbox-builder \
-  --platform linux/amd64,linux/arm64 \
-  --build-arg BIRDBOX_VERSION="$VERSION" \
-  --build-arg VCS_REF="$VCS_REF" \
-  --build-arg BUILD_DATE="$BUILD_DATE" \
-  --tag "pmman/birdbox:${VERSION}" \
-  --push .
-```
-
-`agent-build` 本身会生成上表中的十种 Linux Agent；`--platform` 控制的是最终
-Birdbox 控制器镜像的运行平台，不会减少 Agent 二进制的数量。构建后应检查镜像内
-文件：
-
-```bash
-docker run --rm --entrypoint sh "pmman/birdbox:${VERSION}" -c \
-  'ls -l /usr/local/lib/birdbox-agent/birdbox-agent-*'
-```
-
-### 下载、校验与安装脚本
-
-主控提供两个无需登录的引导接口，供尚未注册的节点下载 Agent：
+节点可在注册前通过 HTTPS 访问以下接口。这里的 `latest` 由**正在运行的控制器镜像**决定。控制器升级后，现有 Agent 仍运行原版本。
 
 ```text
 GET /api/agent/releases/latest/download?arch=<arch>
 GET /api/agent/releases/latest/checksum?arch=<arch>
 ```
 
-例如：
-
-```bash
-curl -fsS -o birdbox-agent \
-  "https://birdbox.example.com/api/agent/releases/latest/download?arch=arm64"
-curl -fsS "https://birdbox.example.com/api/agent/releases/latest/checksum?arch=arm64"
-sha256sum birdbox-agent
-```
-
-Agent 节点准备脚本会根据 `uname -m` 自动映射架构、下载二进制、校验 SHA-256，
-然后安装 systemd unit 或 OpenWrt procd 服务。发布新镜像后，必须在主控执行
-`docker compose pull birdbox && docker compose up -d --no-deps birdbox`，使下载
-接口切换到新镜像中的 Agent；已经运行的 Agent 不会被自动替换，需从节点管理页面
-发起自升级或重新执行升级脚本。
-
-发布前至少验证每种目标架构的下载和摘要接口返回 200，并确认摘要与下载文件一致：
-
-```bash
-for arch in amd64 arm64 arm mips mipsle mips64 riscv64; do
-  curl -fsS -o "/tmp/birdbox-agent-$arch" \
-    "https://birdbox.example.com/api/agent/releases/latest/download?arch=$arch"
-  curl -fsS "https://birdbox.example.com/api/agent/releases/latest/checksum?arch=$arch" \
-    | tr -d '[:space:]' | cmp - <(sha256sum "/tmp/birdbox-agent-$arch" | awk '{print $1}')
-done
-```
-
-`latest` 下载接口始终对应当前运行中的控制器镜像，而不是 Docker Hub 上尚未部署的
-镜像。生产环境应先完成镜像升级，再为新 Agent 节点生成准备脚本，并保留旧版本镜像
-以便回滚。
+冒烟校验覆盖下载内容。各平台实际启动、BIRD 2 预检、systemd 或 OpenWrt procd 集成、升级失败恢复及旧节点兼容性还需在授权的隔离节点逐项验证。先灰度升级控制器，再分批安排[节点升级](node-operations.md)，保留原程序与配置。
 
 ## 发布后的检查与回滚
 
-在一台干净的目标主机上使用新 tag 执行部署文档中的流程，确认镜像拉取、MySQL
-健康检查、Birdbox 健康检查和首次密码设置都正常。回滚时只需要改回上一个版本
-或 digest，然后重新拉取并启动：
+在干净环境使用已发布的 `版本标签@sha256:清单摘要` 验证首次初始化和旧数据升级。旧数据演练必须隔离真实节点和生产 Agent 回连。核对管理员登录、库存与草稿、SSH 身份、审计、恢复状态、Agent 版本、指标准入及 HTTP 探针。
 
-```bash
-docker compose pull
-docker compose up -d
-docker compose ps
-```
-
-不要执行 `docker compose down -v` 作为普通升级步骤；这会删除 MySQL 和 Birdbox
-持久卷。发布完成后保留 Docker Hub digest、Git commit、测试结果和回滚版本记录。
+上线前保留升级前的镜像、数据库、控制器卷和部署配置。出现回退需求时停止新版本并保留现场，按[同批备份恢复](docker-deployment.md#恢复)在全新隔离环境恢复匹配的旧版本。已下发的路由变更还需核对节点现场，确认恢复方向后再切换流量。

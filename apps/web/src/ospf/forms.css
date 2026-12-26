@@ -1,0 +1,126 @@
+.ospf-add-link { --form-width: 640px; }
+.ospf-add-link-grid .link-endpoint .ui-icon { color: var(--accent); }
+.ospf-inspector :is(.ospf-domain-inspector, .ospf-link-editor, .ospf-editor) {
+  container-type: inline-size;
+  min-width: 0;
+}
+.ospf-inspector :is(.ospf-advanced-grid, .ospf-area-compact-fields, .ospf-link-endpoints, .ospf-area-entry-row, .ospf-area-advanced .ospf-area-card) {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  align-items: end;
+  gap: 12px;
+  min-width: 0;
+}
+.ospf-inspector label.field {
+  display: grid;
+  align-content: start;
+  min-width: 0;
+  gap: 6px;
+  color: var(--ink-soft);
+  font-size: 12px;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+.ospf-inspector .field :is(input:not([type=checkbox]), select) {
+  min-width: 0;
+  max-width: 100%;
+  width: 100%;
+  font-weight: 400;
+}
+.ospf-inspector .checkbox-inline {
+  display: flex;
+  gap: 7px;
+  align-items: center;
+  min-width: 0;
+  min-height: 38px;
+  font-size: 12px;
+  color: var(--ink-soft);
+  overflow-wrap: anywhere;
+  cursor: pointer;
+}
+.ospf-inspector :is(.checkbox-inline, .ospf-options, .ospf-version-checks) input[type=checkbox] {
+  flex: 0 0 16px;
+  width: 16px;
+  height: 16px;
+  min-height: 16px;
+  margin: 0;
+  padding: 0;
+  accent-color: var(--accent);
+}
+.ospf-form-grid, .ospf-version-checks { grid-template-columns: minmax(0, 1fr); }
+.ospf-form-grid .ospf-version-checks { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.ospf-form-grid .ospf-version-checks label { min-width: 0; margin: 0; cursor: pointer; }
+.ospf-form-grid .ospf-version-checks label:has(input:disabled) { cursor: default; }
+.ospf-version-checks label:has(input:checked) { background: var(--accent-soft); border-color: var(--accent-border); }
+.ospf-inspector .ospf-options { gap: 8px 14px; margin-block: 12px; }
+.ospf-options label { display: flex; align-items: center; gap: 6px; min-height: 30px; cursor: pointer; }
+
+.ospf-link-editor > :is(.ospf-group-title, .ospf-link-endpoints, .ospf-link-advanced, .ospf-link-actions),
+.ospf-inspector :is(.area-wide, .ospf-area-entry-groups, .ospf-area-card > .ospf-subheading) {
+  grid-column: 1 / -1;
+  min-width: 0;
+}
+.ospf-inspector .ospf-link-endpoints { align-items: start; }
+.ospf-link-endpoints .field > label { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.ospf-link-endpoints .field > small { display: block; margin-top: 4px; color: var(--muted); font-size: 11px; }
+.ospf-group-title { margin: 4px 0 0; padding-top: 14px; border-top: 1px solid var(--line); font-size: 13px; }
+.ospf-link-editor .ospf-checkbox { align-self: end; }
+.ospf-link-advanced .ospf-group-title { margin-top: 16px; }
+.ospf-option-group { margin-top: 12px; border-top: 1px solid var(--line); }
+.ospf-option-group > summary { padding-top: 12px; line-height: 1.6; }
+.ospf-option-group > summary small { margin-left: 8px; color: var(--muted); font-weight: 400; font-size: 11px; }
+.ospf-link-advanced > summary { padding-block: 6px; }
+.ospf-endpoint-mode {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  padding: 3px;
+  gap: 3px;
+  margin: 8px 0;
+  border-radius: 8px;
+  background: var(--segmented);
+}
+.ospf-endpoint-mode button {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  min-height: 36px;
+  padding: 6px 9px;
+  border: 0;
+  background: transparent;
+  color: var(--muted);
+  font-size: 12px;
+}
+.ospf-endpoint-mode button span { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.ospf-endpoint-mode button[aria-pressed="true"] { background: var(--surface); color: var(--ink); box-shadow: var(--shadow-soft); }
+.ospf-endpoint-mode button[aria-pressed="true"] b { color: var(--accent); }
+.ospf-link-actions { display: flex; align-items: center; justify-content: space-between; gap: 10px; border-top: 1px solid var(--line); padding-top: 12px; }
+.ospf-inspector .text-danger-button { grid-column: auto; min-height: 32px; }
+.ospf-inspector .ospf-subheading { gap: 8px; flex-wrap: wrap; }
+.ospf-inspector .ospf-area-entry-group { min-width: 0; padding: 10px; }
+.ospf-inspector .ospf-area-inspector .ospf-area-card { cursor: auto; }
+.ospf-inspector .ospf-area-select {
+  flex: 1 1 auto; min-width: 0; min-height: 32px; background: transparent;
+  padding: 0; color: var(--accent); font-weight: 650; border: 0; text-align: left; overflow-wrap: anywhere;
+}
+.ospf-area-select::before { content: "▸"; margin-right: 6px; }
+.ospf-area-select[aria-expanded="true"]::before { content: "▾"; }
+.ospf-area-inspector .ospf-subheading > div { min-width: 0; overflow-wrap: anywhere; }
+.ospf-area-inspector .ospf-subheading small { font-size: 12px; color: var(--muted); line-height: 1.5; }
+.ospf-area-entry-row { margin-top: 5px; padding-top: 10px; border-top: 1px solid var(--line); }
+.ospf-area-entry-row button { justify-self: end; }
+.ospf-virtual-link-row { margin-top: 10px; padding: 12px; border: 1px solid var(--line); border-radius: 8px; }
+.ospf-virtual-link-row strong { font-size: 12px; }
+.ospf-password-timing > summary { min-height: 30px; padding-block: 5px; cursor: pointer; font-size: 12px; color: var(--accent); }
+.ospf-advanced-grid .field > :is(select, input) { font-size: 13px; }
+
+@container (max-width: 335px) {
+  .ospf-inspector .ospf-link-endpoints, .ospf-inspector .ospf-advanced-grid, .ospf-inspector .ospf-area-advanced .ospf-area-card { grid-template-columns: minmax(0, 1fr); }
+  .ospf-link-editor .ospf-link-endpoints { gap: 9px; }
+  .ospf-form-grid .ospf-version-checks label { font-size: 11px; padding-inline: 6px; }
+}
+@container (max-width: 259px) {
+  .ospf-form-grid .ospf-version-checks, .ospf-inspector .ospf-area-entry-row { grid-template-columns: minmax(0, 1fr); }
+}
+@container (min-width: 500px) {
+  .ospf-form-grid { grid-template-columns: minmax(0, 1.45fr) minmax(0, 1fr); }
+}

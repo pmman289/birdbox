@@ -26,11 +26,17 @@ type birdBundle struct {
 }
 
 func parseBirdBundle(params map[string]any) (birdBundle, error) {
+	if value, present := params["deploymentId"]; present {
+		if id, ok := value.(string); !ok || id != "" && !validTaskID.MatchString(id) {
+			return birdBundle{}, fmt.Errorf("invalid deploymentId")
+		}
+	}
 	main, err := paramString(params, "config")
 	if err != nil || len(main) > maxBirdConfig || strings.IndexByte(main, 0) >= 0 {
 		return birdBundle{}, fmt.Errorf("invalid config")
 	}
 	bundle := birdBundle{Main: main}
+	remaining := maxBirdConfig - len(main)
 	seen := make(map[string]bool)
 	if values, ok := params["resources"].([]any); ok {
 		for _, raw := range values {
@@ -40,9 +46,10 @@ func parseBirdBundle(params map[string]any) (birdBundle, error) {
 			}
 			name, ok := item["relativePath"].(string)
 			content, contentOK := item["content"].(string)
-			if !ok || !contentOK || !safeResourceName.MatchString(name) || len(content) > maxBirdConfig || strings.IndexByte(content, 0) >= 0 {
+			if !ok || !contentOK || !safeResourceName.MatchString(name) || len(content) > remaining || strings.IndexByte(content, 0) >= 0 {
 				return birdBundle{}, fmt.Errorf("invalid resource")
 			}
+			remaining -= len(content)
 			if seen[name] {
 				return birdBundle{}, fmt.Errorf("resource occurs more than once: %s", name)
 			}
@@ -84,7 +91,10 @@ func birdParamPath(params map[string]any, name, setting string) (string, error) 
 // Only reserve paths written by staging, backup or cleanup. Other files in
 // these directories can belong to the operator.
 func managedBirdPath(file, generated string) bool {
-	for _, suffix := range []string{".candidate", ".rollback", ".rollback.json", ""} {
+	if strings.HasPrefix(file, generated+birdLockSuffix+"/") || strings.HasPrefix(file, generated+birdClaimSuffix+"/") {
+		return true
+	}
+	for _, suffix := range []string{".candidate", ".rollback", ".rollback.id", ".rollback.closed", ".rollback.json", birdLockSuffix, birdClaimSuffix, ""} {
 		active, ok := strings.CutSuffix(file, suffix)
 		if ok && (active == generated || (filepath.Dir(active) == filepath.Join(filepath.Dir(generated), "resources") &&
 			safeResourceName.MatchString(filepath.Base(active)))) {
@@ -108,11 +118,27 @@ func checkIncludePaths(main, generated, socket string) error {
 	if main == socket || managedBirdPath(main, generated) || managedBirdPath(socket, generated) {
 		return fmt.Errorf("main config and socket cannot overlap managed BIRD files")
 	}
+	return checkReservedPaths(main, generated, socket)
+}
+
+func checkReservedPaths(main, generated, socket string) error {
+	for _, setting := range []string{"BIRDBOX_IP_RULES_STATE_PATH", "BIRDBOX_CONTROLLER_CA_FILE"} {
+		if location := strings.TrimSpace(os.Getenv(setting)); location != "" {
+			file := filepath.Clean(location)
+			if main == file || socket == file || managedBirdPath(file, generated) {
+				return fmt.Errorf("BIRD path overlaps %s", setting)
+			}
+			if tx := file + ruleTransactionSuffix; setting == "BIRDBOX_IP_RULES_STATE_PATH" && (main == tx || socket == tx || managedBirdPath(tx, generated)) {
+				return fmt.Errorf("BIRD path overlaps the policy rule transaction")
+			}
+		}
+	}
 	for _, file := range []string{main, generated, socket} {
 		switch file {
 		case "/", "/etc/birdbox/agent.env", "/etc/birdbox-agent.env", "/usr/local/bin/birdbox-agent", "/usr/local/bin/birdbox-agent.prev",
 			"/etc/init.d/birdbox-agent", "/etc/systemd/system/birdbox-agent.service",
-			"/etc/birdbox/source-policy-rules.json", "/etc/" + fallbackIPRuleFile:
+			"/etc/birdbox/source-policy-rules.json", "/etc/" + fallbackIPRuleFile,
+			"/etc/birdbox/source-policy-rules.json" + ruleTransactionSuffix, "/etc/" + fallbackIPRuleFile + ruleTransactionSuffix:
 			return fmt.Errorf("BIRD file cannot use a reserved Agent path")
 		}
 	}
@@ -147,15 +173,33 @@ func birdPaths(params map[string]any) (mode, mainPath, generatedPath, socketPath
 		if err = checkIncludePaths(mainPath, generatedPath, socketPath); err != nil {
 			return "", "", "", "", "", err
 		}
+	} else {
+		if managedBirdPath(socketPath, generatedPath) || mainPath == socketPath {
+			return "", "", "", "", "", fmt.Errorf("socket cannot overlap managed BIRD files")
+		}
+		if err = checkReservedPaths(mainPath, generatedPath, socketPath); err != nil {
+			return "", "", "", "", "", err
+		}
+	}
+	for _, dir := range []string{filepath.Join(baseDirectory, "resources"), filepath.Join(baseDirectory, "resources", "versions"), filepath.Join(filepath.Dir(generatedPath), "versions")} {
+		info, statErr := os.Lstat(dir)
+		if os.IsNotExist(statErr) {
+			continue
+		}
+		if statErr != nil || !info.IsDir() {
+			return "", "", "", "", "", fmt.Errorf("managed BIRD directory must not be a link or file: %s", dir)
+		}
 	}
 	return
 }
 
-func runBirdCheck(parent context.Context, mode, generated, socket string) commandResult {
+const unsupportedLegacyAgent = "整文件 Agent 不能确认运行实例已加载配置，请按节点运维文档迁移到 Include 模式"
+
+func runBirdCheck(parent context.Context, mode, _ string, socket string) commandResult {
 	if mode == "include" {
 		return runBirdcConfigure(parent, socket, "configure check")
 	}
-	return runCommand(parent, "bird", []string{"-p", "-c", generated}, 120*time.Second, 8*1024*1024)
+	return commandResult{code: "AGENT_INCLUDE_REQUIRED", stderr: unsupportedLegacyAgent}
 }
 
 // prepareIncludeValidationConfig creates an isolated include graph for a
@@ -172,7 +216,7 @@ func prepareIncludeValidationConfig(mainPath, generated string, bundle birdBundl
 		cleanup()
 		return "", "", "", err
 	}
-	generatedData, err := os.ReadFile(candidate)
+	generatedData, err := readBirdFile(candidate, false)
 	if err != nil {
 		cleanup()
 		return "", "", "", err
@@ -203,7 +247,7 @@ func prepareIncludeValidationConfig(mainPath, generated string, bundle birdBundl
 		// Legacy deployments own the whole configuration file.
 		return tempGenerated, tempGenerated, tempDir, nil
 	}
-	mainData, err := os.ReadFile(mainPath)
+	mainData, err := readBirdFile(mainPath, true)
 	if err != nil {
 		cleanup()
 		return "", "", "", err
@@ -219,54 +263,80 @@ func prepareIncludeValidationConfig(mainPath, generated string, bundle birdBundl
 		cleanup()
 		return "", "", "", err
 	}
-	if gid >= 0 {
-		_ = os.Chown(tempGenerated, 0, gid)
-		_ = os.Chown(tempMain, 0, gid)
-	}
+	// The parser runs under the Agent's own identity in this private directory.
 	return tempMain, tempGenerated, tempDir, nil
 }
 
-func runIncludeBirdCheckWith(parent context.Context, executable, mainPath, generated string, bundle birdBundle, base string, gid int) commandResult {
+type parserRunner func(context.Context, string, []string, time.Duration, int64, string) commandResult
+
+func runIncludeBirdCheckWith(parent context.Context, run parserRunner, mainPath, generated string, bundle birdBundle, base string, gid int) commandResult {
 	tempMain, _, tempDir, err := prepareIncludeValidationConfig(mainPath, generated, bundle, base, gid)
 	if err != nil {
 		return commandResult{stderr: err.Error(), code: "STAGE_FAILED", ok: false}
 	}
 	defer os.RemoveAll(tempDir)
-	return runCommandInDir(parent, executable, []string{"-p", "-c", tempMain}, 120*time.Second, 8*1024*1024, filepath.Dir(mainPath))
+	return run(parent, "bird", []string{"-p", "-c", tempMain}, 120*time.Second, 8*1024*1024, filepath.Dir(mainPath))
 }
 
 func stageBirdTask(parent context.Context, params map[string]any, r result) result {
+	return stageBirdTaskWith(parent, params, r, runCommandInDir)
+}
+
+func stageBirdTaskWith(parent context.Context, params map[string]any, r result, parser parserRunner) result {
 	mode, main, generated, socket, base, err := birdPaths(params)
 	if err != nil {
 		r.Stderr, r.Code = err.Error(), "INVALID_STAGE"
 		return r
 	}
-	if mode == "include" {
-		if err = requireIncludeConfig(main, generated); err != nil {
-			r.Stderr, r.Code = err.Error(), "STAGE_FAILED"
-			return r
-		}
+	if mode != "include" {
+		r.Stderr, r.Code = unsupportedLegacyAgent, "AGENT_INCLUDE_REQUIRED"
+		return r
+	}
+	if err = requireIncludeConfig(main, generated); err != nil {
+		r.Stderr, r.Code = err.Error(), "STAGE_FAILED"
+		return r
 	}
 	bundle, err := parseBirdBundle(params)
 	if err != nil {
 		r.Stderr, r.Code = err.Error(), "INVALID_STAGE"
 		return r
 	}
+	unlock, err := lockBirdFiles(generated)
+	if err != nil {
+		return birdLockFailure(r, err)
+	}
+	defer unlock()
+	deploymentID, _ := params["deploymentId"].(string)
+	fingerprint := bundleFingerprint(bundle)
+	if deploymentID != "" {
+		if _, err = nextBirdStage(generated, deploymentID, fingerprint); err != nil {
+			r.Stderr, r.Code = err.Error(), "STAGE_FAILED"
+			return r
+		}
+	}
 	gid := socketGID(socket)
-	if err = stageResources(bundle, base, gid); err == nil {
+	if err = stageResourcesContext(parent, bundle, base, gid); err == nil {
+		err = parent.Err()
+	}
+	if err == nil {
 		_, err = stageMain(bundle, generated, mode, gid)
 	}
 	// Keep active/candidate/rollback targets while pruning old previews.
-	gcBirdVersions(generated, base)
+	if parent.Err() == nil {
+		gcBirdVersions(generated, base)
+	}
 	if err != nil {
 		r.Stderr, r.Code = err.Error(), "STAGE_FAILED"
 		return r
 	}
-	if mode == "legacy" {
-		main = ""
-	}
-	check := runIncludeBirdCheckWith(parent, "bird", main, generated, bundle, base, gid)
+	check := runIncludeBirdCheckWith(parent, parser, main, generated, bundle, base, gid)
 	r.Stdout, r.Stderr, r.OK, r.Code = check.stdout, check.stderr, check.ok, check.code
-	deploymentID, _ := params["deploymentId"].(string)
-	return markBirdStaged(generated, deploymentID, r)
+	if parent.Err() != nil {
+		r.OK, r.Stderr, r.Code = false, parent.Err().Error(), "TIMEOUT"
+		return r
+	}
+	if deploymentID == "" || !r.OK {
+		return r
+	}
+	return recordBirdStage(generated, deploymentID, fingerprint, r)
 }

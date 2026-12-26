@@ -1,4 +1,5 @@
 import { expect, test, type Page } from '@playwright/test';
+import { reviewHeaders, deploymentReport, skippedDeployment } from "./review-fixtures";
 test.afterEach(async ({ page }) => { await page.unrouteAll({ behavior: 'ignoreErrors' }); await page.request.post('/api/auth/logout'); });
 async function fixture(page: Page, draftOnly = false, runtime: any = { nodes: [] }) {
  const policy = (formAction: string) => ({ mode: 'form', formAction, steps: [{ type: 'form' }], filterId: null });
@@ -14,24 +15,31 @@ async function fixture(page: Page, draftOnly = false, runtime: any = { nodes: []
  });
  const mutate = async (route: import('@playwright/test').Route) => {
   const body = route.request().postDataJSON(); writes.push({ method: route.request().method(), body });
-  if (body.mode === 'draft') { draft = { domain: body, inventoryRevision: revision }; return route.fulfill({ json: { domain: body, inventoryRevision: revision } }); }
+  if (body.mode === 'draft') { draft = { domain: { layout: {}, ...body }, inventoryRevision: revision, savedAt: new Date().toISOString() }; return route.fulfill({ json: { ...draft, draft: true, deployment: skippedDeployment } }); }
   if (conflict) { conflict = false; revision++; active.name = 'Remote OSPF'; return route.fulfill({ status: 409, json: { code: 'STATE_CONFLICT', error: '库存已变化' } }); }
   if (failApply) { failApply = false; return route.fulfill({ status: 500, json: { error: '第二节点应用失败，已回滚', deployment: { applied: false, nodeResults: [{ nodeId: 'local', status: 'rolled_back' }, { nodeId: 'edge', status: 'unknown', error: '节点失联，回滚待确认' }], rollback: { attempted: true, succeeded: false } } } }); }
-  active = route.request().method() === 'DELETE' ? null : body;
+  if (route.request().method() === 'DELETE' && draft && !active) {
+    draft = null;
+    return route.fulfill({ json: {
+      draft: true, deletedDraftId: 'review', deployment: skippedDeployment,
+      inventory: { ospfDomains: [] }, inventoryRevision: revision,
+    } });
+  }
+  active = route.request().method() === 'DELETE' ? null : { layout: {}, ...body };
   draft = null;
   revision++;
   if (loseResponse) { loseResponse = false; return route.abort('connectionreset'); }
-  return route.fulfill({ json: { domain: active, inventoryRevision: revision, deployment: { applied: true, nodeResults: ['local', 'edge'].map(nodeId => ({ nodeId, status: 'success' })) } } });
+  return route.fulfill({ json: { domain: active, inventoryRevision: revision, inventory: { ospfDomains: active ? [active] : [] }, deployment: deploymentReport(['local', 'edge']) } });
  };
  await page.route('**/api/ospf/review', mutate);
  await page.route('**/api/ospf/render', route => route.fulfill({ json: { configs: [{ nodeId: 'local', config: 'server generated draft' }] } }));
  await page.route('**/api/ospf/preview', route => {
   const body = route.request().postDataJSON();
-  if (body.inventoryRevision !== revision) return route.fulfill({ status: 409, json: { code: 'STATE_CONFLICT', error: '库存已变化' } });
-  return route.fulfill({ json: { valid: !failPreview, inventoryRevision: revision, previewId: 'ticket', candidateHash: 'hash', configs: ['local', 'edge'].map(nodeId => ({ nodeId, config: `candidate ${nodeId}`, diff: { changed: true, added: 2, removed: 1, unified: '+ candidate' }, validation: { ok: !failPreview || nodeId === 'local', stderr: failPreview && nodeId === 'edge' ? '远端节点预检超时' : '' } })) } });
+  if (body.inventoryRevision !== revision) return route.fulfill({ headers: reviewHeaders(route), status: 409, json: { code: 'STATE_CONFLICT', error: '库存已变化' } });
+  return route.fulfill({ headers: reviewHeaders(route), json: { valid: !failPreview, domain: body, inventoryRevision: revision, previewId: 'ticket', candidateHash: 'hash', configs: ['local', 'edge'].map(nodeId => ({ nodeId, checked: true, config: `candidate ${nodeId}`, diff: { changed: true, added: 2, removed: 1, unified: '+ candidate' }, validation: { ok: !failPreview || nodeId === 'local', stderr: failPreview && nodeId === 'edge' ? '远端节点预检超时' : '' } })) } });
  });
  await page.route('**/api/ospf/*/runtime', route => route.fulfill({ json: runtime }));
- await page.route('**/api/ospf/layout', route => route.fulfill({ json: { layout: {} } }));
+ await page.route('**/api/ospf/layout', route => route.fulfill({ json: { layout: {}, inventoryRevision: revision } }));
  await page.route('**/api/nodes/*/interfaces', route => route.fulfill({ json: { interfaces: ['eth0', 'eth1'] } }));
  await page.goto('/'); await page.locator('#authPassword').fill('playwright-admin-password'); if (await page.locator('#authTitle').textContent() === '设置管理密码') await page.locator('#authConfirmation').fill('playwright-admin-password'); await page.locator('#authSubmitButton').click(); await expect(page.locator('#appMain')).toBeVisible();
  await page.locator('#ospfWorkspaceTab').click(); if (await page.locator('#ospfWarningDialog').isVisible()) await page.getByRole('button', { name: '我已了解风险，继续' }).click();
@@ -105,6 +113,15 @@ test('OSPF saved-only draft resumes and applies through create rather than updat
  await page.locator('.ospf-apply-dialog').getByRole('button', { name: '确认应用', exact: true }).click(); await expect(page.locator('.ospf-apply-dialog').getByRole('button', { name: '完成', exact: true })).toBeVisible();
  expect(h.writes.find(r => r.body.mode === 'apply').method).toBe('POST'); expect(h.errors).toEqual([]);
 });
+test("OSPF 只删独立草稿时明确声明意图，不下发运行节点", async ({ page }) => {
+  const h = await fixture(page, true);
+  page.once("dialog", dialog => dialog.accept());
+  await page.getByRole("button", { name: "删除域", exact: true }).click();
+  await expect(page.getByRole("textbox", { name: "OSPF 域名称" })).toHaveValue("新 OSPF 域");
+  expect(h.writes).toEqual([{ method: "DELETE", body: { draftOnly: true, draftSavedAt: null, inventoryRevision: 1 } }]);
+  expect(h.errors).toEqual([]);
+});
+
 test('OSPF apply failure shows rollback and unknown nodes separately while retaining edits', async ({ page }) => {
  const h = await fixture(page); h.failApply(); await page.getByRole('textbox', { name: 'OSPF 域名称' }).fill('Local edits'); await applyPlan(page);
  await page.locator('.ospf-apply-dialog').getByRole('button', { name: '确认应用', exact: true }).click();
@@ -181,6 +198,103 @@ test("OSPF reconciles a lost apply response and permits deletion without another
   await expect(page.locator("#toastRegion")).toContainText("已确认服务端不再包含该 OSPF 域");
   await expect(name).toHaveValue("新 OSPF 域");
   expect(h.writes.map(write => write.method)).toEqual(["PUT", "DELETE"]);
-  expect(h.writes[1].body).toMatchObject({ inventoryRevision: 2, draftSavedAt: null });
+  expect(h.writes[1].body).toMatchObject({ inventoryRevision: 2, draftSavedAt: null, draftOnly: false });
+  expect(h.errors).toEqual([]);
+});
+
+test('OSPF 拓扑支持键盘缩放与复位，节点和下拉框的方向键不触发画布平移', async ({ page }) => {
+  const h = await fixture(page);
+  const canvas = page.getByRole('group', { name: 'OSPF 拓扑画布' });
+  await canvas.focus();
+  const zoom = canvas.locator('.topology-zoom span');
+  const baseline = await zoom.innerText();
+  await canvas.press('=');
+  await expect(zoom).not.toHaveText(baseline);
+  await canvas.press('0');
+  await expect(zoom).toHaveText(baseline);
+  const card = canvas.locator('.ospf-topology-node').first();
+  await card.focus();
+  const transform = () => canvas.locator('.topology-world').evaluate(el => el.style.transform);
+  const original = await transform();
+  await card.press('ArrowRight');
+  expect(await transform()).toBe(original);
+  await canvas.getByRole('combobox').focus();
+  await page.keyboard.press('-');
+  await expect(zoom).toHaveText(baseline);
+  expect(h.writes).toHaveLength(0);
+  expect(h.errors).toEqual([]);
+});
+
+test('OSPF 逐节点审阅候选和差异，确认前清楚显示变更内容', async ({ page }) => {
+  const h = await fixture(page);
+  await page.locator('.ospf-topology-node').filter({ hasText: 'E2E Router' }).click();
+  const selected = page.locator('.ospf-topology-node.selected');
+  await expect(selected).toContainText('E2E Router');
+  const original = await selected.allTextContents();
+  await page.getByRole('button', { name: '预检配置', exact: true }).click();
+  const preview = page.getByRole('dialog', { name: 'OSPF 配置预览' });
+  await preview.locator('.ospf-preview-diff-row').filter({ hasText: 'E2E Edge' }).click();
+  const source = preview.locator('.ospf-preview-fullscreen');
+  await expect(source).toHaveText('candidate edge');
+  await preview.getByRole('button', { name: '配置差异' }).click();
+  await expect(source).toHaveText('+ candidate');
+  await preview.getByRole('button', { name: '候选配置' }).click();
+  await expect(source).toHaveText('candidate edge');
+  await preview.getByRole('button', { name: '查看应用计划' }).click();
+  const plan = page.locator('.ospf-apply-dialog');
+  const diff = plan.locator('.apply-node-diff').filter({ hasText: 'E2E Edge' });
+  await diff.locator('summary').click();
+  await expect(diff.locator('pre')).toHaveText('+ candidate');
+  await plan.getByRole('button', { name: '取消' }).click();
+  await expect(plan).toBeHidden();
+  expect(await selected.allTextContents()).toEqual(original);
+  expect(h.writes).toHaveLength(0);
+  expect(h.errors).toEqual([]);
+});
+
+test("OSPF 409 应用结果引导核对最新版本，保留草稿并聚焦核对按钮", async ({ page }) => {
+  const h = await fixture(page);
+  h.conflict();
+  await page.getByRole("textbox", { name: "OSPF 域名称" }).fill("Local rename");
+  await applyPlan(page);
+  const plan = page.locator(".ospf-apply-dialog");
+  await plan.getByRole("button", { name: "确认应用", exact: true }).click();
+  await expect(plan.getByText("重新预检并重试")).toHaveCount(0);
+  await plan.getByRole("button", { name: "前往核对最新配置" }).click();
+  await expect(plan).not.toBeVisible();
+  const compare = page.getByRole("button", { name: "加载最新版本并对比" });
+  await expect(compare).toBeFocused();
+  await expect(compare).toBeInViewport();
+  await compare.click();
+  await expect(page.locator(".ospf-conflict-comparison")).toContainText("Remote OSPF");
+  await expect(page.getByRole("textbox", { name: "OSPF 域名称" })).toHaveValue("Local rename");
+  expect(h.writes).toHaveLength(1);
+  expect(h.errors).toEqual([]);
+});
+
+test("OSPF 总览显示后续异常邻居和真实协议故障，详情返回聚焦当前节点", async ({ page }) => {
+  const good = { state: "Full/PtP", neighbors: 2, routes: 3, protocol: { state: "up", areas: [] } };
+  const peer = { routerId: "192.0.2.9", address: "10.0.0.9", version: "ospfv2", interface: "eth0", state: "Full/PtP" };
+  const h = await fixture(page, false, { nodes: [
+    { nodeId: "local", runtime: { v2: good, v3: good, neighbors: [peer, { ...peer, routerId: "192.0.2.10", state: "Init", interface: "eth1" }] } },
+    { nodeId: "edge", runtime: { v2: good, v3: { ...good, protocol: { state: "down", areas: [] } }, neighbors: [] } },
+  ] });
+  const warning = page.locator(".ospf-warning-list button");
+  await expect(warning).toHaveCount(2);
+  await expect(warning.nth(0)).toContainText(/OSPFv2.*192\.0\.2\.10.*eth1.*Init/);
+  await expect(warning.nth(1)).toContainText(/OSPFv3.*未运行/);
+  await warning.nth(1).click();
+  const dialog = page.locator(".ospf-runtime-dialog");
+  await expect(dialog).toContainText("E2E Edge");
+  await dialog.getByRole("button", { name: "跳转到节点配置" }).click();
+  await expect(dialog).not.toBeVisible();
+  const heading = page.locator(".ospf-inspector-head h3");
+  await expect(heading).toBeFocused();
+  await expect(heading).toBeInViewport();
+  await expect(page.locator("#ospf-router-id")).toHaveValue("192.0.2.2");
+  await page.locator(".ospf-topology-node").filter({ hasText: "E2E Edge" }).click();
+  await expect(heading).toBeFocused();
+  await expect(heading).toBeInViewport();
+  expect(h.writes).toEqual([]);
   expect(h.errors).toEqual([]);
 });

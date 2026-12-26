@@ -26,12 +26,12 @@ cleanup() {
 }
 trap cleanup EXIT
 
-docker build --build-arg "BIRD_VERSION=${BIRD_VERSION:-2.17.5}" -t "$TEST_IMAGE" "$FIXTURES" > "$TEST_DIRECTORY/image-build.log" 2>&1 || {
+docker build --build-arg "BIRD_VERSION=${BIRD_VERSION:-2.17.5}" --build-arg "BIRD_SHA256=${BIRD_SHA256:-35f4cf658c1bea1fb2798123fd7911908f279df209bc9209431be8b9485ca96b}" -t "$TEST_IMAGE" "$FIXTURES" > "$TEST_DIRECTORY/image-build.log" 2>&1 || {
   cat "$TEST_DIRECTORY/image-build.log"; exit 1;
 }
 mkdir -p "$TEST_DIRECTORY/bin"
 docker run --rm -v "$PROJECT_ROOT/agent:/src:ro" -v "$TEST_DIRECTORY/bin:/out" -w /src \
-  -e CGO_ENABLED=0 golang:1.24@sha256:d2d2bc1c84f7e60d7d2438a3836ae7d0c847f4888464e7ec9ba3a1339a1ee804 \
+  -e CGO_ENABLED=0 golang:1.26@sha256:32e4116251cf38ec753a68834050bf4c973d3fd6678ffc02a0d932d1bcd4b0f3 \
   sh -c 'agent_arch=$(go env GOARCH); go build -trimpath -ldflags="-s -w -X main.version=installer-e2e -X main.buildArch=$agent_arch" -o "/out/birdbox-agent-$agent_arch" .'
 cp "$FIXTURES/verify.mjs" "$TEST_DIRECTORY/verify.mjs"
 docker network create "$TEST_ID" >/dev/null
@@ -72,12 +72,12 @@ install_script first-command.sh
 verify create
 check_config
 verify reinstall
-verify credentials
+verify credentials first
 previous_pid=$(docker exec "$TEST_NODE" systemctl show birdbox-agent --property=MainPID --value)
 install_script reinstall.sh
 current_pid=$(docker exec "$TEST_NODE" systemctl show birdbox-agent --property=MainPID --value)
 test "$previous_pid" != "$current_pid"
-verify credentials
+verify credentials reinstall
 verify apply
 check_config
 echo 'PASS: repeated install restarts the Agent and keeps a single valid BIRD include'
@@ -86,7 +86,7 @@ echo 'PASS: repeated install restarts the Agent and keeps a single valid BIRD in
 docker rm -f "$TEST_NODE" >/dev/null
 create_node
 install_script reinstall-command.sh
-verify credentials
+verify credentials reinstall
 verify apply
 check_config
 echo "PASS: clean-host migration and restored routes (Debian 12, $(docker exec "$TEST_NODE" uname -m), BIRD ${BIRD_VERSION:-2.17.5}, real systemd)"

@@ -7,6 +7,7 @@ import { birdIdentifiers } from "../packages/contracts/src/bird-source-identifie
 import { resourceScopeContains } from "../packages/contracts/src/resource-scope.js";
 import {
   assertValidation,
+  reservedBirdName,
   normalizeEnum,
   normalizeId,
   normalizeIPAddress,
@@ -87,6 +88,9 @@ export function normalizeRPKISource(inputValue: unknown): RpkiSource {
     roa6Table,
     enabled: input.enabled !== false,
   };
+  for (const name of [base.name, roa4Table, roa6Table]) {
+    assertValidation(!name || !reservedBirdName(name), "RPKI 名称与 Birdbox 内部协议冲突");
+  }
   assertValidation(sourceType !== "file" || base.name.length <= 60, "本地 ROA 资源名称最多 60 个字符");
   if (sourceType === "file") {
     const file4 = normalizeRPKIPath(input.file4 ?? input.roa4File, "IPv4 ROA 文件");

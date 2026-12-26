@@ -114,6 +114,7 @@ test('iBGP preview only stages nodes whose complete config changed', async t => 
  h.calls.length = 0;
  const changed = await preview(h, { ...first.domain, sessionUpdates: first.sessions.map((session, index) => index === 0 ? { ...session, protocolName: 'left_changed' } : session) });
  assert.deepEqual(changed.affectedNodeIds, ['one']);
+ assert.deepEqual(changed.unchangedNodeIds, ['two']);
  assert.deepEqual(changed.configs.map(item => item.nodeId), ['one']);
  assert.equal(changed.configs[0].checked, true);
  assert.equal(h.calls.filter(call => call.method === 'bird.stage').length, 1);
@@ -139,12 +140,14 @@ test('iBGP applies only nodes whose generated config changed', async t => {
  };
  const first = await preview(h, fourNodeCandidate);
  assert.deepEqual([...first.affectedNodeIds].sort(), ['four', 'one', 'three', 'two']);
+ assert.deepEqual(first.unchangedNodeIds, []);
  assert.deepEqual(first.configs.map(item => item.nodeId).sort(), ['four', 'one', 'three', 'two']);
  assert.equal((await h.request('POST', '/api/ibgp-domains', accepted(first))).statusCode, 201);
 
  const changedSessions = first.sessions.map((session, index) => index === 0 ? { ...session, localPort: 1179 } : session);
  const changed = await preview(h, { ...first.domain, sessionUpdates: changedSessions });
  assert.deepEqual([...changed.affectedNodeIds].sort(), ['one', 'two']);
+ assert.deepEqual(changed.unchangedNodeIds.sort(), ['four', 'three']);
  assert.deepEqual(changed.configs.map(item => item.nodeId).sort(), ['one', 'two']);
  assert.ok(changed.configs.every(item => item.checked));
 
@@ -272,6 +275,7 @@ test("reversing an iBGP adjacency without explicit session IDs preserves endpoin
   assert.equal(reversed.domain.adjacencies[0].leftSessionId, "right");
   assert.equal(reversed.domain.adjacencies[0].rightSessionId, "left");
   assert.deepEqual(reversed.affectedNodeIds, []);
+  assert.deepEqual(reversed.unchangedNodeIds.sort(), ["one", "two"]);
   const applied = await h.request("PUT", "/api/ibgp-domains/core", accepted(reversed));
   assert.equal(applied.statusCode, 200, applied.body);
   const state = await h.store.read();
@@ -295,4 +299,18 @@ test("explicit iBGP session IDs cannot transfer settings to the opposite endpoin
   assert.match(response.json().error, /会话 .*已属于其他节点或邻接/);
   assert.equal(h.calls.length, 0);
   assert.deepEqual(await h.store.read(), before);
+});
+
+test("iBGP raw credentials stay bound to the correct reviewed side across order changes", async t => {
+ const h = await setupResourceApi(t);
+ const first = await preview(h, candidate());
+ for (const session of first.sessions) session.bgp.raw = 'password "sample-' + session.nodeId + '";';
+ const p = await preview(h, { ...first.domain, sessionUpdates: first.sessions });
+ assert.doesNotMatch(JSON.stringify(p), /sample-/);
+ const applied = await h.request("POST", "/api/ibgp-domains", { ...accepted(p), sessionUpdates: [...p.sessions].reverse() });
+ assert.equal(applied.statusCode, 201);
+ assert.doesNotMatch(applied.body, /sample-/);
+ const edited = await preview(h, { ...p.domain, sessionUpdates: [...p.sessions].reverse() });
+ assert.doesNotMatch(JSON.stringify(edited), /sample-/);
+ for (const session of (await h.store.read()).sessions) assert.equal(session.bgp.raw, 'password "sample-' + session.nodeId + '";');
 });

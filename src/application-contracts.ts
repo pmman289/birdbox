@@ -7,10 +7,10 @@ export interface MutationResult {
 
 export interface MutationService {
   createNodeSetupScript(body: Record<string, unknown>): Promise<MutationResult>;
-  createNodeReinstallScript(nodeId: string): Promise<MutationResult>;
+  createNodeReinstallScript(nodeId: string, body?: Record<string, unknown>): Promise<MutationResult>;
   getNodeSetupScript(deliveryToken: string): Promise<string>;
-  createNodeAgentUpgradeScript(nodeId: string): Promise<MutationResult>;
-  promoteNodeToAgent(nodeId: string): Promise<MutationResult>;
+  createNodeAgentUpgradeScript(nodeId: string, body?: Record<string, unknown>): Promise<MutationResult>;
+  promoteNodeToAgent(nodeId: string, body?: Record<string, unknown>): Promise<MutationResult>;
   testNode(body: Record<string, unknown>, signal?: AbortSignal): Promise<MutationResult>;
   createNode(body: Record<string, unknown>): Promise<MutationResult>;
   updateNode(nodeId: string, body: Record<string, unknown>): Promise<MutationResult>;
@@ -40,6 +40,9 @@ export interface MutationService {
   updateRpki(resourceId: string, body: Record<string, unknown>): Promise<MutationResult>;
   deleteRpki(resourceId: string, body?: Record<string, unknown>): Promise<MutationResult>;
   getSourcePolicyPlan(resourceId: string, nodeId: string | null): Promise<MutationResult>;
+  listSourcePolicyTasks(): Promise<MutationResult>;
+  getSourcePolicyTask(taskId: string): Promise<MutationResult>;
+  confirmSourcePolicyTask(taskId: string, body: Record<string, unknown>): Promise<MutationResult>;
   getSourcePolicyContext(resourceId?: string): Promise<MutationResult>;
   previewSourcePolicy(body: Record<string, unknown>, signal?: AbortSignal): Promise<MutationResult>;
   createSourcePolicy(body: Record<string, unknown>): Promise<MutationResult>;

@@ -1,18 +1,22 @@
 import { computed, ref, watch, type Ref } from "vue";
 
+import { useDragCancellation } from "../topology/use-drag-cancellation";
+import { useTopologyViewport } from "../topology/use-topology-viewport";
 import type { IbgpDomain, ManagedNode, TopologyPosition } from "@birdbox/contracts/inventory";
 
 interface Drag {
   nodeId: string;
   pointerId: number;
+  target: HTMLElement;
   startX: number;
   startY: number;
   origin: TopologyPosition;
   position: TopologyPosition | null;
 }
 
-export function defaultLayoutFor(index: number): TopologyPosition {
-  return { x: 36 + (index % 4) * 190, y: 40 + Math.floor(index / 4) * 140, locked: false };
+export function defaultLayoutFor(index: number, total = 4): TopologyPosition {
+  const spacing = total < 4 ? 270 : 190;
+  return { x: 36 + (index % 4) * spacing, y: 40 + Math.floor(index / 4) * 140, locked: false };
 }
 
 // Turn a four-node row into a column on a phone. The inverse maps the
@@ -38,20 +42,8 @@ export function useIbgpCanvas(
   blocked: () => boolean,
   save: (nodeId: string) => void,
 ) {
-  const width = ref(0);
-  const compact = computed(() => (width.value || window.innerWidth) < 620);
   const dragging = ref<Drag | null>(null);
   let ignoreClick: string | null = null;
-
-  watch(canvas, (element, _, onCleanup) => {
-    if (!element) return;
-    const measure = () => { if (element.clientWidth) width.value = element.clientWidth; };
-    const observer = new ResizeObserver(measure);
-    measure();
-    observer.observe(element);
-    onCleanup(() => observer.disconnect());
-  }, { flush: "post" });
-  watch([draft, compact], () => { dragging.value = null; });
 
   const canvasNodes = computed(() => {
     const domain = draft.value;
@@ -66,17 +58,32 @@ export function useIbgpCanvas(
       ? [{ id, name, address: members.get(id), connectionCount: counts.get(id) ?? 0 }]
       : []);
   });
-  const positions = computed(() => {
+  // Stored iBGP coordinates are card corners. The shared viewport and lines
+  // operate on centers, keeping the storage format independent of zoom.
+  const viewport = useTopologyViewport(canvas, compact => {
     const layout = draft.value?.layout ?? {};
     const drag = dragging.value;
     return new Map(canvasNodes.value.map((node, index) => {
-      const saved = Object.hasOwn(layout, node.id) ? layout[node.id]! : defaultLayoutFor(index);
-      const position = drag?.nodeId === node.id && drag.position ? drag.position : projectIbgpPosition(saved, compact.value);
-      return [node.id, position];
+      const saved = Object.hasOwn(layout, node.id) ? layout[node.id]! : defaultLayoutFor(index, canvasNodes.value.length);
+      const pos = drag?.nodeId === node.id && drag.position ? drag.position : projectIbgpPosition(saved, compact);
+      return [node.id, { x: pos.x + 72, y: pos.y + 34 }];
     }));
-  });
-  function layoutForId(nodeId: string): TopologyPosition {
-    return positions.value.get(nodeId) ?? defaultLayoutFor(0);
+  }, 620);
+  const { compact, scale, position } = viewport;
+  function cancelDrag(): void {
+    const drag = dragging.value;
+    if (!drag) return;
+    dragging.value = null;
+    if (drag.position) ignoreClick = drag.nodeId;
+    if (drag.target.hasPointerCapture(drag.pointerId)) drag.target.releasePointerCapture(drag.pointerId);
+  }
+  useDragCancellation(() => !!dragging.value, cancelDrag);
+  watch([draft, compact, blocked], cancelDrag, { flush: "sync" });
+  watch(draft, () => viewport.center(), { flush: "post" });
+
+  function layoutForId(id: string): TopologyPosition {
+    const p = position(id);
+    return { x: p.x - 72, y: p.y - 34, locked: draft.value?.layout[id]?.locked ?? false };
   }
 
   function startDrag(event: PointerEvent, nodeId: string): void {
@@ -86,8 +93,8 @@ export function useIbgpCanvas(
     const origin = layoutForId(nodeId);
     if (!element || !draft.value || blocked() || origin.locked) return;
     dragging.value = {
-      nodeId, pointerId: event.pointerId, origin, position: null,
-      startX: event.clientX + element.scrollLeft, startY: event.clientY + element.scrollTop,
+      nodeId, target: event.currentTarget as HTMLElement, pointerId: event.pointerId, origin, position: null,
+      startX: event.clientX, startY: event.clientY,
     };
     (event.currentTarget as HTMLElement).setPointerCapture(event.pointerId);
   }
@@ -96,18 +103,23 @@ export function useIbgpCanvas(
     const drag = dragging.value;
     const element = canvas.value;
     if (!drag || !element || drag.pointerId !== event.pointerId) return;
-    const dx = event.clientX + element.scrollLeft - drag.startX;
-    const dy = event.clientY + element.scrollTop - drag.startY;
+    const dx = event.clientX - drag.startX;
+    const dy = event.clientY - drag.startY;
     if (!drag.position && Math.hypot(dx, dy) < 4) return;
-    drag.position = { x: Math.max(8, drag.origin.x + dx), y: Math.max(8, drag.origin.y + dy), locked: false };
+    // The camera centers the map, so a visible card may cross the world origin.
+    // Keep the same signed coordinates for the card, its edges and storage.
+    drag.position = { x: drag.origin.x + dx / scale.value, y: drag.origin.y + dy / scale.value, locked: false };
   }
 
   function stopDrag(event: PointerEvent): void {
     const drag = dragging.value;
     if (!drag || drag.pointerId !== event.pointerId) return;
     dragging.value = null;
-    if (!drag.position || event.type !== "pointerup" || !draft.value || blocked()) return;
+    if (!drag.position) return;
+    // Some touch devices send a compatibility click after cancelling a drag.
+    // Suppress it so the editor cannot steal focus and scroll the map away.
     ignoreClick = drag.nodeId;
+    if (event.type !== "pointerup" || !draft.value || blocked()) return;
     const next = savedIbgpPosition(drag.position, compact.value);
     const old = savedIbgpPosition(drag.origin, compact.value);
     if (next.x === old.x && next.y === old.y) return;
@@ -121,5 +133,5 @@ export function useIbgpCanvas(
     return !ignored;
   }
 
-  return { canvasNodes, layoutForId, startDrag, dragNode, stopDrag, shouldSelect };
+  return { ...viewport, canvasNodes, layoutForId, startDrag, dragNode, stopDrag, shouldSelect, dragging };
 }

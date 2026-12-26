@@ -2,6 +2,7 @@ import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { testIdentity } from "./test-identity.ts";
 import { startController } from "../../src/controller.js";
 import { controllerSettings } from "../../src/controller-settings.js";
 import { MemoryDatabase } from "../../src/database.js";
@@ -24,6 +25,11 @@ export async function startTestController(t, { database = new MemoryDatabase(), 
     await fs.mkdir(settings.dataDirectory, { recursive: true });
     await fs.writeFile(path.join(settings.dataDirectory, "inventory.json"), JSON.stringify(inventory));
   }
-  controller = await startController({ settings: { ...settings, port }, appVersion: "test", database, adapters });
+  controller = await startController({ settings: { ...settings, port }, appVersion: "test", database, adapters: {
+    runSshKeygen: testIdentity(settings.controllerSshDirectory),
+    runNodeProcess: async () => { throw new Error("No node adapter configured for this test"); },
+    resolveIrr: async () => { throw new Error("No registry configured for this test"); },
+    ...adapters,
+  } });
   return { ...controller, database, settings, port: Number(new URL(controller.address).port) };
 }

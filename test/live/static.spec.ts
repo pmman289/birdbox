@@ -1,8 +1,16 @@
 import { expect, test } from '@playwright/test';
 import fs from 'node:fs/promises';
+// This separate live suite consumes an operator-supplied session. Do not
+// persist the cookie or a real router configuration in failure diagnostics.
+test.use({ trace: 'off', screenshot: 'off', video: 'off' });
 test('real Static browser → API → Agent → BIRD → runtime → edit → disable → delete', async ({ page, context, baseURL }, info) => {
- const cookie = (await fs.readFile(process.env.BIRDBOX_STATIC_COOKIE!, 'utf8')).trim(); const [name, ...parts] = cookie.split('=');
- await context.addCookies([{ name, value: parts.join('='), url: baseURL! }]); await page.goto('/'); await expect(page.locator('#appMain')).toBeVisible();
+ const file = process.env.BIRDBOX_STATIC_COOKIE;
+ if (!baseURL || !file) throw new Error('真实节点测试需指定隔离环境 BIRDBOX_STATIC_URL 和凭据文件 BIRDBOX_STATIC_COOKIE');
+ const cookie = (await fs.readFile(file, 'utf8')).trim();
+ const match = /^birdbox_session=([^;\s]+)$/.exec(cookie);
+ if (!match?.[1]) throw new Error('凭据文件需包含单条有效的 birdbox_session Cookie');
+ await context.addCookies([{ name: 'birdbox_session', value: match[1], url: baseURL }]);
+ await page.goto('/'); await expect(page.locator('#appMain')).toBeVisible();
  await page.locator('#resourceWorkspaceTab').click(); await page.locator('#resourceStaticsTab').click();
  await page.getByRole('button', { name: '+ 添加 Static', exact: true }).click(); const dialog = page.locator('#staticDialog');
  const protocol = `browser_static_${info.project.name}`;

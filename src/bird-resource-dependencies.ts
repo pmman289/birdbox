@@ -3,15 +3,9 @@ import type {
   PolicyDefine,
   PolicyFilter,
   PolicyFunction,
-  RpkiSource,
 } from "../packages/contracts/src/inventory.js";
 import { resourceScopeContains, type NodeScopedResource } from "../packages/contracts/src/resource-scope.js";
-import {
-  policySource,
-  protocolPolicyUses,
-  type ProtocolKind,
-  type ProtocolPolicyInventory,
-} from "../packages/contracts/src/policy-uses.js";
+import { policySource, protocolPolicyUses, type ProtocolKind, type ProtocolPolicyInventory } from "../packages/contracts/src/policy-uses.js";
 import { birdIdentifierList } from "./bird-identifiers.js";
 import { assertValidation } from "./bird-normalize-common.js";
 
@@ -24,25 +18,23 @@ const protocolNames = {
   kernels: "Kernel",
 } as const satisfies Record<ProtocolKind, string>;
 
-type DependencyKind = "Define" | "Function" | "Filter" | "RPKI" | (typeof protocolNames)[ProtocolKind];
+type PolicyKind = "Define" | "Function" | "Filter";
+type DependencyKind = PolicyKind | "RPKI" | (typeof protocolNames)[ProtocolKind];
 type DependencyInventory = Pick<Inventory, "defines" | "functions" | "filters" | "rpki"> & ProtocolPolicyInventory;
 
 interface DependencyNode {
-  key: string;
   kind: DependencyKind;
   name: string;
   enabled: boolean;
   scope: NodeScopedResource;
-  phase: number;
-  index: number;
-  references: Set<string>;
-  providedSymbols: Set<string>;
+  order: number;
+  edges: DependencyEdge[];
 }
 
 interface DependencyEdge {
-  consumer: DependencyNode;
   provider: DependencyNode;
   symbol: string;
+  kernelSelection?: boolean;
 }
 
 function sourceReferences(resource: PolicyDefine | PolicyFunction | PolicyFilter): Set<string> {
@@ -56,182 +48,138 @@ function sourceReferences(resource: PolicyDefine | PolicyFunction | PolicyFilter
   return new Set(identifiers);
 }
 
-function policyNode(
-  resource: PolicyDefine | PolicyFunction | PolicyFilter,
-  kind: "Define" | "Function" | "Filter",
-  phase: number,
-  index: number,
-): DependencyNode {
-  return {
-    key: `${kind}:${resource.id}`,
-    kind,
-    name: resource.name,
-    enabled: resource.enabled,
-    scope: resource,
-    phase,
-    index,
-    references: sourceReferences(resource),
-    providedSymbols: kind === "Filter" ? new Set() : new Set([resource.name]),
-  };
-}
+/**
+ * Follow declaration order in renderNodeConfig. Textual symbols bind to the
+ * declaration available in the consumer's scope. Stored IDs bind directly to
+ * the selected record, even when another node owns an identically named one.
+ */
+function dependencyGraph(inventory: DependencyInventory) {
+  const declarations: DependencyNode[] = [];
+  const providers = new Map<string, DependencyNode[]>();
+  const pending = new Map<DependencyNode, Set<string>>();
 
-function rpkiNode(resource: RpkiSource, index: number): DependencyNode {
-  return {
-    key: `RPKI:${resource.id}`,
-    kind: "RPKI",
-    name: resource.name,
-    enabled: resource.enabled,
-    scope: resource,
-    phase: 1,
-    index,
-    references: new Set(),
-    providedSymbols: new Set(
-      [resource.name, resource.roa4Table, resource.roa6Table].filter((value): value is string => value !== null),
-    ),
-  };
-}
+  function declare(node: DependencyNode, symbols: (string | null)[]) {
+    declarations.push(node);
+    for (const symbol of symbols) {
+      if (!symbol) continue;
+      const matches = providers.get(symbol);
+      if (matches) matches.push(node);
+      else providers.set(symbol, [node]);
+    }
+  }
 
-function dependencyNodes(inventory: DependencyInventory): DependencyNode[] {
-  const nodes = [
-    ...inventory.defines.map((resource, index) => policyNode(resource, "Define", 0, index)),
-    ...inventory.rpki.map(rpkiNode),
-    ...inventory.functions.map((resource, index) => policyNode(resource, "Function", 2, index)),
-    ...inventory.filters.map((resource, index) => policyNode(resource, "Filter", 3, index)),
-  ];
-  const names = {
-    defines: new Map(inventory.defines.map((item) => [item.id, item.name])),
-    functions: new Map(inventory.functions.map((item) => [item.id, item.name])),
-    filters: new Map(inventory.filters.map((item) => [item.id, item.name])),
-  };
+  function policies(kind: PolicyKind, resources: (PolicyDefine | PolicyFunction | PolicyFilter)[]) {
+    const byId = new Map<string, DependencyNode>();
+    for (const scope of resources) {
+      const node: DependencyNode = { kind, name: scope.name, enabled: scope.enabled, order: declarations.length, scope, edges: [] };
+      byId.set(scope.id, node);
+      pending.set(node, sourceReferences(scope));
+      // A stored Filter selection is a policy ID, not a callable symbol.
+      declare(node, kind === "Filter" ? [] : [scope.name]);
+    }
+    return byId;
+  }
+
+  const defines = policies("Define", inventory.defines);
+  for (const scope of inventory.rpki) {
+    const node: DependencyNode = { kind: "RPKI", name: scope.name, enabled: scope.enabled, order: declarations.length, scope, edges: [] };
+    declare(node, [scope.name, scope.roa4Table, scope.roa6Table]);
+  }
+  const functions = policies("Function", inventory.functions);
+  const filters = policies("Filter", inventory.filters);
+  const selections = { defines, functions, filters };
+  const consumers: DependencyNode[] = [];
+
   for (const use of protocolPolicyUses(inventory)) {
-    const references = use.symbols;
-    // Kernel selections are already checked against each targeted node in
-    // validateInventory. An explicit selection may cover all current nodes.
-    if (use.kind !== "kernels") {
-      for (const collection of ["defines", "functions", "filters"] as const) {
-        for (const id of use.ids[collection]) {
-          const name = names[collection].get(id);
-          if (name) references.add(name);
+    const node: DependencyNode = {
+      kind: protocolNames[use.kind], name: use.name, enabled: use.enabled, order: declarations.length, scope: use.scope, edges: [],
+    };
+    for (const key of ["defines", "functions", "filters"] as const) {
+      for (const id of use.ids[key]) {
+        const provider = selections[key].get(id);
+        // The protocol validator checks existence, callability and address family.
+        if (provider) node.edges.push({ provider, symbol: provider.name, kernelSelection: use.kind === "kernels" });
+      }
+    }
+    if (use.symbols.size) pending.set(node, use.symbols);
+    if (use.symbols.size || node.edges.length) consumers.push(node);
+  }
+  for (const [consumer, symbols] of pending) {
+    for (const symbol of symbols) {
+      const candidates = providers.get(symbol);
+      if (!candidates) continue; // Keywords, local names and external declarations.
+      const provider = candidates.find((item) => resourceScopeContains(item.scope, consumer.scope)) ?? candidates[0]!;
+      consumer.edges.push({ provider, symbol });
+    }
+  }
+  // Starting at the outermost consumers preserves useful error paths.
+  const roots = [...consumers, ...filters.values(), ...functions.values(), ...defines.values()];
+  return { declarations, roots };
+}
+
+function pathLabel(path: DependencyNode[], tail: DependencyNode): string {
+  return [...path, tail].map((node) => `${node.kind} ${node.name}`).join(" -> ");
+}
+
+function edgeError(consumer: DependencyNode, edge: DependencyEdge): string | null {
+  const { provider } = edge;
+  // Explicit Kernel IDs are validated on every targeted node. A global
+  // Kernel can select a provider scoped to all currently installed nodes.
+  if (!edge.kernelSelection && !resourceScopeContains(provider.scope, consumer.scope)) return "作用域不兼容";
+  if (consumer.enabled && !provider.enabled) return "已停用";
+  if (provider.order >= consumer.order) return "声明顺序在后";
+  return null;
+}
+
+/**
+ * Two passes give cycle errors precedence over forward-reference errors.
+ * Each constraint is local to one edge, so a complete subtree can be reused
+ * across roots. Build the human-readable path only if validation fails.
+ */
+function walk(roots: DependencyNode[], mode: "cycles" | "constraints") {
+  const complete = new Set<DependencyNode>();
+  const stack: DependencyNode[] = [];
+  const positions = new Map<DependencyNode, number>();
+  const cursors: number[] = [];
+  function enter(node: DependencyNode) {
+    positions.set(node, stack.length);
+    stack.push(node);
+    cursors.push(0);
+  }
+  for (const root of roots) {
+    if (complete.has(root)) continue;
+    enter(root);
+    while (stack.length) {
+      const depth = stack.length - 1;
+      const current = stack[depth]!;
+      const index = cursors[depth]!;
+      const edge = current.edges[index];
+      if (!edge) {
+        positions.delete(current);
+        complete.add(current);
+        stack.pop();
+        cursors.pop();
+        continue;
+      }
+      cursors[depth] = index + 1;
+      const { provider, symbol } = edge;
+      if (mode === "constraints") {
+        const reason = edgeError(current, edge);
+        if (reason) {
+          const detail = `（符号 ${symbol}；依赖链：${pathLabel(stack, provider)}）`;
+          assertValidation(false, `资源 ${root.name} 引用了${reason}的 ${provider.kind} ${provider.name}${detail}`);
         }
       }
-    }
-    if (!references.size) continue;
-    const kind = protocolNames[use.kind];
-    nodes.push({
-      key: `${kind}:${use.id}:${nodes.length}`,
-      kind,
-      name: use.name,
-      enabled: use.enabled,
-      scope: use.scope,
-      phase: 4,
-      index: nodes.length,
-      references,
-      providedSymbols: new Set(),
-    });
-  }
-  return nodes;
-}
-
-function resolveProvider(consumer: DependencyNode, candidates: DependencyNode[]): DependencyNode {
-  return (
-    candidates.find((candidate) => resourceScopeContains(candidate.scope, consumer.scope)) ??
-    candidates.find((candidate) => candidate.key === consumer.key) ??
-    (candidates[0] as DependencyNode)
-  );
-}
-
-function dependencyEdges(nodes: DependencyNode[]): DependencyEdge[] {
-  const providersBySymbol = new Map<string, DependencyNode[]>();
-  for (const node of nodes) {
-    for (const symbol of node.providedSymbols) {
-      const providers = providersBySymbol.get(symbol) ?? [];
-      providers.push(node);
-      providersBySymbol.set(symbol, providers);
+      if (complete.has(provider)) continue;
+      const start = positions.get(provider);
+      if (start !== undefined) assertValidation(false, `资源依赖形成循环：${pathLabel(stack.slice(start), provider)}`);
+      enter(provider);
     }
   }
-  return nodes.flatMap((consumer) => {
-    const edges = new Map<string, DependencyEdge>();
-    for (const symbol of consumer.references) {
-      const candidates = providersBySymbol.get(symbol);
-      if (!candidates?.length) continue;
-      const provider = resolveProvider(consumer, candidates);
-      if (!edges.has(provider.key)) edges.set(provider.key, { consumer, provider, symbol });
-    }
-    return [...edges.values()];
-  });
-}
-
-function pathLabel(path: readonly DependencyNode[]): string {
-  return path.map((node) => `${node.kind} ${node.name}`).join(" -> ");
-}
-
-function assertAcyclic(nodes: DependencyNode[], edges: DependencyEdge[]): void {
-  const graphNodes = new Map(nodes.filter((node) => node.providedSymbols.size > 0).map((node) => [node.key, node]));
-  const outgoing = new Map<string, DependencyEdge[]>();
-  for (const edge of edges) {
-    if (!graphNodes.has(edge.consumer.key) || !graphNodes.has(edge.provider.key)) continue;
-    outgoing.set(edge.consumer.key, [...(outgoing.get(edge.consumer.key) ?? []), edge]);
-  }
-  const states = new Map<string, "visiting" | "complete">();
-  const stack: DependencyNode[] = [];
-  const visit = (node: DependencyNode): void => {
-    states.set(node.key, "visiting");
-    stack.push(node);
-    for (const edge of outgoing.get(node.key) ?? []) {
-      const provider = edge.provider;
-      const state = states.get(provider.key);
-      if (state === "visiting") {
-        const start = stack.findIndex((item) => item.key === provider.key);
-        const cycle = [...stack.slice(Math.max(0, start)), provider];
-        assertValidation(false, `资源依赖形成循环：${pathLabel(cycle)}`);
-      }
-      if (state !== "complete") visit(provider);
-    }
-    stack.pop();
-    states.set(node.key, "complete");
-  };
-  for (const node of graphNodes.values()) {
-    if (!states.has(node.key)) visit(node);
-  }
-}
-
-function declaredBefore(provider: DependencyNode, consumer: DependencyNode): boolean {
-  return provider.phase < consumer.phase || (provider.phase === consumer.phase && provider.index < consumer.index);
-}
-
-function validateDependencyClosure(root: DependencyNode, outgoing: ReadonlyMap<string, DependencyEdge[]>): void {
-  const visited = new Set<string>();
-  const visit = (current: DependencyNode, path: DependencyNode[]): void => {
-    if (visited.has(current.key)) return;
-    visited.add(current.key);
-    for (const edge of outgoing.get(current.key) ?? []) {
-      const dependencyPath = [...path, edge.provider];
-      const detail = `（符号 ${edge.symbol}；依赖链：${pathLabel(dependencyPath)}）`;
-      assertValidation(
-        resourceScopeContains(edge.provider.scope, edge.consumer.scope),
-        `资源 ${root.name} 引用了作用域不兼容的 ${edge.provider.kind} ${edge.provider.name}${detail}`,
-      );
-      assertValidation(
-        !edge.consumer.enabled || edge.provider.enabled,
-        `资源 ${root.name} 引用了已停用的 ${edge.provider.kind} ${edge.provider.name}${detail}`,
-      );
-      assertValidation(
-        declaredBefore(edge.provider, edge.consumer),
-        `资源 ${root.name} 引用了声明顺序在后的 ${edge.provider.kind} ${edge.provider.name}${detail}`,
-      );
-      visit(edge.provider, dependencyPath);
-    }
-  };
-  visit(root, [root]);
 }
 
 export function validateResourceDependencyGraph(inventory: DependencyInventory): void {
-  const nodes = dependencyNodes(inventory);
-  const edges = dependencyEdges(nodes);
-  assertAcyclic(nodes, edges);
-  const outgoing = new Map<string, DependencyEdge[]>();
-  for (const edge of edges) outgoing.set(edge.consumer.key, [...(outgoing.get(edge.consumer.key) ?? []), edge]);
-  for (const node of [...nodes].sort((left, right) => right.phase - left.phase || left.index - right.index)) {
-    validateDependencyClosure(node, outgoing);
-  }
+  const { declarations, roots } = dependencyGraph(inventory);
+  walk(declarations, "cycles");
+  walk(roots, "constraints");
 }

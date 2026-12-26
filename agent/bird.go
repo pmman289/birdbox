@@ -16,7 +16,8 @@ import (
 
 var safeBirdName = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 var safeInterfaceName = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_.-]*$`)
-var birdRouteHeader = regexp.MustCompile(`^[[:space:]]*[[:xdigit:].:]+/[0-9]+[[:space:]]`)
+var safeScope = regexp.MustCompile(`^[A-Za-z0-9_.:@-]{1,80}$`)
+var birdRouteHeader = regexp.MustCompile(`^[[:space:]]*[[:xdigit:].:]+/[0-9]+(-[0-9]+)?[[:space:]]`)
 
 func interfaceNames(raw string) string {
 	var names []string
@@ -137,9 +138,10 @@ func birdTaskStructured(parent context.Context, method string, params map[string
 }
 
 func birdProtocolTaskWith(params map[string]any, r result, query func(string, bool) commandResult) result {
-	protocolName, _ := params["protocolName"].(string)
-	ospfState, _ := params["ospfState"].(bool)
-	if protocolName != "" && !safeBirdName.MatchString(protocolName) || ospfState && protocolName == "" {
+	protocolName, nameOK := params["protocolName"].(string)
+	ospfState, stateOK := params["ospfState"].(bool)
+	if params["protocolName"] != nil && !nameOK || params["ospfState"] != nil && !stateOK ||
+		protocolName != "" && !safeBirdName.MatchString(protocolName) || ospfState && protocolName == "" {
 		r.Stderr, r.Code = "invalid protocol name", "INVALID_PROTOCOL"
 		return r
 	}
@@ -160,18 +162,18 @@ func birdProtocolTaskWith(params map[string]any, r result, query func(string, bo
 
 func birdRouteQuery(params map[string]any) (string, bool) {
 	table, tableOK := params["table"].(string)
-	protocol, _ := params["protocolName"].(string)
-	direction, _ := params["direction"].(string)
-	target, _ := params["target"].(string)
-	if !tableOK || !safeBirdName.MatchString(table) || protocol != "" && !safeBirdName.MatchString(protocol) {
+	protocol, protocolOK := params["protocolName"].(string)
+	direction, directionOK := params["direction"].(string)
+	target, targetOK := params["target"].(string)
+	if !tableOK || !safeBirdName.MatchString(table) || protocol != "" && !safeBirdName.MatchString(protocol) ||
+		params["protocolName"] != nil && !protocolOK || params["target"] != nil && !targetOK || params["direction"] != nil && !directionOK ||
+		direction != "" && direction != "import" && direction != "export" || direction == "" && protocol != "" {
 		return "", false
 	}
 	if target != "" {
-		baseTarget := target
-		if index := strings.LastIndex(baseTarget, "%"); index >= 0 {
-			baseTarget = baseTarget[:index]
-		}
-		if net.ParseIP(baseTarget) == nil || strings.ContainsAny(target, " \t\r\n'\"") {
+		address, scope, scoped := strings.Cut(target, "%")
+		ip := net.ParseIP(address)
+		if ip == nil || scoped && (ip.To4() != nil || !ip.IsLinkLocalUnicast() || !safeScope.MatchString(scope)) {
 			return "", false
 		}
 	}
@@ -193,78 +195,20 @@ func birdRouteQuery(params map[string]any) (string, bool) {
 	return command, true
 }
 
-// Keep route paging bounded at the Agent boundary as well as in the
-// controller. This avoids transferring an entire large BIRD table for every
-// page request while preserving the same marker consumed by the controller's
-// route parser.
-func pageBirdRoutes(raw string, offset, limit int) string {
-	if offset < 0 || limit < 1 {
-		return raw
-	}
-	lines := strings.Split(raw, "\n")
-	selected := make([]string, 0, len(lines))
-	if offset > 0 {
-		selected = append(selected, "---BIRDBOX-ROUTE-PAGED---")
-	}
-	routeCount := 0
-	selectedRoute := false
-	for _, line := range lines {
-		if birdRouteHeader.MatchString(line) {
-			routeCount++
-			if routeCount > offset+limit {
-				selected = append(selected, "---BIRDBOX-ROUTE-TRUNCATED---")
-				break
-			}
-			selectedRoute = routeCount > offset
-			if selectedRoute {
-				selected = append(selected, line)
-			}
-			continue
-		}
-		if routeCount == 0 || (selectedRoute && routeCount <= offset+limit) {
-			selected = append(selected, line)
-		}
-	}
-	return strings.Join(selected, "\n")
-}
-
-func routePageParam(params map[string]any, key string, defaultValue, max int) (int, bool) {
-	value, exists := params[key]
-	if !exists {
-		return defaultValue, true
-	}
-	var number int
-	switch typed := value.(type) {
-	case float64:
-		number = int(typed)
-		if typed != float64(number) {
-			return 0, false
-		}
-	case int:
-		number = typed
-	default:
-		return 0, false
-	}
-	if number < 0 || number > max {
-		return 0, false
-	}
-	return number, true
-}
-
 func birdRoutesTask(parent context.Context, params map[string]any, r result) result {
 	command, valid := birdRouteQuery(params)
 	if !valid {
 		r.Stderr, r.Code = "invalid route query parameters", "INVALID_ROUTE_QUERY"
 		return r
 	}
-	limit, limitOK := routePageParam(params, "limit", 200, 1000)
-	offset, offsetOK := routePageParam(params, "offset", 0, 1_000_000)
+	limit, limitOK := boundedInteger(params, "limit", 200, 1000)
+	offset, offsetOK := boundedInteger(params, "offset", 0, 1_000_000)
 	if !limitOK || limit < 1 || !offsetOK {
 		r.Stderr, r.Code = "invalid route paging parameters", "INVALID_ROUTE_PAGING"
 		return r
 	}
-	out := runBirdc(parent, params["socketPath"].(string), command)
-	r.Stdout, r.Stderr, r.OK, r.Code = pageBirdRoutes(out.stdout, offset, limit), out.stderr, out.ok, out.code
+	out := runBirdRoutes(parent, params["socketPath"].(string), command, offset, limit, maxResultStdout)
+	r.Stdout, r.Stderr, r.OK, r.Code = out.stdout, out.stderr, out.ok, out.code
 	return r
 }
 
@@ -276,11 +220,15 @@ func birdOspfTask(parent context.Context, params map[string]any, r result) resul
 		return r
 	}
 	socket := params["socketPath"].(string)
-	neighbors := runBirdc(parent, socket, "show ospf neighbors")
-	v2count := runBirdc(parent, socket, "show route protocol "+v2+" count")
-	v3count := runBirdc(parent, socket, "show route protocol "+v3+" count")
-	v2routes := runBirdc(parent, socket, "show route table master4 protocol "+v2+" all")
-	v3routes := runBirdc(parent, socket, "show route table master6 protocol "+v3+" all")
+	// Reserve room for both address families, interface names and statuses.
+	query := func(command string, maxBytes int64) commandResult {
+		return runCommand(parent, "birdc", []string{"-s", socket, command}, birdReadTimeout, maxBytes)
+	}
+	neighbors := query("show ospf neighbors", 512*1024)
+	v2count := query("show route protocol "+v2+" count", 64*1024)
+	v3count := query("show route protocol "+v3+" count", 64*1024)
+	v2routes := runBirdRoutes(parent, socket, "show route table master4 protocol "+v2+" all", 0, 200, 2*1024*1024)
+	v3routes := runBirdRoutes(parent, socket, "show route table master6 protocol "+v3+" all", 0, 200, 2*1024*1024)
 	interfaces := runCommand(parent, "ip", []string{"-o", "link", "show"}, 15*time.Second, 512*1024)
 	r.Stdout = neighbors.stdout + "\n---BIRDBOX-OSPF-V2-COUNT---\n" + v2count.stdout + "\n---BIRDBOX-OSPF-V2-ROUTES---\n" + v2routes.stdout + "\n---BIRDBOX-OSPF-V3-COUNT---\n" + v3count.stdout + "\n---BIRDBOX-OSPF-V3-ROUTES---\n" + v3routes.stdout + "\n---BIRDBOX-OSPF-INTERFACES---\n" + interfaceNames(interfaces.stdout) + "\n---BIRDBOX-OSPF-STATUS---\n" + fmt.Sprintf("neighbors=%d\nv2count=%d\nv2routes=%d\nv3count=%d\nv3routes=%d\ninterfaces=%d\n", commandStatus(neighbors), commandStatus(v2count), commandStatus(v2routes), commandStatus(v3count), commandStatus(v3routes), commandStatus(interfaces))
 	r.Stderr = strings.TrimSpace(strings.Join([]string{neighbors.stderr, v2count.stderr, v3count.stderr, v2routes.stderr, v3routes.stderr, interfaces.stderr}, "\n"))

@@ -1,12 +1,8 @@
 <script setup lang="ts">
-import { nextTick, ref, watch } from "vue";
+import FormHeader from "../shared/FormHeader.vue";
+import { ref, watch } from "vue";
 
-export interface OspfApplyNode {
-  nodeId: string;
-  name: string;
-  status: "ready" | "applying" | "success" | "failed" | "unknown" | "rolled_back" | "not_attempted";
-  detail?: string;
-}
+import type { OspfApplyNode } from "./deployment-results";
 
 const props = withDefaults(defineProps<{
   open: boolean;
@@ -15,12 +11,14 @@ const props = withDefaults(defineProps<{
   pending?: boolean;
   error?: string;
   completed?: boolean;
+  conflict?: boolean;
 }>(), { pending: false, error: "", completed: false });
 
 const emit = defineEmits<{
   close: [];
   confirm: [];
   retry: [];
+  compare: [];
 }>();
 
 const dialog = ref<HTMLDialogElement | null>(null);
@@ -34,11 +32,10 @@ const statusLabel: Record<OspfApplyNode["status"], string> = {
   not_attempted: "未下发",
 };
 
-watch(() => props.open, async (open) => {
-  await nextTick();
+watch(() => props.open, (open) => {
   if (open && dialog.value && !dialog.value.open) dialog.value.showModal();
   if (!open && dialog.value?.open) dialog.value.close();
-});
+}, { flush: "post" });
 
 function close(): void {
   if (props.pending) return;
@@ -47,35 +44,42 @@ function close(): void {
 </script>
 
 <template>
-  <dialog ref="dialog" class="route-dialog ospf-apply-dialog" aria-labelledby="ospfApplyDialogTitle" @cancel.prevent="close" @close="emit('close')">
-    <div class="route-dialog-shell">
-      <header class="route-dialog-head">
-        <div>
-          <p class="eyebrow">OSPF APPLY</p>
-          <h2 id="ospfApplyDialogTitle">应用 OSPF 配置</h2>
-          <span>{{ domainName }} · 已完成服务端预检</span>
-        </div>
-        <button class="icon-button" type="button" aria-label="关闭 OSPF 应用确认" title="关闭" :disabled="pending" @click="close">×</button>
-      </header>
+  <dialog ref="dialog" class="form-dialog ospf-apply-dialog" aria-labelledby="ospfApplyDialogTitle" @cancel.prevent="close" @close="emit('close')">
+    <FormHeader title-id="ospfApplyDialogTitle" title="应用 OSPF 配置" icon="topology" close-label="关闭 OSPF 应用确认" :busy="pending" @close="close">
+      {{ domainName }} · {{ conflict ? "请核对最新配置" : "已完成服务端预检" }}
+    </FormHeader>
+    <div class="form-body">
       <div class="ospf-apply-copy">
-        <strong v-if="nodes.length">{{ completed ? '已完成' : '即将更新' }} {{ nodes.length }} 个节点</strong>
+        <strong v-if="nodes.length">{{ completed || error ? '执行结果' : pending ? '正在更新' : '即将更新' }} · {{ nodes.length }} 个节点</strong>
         <strong v-else>仅保存域信息</strong>
         <span v-if="nodes.length">应用会按节点执行检查、部署和重载。失败节点会显示原因并保留当前草稿。</span>
         <span v-else>节点配置没有变化，无需下发或重载 BIRD。</span>
       </div>
-      <div class="ospf-apply-list">
+      <div class="ospf-apply-list" aria-live="polite" :aria-busy="pending">
         <div v-for="node in nodes" :key="node.nodeId" class="ospf-apply-row" :class="`status-${node.status}`">
-          <span class="ospf-apply-node"><i aria-hidden="true" /><strong>{{ node.name }}</strong><small>{{ node.nodeId }}</small></span>
+          <span class="ospf-apply-node"><i aria-hidden="true" /><strong>{{ node.name }}</strong><small>{{ node.nodeId }}<template v-if="node.added || node.removed"> · +{{ node.added }} / −{{ node.removed }} 行</template></small></span>
           <span class="ospf-apply-status">{{ statusLabel[node.status] }}<small v-if="node.detail"> · {{ node.detail }}</small></span>
+          <details v-if="node.diff" class="apply-node-diff">
+            <summary>查看 {{ node.name }} 配置差异</summary>
+            <pre tabindex="0">{{ node.diff }}</pre>
+          </details>
         </div>
       </div>
       <p v-if="error" class="field-error" role="alert">{{ error }}</p>
-      <div class="dialog-actions">
-        <button v-if="!completed" class="secondary-button" type="button" :disabled="pending" @click="close">取消</button>
-        <button v-if="completed" class="primary-button" type="button" @click="close">完成</button>
-        <button v-else-if="error" class="secondary-button" type="button" :disabled="pending" @click="emit('retry')">重新预检并重试</button>
-        <button v-else class="primary-button" type="button" :disabled="pending" @click="emit('confirm')">{{ pending ? "正在应用…" : "确认应用" }}</button>
-      </div>
+    </div>
+    <div class="dialog-actions form-footer">
+      <button v-if="!completed" class="secondary-button" type="button" :disabled="pending" @click="close">取消</button>
+      <button v-if="conflict" class="primary-button" type="button" :disabled="pending" @click="emit('compare')">前往核对最新配置</button>
+      <button v-else-if="completed" class="primary-button" type="button" @click="close">完成</button>
+      <button v-else-if="error" class="secondary-button" type="button" :disabled="pending" @click="emit('retry')">重新预检并重试</button>
+      <button v-else class="primary-button" type="button" :disabled="pending" @click="emit('confirm')">{{ pending ? "正在应用…" : "确认应用" }}</button>
     </div>
   </dialog>
 </template>
+
+<style scoped>
+.ospf-apply-list .ospf-apply-row:has(.apply-node-diff) { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, auto); align-items: center; }
+.apply-node-diff { grid-column: 1 / -1; min-width: 0; font-size: 12px; color: var(--accent); overflow-wrap: anywhere; }
+.apply-node-diff summary { cursor: pointer; padding-block: 6px; }
+.apply-node-diff pre { max-height: 32dvh; padding: 12px; background: var(--code-bg, #101820); color: var(--code-fg, #d6e4ef); border-radius: 6px; overflow: auto; white-space: pre; }
+</style>

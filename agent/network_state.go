@@ -11,7 +11,6 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
-	"sync"
 	"syscall"
 	"time"
 )
@@ -20,7 +19,22 @@ const maxManagedIPRules = 4096
 const maxIPRuleSnapshot = 8 * 1024 * 1024
 const fallbackIPRuleFile = "birdbox-source-policy-rules.json"
 
-var ipRulesMutex sync.Mutex
+// A startup retry and the polling worker may overlap. Waiting for a previous
+// mutation must respect the second request's own deadline.
+var ipRulesGate = make(chan struct{}, 1)
+
+func lockIPRules(ctx context.Context) (func(), error) {
+	select {
+	case ipRulesGate <- struct{}{}:
+		if err := ctx.Err(); err != nil {
+			<-ipRulesGate
+			return nil, err
+		}
+		return func() { <-ipRulesGate }, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
 
 // Rules is the last locally committed snapshot. Cleanup is written before touching
 // the kernel, so an interrupted operation can restore that snapshot on restart.
@@ -172,6 +186,12 @@ func (m ipRuleManager) save(state ipRuleState) error {
 	if err := m.checkStorage(); err != nil {
 		return err
 	}
+	if state.Version != 1 || state.NodeID != m.nodeID || state.Rules == nil {
+		return fmt.Errorf("incompatible policy rules snapshot")
+	}
+	if err := validateSavedIPRules(state.Rules, maxManagedIPRules); err != nil {
+		return err
+	}
 	if err := validateSavedIPRules(state.Cleanup, maxManagedIPRules*4); err != nil {
 		return err
 	}
@@ -183,10 +203,19 @@ func (m ipRuleManager) save(state ipRuleState) error {
 }
 
 func (m ipRuleManager) list(ctx context.Context) ([]map[string]json.RawMessage, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	result := m.run(ctx, []string{"-j", "-4", "rule", "show"})
 	var rules []map[string]json.RawMessage
 	if result.ok && json.Unmarshal([]byte(result.stdout), &rules) == nil {
 		return rules, nil
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if result.code == "OUTPUT_LIMIT" {
+		return nil, fmt.Errorf("IPv4 policy rule listing exceeds output limit")
 	}
 	// BusyBox ip on OpenWrt does not implement JSON output.
 	text := m.run(ctx, []string{"-4", "rule", "show"})
@@ -210,21 +239,29 @@ func installedIPRule(raw map[string]json.RawMessage) (ipRuleInput, bool) {
 	}
 	var source, destination, table string
 	var sourceLength, destinationLength int64
-	_ = json.Unmarshal(raw["src"], &source)
-	_ = json.Unmarshal(raw["dst"], &destination)
+	if value, ok := raw["src"]; ok && (json.Unmarshal(value, &source) != nil || source == "") {
+		return ipRuleInput{}, false
+	}
+	if value, ok := raw["dst"]; ok && (json.Unmarshal(value, &destination) != nil || destination == "") {
+		return ipRuleInput{}, false
+	}
 	sourceLengthSet := false
 	if value, ok := raw["srclen"]; ok {
-		if json.Unmarshal(value, &sourceLength) != nil || sourceLength < 0 || sourceLength > 32 {
+		if string(value) == "null" || json.Unmarshal(value, &sourceLength) != nil || sourceLength < 0 || sourceLength > 32 {
 			return ipRuleInput{}, false
 		}
 		sourceLengthSet = true
 	}
 	destinationLengthSet := false
 	if value, ok := raw["dstlen"]; ok {
-		if json.Unmarshal(value, &destinationLength) != nil || destinationLength < 0 || destinationLength > 32 {
+		if string(value) == "null" || json.Unmarshal(value, &destinationLength) != nil || destinationLength < 0 || destinationLength > 32 {
 			return ipRuleInput{}, false
 		}
 		destinationLengthSet = true
+	}
+	if sourceLengthSet && !matchesPrefixLength(source, sourceLength) ||
+		destinationLengthSet && !matchesPrefixLength(destination, destinationLength) {
+		return ipRuleInput{}, false
 	}
 	if json.Unmarshal(raw["table"], &table) != nil {
 		table = string(raw["table"])
@@ -269,78 +306,12 @@ func installedIPRule(raw map[string]json.RawMessage) (ipRuleInput, bool) {
 	return rule, err == nil
 }
 
-func (m ipRuleManager) reconcile(ctx context.Context, cleanup, desired []ipRuleInput) error {
-	installed, err := m.list(ctx)
-	if err != nil {
-		return err
+func matchesPrefixLength(address string, length int64) bool {
+	if address == "" || address == "all" {
+		return length == 0
 	}
-	remove := make(map[ipRuleInput]bool)
-	priorities := make(map[int64]bool)
-	for _, rule := range uniqueIPRules(cleanup, desired) {
-		remove[rule] = true
-		priorities[rule.Priority] = true
-	}
-	for _, raw := range installed {
-		var priority int64
-		_ = json.Unmarshal(raw["priority"], &priority)
-		if !priorities[priority] {
-			continue
-		}
-		if rule, valid := installedIPRule(raw); !valid || !remove[rule] {
-			return fmt.Errorf("policy rule priority %d conflicts with an unmanaged rule; no rules changed", priority)
-		}
-	}
-	for _, raw := range installed {
-		rule, valid := installedIPRule(raw)
-		if !valid || !remove[rule] {
-			continue
-		}
-		if result := m.run(ctx, ipRuleArgs("del", rule)); !result.ok {
-			return fmt.Errorf("remove IPv4 policy rule: %s", strings.TrimSpace(result.stderr+result.stdout))
-		}
-	}
-	for _, rule := range uniqueIPRules(desired) {
-		if result := m.run(ctx, ipRuleArgs("add", rule)); !result.ok {
-			return fmt.Errorf("add IPv4 policy rule: %s", strings.TrimSpace(result.stderr+result.stdout))
-		}
-	}
-	if result := m.run(ctx, []string{"-4", "route", "flush", "cache"}); !result.ok {
-		return fmt.Errorf("flush IPv4 route cache: %s", strings.TrimSpace(result.stderr+result.stdout))
-	}
-	return nil
-}
-
-func (m ipRuleManager) apply(ctx context.Context, remove, desired []ipRuleInput) error {
-	previous, err := m.read()
-	if err != nil {
-		return err
-	}
-	pending := previous
-	pending.Cleanup = uniqueIPRules(previous.Cleanup, previous.Rules, remove, desired)
-	if err := m.save(pending); err != nil {
-		return fmt.Errorf("save policy rule recovery journal before applying: %w", err)
-	}
-	if err := m.reconcile(ctx, pending.Cleanup, desired); err != nil {
-		if rollbackErr := m.reconcile(ctx, pending.Cleanup, previous.Rules); rollbackErr != nil {
-			return fmt.Errorf("%w; rule rollback failed (restart recovery pending): %v", err, rollbackErr)
-		}
-		previous.Cleanup = nil
-		if saveErr := m.save(previous); saveErr != nil {
-			return fmt.Errorf("%w; save restored policy rules: %v", err, saveErr)
-		}
-		return err
-	}
-	committed := ipRuleState{Version: 1, NodeID: m.nodeID, Rules: uniqueIPRules(desired)}
-	if err := m.save(committed); err != nil {
-		// Never acknowledge an update that would disappear on reboot.
-		rollbackErr := m.reconcile(ctx, pending.Cleanup, previous.Rules)
-		if rollbackErr == nil {
-			previous.Cleanup = nil
-			rollbackErr = m.save(previous)
-		}
-		return fmt.Errorf("save applied policy rules: %w; rollback result: %v", err, rollbackErr)
-	}
-	return nil
+	_, suffix, explicit := strings.Cut(address, "/")
+	return !explicit || suffix == strconv.FormatInt(length, 10)
 }
 
 func (m ipRuleManager) restore(ctx context.Context) error {
@@ -351,7 +322,11 @@ func (m ipRuleManager) restore(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	if err := m.reconcile(ctx, uniqueIPRules(state.Cleanup, state.Rules), state.Rules); err != nil {
+	plan, err := m.plan(ctx, state.Cleanup, state.Rules)
+	if err != nil {
+		return err
+	}
+	if err := m.execute(ctx, plan); err != nil {
 		return err
 	}
 	if len(state.Cleanup) > 0 {
@@ -361,21 +336,27 @@ func (m ipRuleManager) restore(ctx context.Context) error {
 	return nil
 }
 
-func restoreIPRulesOnStartup(ctx context.Context, nodeID string) {
+func restoreIPRulesOnStartup(ctx context.Context, nodeID string) <-chan struct{} {
+	done := make(chan struct{})
 	restore := func() error {
-		ipRulesMutex.Lock()
-		defer ipRulesMutex.Unlock()
 		bounded, cancel := context.WithTimeout(ctx, 60*time.Second)
 		defer cancel()
+		unlock, err := lockIPRules(bounded)
+		if err != nil {
+			return err
+		}
+		defer unlock()
 		return newIPRuleManager(nodeID).restore(bounded)
 	}
 	if err := restore(); err == nil {
-		return
+		close(done)
+		return done
 	} else {
 		log.Printf("source policy rule recovery pending: %v", err)
 	}
 	// Keep the Agent reachable while a transient kernel/ip failure is retried.
 	go func() {
+		defer close(done)
 		for sleepContext(ctx, 30*time.Second) {
 			if err := restore(); err == nil {
 				log.Print("source policy rules recovered")
@@ -385,4 +366,5 @@ func restoreIPRulesOnStartup(ctx context.Context, nodeID string) {
 			}
 		}
 	}()
+	return done
 }

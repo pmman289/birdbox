@@ -15,7 +15,9 @@ if (action === 'setup') {
  await fs.writeFile('/verification/second.sh', script.script, { mode: 0o600 });
 } else {
  await until(async () => (await api('/api/agent/status')).agents.some(a => a.nodeId === two && a.connected), 'second Agent connects');
- await api('/api/nodes', 'POST', peerNode, 201);
+ const { onboardingPreviewId } = await api('/api/nodes/test', 'POST', peerNode);
+ assert.ok(onboardingPreviewId, 'second Agent must pass the onboarding preview');
+ await api('/api/nodes', 'POST', { ...peerNode, onboardingPreviewId }, 201);
  const statics = [];
  for (const family of ['ipv4', 'ipv6']) statics.push((await api('/api/statics', 'POST', { nodeId: two, name: `ospf_origin_${family}`, label: family, family, routes: [{ id: `route_${family}`, prefix: family === 'ipv4' ? '203.0.113.0/24' : '2001:db8:100::/48', type: 'blackhole' }] }, 201)).resource);
  const policy = action => ({ mode: 'form', formAction: action, steps: [{ type: 'form' }], filterId: null });

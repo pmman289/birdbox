@@ -1,43 +1,47 @@
 import { fileURLToPath, URL } from "node:url";
 import { readFileSync } from "node:fs";
-
 import vue from "@vitejs/plugin-vue";
-import { defineConfig } from "vite";
+import { defineConfig, type Plugin } from "vite";
 
-const packageDocument = JSON.parse(readFileSync(fileURLToPath(new URL("../../package.json", import.meta.url)), "utf8")) as { version?: unknown };
-const packageVersion = typeof packageDocument.version === "string" ? packageDocument.version : "dev";
+const local = (name: string) => fileURLToPath(new URL(name, import.meta.url));
+const release: { version: string } = JSON.parse(readFileSync(local("../../package.json"), "utf8"));
+
+// Static HTML has a stable, server-versioned URL. All links between modules
+// must point to the same URL, including imports back into the entry module.
+function entryFacade(): Plugin {
+  return {
+    name: "birdbox-entry",
+    generateBundle(_options, output) {
+      const entry = Object.values(output).find(item => item.type === "chunk" && item.isEntry && item.name === "console");
+      if (!entry) this.error("缺少控制台入口");
+      this.emitFile({
+        type: "asset", fileName: "app-root.js",
+        source: "import " + JSON.stringify("./" + entry.fileName) + ";\n",
+      });
+    },
+  };
+}
 
 export default defineConfig({
   publicDir: false,
-  plugins: [vue()],
-  define: {
-    "process.env.NODE_ENV": JSON.stringify("production"),
-    __BIRDBOX_VERSION__: JSON.stringify(packageVersion),
-  },
-  resolve: {
-    alias: {
-      "@birdbox/contracts": fileURLToPath(new URL("../../packages/contracts/src", import.meta.url)),
-    },
-  },
+  base: "/migrated/",
+  plugins: [vue(), entryFacade()],
+  define: { __BIRDBOX_VERSION__: JSON.stringify(release.version) },
+  resolve: { alias: { "@birdbox/contracts": local("../../packages/contracts/src") } },
   build: {
-    outDir: fileURLToPath(new URL("../../public/migrated", import.meta.url)),
+    outDir: local("../../public/migrated"),
     emptyOutDir: true,
-    lib: {
-      entry: {
-        "app-root": fileURLToPath(new URL("./src/app/main.ts", import.meta.url)),
-        "theme-init": fileURLToPath(new URL("./src/theme-init.ts", import.meta.url)),
-      },
-      formats: ["es"],
-      fileName: (_format, entryName) => `${entryName}.js`,
-      cssFileName: "birdbox-demo",
-    },
     cssCodeSplit: false,
     rollupOptions: {
-      external: ["pinyin-pro"],
+      input: {
+        console: local("./src/app/main.ts"),
+        "theme-init": local("./src/theme-init.ts"),
+      },
       output: {
-        paths: {
-          "pinyin-pro": "/vendor/pinyin-pro.mjs",
-        },
+        entryFileNames: chunk => chunk.name === "theme-init" ? "theme-init.js" : "chunks/[name]-[hash:12].js",
+        chunkFileNames: "chunks/[name]-[hash:12].js",
+        assetFileNames: asset => asset.names.some(name => name.endsWith(".css")) ? "console.css" : "[name]-[hash][extname]",
+        manualChunks: id => id.includes("/node_modules/pinyin-pro/") ? "pinyin" : undefined,
       },
     },
   },

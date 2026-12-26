@@ -1,3 +1,4 @@
+import type { EditorScopeNode } from "../packages/contracts/src/api.js";
 import type { BgpSession, Inventory } from "../packages/contracts/src/inventory.js";
 import { scopedNodeIds, type NodeScopedResource } from "../packages/contracts/src/resource-scope.js";
 
@@ -31,4 +32,10 @@ export function resourceChangeSessions(
 ): BgpSession[] {
   const ids = new Set(uniqueNodeIds(nodeIds));
   return state.sessions.filter((session) => ids.has(session.nodeId));
+}
+
+/** Freeze the selectable and removable scope along with the editor revision.
+ * The dashboard may still show a different node set. */
+export function editorScopeNodes(inventory: Pick<Inventory, "nodes">): EditorScopeNode[] {
+  return inventory.nodes.map(({ id, name, routerId, transport }) => ({ id, name, routerId, transport }));
 }

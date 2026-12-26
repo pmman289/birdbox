@@ -122,3 +122,87 @@ test("lost eBGP responses reconcile against the saved secret even when runtime i
  assert.doesNotMatch(JSON.stringify(saved), /first-password|second-password/);
  assert.deepEqual(h.calls, []);
 });
+
+test("eBGP legacy edits preserve saved raw credentials and reject changed or unrelated masked source", async t => {
+ const h = await setup(t);
+ const raw = 'password /* active */ "fixture-old";';
+ const input = { ...candidate(h.peer), bgp: { raw } };
+ const initial = await h.request('POST', '/api/sessions/apply', input);
+ assert.equal(initial.statusCode, 202);
+ const loaded = await h.request("GET", "/api/sessions/editor-context?nodeId=one&peerId=" + h.peer.id);
+ const { session } = loaded.json();
+ assert.doesNotMatch(loaded.body + initial.body, /fixture-/);
+ assert.equal(session.bgp.raw, 'password /* active */ "********";');
+ h.calls.length = 0;
+ const updated = await h.request('POST', '/api/sessions/apply', { ...session, localPort: 1179 });
+ assert.equal(updated.statusCode, 202);
+ assert.doesNotMatch(updated.body, /fixture-/);
+ assert.equal((await h.store.read()).sessions[0].bgp.raw, raw);
+ assert.match(h.calls.find(call => call.method === "bird.stage").params.config, /fixture-old/);
+ h.calls.length = 0;
+ for (const payload of [
+   { ...session, id: "other" },
+   { ...session, bgp: { raw: session.bgp.raw + "\npassive on;" } },
+   { ...session, bgp: { raw: "secret '********';" } },
+   { ...session, bgp: { bfdOptions: session.bgp.raw } },
+   { ...session, channels: { ipv4: { raw: session.bgp.raw } } },
+ ]) {
+   const response = await h.request('POST', '/api/sessions/preview', payload);
+   assert.equal(response.statusCode, 400);
+   assert.equal(response.json().code, 'CREDENTIAL_SOURCE_MISSING');
+   assert.doesNotMatch(response.body, /fixture-/);
+ }
+ assert.equal(h.calls.length, 0);
+});
+
+test("eBGP reviewed creation restores only matching preview credentials, including BFD and channel sources", async t => {
+ const h = await setup(t);
+ const raw = 'password\n  # key material\n  "fixture-new";';
+ const input = { ...candidate(h.peer), bgp: { raw, bfd: "custom", bfdOptions: '# secret "fixture-bfd"\ninterval 100 ms;' },
+   channels: { ipv4: { enabled: true, raw: '# password "fixture-v4"',
+     importPolicy: { mode: "custom", inlineFilterSource: '# password "fixture-filter"\naccept;' } } } };
+ const previewed = await h.request('POST', '/api/sessions/preview', input);
+ assert.equal(previewed.statusCode, 200);
+ assert.doesNotMatch(previewed.body, /fixture-/);
+ const preview = previewed.json();
+ assert.equal(preview.session.bgp.raw, raw.replace('fixture-new', '********'));
+ h.calls.length = 0;
+ for (const url of ['/api/sessions/preview', '/api/sessions/apply']) {
+   const failed = await h.request('POST', url, preview.session);
+   assert.equal(failed.statusCode, 400);
+   assert.equal(failed.json().code, 'CREDENTIAL_SOURCE_MISSING');
+ }
+ const changed = await h.request('POST', '/api/sessions/apply', { ...accepted(preview), localPort: 1179 });
+ assert.equal(changed.json().code, 'SESSION_PREVIEW_STALE');
+ assert.equal(h.calls.length, 0);
+ const applied = await h.request('POST', '/api/sessions/apply', accepted(preview));
+ assert.equal(applied.statusCode, 202);
+ assert.doesNotMatch(applied.body, /fixture-/);
+ const saved = (await h.store.read()).sessions[0];
+ assert.equal(saved.bgp.raw, raw);
+ assert.equal(saved.bgp.bfdOptions, input.bgp.bfdOptions);
+ assert.equal(saved.channels.ipv4.raw, input.channels.ipv4.raw);
+ assert.equal(saved.channels.ipv4.importPolicy.inlineFilterSource, input.channels.ipv4.importPolicy.inlineFilterSource);
+ const staged = h.calls.find(call => call.method === "bird.stage").params.config;
+ assert.match(staged, /fixture-new/);
+ assert.doesNotMatch(staged, /\*{8}/);
+ const receipt = await h.request("GET", "/api/sessions/editor-context?nodeId=one&peerId=" + h.peer.id + "&previewId=" + preview.previewId);
+ assert.equal(receipt.json().matchesPreview, true);
+ assert.doesNotMatch(receipt.body, /fixture-/);
+});
+
+test("masked credentials cannot enter a new eBGP session through coerced arrays or nested AO keys", async t => {
+ const h = await setup(t);
+ h.calls.length = 0;
+ for (const bgp of [
+   { raw: ['password "********";'] },
+   { password: ['********'] },
+   { password: ' ******** ' },
+   { authentication: "ao", aoKeys: 'key { id 1; secret "********"; };' },
+ ]) {
+   const response = await h.request('POST', '/api/sessions/apply', { ...candidate(h.peer), bgp });
+   assert.equal(response.statusCode, 400);
+ }
+ assert.equal(h.calls.length, 0);
+ assert.equal((await h.store.read()).sessions.length, 0);
+});

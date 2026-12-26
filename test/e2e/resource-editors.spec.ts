@@ -1,7 +1,46 @@
-import { expect, test } from "@playwright/test";
+import { reviewHeaders, manualTask, ruleChanges, scopeNodes } from "./review-fixtures";
+import { expect, test, type Page, type Route } from "@playwright/test";
+import type { DashboardResponse, NodeMutationResponse, ResourceDeleteResponse, SourcePolicyManualPlan } from "../../packages/contracts/src/api";
+import type { Inventory, ManagedNode, SourcePolicyEgress } from "../../packages/contracts/src/inventory";
+
 test.afterEach(async ({ page }) => { await page.unrouteAll({ behavior: 'ignoreErrors' }); await page.request.post('/api/auth/logout'); });
-import type { SourcePolicyManualPlan } from "../../packages/contracts/src/api";
-import type { SourcePolicyEgress } from "../../packages/contracts/src/inventory";
+
+// Use the same inventory for a mocked commit and every subsequent read.
+async function inventoryFixture(page: Page, revision = 1, prepare?: (inventory: Inventory) => void) {
+  let inventory: Inventory;
+  const state = {
+    revision,
+    unavailable: false,
+    get inventory() { return inventory; },
+    commit(nodeIds: string[] = []): ResourceDeleteResponse {
+      const nodes = inventory.nodes.filter(node => nodeIds.includes(node.id)).map(({ id, name }) => ({ id, name }));
+      const sessions = inventory.sessions.filter(item => nodeIds.includes(item.nodeId))
+        .map(({ id, nodeId, protocolName }) => ({ id, nodeId, protocolName }));
+      return {
+        inventory, inventoryRevision: ++state.revision, events: [],
+        deployment: { applied: true, nodeIds, nodes, sessions },
+      };
+    },
+    saveNode(route: Route) {
+      const { inventoryRevision, resync, onboardingPreviewId, ...draft } = route.request().postDataJSON();
+      const node: ManagedNode = { ...draft, kind: "managed-node", sshIdentity: draft.transport === "agent" ? "default" : draft.sshIdentity };
+      inventory.nodes = [...inventory.nodes.filter(item => item.id !== node.id), node];
+      const json: NodeMutationResponse = { node, ...state.commit([node.id]) };
+      return route.fulfill({ status: route.request().method() === "POST" ? 201 : 200, json });
+    },
+  };
+  await page.route("**/api/dashboard**", async route => {
+    if (state.unavailable) return route.fulfill({ status: 503, json: { error: "列表暂时不可用" } });
+    const response = await route.fetch();
+    const dashboard: DashboardResponse = await response.json();
+    if (!inventory) {
+      inventory = dashboard.inventory;
+      prepare?.(inventory);
+    }
+    await route.fulfill({ response, json: { ...dashboard, inventory, inventoryRevision: state.revision } });
+  });
+  return state;
+}
 
 async function authenticate(page: import("@playwright/test").Page): Promise<void> {
   await page.goto("/");
@@ -30,7 +69,7 @@ for (const transport of ["agent", "ssh"]) {
     await page.route("**/api/agent/status", (route) => route.fulfill({ json: { agents: [] } }));
     await page.route("**/api/nodes/edge/reinstall-script", (route) => {
       generations += 1;
-      expect(route.request().postData()).toBeNull();
+      expect(route.request().postDataJSON()).toEqual({ inventoryRevision: expect.any(Number) });
       if (generations === 1) return route.fulfill({ status: 503, json: { error: "脚本服务暂不可用" } });
       return route.fulfill({ json: {
         nodeId: "edge", script: "#!/bin/sh\n# reinstall edge with saved paths", includeLine: 'include "/etc/birdbox/generated.conf";',
@@ -68,31 +107,26 @@ for (const transport of ["agent", "ssh"]) {
 test("源地址出口保存后继续编辑保留分配，删除结果不被旧预览覆盖", async ({ page }) => {
   test.setTimeout(75_000);
   let resource: SourcePolicyEgress | null = null;
-  let revision = 1;
+  const state = await inventoryFixture(page);
   page.on('dialog', d => d.accept());
   const writes: Array<{ method: string; path: string; body: Record<string, any> }> = [];
   let holdPreview = false;
   let heldPreviews = 0;
   let releasePreview!: () => void;
   const previewBarrier = new Promise<void>((resolve) => { releasePreview = resolve; });
-  const plan = (birdConfig: string): SourcePolicyManualPlan => ({
-    operation: "reconcile", resourceId: "e2e_saved_source_policy", resourceLabel: "E2E 出口",
+  const plan = (birdConfig: string, operation: SourcePolicyManualPlan["operation"]): SourcePolicyManualPlan => ({
+    operation, resourceId: "e2e_saved_source_policy", resourceLabel: "E2E 出口",
     nodeId: "local", nodeName: "E2E Router", platform: "linux", birdConfig,
     rules: [], removeRules: [], gatewayRules: [], removeGatewayRules: [],
     managedRules: [], removeManagedRules: [], applyScript: null, cleanupScript: birdConfig,
     systemdUnit: null, systemdInstallScript: null, instructions: [],
-    management: "manual", upgradeRequired: false, warning: null,
+    management: "local", upgradeRequired: false, warning: null,
   });
-  await page.route("**/api/dashboard**", async (route) => {
-    const response = await route.fetch();
-    const dashboard = await response.json();
-    dashboard.inventory.sourcePolicies = resource ? [resource] : [];
-    await route.fulfill({ response, json: dashboard });
-  });
-  await page.route(/\/api\/source-policies(?:\/[^?]*)?$/, async (route) => {
+  await page.route(/\/api\/source-policies(?:\/[^?]*)?(?:\?.*)?$/, async (route) => {
+    const { revision } = state;
     const path = new URL(route.request().url()).pathname;
     const method = route.request().method();
-    if (path.endsWith('/editor-context')) return route.fulfill({ json: { resource, inventoryRevision: revision } });
+    if (path.endsWith('/editor-context')) return route.fulfill({ json: { scopeNodes, resource, inventoryRevision: revision } });
     if (path.endsWith("/preview")) {
       if (holdPreview) {
         heldPreviews += 1;
@@ -100,14 +134,21 @@ test("源地址出口保存后继续编辑保留分配，删除结果不被旧�
       }
       const body = route.request().postDataJSON();
       const candidate = { ...body, id: 'e2e_saved_source_policy', rulePriorityBase: 10000, groups: body.groups.map((g: any) => ({ ...g, id: 'e2e_saved_gateway', kernelTable: 50001, ruleSlot: 0 })) };
-      await route.fulfill({ json: { resource: candidate, inventoryRevision: revision, manualPlans: [plan("旧草稿预览")], ...(body.mode === 'plan' ? {} : { valid: true, previewId: 'reviewed', candidateHash: 'candidate', configs: [{ nodeId: 'local', config: 'candidate', diff: '+ candidate', validation: { ok: true, stdout: '', stderr: '' } }] }) } });
+      await route.fulfill({ headers: reviewHeaders(route), json: {
+        resource: candidate, ruleChanges: ruleChanges(candidate.id), inventoryRevision: revision, manualPlans: [plan("旧草稿预览", body.id ? "update" : "create")],
+        ...(body.mode === 'plan' ? {} : { valid: true, previewId: 'reviewed', candidateHash: 'candidate', configs: [
+          { nodeId: 'local', config: 'candidate', diff: '+ candidate', validation: { ok: true, stdout: '', stderr: '' } },
+        ] }),
+      } });
       return;
     }
     const body = method === "DELETE" ? {} : route.request().postDataJSON();
     writes.push({ method, path, body });
     if (method === "DELETE") {
       resource = null;
-      await route.fulfill({ json: { manualPlans: [plan("已删除后的规则清理")] } });
+      state.inventory.sourcePolicies = [];
+      await route.fulfill({ json: { ...state.commit(["local"]), manualPlans: [plan("已删除后的规则清理", "delete")],
+        manualTasks: [manualTask("e2e_saved_source_policy", "E2E 更新出口", "delete", state.revision)] } });
       return;
     }
     resource = {
@@ -116,7 +157,12 @@ test("源地址出口保存后继续编辑保留分配，删除结果不被旧�
         ...group, id: "e2e_saved_gateway", kernelTable: 50001, ruleSlot: 0,
       })),
     } as SourcePolicyEgress;
-    await route.fulfill({ json: { resource, inventoryRevision: ++revision, manualPlans: [plan("已保存的配置")] } });
+    state.inventory.sourcePolicies = [resource];
+    await route.fulfill({ json: {
+      resource, ...state.commit(["local"]),
+      manualTasks: [manualTask(resource.id, resource.label, method === "POST" ? "create" : "update", state.revision)],
+      manualPlans: [plan("已保存的配置", method === "POST" ? "create" : "update")],
+    } });
   });
   try {
     await authenticate(page);
@@ -155,7 +201,10 @@ test("源地址出口保存后继续编辑保留分配，删除结果不被旧�
     await dialog.getByRole("button", { name: "删除映射集" }).click();
     await expect(page.locator("#sourcePolicyDialogTitle")).toHaveText("系统规则清理");
     releasePreview();
-    await expect(dialog).toContainText("已删除后的规则清理");
+    await expect(dialog).toContainText("提交时有 1 项待手工处理");
+    await expect(dialog).toContainText("请核对手工清理和持久化配置");
+    await expect(dialog.getByRole("button", { name: "查看手工规则任务" })).toBeVisible();
+    await expect(dialog).not.toContainText("已删除后的规则清理");
     await expect(dialog).not.toContainText("旧草稿预览");
   } finally {
     releasePreview();
@@ -359,6 +408,7 @@ test("Vue 资源编辑器保留完整功能、错误定位和无重叠布局", a
 });
 
 test("new Agent saves only the last verified configuration and requires a new test after credential renewal", async ({ page }) => {
+  const state = await inventoryFixture(page);
   let generation = 0;
   let checks = 0;
   const saves: Array<{ id: string; onboardingPreviewId: string; name: string }> = [];
@@ -377,7 +427,7 @@ test("new Agent saves only the last verified configuration and requires a new te
     if (saves.length === 1) return route.fulfill({
       status: 409, json: { code: "ONBOARDING_PREVIEW_STALE", error: "Agent 注册已变化，请重新测试连接" },
     });
-    return route.fulfill({ status: 201, json: { node: { id: "joined" }, deployment: { applied: true, nodeIds: ["joined"] } } });
+    return state.saveNode(route);
   });
   await authenticate(page);
   await page.locator("#resourceWorkspaceTab").click();
@@ -432,14 +482,15 @@ test("a closed node editor cannot restart a single Agent upgrade poll from an ol
   await page.route("**/api/agent/status", async route => {
     statusRequests++;
     if (statusRequests === 2) await held;
-    await route.fulfill({ json: { agents: [{
+    await route.fulfill({ json: { targetVersion: "current", agents: [{
       nodeId: "edge", connected: true, architecture: "mips64el", platform: "linux", agentVersion: statusRequests > 2 ? "current" : "old",
     }] } });
   });
   await page.route("**/api/agent/nodes/edge/upgrade", route => {
     upgrades++;
     expect(route.request().postDataJSON()).toEqual({});
-    return route.fulfill({ json: { ok: true, result: { version: "current" } } });
+    return route.fulfill({ status: 202, json: { nodeId: "edge", taskId: "upgrade_1", stage: "replaced",
+      targetVersion: "current", ok: true, stdout: "", stderr: "", result: { version: "current" } } });
   });
   await openAgentEditor(page);
   const upgradePanel = page.locator("#nodeAgentSelfUpgradePanel");
@@ -457,6 +508,7 @@ test("a closed node editor cannot restart a single Agent upgrade poll from an ol
   expect(statusRequests).toBe(2);
   await page.getByRole("button", { name: "编辑节点 E2E Edge" }).click();
   await expect(upgradePanel).toContainText("在线 · current");
+  await expect(upgradePanel.getByRole("button", { name: "已是当前版本" })).toBeDisabled();
   await expect(upgradePanel).not.toContainText("正在等待");
   expect(upgrades).toBe(1);
   expect(errors).toEqual([]);
@@ -492,27 +544,22 @@ test("a committed Agent removal with cleanup pending shows the correct node and 
 });
 
 test("节点资料编辑保留打开时的版本，对比后仅在测试连接通过时请求重新同步", async ({ page }) => {
-  let revision = 7;
-  const writes: Array<{ inventoryRevision: number; name: string; resync: boolean }> = [];
-  await page.route("**/api/dashboard**", async route => {
-    const response = await route.fetch();
-    const dashboard = await response.json();
-    dashboard.inventoryRevision = revision;
-    const edge = dashboard.inventory.nodes.find((item: { id: string }) => item.id === "edge");
-    if (revision > 7) edge.name = "Remote change";
-    await route.fulfill({ response, json: dashboard });
+  const state = await inventoryFixture(page, 7, inventory => {
+    // The seed SSH node uses legacy mode, which requires migration before a connection test.
+    const node = inventory.nodes.find(item => item.id === "edge")!;
+    Object.assign(node, { sshIdentity: "managed", deploymentMode: "include" });
   });
+  const writes: Array<{ inventoryRevision: number; name: string; resync: boolean }> = [];
   await page.route("**/api/nodes/test", route => route.fulfill({ json: { ok: true, runtime: { version: "BIRD 2.17", bird2: true } } }));
   await page.route("**/api/nodes/edge", route => {
     const body = route.request().postDataJSON();
     writes.push(body);
     if (writes.length === 1) {
-      revision = 8;
+      state.revision = 8;
+      state.inventory.nodes.find(item => item.id === "edge")!.name = "Remote change";
       return route.fulfill({ status: 409, json: { code: "STATE_CONFLICT", error: "节点库存已变化" } });
     }
-    return route.fulfill({ json: {
-      node: { id: "edge" }, deployment: { applied: true, nodeIds: ["edge"], nodes: [{ id: "edge" }], sessions: [] },
-    } });
+    return state.saveNode(route);
   });
   await authenticate(page);
   await page.locator("#resourceWorkspaceTab").click();
@@ -535,26 +582,70 @@ test("节点资料编辑保留打开时的版本，对比后仅在测试连接�
   ]);
 });
 
-test("Peer 冲突时能采用最新配置，删除已完成后列表刷新失败不重复删除", async ({ page }) => {
-  let revision = 11;
-  const writes: Array<[string, number]> = [];
-  await page.route("**/api/dashboard**", async route => {
-    if (revision === 13) return route.fulfill({ status: 503, json: { error: "列表暂时不可用" } });
-    const response = await route.fetch();
-    const dashboard = await response.json();
-    dashboard.inventoryRevision = revision;
-    if (revision === 12) dashboard.inventory.peers[0].name = "Latest Peer";
-    await route.fulfill({ response, json: dashboard });
+test("已有会话的 Peer 要核对节点、协议和两组参数后才下发，仅改名直接保存", async ({ page }) => {
+  const state = await inventoryFixture(page, 31);
+  const writes: Array<Record<string, unknown>> = [];
+  await page.route("**/api/peers/*", route => {
+    expect(route.request().method()).toBe("PUT");
+    const id = new URL(route.request().url()).pathname.split("/").at(-1);
+    const body = route.request().postDataJSON();
+    writes.push(body);
+    const peer = state.inventory.peers.find(item => item.id === id)!;
+    const { name, address, asn, port } = body;
+    Object.assign(peer, { name, address, asn, port });
+    return route.fulfill({ json: { peer, ...state.commit([peer.nodeId]) } });
   });
+  await authenticate(page);
+  await page.locator("#resourceWorkspaceTab").click();
+  await page.locator("#resourcePeersTab").click();
+  const peer = state.inventory.peers.find(item => item.address === "192.0.2.2")!;
+  const session = state.inventory.sessions.find(item => item.peerId === peer.id)!;
+  const edit = page.getByRole("button", { name: "编辑 Peer " + peer.name });
+  await edit.click();
+  const editor = page.locator("#peerDialog");
+  const confirm = page.locator("#peerApplyDialog");
+  const save = editor.locator("#savePeerButton");
+  await editor.locator("#peerEditorAddress").fill("192.0.2.201");
+  await editor.locator("#peerEditorAsn").fill("64589");
+  await editor.locator("#peerEditorPort").fill("1179");
+  await save.click();
+  await expect(confirm).toBeVisible();
+  for (const value of ["E2E Router", session.protocolName, "192.0.2.2", "AS64513", "端口 179", "192.0.2.201", "AS64589", "端口 1179"]) {
+    await expect(confirm).toContainText(value);
+  }
+  await confirm.getByRole("button", { name: "取消" }).click();
+  await expect(editor.locator("#peerEditorAddress")).toHaveValue("192.0.2.201");
+  await save.click();
+  await expect(confirm).toBeVisible();
+  expect(writes).toHaveLength(0);
+  await confirm.getByRole("button", { name: "保存并应用" }).click();
+  await expect(editor).toBeHidden();
+  await expect(page.locator("#toastRegion")).toContainText("Peer 已更新");
+  expect(writes).toEqual([{ name: peer.name, address: "192.0.2.201", asn: 64589, port: 1179, inventoryRevision: 31 }]);
+  await edit.click();
+  await editor.locator("#peerEditorName").fill("Renamed Peer");
+  await save.click();
+  await expect(editor).toBeHidden();
+  await expect(confirm).toBeHidden();
+  expect(writes[1]).toMatchObject({ name: "Renamed Peer", inventoryRevision: 32 });
+});
+
+test("Peer 冲突时能采用最新配置，删除已完成后列表刷新失败不重复删除", async ({ page }) => {
+  const state = await inventoryFixture(page, 11);
+  const writes: Array<[string, number]> = [];
   await page.route("**/api/peers/*", async route => {
     const method = route.request().method();
+    const id = new URL(route.request().url()).pathname.split("/").at(-1);
     writes.push([method, route.request().postDataJSON().inventoryRevision]);
     if (method === "PUT") {
-      revision = 12;
+      state.revision = 12;
+      state.inventory.peers.find(item => item.id === id)!.name = "Latest Peer";
+      state.inventory.sessions = state.inventory.sessions.filter(session => session.peerId !== id);
       return route.fulfill({ status: 409, json: { code: "STATE_CONFLICT", error: "Peer 库存已变化" } });
     }
-    revision = 13;
-    return route.fulfill({ json: { ok: true } });
+    state.unavailable = true;
+    state.inventory.peers = state.inventory.peers.filter(peer => peer.id !== id);
+    return route.fulfill({ json: state.commit() });
   });
   await authenticate(page);
   await page.locator("#resourceWorkspaceTab").click();
@@ -572,4 +663,99 @@ test("Peer 冲突时能采用最新配置，删除已完成后列表刷新失败
   await expect(dialog).not.toBeVisible();
   await expect(page.locator("#toastRegion")).toContainText("Peer 已删除。列表刷新失败");
   expect(writes).toEqual([["PUT", 11], ["DELETE", 12]]);
+});
+
+test("新 Agent 的接入凭据过期后保留表单并要求重新测试", async ({ page }) => {
+  const state = await inventoryFixture(page);
+  let checks = 0;
+  const saves: string[] = [];
+  await page.route("**/api/nodes/setup-script", route => route.fulfill({ json: {
+    script: "# isolated installer", nodeId: "expiring", includeLine: 'include "/etc/birdbox/generated.conf";',
+  } }));
+  await page.route("**/api/nodes/test", route => route.fulfill({ json: {
+    ok: true, runtime: { bird2: true, version: "BIRD version 2" }, onboardingPreviewId: "ticket_" + ++checks,
+  } }));
+  await page.route("**/api/nodes", route => {
+    saves.push(route.request().postDataJSON().onboardingPreviewId);
+    return state.saveNode(route);
+  });
+  await page.clock.install();
+  await authenticate(page);
+  await page.locator("#resourceWorkspaceTab").click();
+  await page.locator("#resource-nodes .primary-button").click();
+  await page.locator("#nodeEditorName").fill("Temporary Check");
+  await page.locator("#nodeEditorRouterId").fill("192.0.2.52");
+  await page.locator("#generateNodeSetupButton").click();
+  const check = page.locator("#testNodeConnectionButton");
+  const save = page.locator("#saveNodeButton");
+  await check.click();
+  await expect(save).toBeEnabled();
+  await page.clock.fastForward(301_000);
+  await expect(save).toBeDisabled();
+  await expect(page.locator("#nodeOnboardingPanel")).toContainText("连接测试已过期");
+  await expect(page.locator("#nodeEditorName")).toHaveValue("Temporary Check");
+  expect(saves).toEqual([]);
+  await check.click();
+  await save.click();
+  await expect(page.locator("#nodeDialog")).toBeHidden();
+  expect(saves).toEqual(["ticket_2"]);
+});
+
+test("资源懒加载后十一种编辑器都能打开，关闭不提交，暗色窄屏可操作", async ({ page }, testInfo) => {
+  const errors: string[] = [];
+  const writes: string[] = [];
+  page.on("pageerror", error => errors.push(error.message));
+  page.on("dialog", dialog => dialog.accept());
+  await page.emulateMedia({ colorScheme: "dark", reducedMotion: "reduce" });
+  await authenticate(page);
+  await expect(page.locator("html")).toHaveAttribute("data-theme", "dark");
+  page.on("request", request => {
+    const path = new URL(request.url()).pathname;
+    if (request.method() !== "GET" && /^\/api\/(nodes|peers|defines|functions|filters|rpki|source-policies|statics|directs|kernels|pipes)$/.test(path)) {
+      writes.push(path);
+    }
+  });
+  const tab = page.locator("#resourceWorkspaceTab");
+  await tab.click();
+  await expect(page.locator("#resource-nodes")).toBeVisible();
+  await page.locator("#sessionWorkspaceTab").click();
+  await tab.click();
+  await expect(page.locator("#resourceTypes [role=tab]")).toHaveCount(11);
+  if (testInfo.project.name === "mobile") await page.setViewportSize({ width: 320, height: 660 });
+  else await page.setViewportSize({ width: 1200, height: 740 });
+  const kinds = {
+    nodes: "nodeDialog", peers: "peerDialog", defines: "policyResourceDialog", statics: "staticDialog",
+    directs: "systemProtocolDialog", pipes: "pipeDialog", kernels: "systemProtocolDialog",
+    functions: "policyResourceDialog", filters: "policyResourceDialog", rpki: "rpkiDialog", sourcePolicies: "sourcePolicyDialog",
+  };
+  for (const [kind, id] of Object.entries(kinds)) {
+    await test.step(kind, async () => {
+      await page.locator(`[data-resource-tab="${kind}"]`).click();
+      const panel = page.locator("#resource-" + kind);
+      await expect(panel).toBeVisible();
+      await panel.locator(".resource-heading-actions .primary-button").click();
+      const dialog = page.locator("#" + id);
+      await expect(dialog).toBeVisible();
+      await expect(page.locator("dialog[open]")).toHaveCount(1);
+      await expect(dialog.locator(".form-footer")).toBeVisible();
+      const sizes = await dialog.evaluate(element => {
+        const body = element.querySelector<HTMLElement>(".form-body")!;
+        const footer = element.querySelector<HTMLElement>(".form-footer")!;
+        const box = element.getBoundingClientRect();
+        return {
+          bodyOverflow: body.scrollWidth - body.clientWidth,
+          footerOverflow: footer.scrollWidth - footer.clientWidth,
+          dialogOverflow: Math.max(-box.left, box.right - innerWidth, box.bottom - innerHeight),
+        };
+      });
+      expect.soft(sizes.bodyOverflow, kind + " editor body").toBeLessThanOrEqual(1);
+      expect.soft(sizes.footerOverflow, kind + " footer").toBeLessThanOrEqual(1);
+      expect.soft(sizes.dialogOverflow, kind + " bounds").toBeLessThanOrEqual(1);
+      if (kind === "sourcePolicies" || kind === "nodes") await page.screenshot({ path: testInfo.outputPath(kind + "-dark.png") });
+      await page.keyboard.press("Escape");
+      await expect(dialog).toBeHidden();
+    });
+  }
+  expect(writes).toHaveLength(0);
+  expect(errors).toHaveLength(0);
 });

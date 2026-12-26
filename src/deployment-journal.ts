@@ -1,6 +1,8 @@
 import { isDeepStrictEqual } from "node:util";
 import type { Inventory, ManagedNode } from "../packages/contracts/src/inventory.js";
-import { normalizeNode, validateInventory } from "./bird.js";
+import { normalizeNode } from "./bird-normalize-common.js";
+import { migrateInventory } from "./inventory-migrations.js";
+import { revisionNumber } from "./state-contract.js";
 import { configBundle, type NodeConfigBundle } from "./config-bundle.js";
 import { optionalRecord } from "./errors.js";
 import { uniqueNodeIds } from "./resource-impact.js";
@@ -15,12 +17,20 @@ export interface DeploymentTarget {
 export interface ActiveDeploymentJournal {
   id: string;
   direction: DeploymentDirection;
+  /** Live transactions bind the direction to an exact inventory revision. */
+  beforeRevision?: number;
+  /** Starting revision of the small write-ahead cursor for unmarked RPCs. */
+  rollbackCursorRevision?: number;
   before: Inventory;
   after: Inventory;
   forwardTargets: DeploymentTarget[];
   rollbackTargets: DeploymentTarget[];
   /** The forward stage confirmed a deployment-specific rollback marker. */
   rollbackPreparedNodeIds?: string[];
+  /** Rules on these nodes have a separate checkpoint keyed by this ID. */
+  ruleTransactionNodeIds?: string[];
+  /** The Agent explicitly confirmed that its rule mutation never started. */
+  rulesNotStartedNodeIds?: string[];
   /** Persist successful rollbacks by retaining only unresolved node IDs here. */
   pendingRollbackNodeIds?: string[];
   resync?: true;
@@ -40,17 +50,31 @@ export function removedNodeIds(before: Inventory, after: Inventory): string[] {
 
 function readTargets(value: unknown, desired: Inventory, fallback: Inventory): DeploymentTarget[] {
   if (!Array.isArray(value)) throw new Error("部署恢复日志缺少节点目标");
+  const nodes = new Map([...fallback.nodes, ...desired.nodes].map(node => [node.id, node]));
   const seen = new Set<string>();
   return value.map(item => {
     const target = optionalRecord(item);
     const node = normalizeNode(target.node);
-    const expected = desired.nodes.find(n => n.id === node.id) ?? fallback.nodes.find(n => n.id === node.id);
+    const expected = nodes.get(node.id);
     if (seen.has(node.id) || !expected || !isDeepStrictEqual(expected, node)) {
       throw new Error("部署恢复日志节点目标重复或与库存不符");
     }
     seen.add(node.id);
     return { node, config: configBundle(target.config) };
   });
+}
+
+/** A journal may only remove files that belonged to the opposite bundle.
+ * Legacy main-only records have neither resources nor a removal list. */
+function checkResourceOwnership(targets: DeploymentTarget[], opposite: DeploymentTarget[]): void {
+  const previous = new Map(opposite.map(target => [target.node.id, target.config.resources]));
+  for (const { node, config } of targets) {
+    if (!config.removedResources?.length) continue;
+    const owned = new Set(previous.get(node.id)?.map(resource => resource.relativePath));
+    if (config.removedResources.some(path => !owned.has(path))) {
+      throw new Error("部署恢复日志包含未受管的删除目标");
+    }
+  }
 }
 
 /** Decode both directions completely before any recovery command can be issued. */
@@ -63,14 +87,21 @@ export function readDeploymentJournal(value: unknown): DeploymentJournal {
     throw new Error("部署恢复日志内容不合法");
   }
   // A deployment may itself repair dependencies inherited from an older inventory.
-  const before = validateInventory(active.before, { allowInvalidResourceDependencies: true });
-  const after = validateInventory(active.after);
+  const before = migrateInventory(active.before);
+  const after = migrateInventory(active.after, false);
+  const beforeRevision = active.beforeRevision === undefined ? undefined : revisionNumber(active.beforeRevision, true);
+  const rollbackCursorRevision = active.rollbackCursorRevision === undefined ? undefined : revisionNumber(active.rollbackCursorRevision);
+  if (rollbackCursorRevision !== undefined && (active.direction !== "rollback" || beforeRevision === undefined)) {
+    throw new Error("部署恢复日志的回滚进度不合法");
+  }
   const forwardTargets = readTargets(active.forwardTargets, after, before);
   const rollbackTargets = readTargets(active.rollbackTargets, before, after);
   const ids = new Set(forwardTargets.map(item => item.node.id));
   if (ids.size !== rollbackTargets.length || rollbackTargets.some(item => !ids.has(item.node.id))) {
     throw new Error("部署恢复日志的提交与回滚节点不匹配");
   }
+  checkResourceOwnership(forwardTargets, rollbackTargets);
+  checkResourceOwnership(rollbackTargets, forwardTargets);
   if (active.resync !== undefined && active.resync !== true) throw new Error("部署恢复日志的重新同步标记不合法");
   const checkedSubset = (value: unknown): string[] | undefined => {
     if (value === undefined) return undefined;
@@ -79,17 +110,25 @@ export function readDeploymentJournal(value: unknown): DeploymentJournal {
     return value;
   };
   const prepared = checkedSubset(active.rollbackPreparedNodeIds);
+  const transactions = checkedSubset(active.ruleTransactionNodeIds);
+  const untouched = checkedSubset(active.rulesNotStartedNodeIds);
+  if (untouched && active.direction !== "rollback") throw new Error("部署恢复日志中的未执行规则标记不合法");
   const pending = checkedSubset(active.pendingRollbackNodeIds);
   if (pending && (!pending.length || active.direction !== "rollback")) throw new Error("部署恢复日志的重试节点不合法");
   const locks = active.lockedNodeIds ?? [];
-  if (!Array.isArray(locks) || !locks.every((id: unknown) => typeof id === "string" && id.length > 0)) {
+  const known = new Set([...before.nodes, ...after.nodes].map(node => node.id));
+  if (!Array.isArray(locks) || new Set(locks).size !== locks.length || !locks.every((id: unknown) => typeof id === "string" && known.has(id))) {
     throw new Error("部署恢复日志节点锁不合法");
   }
   return {
     version: 1,
     active: {
       id: active.id, direction: active.direction, before, after,
+      ...(beforeRevision !== undefined && { beforeRevision }),
+      ...(rollbackCursorRevision !== undefined && { rollbackCursorRevision }),
       ...(prepared !== undefined && { rollbackPreparedNodeIds: prepared }),
+      ...(transactions !== undefined && { ruleTransactionNodeIds: transactions }),
+      ...(untouched !== undefined && { rulesNotStartedNodeIds: untouched }),
       ...(pending !== undefined && { pendingRollbackNodeIds: pending }),
       ...(active.resync === true && { resync: true }),
       forwardTargets, rollbackTargets, lockedNodeIds: uniqueNodeIds(locks, [...ids], removedNodeIds(before, after)).sort(),

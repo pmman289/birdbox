@@ -160,6 +160,11 @@ test("HTTP batch upgrades use the registered package and skip a replacement whil
   await call("first", "tasks/" + task.taskId + "/result", {
     ok: true, stdout: "x".repeat(6000), result: { version: "new", detail: "unused".repeat(100_000) },
   });
+  const verifying = (await app.inject({ method: "GET", url })).json().job;
+  assert.equal(verifying.status, "running");
+  assert.equal(verifying.items[0].status, "verifying");
+  assert.equal(verifying.items[0].runningVersion, null);
+  await call("first", "register", { protocolVersion: 1, agentVersion: "new", architecture: "mips64el" });
   const status = await app.inject({ method: "GET", url });
   assert.equal(status.statusCode, 200);
   const { job } = status.json();

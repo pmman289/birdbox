@@ -52,7 +52,7 @@ export function editorSessionSnapshot(
     }
     runtime = { ...runtime, protocols };
   }
-  return runtimeDashboardSnapshot(current, {
+  return runtimeDashboardSnapshot({ ...current, inventoryRevision: applied?.inventoryRevision ?? current.inventoryRevision }, {
     nodeId, sessions, runtime,
     config: applied?.config ?? current.config,
     events: applied?.events ?? current.events,

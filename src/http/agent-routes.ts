@@ -1,13 +1,14 @@
 import type { FastifyPluginAsync, FastifyReply, FastifyRequest } from "fastify";
-import { createReadStream } from "node:fs";
-import { promises as fs } from "node:fs";
 import process from "node:process";
-import { agentBinaryDigest, agentBinaryFile, normalizeAgentArch } from "../agent-release.js";
 
 import type { AgentBroker } from "../agent-broker.js";
-import type { AgentRegistration, AgentTaskResult } from "../agent-protocol.js";
+import { AGENT_ID, MAX_RESULT_BYTES, type AgentRegistration, type AgentTaskResult } from "../agent-protocol.js";
+import { agentBinaryDigest, agentBinaryFile, normalizeAgentArch, openAgentRelease } from "../agent-release.js";
+import { fail, isPublicError, safeErrorMessage } from "../errors.js";
 
 interface AgentRoutesOptions { broker: AgentBroker; binaryPath?: string; }
+type Body = Record<string, unknown>;
+interface Identity { nodeId: string; token: string }
 
 function binaryForArch(base: string, requested: unknown): string {
   const arch = normalizeAgentArch(requested);
@@ -15,116 +16,148 @@ function binaryForArch(base: string, requested: unknown): string {
   return agentBinaryFile(base, arch);
 }
 
-function body(request: FastifyRequest): Record<string, unknown> {
-  const value = request.body;
-  if (!value || typeof value !== "object" || Array.isArray(value)) throw Object.assign(new Error("Agent 请求体必须是对象"), { status: 400 });
-  return value as Record<string, unknown>;
+function invalid(): never {
+  fail(400, "Agent 请求参数格式不合法", "INVALID_AGENT_REQUEST");
 }
 
-function token(request: FastifyRequest, input: Record<string, unknown>): string {
+function identifier(value: unknown): string {
+  if (typeof value !== "string" || !AGENT_ID.test(value)) invalid();
+  return value;
+}
+
+function text(value: unknown, max: number): string | undefined {
+  if (value == null) return undefined;
+  if (typeof value !== "string" || value.length > max || /[\u0000-\u001f\u007f]/.test(value)) invalid();
+  return value;
+}
+
+function identity(request: FastifyRequest, input: Body): Identity {
   const header = request.headers.authorization;
-  if (typeof header === "string" && /^Bearer\s+/i.test(header)) return header.replace(/^Bearer\s+/i, "").trim();
-  return String(input.token ?? "");
+  // A supplied but malformed Authorization header cannot silently select a
+  // different credential from the body. Older installations send only a body.
+  const token = header === undefined
+    ? (typeof input.token === "string" ? input.token : "")
+    : /^Bearer\s+(\S+)$/i.exec(header.trim())?.[1] ?? "";
+  return { nodeId: identifier(input.nodeId), token };
 }
 
-function nodeId(request: FastifyRequest, input: Record<string, unknown>): string {
-  return String(input.nodeId ?? (request.params as { nodeId?: string })?.nodeId ?? "").trim();
+function registration(input: Body, agent: Identity): AgentRegistration {
+  if (typeof input.protocolVersion !== "number" || !Number.isSafeInteger(input.protocolVersion)) invalid();
+  const caps = input.capabilities ?? [];
+  if (!Array.isArray(caps) || caps.length > 100) invalid();
+  return {
+    ...agent,
+    agentVersion: text(input.agentVersion, 80) || "unknown",
+    protocolVersion: input.protocolVersion,
+    capabilities: [...new Set(caps.map(value => text(value, 128) || invalid()))],
+    architecture: text(input.architecture, 80),
+    platform: text(input.platform, 80),
+    hostname: text(input.hostname, 255),
+  };
 }
 
-function reject(reply: FastifyReply, message: string): FastifyReply {
-  return reply.code(401).send({ error: message, code: "AGENT_AUTH_REQUIRED" });
+function resultBody(input: Body, nodeId: string, taskId: string): AgentTaskResult {
+  const { ok, stdout = "", stderr = "", code } = input;
+  if ((input.taskId !== undefined && input.taskId !== taskId) || typeof ok !== "boolean"
+    || typeof stdout !== "string" || typeof stderr !== "string"
+    || (code != null && typeof code !== "string" && (typeof code !== "number" || !Number.isSafeInteger(code)))) {
+    fail(400, "Agent 任务结果格式不合法", "INVALID_AGENT_RESULT");
+  }
+  if (typeof code === "string") text(code, 128);
+  // Only copy fields in the wire contract. Legacy clients may send a token.
+  return { nodeId, taskId, ok, stdout, stderr, code: code ?? undefined, result: input.result };
 }
 
-export const agentRoutes: FastifyPluginAsync<AgentRoutesOptions> = async (app, options) => {
+/** Share validation and public errors even in standalone plugin deployments. */
+async function rpc(
+  request: FastifyRequest, reply: FastifyReply, action: (input: Body, agent: Identity) => unknown,
+) {
+  reply.header("cache-control", "no-store");
+  try {
+    if (!request.body || typeof request.body !== "object" || Array.isArray(request.body)) invalid();
+    const input = request.body as Body;
+    return await action(input, identity(request, input));
+  } catch (error) {
+    if (!isPublicError(error)) throw error;
+    const status = error.status ?? error.statusCode ?? 500;
+    if (status === 429) reply.header("retry-after", "2");
+    return reply.code(status).send({ error: safeErrorMessage(error), code: error.code });
+  }
+}
+
+async function poll(
+  request: FastifyRequest, reply: FastifyReply, broker: AgentBroker, { nodeId, token }: Identity, deliveryAck: boolean,
+) {
+  if (!broker.status(nodeId) && broker.authenticate(nodeId, token)) {
+    fail(409, "Agent 需要重新注册", "AGENT_REGISTRATION_REQUIRED");
+  }
+  const controller = new AbortController();
+  const onClose = (): void => controller.abort();
+  reply.raw.once("close", onClose);
+  try {
+    const task = await broker.poll(nodeId, token, 25_000, controller.signal, deliveryAck);
+    if (controller.signal.aborted || reply.raw.destroyed || request.raw.socket.destroyed) {
+      if (task) broker.requeue(task);
+      return reply.hijack();
+    }
+    if (task) {
+      const interrupted = (): void => broker.requeue(task);
+      reply.raw.once("close", interrupted);
+      reply.raw.once("finish", () => reply.raw.off("close", interrupted));
+    }
+    return reply.send({ task });
+  } finally {
+    reply.raw.off("close", onClose);
+  }
+}
+
+export const agentRoutes: FastifyPluginAsync<AgentRoutesOptions> = async (app, { broker, binaryPath }) => {
   app.get<{ Querystring: { arch?: string } }>("/api/agent/releases/latest/download", async (request, reply) => {
-    if (!options.binaryPath) return reply.code(404).send({ error: "Agent 二进制尚未发布" });
+    if (!binaryPath) return reply.code(404).send({ error: "Agent 二进制尚未发布" });
     try {
-      const selected = binaryForArch(options.binaryPath, request.query.arch ?? process.arch);
-      const stat = await fs.stat(selected);
-      if (!stat.isFile()) return reply.code(404).send({ error: "Agent 二进制不存在" });
-      return reply.type("application/octet-stream").header("content-length", stat.size).send(createReadStream(selected));
+      const { handle, size } = await openAgentRelease(binaryForArch(binaryPath, request.query.arch ?? process.arch));
+      try {
+        // Stream the same file that supplied the length even during replacement.
+        return reply.type("application/octet-stream").header("content-length", size)
+          .send(handle.createReadStream({ start: 0, end: size - 1 }));
+      } catch (error) {
+        await handle.close();
+        throw error;
+      }
     } catch { return reply.code(404).send({ error: "Agent 二进制不存在" }); }
   });
   app.get<{ Querystring: { arch?: string } }>("/api/agent/releases/latest/checksum", async (request, reply) => {
-    if (!options.binaryPath) return reply.code(404).send({ error: "Agent 二进制尚未发布" });
+    if (!binaryPath) return reply.code(404).send({ error: "Agent 二进制尚未发布" });
     try {
-      const selected = binaryForArch(options.binaryPath, request.query.arch ?? process.arch);
-      const digest = await agentBinaryDigest(selected);
+      const digest = await agentBinaryDigest(binaryForArch(binaryPath, request.query.arch ?? process.arch));
       return reply.type("text/plain; charset=utf-8").send(`${digest}\n`);
     } catch { return reply.code(404).send({ error: "Agent 二进制不存在" }); }
   });
 
-  app.post("/api/agent/register", async (request, reply) => {
-    const input = body(request);
-    try {
-      const registration: AgentRegistration = {
-        nodeId: nodeId(request, input),
-        token: token(request, input),
-        protocolVersion: typeof input.protocolVersion === "number" ? input.protocolVersion : 0,
-        agentVersion: String(input.agentVersion || "unknown"),
-        capabilities: Array.isArray(input.capabilities) ? input.capabilities.map(String) : undefined,
-        architecture: typeof input.architecture === "string" ? input.architecture : undefined,
-        platform: typeof input.platform === "string" ? input.platform : undefined,
-        hostname: typeof input.hostname === "string" ? input.hostname : undefined,
-      };
-      const result = await options.broker.register(registration);
-      return reply.code(200).send({ ok: true, ...result });
-    } catch (error) { return reject(reply, error instanceof Error ? error.message : "Agent 注册失败"); }
-  });
+  app.post("/api/agent/register", (request, reply) => rpc(request, reply, async (input, agent) => {
+    const result = await broker.register(registration(input, agent));
+    return { ok: true, ...result };
+  }));
 
-  app.post("/api/agent/heartbeat", async (request, reply) => {
-    const input = body(request); const id = nodeId(request, input);
-    try {
-      const taskId = typeof input.taskId === "string" ? input.taskId : undefined;
-      const status = options.broker.heartbeat(id, token(request, input), taskId);
-      return reply.send({ ok: true, ...status });
-    }
-    catch (error) { return reject(reply, error instanceof Error ? error.message : "Agent 心跳失败"); }
-  });
+  app.post("/api/agent/heartbeat", (request, reply) => rpc(request, reply, (input, agent) => {
+    const taskId = input.taskId === undefined ? undefined : identifier(input.taskId);
+    const deliveryId = input.deliveryId === undefined ? undefined : identifier(input.deliveryId);
+    if (deliveryId && !taskId) invalid();
+    return { ok: true, ...broker.heartbeat(agent.nodeId, agent.token, taskId, deliveryId) };
+  }));
 
-  app.post("/api/agent/tasks/poll", async (request, reply) => {
-    const input = body(request); const id = nodeId(request, input);
-    const credential = token(request, input);
-    // A controller restart loses the in-memory registration. A long-lived
-    // client must register its capabilities again before taking queued work.
-    if (!options.broker.status(id) && options.broker.authenticate(id, credential)) {
-      return reply.code(409).send({ error: "Agent 需要重新注册", code: "AGENT_REGISTRATION_REQUIRED" });
-    }
-    const controller = new AbortController();
-    const onClose = (): void => controller.abort();
-    request.raw.socket.once("close", onClose);
-    try {
-      const task = await options.broker.poll(id, credential, 25_000, controller.signal);
-      if (task && (controller.signal.aborted || request.raw.socket.destroyed)) {
-        options.broker.requeue(task);
-        return reply;
-      }
-      if (task) {
-        const interrupted = (): void => options.broker.requeue(task);
-        reply.raw.once("close", interrupted);
-        reply.raw.once("finish", () => reply.raw.off("close", interrupted));
-      }
-      return reply.send({ task });
-    } catch (error) { return reject(reply, error instanceof Error ? error.message : "Agent 轮询失败"); }
-    finally { request.raw.socket.off("close", onClose); }
-  });
+  app.post("/api/agent/tasks/poll", (request, reply) => rpc(request, reply, (input, agent) => {
+    if (input.deliveryAck !== undefined && typeof input.deliveryAck !== "boolean") invalid();
+    return poll(request, reply, broker, agent, input.deliveryAck === true);
+  }));
 
-  app.post<{ Params: { taskId: string } }>("/api/agent/tasks/:taskId/result", { bodyLimit: 20 * 1024 * 1024, handler: async (request, reply) => {
-    const input = body(request); const id = nodeId(request, input);
-    if (typeof input.ok !== "boolean"
-      || (input.stdout !== undefined && typeof input.stdout !== "string")
-      || (input.stderr !== undefined && typeof input.stderr !== "string")
-      || (input.code != null && typeof input.code !== "string" && typeof input.code !== "number")) {
-      return reply.code(400).send({ error: "Agent 任务结果格式不合法", code: "INVALID_AGENT_RESULT" });
-    }
-    try {
-      const result: AgentTaskResult = {
-        taskId: request.params.taskId, nodeId: id, ok: input.ok,
-        stdout: input.stdout ?? "", stderr: input.stderr ?? "",
-        code: input.code ?? undefined, result: input.result,
-      };
-      options.broker.result(result, token(request, input));
-      return reply.send({ ok: true });
-    } catch (error) { return reject(reply, error instanceof Error ? error.message : "Agent 任务结果提交失败"); }
-  } });
+  app.post<{ Params: { taskId: string } }>("/api/agent/tasks/:taskId/result", {
+    bodyLimit: MAX_RESULT_BYTES,
+    handler: (request, reply) => rpc(request, reply, (input, { nodeId, token }) => {
+      const deliveryId = input.deliveryId === undefined ? undefined : identifier(input.deliveryId);
+      const result = resultBody(input, nodeId, identifier(request.params.taskId));
+      const accepted = broker.result(result, token, deliveryId);
+      return deliveryId ? { ok: true, accepted } : { ok: true };
+    }),
+  });
 };

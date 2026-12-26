@@ -11,7 +11,7 @@ import { ControllerSshIdentity } from "./controller-ssh.js";
 import { DashboardService } from "./dashboard-service.js";
 import type { StateDatabase } from "./database.js";
 import { removedNodeIds } from "./deployment-journal.js";
-import { DeploymentCoordinator } from "./deployment-coordinator.js";
+import { DeploymentCoordinator, type WithNodeLock } from "./deployment-coordinator.js";
 import { DeploymentService } from "./deployment-service.js";
 import { fail } from "./errors.js";
 import { createHttpApplication } from "./http/application.js";
@@ -29,6 +29,8 @@ import { createDeploymentRecoveryRunner } from "./deployment-recovery.js";
  * may supply isolated adapters without mutating process-wide modules. */
 export interface ControllerAdapters {
   runNodeProcess?: typeof nodeProcess.run;
+  runSshKeygen?: (args: readonly string[]) => Promise<string>;
+  bindHttp?: (app: Awaited<ReturnType<typeof createHttpApplication>>) => Promise<string>;
   createAgentBroker?: (options: AgentBrokerOptions, store: InventoryStore) => AgentBroker;
   resolveIrr?: typeof resolveIrrAsSet;
 }
@@ -78,7 +80,21 @@ function createServices({ database, settings, adapters }: ControllerOptions) {
   const getEvents = eventLog.list.bind(eventLog);
   const makeId = (prefix: string): string =>
     `${prefix}_${randomUUID().replaceAll("-", "").slice(0, 12)}`;
-  const brokerOptions = { database, makeId, onEvent: addEvent, withUpgradeLock: withRuntimeLock };
+  // A different installation must not take over between the prepare and
+  // commit steps of a deployment. Normal reconnects use the original identity.
+  const withHandoverLock: WithNodeLock = (nodeId, transfer) =>
+    withDeploymentLock(() => withNodeOperationLock(nodeId, async () => {
+      // Recovery itself may require the replacement Agent to be online.
+      // Accept it between attempts, except after a durable deletion.
+      const pending = (await deploymentService.readJournal(true)).active;
+      if (pending?.direction === "forward" && removedNodeIds(pending.before, pending.after).includes(nodeId)
+          && !(await store.read()).nodes.some(node => node.id === nodeId)) {
+        agentBroker.blockRemovedNode(nodeId);
+        fail(401, "Agent 凭据已撤销", "AGENT_AUTH_REQUIRED");
+      }
+      return transfer();
+    }), { allowPendingJournal: true });
+  const brokerOptions = { database, makeId, onEvent: addEvent, withUpgradeLock: withRuntimeLock, withHandoverLock };
   const agentBroker = adapters?.createAgentBroker?.(brokerOptions, store) ?? new AgentBroker(brokerOptions);
 
   const deploymentService: DeploymentService = new DeploymentService({
@@ -96,6 +112,7 @@ function createServices({ database, settings, adapters }: ControllerOptions) {
   });
   const controllerSshIdentity = new ControllerSshIdentity({
     store,
+    runKeygen: adapters?.runSshKeygen,
     sshDirectory: controllerSshDirectory,
     identityFile: controllerSshKeyPath,
     knownHostsFile: controllerKnownHostsPath,
@@ -170,8 +187,11 @@ async function initializeController(options: ControllerOptions): Promise<Running
     secureCookieSetting,
     ping: () => database.ping(),
     isDeploymentLocked: () => coordinator.locked,
+    stopping: () => coordinator.stopping,
+    production: settings.production,
     recoveryState: () => coordinator.recoveryState,
-    loadDashboard: async (nodeId, peerId) => dashboardService.load(await store.read(), nodeId, peerId),
+    loadDashboard: async (nodeId, peerId, read) => dashboardService.load(await store.read(), nodeId, peerId, read),
+    loadNodeHealth: async (exclude, signal) => dashboardService.health(await store.read(), exclude, signal),
     withNodeOperationLock: coordinator.withRuntimeLock,
     mutationService,
     addEvent,
@@ -186,7 +206,12 @@ async function initializeController(options: ControllerOptions): Promise<Running
 
   let address: string;
   try {
-    address = await app.listen({ port, host });
+    if (options.adapters?.bindHttp) {
+      await app.ready();
+      address = await options.adapters.bindHttp(app);
+    } else {
+      address = await app.listen({ port, host });
+    }
   } catch (error) {
     await app.close().catch(cause => logger.error("监听失败后关闭 HTTP 服务出错", errorContext(cause)));
     throw error;

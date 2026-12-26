@@ -39,7 +39,7 @@ export function removeNode(current: Inventory, targetNode: ManagedNode): Invento
   });
 }
 
-function detachOspfMember(domain: OspfDomain, node: ManagedNode): OspfDomain {
+export function detachOspfMember(domain: OspfDomain, node: ManagedNode): OspfDomain {
   const member = domain.nodeConfigs.find(config => config.nodeId === node.id);
   if (!member) return domain;
   // Router IDs are local to a domain. Structured records project the same

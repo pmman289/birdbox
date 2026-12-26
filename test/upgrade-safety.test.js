@@ -149,3 +149,22 @@ test("MySQL upgrades legacy nodes without creating protocols and preserves Kerne
  assert.deepEqual(await new InventoryStore(options).read(), state);
  assert.deepEqual(await database.readState(stateKey), migrated);
 });
+
+test("v31 upgrade retains dormant BGP table choices without assigning them to the disabled family", async () => {
+  for (const table of ["edge_routes", "master4"]) {
+    const database = new MemoryDatabase();
+    const options = { database, dataDir: "/unused", nodesPath: "/unused/nodes.json", legacySessionPath: "/unused/session.json" };
+    await database.createState("inventory", {
+      ...legacyInventory(31),
+      peers: [{ id: "peer", nodeId: "one", name: "External", address: "192.0.2.3", asn: 64513 }],
+      sessions: [{ id: "s", nodeId: "one", peerId: "peer", protocolName: "external_peer", localAsn: 64512,
+        channels: { ipv4: { enabled: true, table }, ipv6: { enabled: false, table } } }],
+    });
+    const state = await new InventoryStore(options).read();
+    assert.equal(state.sessions[0].channels.ipv6.table, table);
+    assert.equal(state.sessions[0].channels.ipv6.enabled, false);
+    assert.deepEqual(await new InventoryStore(options).read(), state);
+    state.sessions[0].channels.ipv6.enabled = true;
+    assert.throws(() => validateInventory(state), /地址族冲突|master4/);
+  }
+});

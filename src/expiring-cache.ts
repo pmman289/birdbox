@@ -1,7 +1,7 @@
 /** Short-lived secrets should disappear even when the service goes idle.
  * Use a single timer per nonempty cache. Reads never extend a lease. */
 export class ExpiringCache<T> {
-  readonly #entries = new Map<string, { value: T; expiresAt: number }>();
+  readonly #entries = new Map<string, { value: T; expiresAt: number; deadline: number }>();
   #timer?: NodeJS.Timeout;
 
   constructor(private readonly capacity: number, private readonly ttlMs: number) {
@@ -14,14 +14,14 @@ export class ExpiringCache<T> {
     this.#expire(now);
     this.#entries.delete(key);
     if (this.#entries.size >= this.capacity) this.#entries.delete(this.#entries.keys().next().value!);
-    this.#entries.set(key, { value, expiresAt: now + this.ttlMs });
+    this.#entries.set(key, { value, expiresAt: now + this.ttlMs, deadline: performance.now() + this.ttlMs });
     this.#scheduleExpiry();
   }
 
   get(key: string): T | undefined {
     const entry = this.#entries.get(key);
     if (!entry) return undefined;
-    if (entry.expiresAt > Date.now()) return entry.value;
+    if (entry.expiresAt > Date.now() && entry.deadline > performance.now()) return entry.value;
     this.delete(key);
     return undefined;
   }
@@ -41,8 +41,9 @@ export class ExpiringCache<T> {
   }
 
   #expire(now: number): void {
+    const monotonic = performance.now();
     for (const [key, entry] of this.#entries) {
-      if (entry.expiresAt <= now) this.#entries.delete(key);
+      if (entry.expiresAt <= now || entry.deadline <= monotonic) this.#entries.delete(key);
     }
   }
 
@@ -53,6 +54,6 @@ export class ExpiringCache<T> {
       this.#timer = undefined;
       this.#expire(Date.now());
       this.#scheduleExpiry();
-    }, Math.max(1, first.expiresAt - Date.now())).unref();
+    }, Math.max(1, Math.min(first.expiresAt - Date.now(), Math.ceil(first.deadline - performance.now())))).unref();
   }
 }

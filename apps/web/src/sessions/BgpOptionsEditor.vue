@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, useId, watch } from "vue";
+import { computed, ref, useId, watch } from "vue";
 
 import type { BgpOptions, BgpSessionType } from "@birdbox/contracts/inventory";
 
@@ -94,10 +94,20 @@ watch([capabilities, () => model.value.localRole], ([enabled, role]) => {
   if (!enabled || !role) model.value.requireRoles = false;
 });
 
+const allowLocalAsInput = ref<HTMLInputElement | null>(null);
+const allowLocalAsText = ref("");
+watch(model, value => {
+  allowLocalAsText.value = String(value.allowLocalAs ?? "");
+  allowLocalAsInput.value?.setCustomValidity("");
+}, { immediate: true });
+
 function updateAllowLocalAs(event: Event): void {
-  const input = (event.currentTarget as HTMLInputElement).value
-    .trim()
-    .toLowerCase();
+  const control = event.currentTarget as HTMLInputElement;
+  allowLocalAsText.value = control.value;
+  const input = control.value.trim().toLowerCase();
+  const valid = !input || input === "all" || (/^\d+$/.test(input) && Number(input) >= 1 && Number(input) <= 255);
+  control.setCustomValidity(valid ? "" : "请输入 1 到 255 的整数或 all");
+  if (!valid) return;
   if (!input) model.value.allowLocalAs = null;
   else if (input === "all") model.value.allowLocalAs = "all";
   else {
@@ -113,17 +123,16 @@ function updateAllowLocalAs(event: Event): void {
       <span>{{ props.sessionType === "ibgp" ? "iBGP" : "eBGP" }}</span>
       <h3 :id="headingId">常用会话参数</h3>
     </div>
-    <div class="option-grid">
+    <div class="option-grid bgp-transport-options">
       <div class="field">
-        <label>连接方式</label
-        ><select v-model="model.connectionMode">
+        <label :for="headingId + '-connectionMode'">连接方式</label><select :id="headingId + '-connectionMode'" v-model="model.connectionMode">
           <option value="direct">Direct</option>
           <option value="multihop">Multihop</option>
         </select>
       </div>
       <div class="field">
-        <label>Multihop TTL</label
-        ><input
+        <label :for="headingId + '-multihopTtl'">Multihop TTL</label>
+        <input :id="headingId + '-multihopTtl'"
           v-model.number="model.multihopTtl"
           type="number"
           min="1"
@@ -133,17 +142,18 @@ function updateAllowLocalAs(event: Event): void {
         />
       </div>
       <div class="field">
-        <label>BFD</label
-        ><select v-model="model.bfd">
+        <label :for="headingId + '-bfd'">BFD</label><select :id="headingId + '-bfd'" v-model="model.bfd">
           <option value="off">关闭</option>
           <option value="on">启用</option>
           <option value="graceful">Graceful</option>
           <option value="custom">Custom</option>
         </select>
       </div>
+    </div>
+    <div class="option-grid">
       <div class="field">
-        <label>Hold Time</label
-        ><NullableNumberInput
+        <label :for="headingId + '-holdTime'">Hold Time</label>
+        <NullableNumberInput :id="headingId + '-holdTime'"
           v-model="model.holdTime"
           min="0"
           max="65535"
@@ -151,8 +161,8 @@ function updateAllowLocalAs(event: Event): void {
         />
       </div>
       <div class="field">
-        <label>Keepalive</label
-        ><NullableNumberInput
+        <label :for="headingId + '-keepaliveTime'">Keepalive</label>
+        <NullableNumberInput :id="headingId + '-keepaliveTime'"
           v-model="model.keepaliveTime"
           min="1"
           max="65535"
@@ -180,40 +190,37 @@ function updateAllowLocalAs(event: Event): void {
         <h3>连接与套接字</h3>
         <div class="option-grid">
           <div class="field full-width">
-            <label>Description</label
-            ><OptionalTextInput v-model="model.description" maxlength="200" />
+            <label :for="headingId + '-description'">Description</label><OptionalTextInput :id="headingId + '-description'" v-model="model.description" maxlength="200" />
           </div>
           <div class="field">
-            <label>Router ID</label
-            ><OptionalTextInput v-model="model.routerId" />
+            <label :for="headingId + '-routerId'">Router ID</label><OptionalTextInput :id="headingId + '-routerId'" v-model="model.routerId" />
           </div>
           <div class="field">
-            <label>VRF</label
-            ><OptionalTextInput
+            <label :for="headingId + '-vrf'">VRF</label>
+            <OptionalTextInput :id="headingId + '-vrf'"
               v-model="model.vrf"
               maxlength="80"
               placeholder="default 或 VRF 名称"
             />
           </div>
           <div class="field">
-            <label>Interface</label
-            ><OptionalTextInput
+            <label :for="headingId + '-interface'">Interface</label>
+            <OptionalTextInput :id="headingId + '-interface'"
               v-model="model.interface"
               maxlength="80"
               :disabled="multihop"
             />
           </div>
           <div class="field">
-            <label>TCP Authentication</label
-            ><select v-model="model.authentication">
+            <label :for="headingId + '-authentication'">TCP Authentication</label><select :id="headingId + '-authentication'" v-model="model.authentication">
               <option value="none">无认证</option>
               <option value="md5">TCP MD5</option>
               <option value="ao">TCP-AO</option>
             </select>
           </div>
           <div v-if="md5" class="field">
-            <label>TCP MD5 Password</label
-            ><OptionalTextInput
+            <label :for="headingId + '-password'">TCP MD5 Password</label>
+            <OptionalTextInput :id="headingId + '-password'"
               v-model="model.password"
               type="password"
               maxlength="80"
@@ -222,16 +229,15 @@ function updateAllowLocalAs(event: Event): void {
             />
           </div>
           <div class="field">
-            <label>Setkey</label
-            ><select v-model="model.setkey" :disabled="!md5">
+            <label :for="headingId + '-setkey'">Setkey</label><select :id="headingId + '-setkey'" v-model="model.setkey" :disabled="!md5">
               <option value="default">默认</option>
               <option value="on">启用</option>
               <option value="off">关闭</option>
             </select>
           </div>
           <div v-if="ao" class="field full-width">
-            <label>TCP-AO Keys</label
-            ><textarea
+            <label :for="headingId + '-aoKeys'">TCP-AO Keys</label>
+            <textarea :id="headingId + '-aoKeys'"
               v-model="model.aoKeys"
               class="compact-code-editor"
               spellcheck="false"
@@ -240,8 +246,8 @@ function updateAllowLocalAs(event: Event): void {
             ></textarea>
           </div>
           <div v-if="customBfd" class="field full-width">
-            <label>BFD Session Options</label
-            ><textarea
+            <label :for="headingId + '-bfdOptions'">BFD Session Options</label>
+            <textarea :id="headingId + '-bfdOptions'"
               v-model="model.bfdOptions"
               class="compact-code-editor"
               spellcheck="false"
@@ -250,8 +256,7 @@ function updateAllowLocalAs(event: Event): void {
             ></textarea>
           </div>
           <div class="field">
-            <label>Check Link</label
-            ><select v-model="model.checkLink">
+            <label :for="headingId + '-checkLink'">Check Link</label><select :id="headingId + '-checkLink'" v-model="model.checkLink">
               <option value="default">自动</option>
               <option value="on" :disabled="multihop">启用</option>
               <option value="off">关闭</option>
@@ -283,8 +288,7 @@ function updateAllowLocalAs(event: Event): void {
         <h3>eBGP 属性与角色</h3>
         <div class="option-grid">
           <div class="field">
-            <label>Local Role</label
-            ><select v-model="model.localRole">
+            <label :for="headingId + '-localRole'">Local Role</label><select :id="headingId + '-localRole'" v-model="model.localRole">
               <option value="">未设置</option>
               <option value="provider">provider</option>
               <option value="rs_server">rs_server</option>
@@ -294,24 +298,24 @@ function updateAllowLocalAs(event: Event): void {
             </select>
           </div>
           <div class="field">
-            <label>Allow Local AS</label
-            ><input
-              :value="model.allowLocalAs ?? ''"
+            <label :for="headingId + '-allowLocalAs'">Allow Local AS</label>
+            <input :id="headingId + '-allowLocalAs'"
+              ref="allowLocalAsInput"
+              :value="allowLocalAsText"
               placeholder="次数或 all"
               @input="updateAllowLocalAs"
             />
           </div>
           <div class="field">
-            <label>AS_SET</label
-            ><select v-model="model.allowAsSets">
+            <label :for="headingId + '-allowAsSets'">AS_SET</label><select :id="headingId + '-allowAsSets'" v-model="model.allowAsSets">
               <option value="default">默认</option>
               <option value="on">允许</option>
               <option value="off">拒绝</option>
             </select>
           </div>
           <div class="field">
-            <label>Confederation ASN</label
-            ><NullableNumberInput
+            <label :for="headingId + '-confederation'">Confederation ASN</label>
+            <NullableNumberInput :id="headingId + '-confederation'"
               v-model="model.confederation"
               min="1"
               max="4294967295"
@@ -363,24 +367,21 @@ function updateAllowLocalAs(event: Event): void {
         <h3>能力与重启</h3>
         <div class="option-grid">
           <div class="field">
-            <label>Route Refresh</label
-            ><select v-model="model.routeRefresh">
+            <label :for="headingId + '-routeRefresh'">Route Refresh</label><select :id="headingId + '-routeRefresh'" v-model="model.routeRefresh">
               <option value="default">默认</option>
               <option value="on">启用</option>
               <option value="off">关闭</option>
             </select>
           </div>
           <div class="field">
-            <label>Enhanced Refresh</label
-            ><select v-model="model.enhancedRouteRefresh">
+            <label :for="headingId + '-enhancedRouteRefresh'">Enhanced Refresh</label><select :id="headingId + '-enhancedRouteRefresh'" v-model="model.enhancedRouteRefresh">
               <option value="default">默认</option>
               <option value="on">启用</option>
               <option value="off">关闭</option>
             </select>
           </div>
           <div class="field">
-            <label>Graceful Restart</label
-            ><select v-model="model.gracefulRestart">
+            <label :for="headingId + '-gracefulRestart'">Graceful Restart</label><select :id="headingId + '-gracefulRestart'" v-model="model.gracefulRestart">
               <option value="default">默认</option>
               <option value="aware">Aware</option>
               <option value="on">启用</option>
@@ -388,8 +389,8 @@ function updateAllowLocalAs(event: Event): void {
             </select>
           </div>
           <div class="field">
-            <label>Restart Time</label
-            ><NullableNumberInput
+            <label :for="headingId + '-gracefulRestartTime'">Restart Time</label>
+            <NullableNumberInput :id="headingId + '-gracefulRestartTime'"
               v-model="model.gracefulRestartTime"
               min="0"
               max="4095"
@@ -397,24 +398,23 @@ function updateAllowLocalAs(event: Event): void {
             />
           </div>
           <div class="field">
-            <label>Min Restart Time</label
-            ><NullableNumberInput
+            <label :for="headingId + '-minGracefulRestartTime'">Min Restart Time</label>
+            <NullableNumberInput :id="headingId + '-minGracefulRestartTime'"
               v-model="model.minGracefulRestartTime"
               min="0"
               max="4095"
             />
           </div>
           <div class="field">
-            <label>Max Restart Time</label
-            ><NullableNumberInput
+            <label :for="headingId + '-maxGracefulRestartTime'">Max Restart Time</label>
+            <NullableNumberInput :id="headingId + '-maxGracefulRestartTime'"
               v-model="model.maxGracefulRestartTime"
               min="0"
               max="4095"
             />
           </div>
           <div class="field">
-            <label>Long-lived GR</label
-            ><select v-model="model.longLivedGracefulRestart">
+            <label :for="headingId + '-longLivedGracefulRestart'">Long-lived GR</label><select :id="headingId + '-longLivedGracefulRestart'" v-model="model.longLivedGracefulRestart">
               <option value="default">默认</option>
               <option value="aware">Aware</option>
               <option value="on">启用</option>
@@ -422,8 +422,8 @@ function updateAllowLocalAs(event: Event): void {
             </select>
           </div>
           <div class="field">
-            <label>LLGR Stale Time</label
-            ><NullableNumberInput
+            <label :for="headingId + '-longLivedStaleTime'">LLGR Stale Time</label>
+            <NullableNumberInput :id="headingId + '-longLivedStaleTime'"
               v-model="model.longLivedStaleTime"
               min="0"
               max="16777215"
@@ -431,48 +431,44 @@ function updateAllowLocalAs(event: Event): void {
             />
           </div>
           <div class="field">
-            <label>Min LLGR Stale</label
-            ><NullableNumberInput
+            <label :for="headingId + '-minLongLivedStaleTime'">Min LLGR Stale</label>
+            <NullableNumberInput :id="headingId + '-minLongLivedStaleTime'"
               v-model="model.minLongLivedStaleTime"
               min="0"
               max="16777215"
             />
           </div>
           <div class="field">
-            <label>Max LLGR Stale</label
-            ><NullableNumberInput
+            <label :for="headingId + '-maxLongLivedStaleTime'">Max LLGR Stale</label>
+            <NullableNumberInput :id="headingId + '-maxLongLivedStaleTime'"
               v-model="model.maxLongLivedStaleTime"
               min="0"
               max="16777215"
             />
           </div>
           <div class="field">
-            <label>Well-known Community</label
-            ><select v-model="model.interpretCommunities">
+            <label :for="headingId + '-interpretCommunities'">Well-known Community</label><select :id="headingId + '-interpretCommunities'" v-model="model.interpretCommunities">
               <option value="default">默认</option>
               <option value="on">处理</option>
               <option value="off">忽略</option>
             </select>
           </div>
           <div class="field">
-            <label>AS4</label
-            ><select v-model="model.enableAs4">
+            <label :for="headingId + '-enableAs4'">AS4</label><select :id="headingId + '-enableAs4'" v-model="model.enableAs4">
               <option value="default">默认</option>
               <option value="on">启用</option>
               <option value="off">关闭</option>
             </select>
           </div>
           <div class="field">
-            <label>Capabilities</label
-            ><select v-model="model.capabilities">
+            <label :for="headingId + '-capabilities'">Capabilities</label><select :id="headingId + '-capabilities'" v-model="model.capabilities">
               <option value="default">默认</option>
               <option value="on">启用</option>
               <option value="off">关闭</option>
             </select>
           </div>
           <div class="field">
-            <label>Disable After Cease</label
-            ><select v-model="model.disableAfterCease">
+            <label :for="headingId + '-disableAfterCease'">Disable After Cease</label><select :id="headingId + '-disableAfterCease'" v-model="model.disableAfterCease">
               <option value="default">默认关闭</option>
               <option value="on">启用</option>
               <option value="off">显式关闭</option>
@@ -570,32 +566,32 @@ function updateAllowLocalAs(event: Event): void {
         <h3>计时器与选路</h3>
         <div class="option-grid">
           <div class="field">
-            <label>Min Hold</label
-            ><NullableNumberInput
+            <label :for="headingId + '-minHoldTime'">Min Hold</label>
+            <NullableNumberInput :id="headingId + '-minHoldTime'"
               v-model="model.minHoldTime"
               min="0"
               max="65535"
             />
           </div>
           <div class="field">
-            <label>Startup Hold</label
-            ><NullableNumberInput
+            <label :for="headingId + '-startupHoldTime'">Startup Hold</label>
+            <NullableNumberInput :id="headingId + '-startupHoldTime'"
               v-model="model.startupHoldTime"
               min="0"
               max="65535"
             />
           </div>
           <div class="field">
-            <label>Min Keepalive</label
-            ><NullableNumberInput
+            <label :for="headingId + '-minKeepaliveTime'">Min Keepalive</label>
+            <NullableNumberInput :id="headingId + '-minKeepaliveTime'"
               v-model="model.minKeepaliveTime"
               min="0"
               max="65535"
             />
           </div>
           <div class="field">
-            <label>Send Hold Time</label
-            ><NullableNumberInput
+            <label :for="headingId + '-sendHoldTime'">Send Hold Time</label>
+            <NullableNumberInput :id="headingId + '-sendHoldTime'"
               v-model="model.sendHoldTime"
               min="0"
               max="65535"
@@ -603,72 +599,70 @@ function updateAllowLocalAs(event: Event): void {
             />
           </div>
           <div class="field">
-            <label>Connect Delay</label
-            ><NullableNumberInput
+            <label :for="headingId + '-connectDelayTime'">Connect Delay</label>
+            <NullableNumberInput :id="headingId + '-connectDelayTime'"
               v-model="model.connectDelayTime"
               min="0"
               max="86400"
             />
           </div>
           <div class="field">
-            <label>Connect Retry</label
-            ><NullableNumberInput
+            <label :for="headingId + '-connectRetryTime'">Connect Retry</label>
+            <NullableNumberInput :id="headingId + '-connectRetryTime'"
               v-model="model.connectRetryTime"
               min="1"
               max="86400"
             />
           </div>
           <div class="field">
-            <label>Error Forget</label
-            ><NullableNumberInput
+            <label :for="headingId + '-errorForgetTime'">Error Forget</label>
+            <NullableNumberInput :id="headingId + '-errorForgetTime'"
               v-model="model.errorForgetTime"
               min="1"
               max="86400"
             />
           </div>
           <div class="field">
-            <label>Error Wait Min</label
-            ><NullableNumberInput
+            <label :for="headingId + '-errorWaitMin'">Error Wait Min</label>
+            <NullableNumberInput :id="headingId + '-errorWaitMin'"
               v-model="model.errorWaitMin"
               min="1"
               max="86400"
             />
           </div>
           <div class="field">
-            <label>Error Wait Max</label
-            ><NullableNumberInput
+            <label :for="headingId + '-errorWaitMax'">Error Wait Max</label>
+            <NullableNumberInput :id="headingId + '-errorWaitMax'"
               v-model="model.errorWaitMax"
               min="1"
               max="86400"
             />
           </div>
           <div class="field">
-            <label>Path Metric</label
-            ><select v-model="model.pathMetric">
+            <label :for="headingId + '-pathMetric'">Path Metric</label><select :id="headingId + '-pathMetric'" v-model="model.pathMetric">
               <option value="default">默认</option>
               <option value="on">启用</option>
               <option value="off">关闭</option>
             </select>
           </div>
           <div class="field">
-            <label>IGP Metric</label
-            ><select v-model="model.igpMetric">
+            <label :for="headingId + '-igpMetric'">IGP Metric</label><select :id="headingId + '-igpMetric'" v-model="model.igpMetric">
               <option value="default">默认</option>
               <option value="on">启用</option>
               <option value="off">关闭</option>
             </select>
           </div>
           <div class="field">
-            <label>Default MED</label
-            ><NullableNumberInput
+            <label :for="headingId + '-defaultMed'">Default MED</label>
+            <NullableNumberInput :id="headingId + '-defaultMed'"
               v-model="model.defaultMed"
               min="0"
               max="4294967295"
             />
           </div>
           <div class="field">
-            <label>Default Local Pref</label
-            ><NullableNumberInput
+            <label :for="headingId + '-defaultLocalPref'">Default Local Pref</label>
+            <NullableNumberInput :id="headingId + '-defaultLocalPref'"
               v-model="model.defaultLocalPref"
               min="0"
               max="4294967295"
@@ -698,8 +692,8 @@ function updateAllowLocalAs(event: Event): void {
       <section class="advanced-group raw-options">
         <h3>额外 BIRD 指令</h3>
         <div class="field full-width">
-          <label>Protocol Block</label
-          ><textarea
+          <label :for="headingId + '-raw'">Protocol Block</label>
+          <textarea :id="headingId + '-raw'"
             v-model="model.raw"
             class="compact-code-editor"
             spellcheck="false"

@@ -42,8 +42,8 @@ export function createIrrSync(options: Options, resolve = resolveIrrAsSet) {
     const info = error as PublicError | null;
     // A conflict must not advance the winning revision. Unknown commits and
     // recovery failures are resolved exclusively by the deployment journal.
-    if (info?.status === 409 || info?.code === "COMMIT_OUTCOME_UNKNOWN" || info?.deployment?.applied) return;
-    const message = redactDiagnostic(error instanceof Error ? error.message : String(error));
+    if (info?.status === 409 || info?.code === "IRR_BUSY" || info?.code === "COMMIT_OUTCOME_UNKNOWN" || info?.deployment?.applied) return;
+    const message = redactDiagnostic(error instanceof Error ? error.message : "AS-SET 同步失败").slice(0, 2048);
     try {
       await deploymentService.mutateAndApply(draft => {
         const current = findSnapshot(draft, define);

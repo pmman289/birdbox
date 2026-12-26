@@ -1,5 +1,6 @@
 import type { WithDeploymentLock } from "./deployment-coordinator.js";
-import { createConfigPreflight, preflightDisabledResource } from "./config-preflight.js";
+import { createResourceOperations } from "./resource-operations.js";
+import { resourceReceipt } from "./resource-change.js";
 import { createIbgpApplicationService } from "./ibgp-application-service.js";
 import { createOspfApplicationService } from "./ospf-application-service.js";
 import { createSourcePolicyService } from "./source-policy-service.js";
@@ -7,10 +8,7 @@ import { createRouteProtocolService } from "./route-protocol-service.js";
 import { createPolicyApplicationService } from "./policy-application-service.js";
 import { assertInventoryRevision } from "./preview-cache.js";
 import type { ChangeEvent } from "../packages/contracts/src/api.js";
-import type {
-  Inventory,
-  ManagedNode,
-} from "../packages/contracts/src/inventory.js";
+import type { ManagedNode } from "../packages/contracts/src/inventory.js";
 import type { MutationService } from "./application-contracts.js";
 import {
   normalizeNode,
@@ -29,8 +27,6 @@ import { resolveIrrAsSet } from "./irr-as-set.js";
 import type { NodeOnboardingService } from "./node-onboarding-service.js";
 import type { SessionApplicationService } from "./session-application-service.js";
 import type { InventoryStore } from "./store.js";
-import { logger } from "./logger.js";
-import { restoreSecretPlaceholders } from "./inventory-redaction.js";
 
 interface ResourceApplicationServiceOptions {
   resolveIrr?: typeof resolveIrrAsSet;
@@ -47,63 +43,30 @@ interface ResourceApplicationServiceOptions {
 export function createResourceApplicationService(
   options: ResourceApplicationServiceOptions,
 ): MutationService & ReturnType<typeof createIrrSync> {
-  const store = options.store;
   const resolveIrr = options.resolveIrr ?? resolveIrrAsSet;
-  const events = (): ChangeEvent[] => options.getEvents();
-  const makeId = options.makeId;
-  const event = (level: string, message: unknown, nodeId?: string | null): ChangeEvent => {
-    logger.info("记录资源变更", {
-      level,
-      nodeId: nodeId ?? null,
-      message: String(message ?? "").slice(0, 500),
-    });
-    return options.addEvent(level, message, nodeId);
-  };
-  const withDeploymentLock = options.withDeploymentLock;
-  const mutateAndApply = options.deploymentService.mutateAndApply.bind(options.deploymentService);
+  const operations = createResourceOperations(options);
+  const { store, makeId, event, events, mutateResources } = operations;
 
-  // A resource's former and current scope are candidates. The deployment
-  // service renders both snapshots once and commits only the changed nodes.
-  const mutateResources: DeploymentService["mutateAndApply"] = (mutator, scope, hooks) =>
-    mutateAndApply(mutator, scope, { ...hooks, onlyChanges: true });
-
-  function assertPrepared(revision: number | null, snapshot: Inventory): void {
-    if (revision !== store.revisionOf(snapshot)) fail(409, "库存在预检或同步期间已变化，请重新加载并对比，草稿已保留", "STATE_CONFLICT");
-  }
-
-  const previewConfigs = createConfigPreflight(options);
-  const checkDisabled = preflightDisabledResource.bind(null, options.deploymentService);
-
-  async function discardDomainLayout(kind: "ospf" | "ibgp", domainId: string) {
-    try {
-      await store.deleteTopologyLayout(kind, domainId);
-    } catch (error) {
-      // The routing change is already committed.
-      logger.warn("域已删除，但未能清理拓扑坐标", { kind, domainId, error: String(error) });
-    }
-  }
-
-  const operations = { store, makeId, event, events, previewConfigs, mutateResources, checkDisabled, assertPrepared };
-  const domainOperations = { ...operations, discardDomainLayout, withDeploymentLock };
   return {
-    ...createIbgpApplicationService(domainOperations),
-    ...createOspfApplicationService(domainOperations),
+    ...createIbgpApplicationService(operations),
+    ...createOspfApplicationService(operations),
     ...createRouteProtocolService(operations),
     ...createSourcePolicyService(operations),
     ...createRpkiApplicationService(operations),
     ...createPolicyApplicationService(operations, resolveIrr),
     ...createIrrSync({ ...options, addEvent: event }, resolveIrr),
     createNodeSetupScript: (body) => options.nodeOnboarding.createSetupScript(body),
-    createNodeReinstallScript: (nodeId) => options.nodeOnboarding.createReinstallScript(nodeId),
+    createNodeReinstallScript: (nodeId, body) => options.nodeOnboarding.createReinstallScript(nodeId, body),
     getNodeSetupScript: (deliveryToken) => options.nodeOnboarding.getSetupScript(deliveryToken),
-    createNodeAgentUpgradeScript: (nodeId) => options.nodeOnboarding.createAgentUpgradeScript(nodeId),
-    promoteNodeToAgent: (nodeId) => options.nodeOnboarding.promoteToAgent(nodeId),
+    createNodeAgentUpgradeScript: (nodeId, body) => options.nodeOnboarding.createAgentUpgradeScript(nodeId, body),
+    promoteNodeToAgent: (nodeId, body) => options.nodeOnboarding.promoteToAgent(nodeId, body),
     testNode: (body, signal) => options.nodeOnboarding.test(body, signal),
     createNode: (body) => options.nodeOnboarding.create(body),
 
     async updateNode(nodeId, body) {
-      const { state, result: node, deployment } = await mutateAndApply((draft, current) => {
+      const { state, result: node, deployment } = await mutateResources((draft, current) => {
         assertInventoryRevision(body, store.revisionOf(current), "节点");
+        if (body.id !== undefined && body.id !== nodeId) fail(409, "节点 ID 与提交目标不一致", "STATE_CONFLICT");
         const index = draft.nodes.findIndex((item) => item.id === nodeId);
         const previous = draft.nodes[index];
         if (!previous) fail(404, "受管节点不存在");
@@ -118,7 +81,6 @@ export function createResourceApplicationService(
         draft.nodes[index] = updated;
         return updated;
       }, [nodeId], {
-        onlyChanges: true,
         resync: body.resync === true,
         async checkNode(updated) {
           const runtime = await inspectNode(updated);
@@ -127,7 +89,7 @@ export function createResourceApplicationService(
         },
       });
       event("success", `已更新受管节点 ${node.name}`, node.id);
-      return { status: 200, payload: { node, inventory: state, deployment, events: events() } };
+      return { status: 200, payload: { node, ...resourceReceipt(operations, state, deployment) } };
     },
 
     async deleteNode(nodeId, force, body) {
@@ -141,6 +103,7 @@ export function createResourceApplicationService(
         status: 200,
         payload: {
           inventory: state,
+          inventoryRevision: store.revisionOf(state),
           cleanupRequired: forced,
           deployment: { applied: !forced, nodeIds: [node.id], nodes: [{ id: node.id, name: node.name }], sessions: [] },
           events: events(),
@@ -149,14 +112,22 @@ export function createResourceApplicationService(
     },
 
     async createPeer(nodeId, body) {
-      const peer = normalizePeer({ ...body, id: makeId("peer"), nodeId, managedBy: undefined });
-      const { state } = await mutateAndApply((draft, current) => {
+      // An editor can reserve a stable, random identity before its first
+      // request. A later retry must never silently allocate a second peer.
+      const reserved = body.candidateId;
+      if (reserved !== undefined && (typeof reserved !== "string" || !/^peer_[0-9a-f]{24}$/.test(reserved))) {
+        fail(400, "Peer 候选标识格式无效", "PEER_CANDIDATE_INVALID");
+      }
+      const peer = normalizePeer({ ...body, id: reserved ?? makeId("peer"), nodeId, managedBy: undefined });
+      const { state, deployment } = await mutateResources((draft, current) => {
         assertInventoryRevision(body, store.revisionOf(current), "Peer");
         findNode(draft, nodeId);
+        if (body.nodeId !== undefined && body.nodeId !== nodeId) fail(409, "Peer 所属节点与提交目标不一致", "STATE_CONFLICT");
+        if (draft.peers.some(item => item.id === peer.id)) fail(409, "Peer ID 已存在，请重新加载", "STATE_CONFLICT");
         draft.peers.push(peer);
       }, []);
       event("success", `已添加外部 Peer ${peer.name}`, nodeId);
-      return { status: 201, payload: { peer, inventory: state, events: events() } };
+      return { status: 201, payload: { peer, ...resourceReceipt(operations, state, deployment) } };
     },
 
     async updatePeer(peerId, body) {
@@ -166,9 +137,12 @@ export function createResourceApplicationService(
         const previous = draft.peers[index];
         if (!previous) fail(404, "远端 Peer 不存在");
         if (previous.managedBy?.kind === "ibgp-domain") fail(409, "该 Peer 由 iBGP 管理，请在 iBGP 管理中修改");
+        if ((body.id !== undefined && body.id !== peerId) || (body.nodeId !== undefined && body.nodeId !== previous.nodeId)) {
+          fail(409, "Peer 身份或所属节点与提交目标不一致", "STATE_CONFLICT");
+        }
         const updated = normalizePeer({
           ...previous,
-          ...restoreSecretPlaceholders(body, previous),
+          ...body,
           id: peerId,
           nodeId: previous.nodeId,
           managedBy: undefined,
@@ -177,11 +151,11 @@ export function createResourceApplicationService(
         return updated;
       }, (updated) => [updated.nodeId]);
       event("success", `已更新外部 Peer ${peer.name}`, peer.nodeId);
-      return { status: 200, payload: { peer, inventory: state, deployment, events: events() } };
+      return { status: 200, payload: { peer, ...resourceReceipt(operations, state, deployment) } };
     },
 
     async deletePeer(peerId, body = {}) {
-      const { state, result: peer } = await mutateAndApply((draft, current) => {
+      const { state, result: peer, deployment } = await mutateResources((draft, current) => {
         assertInventoryRevision(body, store.revisionOf(current), "Peer");
         const target = findPeer(draft, peerId);
         if (target.managedBy?.kind === "ibgp-domain") fail(409, "该 Peer 由 iBGP 管理，请在 iBGP 管理中删除邻接");
@@ -190,7 +164,7 @@ export function createResourceApplicationService(
         return target;
       }, []);
       event("success", `已删除外部 Peer ${peer.name}`, peer.nodeId);
-      return { status: 200, payload: { inventory: state, events: events() } };
+      return { status: 200, payload: resourceReceipt(operations, state, deployment) };
     },
 
     previewSession: (body, signal) => options.sessions.preview(body, signal),

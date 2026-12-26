@@ -67,6 +67,16 @@ test("iBGP real HTTP topology → independent endpoints → readonly preview →
   await reviewAndApply();
   expect(sessions(await read()).map(item => item.enabled)).toEqual([false, false]);
 
+  await page.getByRole("button", { name: "移除连接", exact: true }).click();
+  await page.getByRole("button", { name: "从域移除 Core Router A" }).click();
+  await expect(page.getByRole("button", { name: "恢复成员 Core Router A" })).toBeVisible();
+  await reviewAndApply();
+  const isolated = await read();
+  expect(isolated.inventory.ibgpDomains.find(item => item.id === domain.id)?.members.map(member => member.nodeId)).toEqual(["core_b"]);
+  expect(sessions(isolated)).toEqual([]);
+  await expect(cards.filter({ hasText: "Core Router A" })).toContainText("未加入");
+  await expect(page.getByRole("button", { name: "从域移除 Core Router B" })).toBeVisible();
+
   await Promise.all([
     page.waitForResponse(response => response.request().method() === "DELETE"
       && response.url().endsWith(`/api/ibgp-domains/${domain.id}`) && response.ok()),

@@ -2,6 +2,8 @@ import { NodeOnboardingService } from "../src/node-onboarding-service.js";
 import { DeploymentService } from "../src/deployment-service.js";
 import { SshTargets, sshFileLocks } from "../src/ssh-targets.js";
 import { configBundleForNode } from "../src/inventory-domain.js";
+import { birdFileTransaction } from "../src/bird-file-transaction.js";
+import { ACTIVE_BIRD_INCLUDE_AWK } from "../src/bird-include.js";
 import { validateInventory } from "../src/bird.js";
 import test from "node:test";
 import assert from "node:assert/strict";
@@ -9,12 +11,101 @@ import childProcess, { spawnSync } from "node:child_process";
 import { PassThrough } from "node:stream";
 import { syncBuiltinESMExports } from "node:module";
 import { nodeProcess } from "../src/node-process.js";
+import { withNodeConnections } from "../src/node-executor.js";
 import { setupResourceApi } from "./helpers/resource-api.js";
 import {
   applyStagedConfig, rollbackNode, stageAndValidate, configureManagedSsh, normalizeNode, RUNTIME,
 } from "../src/bird.js";
 
 const node = normalizeNode({ id: "local", name: "Local", transport: "local", routerId: "192.0.2.1" });
+
+for (const transport of ["local", "ssh"]) {
+  test(`legacy ${transport} guards the live instance before switching and during reload, recovery and rollback`, () => {
+    const legacy = normalizeNode({ ...node, transport, sshHost: "router.example", deploymentMode: "legacy" });
+    const socket = `'${RUNTIME.socketPath}'`, pid = `'${RUNTIME.pidPath}'`;
+    for (const action of ["apply", "rollback"]) {
+      for (const id of ["", "guarded-deployment"]) {
+        const script = birdFileTransaction(legacy, { main: "router id 192.0.2.1;", resources: [] }, action, id);
+        const parsed = spawnSync("/bin/sh", ["-n"], { input: script, encoding: "utf8" });
+        assert.equal(parsed.status, 0, parsed.stderr);
+        assert.ok(!script.split("\n").some(line => /\brm\b/.test(line) && (line.includes(socket) || line.includes(pid))));
+        const guard = script.indexOf("\ncheck_legacy_instance || exit 1\n");
+        const split = script.indexOf(`if awk -v target='${RUNTIME.configPath}.agent.conf' '${ACTIVE_BIRD_INCLUDE_AWK}' '${RUNTIME.configPath}'`);
+        assert.ok(split > script.indexOf("flock -n 9") && split < guard);
+        assert.match(script.slice(split, guard), /拒绝整文件覆盖[^\n]*\n\s+exit 1\s+else\s+test "\$\?" -eq 1/);
+        assert.ok(guard > script.indexOf("trap finish 0"));
+        assert.ok(guard < script.indexOf('do save_path "$active"'));
+        assert.ok(guard < script.indexOf("\nswitching=1\n"));
+        const probe = script.slice(script.indexOf("check_legacy_instance()"), script.indexOf("reload_bird()"));
+        assert.ok(probe.includes('[ ! -x "$runtime_dir" ]'));
+        assert.ok(probe.includes(`[ -L ${socket} ] || [ -L ${pid} ]`));
+        assert.ok(probe.includes(`[ -e ${pid} ] && [ ! -f ${pid} ]`));
+        assert.ok(probe.includes(`if [ -S ${socket} ]; then`));
+        assert.match(probe, /'show status'[^\n]+\|\| \{[^}]+return 1[^}]*\}\s+legacy_state=running/);
+        assert.ok(probe.includes(`[ -e ${socket} ] || [ -e ${pid} ]`));
+        assert.match(probe, /\[ "\$legacy_state" = running \] \|\| \[ "\$legacy_state" = starting \][\s\S]*?return 1\s+else\s+legacy_state=stopped/);
+        assert.match(script, /reload_bird\(\) \{\s+check_legacy_instance \|\| return 1/);
+        assert.match(script, /reload_bird recovery >\/dev\/null \|\| \{ restored=0/);
+        assert.ok(script.includes(`birdc -s ${socket} configure`));
+        assert.ok(script.includes(`birdc -s ${socket} down`));
+        assert.equal(script.match(/\bbird -c /g)?.length, 1);
+        assert.match(script, /!= recovery \]; then\s+legacy_state=starting\s+bird -c "\$main" .*9<&-/);
+      }
+    }
+  });
+
+  test(`legacy ${transport} never targets the default Socket when the saved instance differs`, () => {
+    const legacy = normalizeNode({ ...node, transport, sshHost: "router.example", socketPath: "/run/other.ctl" });
+    for (const action of ["apply", "rollback"]) {
+      const script = birdFileTransaction(legacy, { main: "router id 192.0.2.1;", resources: [] }, action, "mismatch");
+      const parsed = spawnSync("/bin/sh", ["-n"], { input: script, encoding: "utf8" });
+      assert.equal(parsed.status, 0, parsed.stderr);
+      assert.doesNotMatch(script, /\bbirdc? -[cs] /);
+      assert.match(script, /BIRDBOX_SOCKET_PATH[^\n]*\n  return 1/);
+      assert.ok(script.includes("check_legacy_instance || exit 1"));
+    }
+  });
+
+  test(`legacy ${transport} remains readable after a runtime path change but cannot stage, apply or recover against another instance`, async t => {
+    const denied = t.mock.method(nodeProcess, "run", async () => assert.fail("unexpected default process adapter"));
+    t.after(() => assert.equal(denied.mock.callCount(), 0));
+    const calls = [];
+    const legacy = normalizeNode({ ...node, transport, sshHost: "router.example", deploymentMode: "legacy" });
+    for (const [change, setting] of [
+      [{ generatedConfigPath: "/srv/previous-runtime/bird.conf" }, "BIRDBOX_RUNTIME_DIR"],
+      [{ socketPath: "/run/previous.ctl" }, "BIRDBOX_SOCKET_PATH"],
+    ]) {
+      const inventory = validateInventory({ nodes: [{ ...legacy, ...change }] });
+      const saved = inventory.nodes[0];
+      for (const [field, value] of Object.entries(change)) assert.equal(saved[field], value);
+      const bundle = configBundleForNode(inventory, saved);
+      assert.match(bundle.main, /router id 192\.0\.2\.1/);
+      bundle.resources.push({ relativePath: "define_old.conf", content: "define TEST = 1;" });
+      for (const deploymentId of ["", "saved-deployment"]) {
+        await withNodeConnections(async () => {
+          for (const operation of [stageAndValidate, applyStagedConfig, rollbackNode]) {
+            const result = await operation(saved, bundle, { deploymentId });
+            assert.equal(result.ok, false);
+            assert.equal(result.code, operation === applyStagedConfig ? "APPLY_NOT_STARTED" : "LEGACY_INSTANCE_MISMATCH");
+            assert.equal(result.rollbackPrepared, undefined);
+            assert.ok(result.stderr.includes(setting));
+          }
+        }, async (program, args) => {
+          calls.push([program, args]);
+          return { stdout: "", stderr: "" };
+        });
+        assert.equal(calls.length, 0, "no resource, config or journal operation may touch the new location");
+        for (const action of ["apply", "rollback"]) {
+          const script = birdFileTransaction(saved, bundle, action, deploymentId);
+          const parsed = spawnSync("/bin/sh", ["-n"], { input: script, encoding: "utf8" });
+          assert.equal(parsed.status, 0, parsed.stderr);
+          assert.ok(script.includes(setting));
+          assert.doesNotMatch(script, /\bbirdc? -[cs] |\.rollback|\.candidate|\b(?:flock|mkdir|mv|rm|cp)\b/);
+        }
+      }
+    }
+  });
+}
 
 function mockNodeCommands(context, respond = () => ({})) {
   const calls = [];
@@ -74,14 +165,31 @@ for (const deploymentMode of ["include", "legacy"]) {
     const stage = calls.at(-1);
     assert.equal(stage.input, bundle.main);
     assert.equal(calls.at(-2).input, bundle.resources[0].content);
+    if (!include) {
+      for (const transfer of calls.slice(-2)) {
+        const create = transfer.command.indexOf("if [ ! -d '" + directory + "' ]; then");
+        assert.ok(create > 0 && create < transfer.command.indexOf("install -d -o bird"));
+        assert.ok(!transfer.command.includes("chmod 0750 '" + directory + "'"));
+      }
+    }
     assert.match(stage.command, /check_dir=\$\(mktemp -d/);
     assert.match(stage.command, /bird -p -c/);
     assert.match(stage.command, /awk -v targets=.*define_new\.conf/);
     if (include) assert.match(stage.command, /awk -v target=.*-v replacement=/);
     for (const call of calls) {
+      const split = call.command.indexOf(`if awk -v target='${RUNTIME.configPath}.agent.conf'`);
+      if (include) assert.equal(split, -1);
+      else if (call.command.includes('cat > "$tmp"')) {
+        assert.ok(split > call.command.indexOf("flock -n 9"));
+        assert.ok(split < call.command.indexOf('cat > "$tmp"'));
+      }
       assert.doesNotMatch(call.command, /\beval\b|\.switch\b|sed "s\|/);
       if (call.command.includes("current_file=")) {
         assert.match(call.command, /rollback_file=/);
+        assert.match(call.command, /recovery_file=/);
+        assert.match(call.command, /cmp -s "\$tmp" "\$version"/);
+        assert.match(call.command, /ln "\$tmp" "\$version"/);
+        assert.doesNotMatch(call.command, /mv .*"\$version"/);
         const glob = call.command.split("\n").find(line => line.startsWith("for file in "));
         assert.ok(glob.includes("[0123456789abcdef]".repeat(16) + ".conf"));
         assert.doesNotMatch(glob, /\*/);
@@ -96,6 +204,7 @@ for (const deploymentMode of ["include", "legacy"]) {
     const switchStart = apply.indexOf("\nswitching=1\n");
     assert.ok(switchStart > 0);
     if (include) {
+      assert.doesNotMatch(apply, /check_legacy_instance|\bbird -c |\bbirdc .* down/);
       const prerequisite = apply.indexOf("BIRD 主配置缺少活动 Include");
       assert.ok(prerequisite > apply.indexOf("trap finish 0"));
       assert.ok(prerequisite < apply.indexOf('do save_path "$active"'));
@@ -117,7 +226,9 @@ for (const deploymentMode of ["include", "legacy"]) {
     const stamp = prepare.match(/'([a-f0-9]{64})' > "\$marker"/)?.[1];
     const marker = stage.command.match(/'(staged-[a-f0-9]{64})' > "\$marker"/)?.[1];
     assert.ok(marker);
-    assert.ok(stage.command.indexOf(marker) > stage.command.indexOf("bird -p -c"));
+    // Reading the old marker is allowed before validation. Publishing the
+    // new marker must happen only after a successful parser invocation.
+    assert.ok(stage.command.indexOf("'" + marker + "' > \"$marker\"") > stage.command.indexOf("bird -p -c"));
     assert.ok(prepare.indexOf('mv -f "$marker"') > prepare.indexOf('do save_path "$active"'));
     const digests = prepare.indexOf('backup_digests >> "$marker"');
     assert.ok(digests > prepare.indexOf('do save_path "$active"'));
@@ -140,6 +251,16 @@ for (const deploymentMode of ["include", "legacy"]) {
     assert.ok(!calls.at(-1).command.includes(stamp));
     for (const { command } of calls) {
       assert.doesNotMatch(command, /test-only main|TEST_ONLY_CONTENT|transaction-1/);
+      if (command.includes("cat > \"$tmp\"") || command.includes("switching=1")) {
+        const beforeWrite = command.indexOf(command.includes("switching=1") ? "switching=1" : 'cat > "$tmp"');
+        const guard = command.slice(0, beforeWrite);
+        assert.match(guard, /flock -n 9 \|\| lock_failed/);
+        assert.match(guard, /mkdir "\$busy" \|\| lock_failed/);
+        assert.match(guard, /rmdir "\$busy"/);
+        assert.match(guard, /restored-[a-f0-9]{64}/);
+        assert.match(guard, /untouched-[a-f0-9]{64}/);
+        assert.doesNotMatch(command, /rm .*"\$lock"|rmdir "\$lock"/);
+      }
       const parsed = spawnSync("/bin/sh", ["-n"], { input: command, encoding: "utf8" });
       assert.equal(parsed.status, 0, parsed.stderr);
     }
@@ -155,6 +276,44 @@ test("a failed candidate check is distinguishable from a failed switch or lost r
   stderr = "connection lost";
   const unknown = await applyStagedConfig(node, "test");
   assert.notEqual(unknown.code, "APPLY_NOT_STARTED");
+});
+
+test("replay keeps the first rollback files and binds the marker to the ordered snapshot and deployment", async context => {
+  const bundle = {
+    main: "main",
+    resources: [
+      { relativePath: "define_one.conf", content: "first" },
+      { relativePath: "define_two.conf", content: "second" },
+    ],
+    removedResources: ["define_old.conf"],
+  };
+  const deploymentId = "same-attempt";
+  const calls = mockNodeCommands(context, () => ({ stdout: "BIRDBOX_APPLY_NOT_STARTED\n" }));
+  const generate = (input = bundle, id = deploymentId) => birdFileTransaction(node, input, "apply", id);
+  const apply = generate();
+  const header = apply.match(/v3-([0-9a-f]{64})-[0-9a-f]{64}/);
+  assert.ok(header);
+  assert.equal(generate(), apply);
+  assert.match(apply, /verify_link_content=1/);
+  assert.match(apply, /test -f "\$backup_file"[\s\S]*?printf 'content /);
+  assert.match(apply, /actual=\$\(backup_digests\)[\s\S]*?reuse=1/);
+  assert.match(apply, /if \[ "\$reuse" -eq 0 \]; then\nfor active in \$files; do save_path/);
+  assert.ok(!generate(bundle, "different-attempt").includes(header[0]));
+  for (const change of [
+    { main: "new main" },
+    { removedResources: [] },
+    { resources: [...bundle.resources].reverse() },
+    { resources: bundle.resources.map(item => ({ ...item, content: "changed" })) },
+  ]) assert.ok(!generate({ ...bundle, ...change }).includes(header[0]));
+
+  assert.equal((await stageAndValidate(node, bundle, { deploymentId })).ok, true);
+  assert.ok(calls.at(-1).command.includes("'v3-" + header[1] + "-'*) exit 0"));
+  const rollback = await rollbackNode(node, bundle, { deploymentId });
+  assert.equal(rollback.ok, true);
+  assert.equal(rollback.code, "APPLY_NOT_STARTED");
+  assert.equal(rollback.stdout, "");
+  assert.ok(calls.at(-1).command.includes(header[0]));
+  assert.ok(!birdFileTransaction(node, bundle, "rollback", "other").includes(header[0]));
 });
 
 test("cancelling preflight prevents later file transfers and never starts an aborted RPC", async context => {
@@ -354,6 +513,7 @@ test("include deployments preserve operator files even when old inventories alia
   });
   for (const file of [
     "generated.conf.candidate", "generated.conf.rollback", "generated.conf.rollback.id", "generated.conf.rollback.json",
+    "generated.conf.birdbox.lock", "generated.conf.birdbox.busy", "generated.conf.birdbox.lock/file", "generated.conf.rollback.closed",
     "generated.conf.recovery.missing", "generated.conf.switch", "versions/generated.conf.0123456789abcdef.conf",
     "resources/define_local.conf", "resources/define_local.conf.candidate", "resources/define_local.conf.rollback",
     "resources/versions/define_local.0123456789abcdef.conf.tmp",
@@ -416,4 +576,51 @@ test("shared SSH directories allow independent includes but protect other nodes'
   assert.equal((await h.deploymentService.readJournal()).active, null);
   const separate = { ...b, generatedConfigPath: "/var/lib/west/west.conf" };
   new SshTargets(candidate).check(separate);
+});
+
+test("a timed-out SSH switch keeps its journal through lock contention and resumes only after exclusive rollback", async t => {
+  const denied = t.mock.method(nodeProcess, "run", async () => assert.fail("escaped process adapter"));
+  t.after(() => assert.equal(denied.mock.callCount(), 0));
+  const edge = normalizeNode({
+    id: "edge", transport: "ssh", deploymentMode: "include", sshHost: "edge.example", sshUser: "birdbox",
+    name: "Router", routerId: "192.0.2.1", mainConfigPath: RUNTIME.baseDir + "/main.conf",
+    generatedConfigPath: RUNTIME.baseDir + "/generated.conf", socketPath: RUNTIME.socketPath,
+  });
+  const h = await setupResourceApi(t, { inventory: validateInventory({ nodes: [edge] }) });
+  let busy = true;
+  const commands = [];
+  const adapter = async (executable, args) => {
+    assert.equal(executable, "ssh");
+    const command = args.at(-1);
+    commands.push(command);
+    if (command.includes('copy_path "$main.candidate" "$main"')) {
+      throw Object.assign(new Error("lost remote reply"), { stderr: "timeout", code: "ETIMEDOUT" });
+    }
+    if (busy && command.includes('do restore_path "$active" "$active.rollback"')) {
+      throw Object.assign(new Error("busy"), { stderr: "BIRD_TRANSACTION_BUSY：配置事务锁不可用", code: 1 });
+    }
+    return { stdout: "", stderr: "" };
+  };
+  await withNodeConnections(async () => {
+    configureManagedSsh({ identityFile: RUNTIME.baseDir + "/mock-id", knownHostsFile: RUNTIME.baseDir + "/mock-hosts" });
+    await assert.rejects(h.deploymentService.mutateAndApply(draft => { draft.nodes[0].name = "After"; }, [edge.id]), error => {
+      assert.equal(error.deployment.rollback.succeeded, false);
+      assert.equal(error.deployment.nodeResults[0].code, "BIRD_TRANSACTION_BUSY");
+      return /timeout/.test(error.message);
+    });
+    const journal = (await h.deploymentService.readJournal()).active;
+    assert.equal(journal.direction, "rollback");
+    assert.deepEqual(journal.rollbackPreparedNodeIds, [edge.id]);
+    await assert.rejects(h.deploymentService.recover(), /BIRD_TRANSACTION_BUSY/);
+    assert.equal((await h.deploymentService.readJournal()).active.id, journal.id);
+    busy = false;
+    await h.deploymentService.recover();
+    assert.equal((await h.deploymentService.readJournal()).active, null);
+    assert.equal((await h.store.read()).nodes[0].name, "Router");
+    assert.equal(commands.filter(command => command.includes("bird -p -c")).length, 1);
+    const retry = commands.at(-1);
+    assert.ok(retry.indexOf("flock -n 9") < retry.indexOf('saved=$(cat "$main.rollback.id")'));
+    assert.ok(retry.indexOf('mv -f "$terminal" "$closed"') < retry.indexOf("echo 'BIRDBOX_APPLY_NOT_STARTED'", retry.indexOf("staged-")));
+    assert.match(retry, /reload_bird\nswitching=0\n[\s\S]*'restored-[0-9a-f]{64}' >> "\$terminal"[\s\S]*completed=1/);
+  }, adapter);
 });

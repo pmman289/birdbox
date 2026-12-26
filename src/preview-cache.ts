@@ -1,4 +1,4 @@
-import { createHash, randomUUID } from "node:crypto";
+import { createHmac, randomBytes, randomUUID } from "node:crypto";
 import { fail } from "./errors.js";
 import { ExpiringCache } from "./expiring-cache.js";
 
@@ -27,29 +27,47 @@ export class PreviewCache<T extends object> {
     const id = randomUUID();
     // Failed previews retain the API response shape and never evict a usable review.
     if (!ticket) return id;
-    this.#entries.set(id, structuredClone(ticket));
+    this.remember(id, ticket);
     return id;
   }
 
-  get(id: unknown): Ticket<T> | undefined {
-    return typeof id === "string" ? this.#entries.get(id) : undefined;
+  /** Associate a credential-free receipt with an existing preview ID. */
+  remember(id: string, ticket: Ticket<T>): void {
+    this.#entries.set(id, structuredClone(ticket));
   }
 
-  /** Compare saved state before response redaction. A match only confirms the
-   * inventory content, not whether a node is online or which writer saved it. */
-  comparison(id: string | undefined, revision: number | null, matches: (ticket: Ticket<T>) => boolean) {
+  get(id: unknown): Ticket<T> | undefined {
+    const ticket = typeof id === "string" ? this.#entries.get(id) : undefined;
+    return ticket && structuredClone(ticket);
+  }
+
+  active(id: string): boolean {
+    return this.#entries.get(id) !== undefined;
+  }
+
+  forget(id: string): void {
+    this.#entries.delete(id);
+  }
+
+  comparison(
+    id: string | undefined, revision: number | null,
+    matches: (ticket: Ticket<T>) => boolean, owns?: (ticket: Ticket<T>) => boolean,
+  ) {
     if (!id) return {};
     const ticket = this.get(id);
+    if (!ticket || (owns && !owns(ticket))) return { matchesPreview: null };
     return {
-      matchesPreview: ticket
-        ? revision !== null && ticket.revision !== null && revision > ticket.revision && matches(ticket)
-        : null,
+      matchesPreview: revision !== null && ticket.revision !== null && revision > ticket.revision && matches(ticket),
     };
   }
 }
 
+// A preview may contain a masked password. The digest returned to a client
+// must only be verifiable by this process, like the in-memory ticket itself.
+const previewKey = randomBytes(32);
+
 export function previewHash(value: unknown): string {
-  return createHash("sha256").update(JSON.stringify(value)).digest("hex");
+  return createHmac("sha256", previewKey).update(JSON.stringify(value)).digest("hex");
 }
 
 // Layout-only changes never alter a routing configuration. Object insertion

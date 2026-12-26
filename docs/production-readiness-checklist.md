@@ -1,69 +1,66 @@
-# 生产就绪修复 Checklist
+# 生产准入检查清单
 
-本清单对应 `Birdbox_生产就绪审计报告.md`。每次发布前必须重新执行验证命令；“已完成”表示代码已落地并有自动化或构建证据，不表示替代真实节点的灰度验证。
+每次交付复制一份清单，填写版本、提交、镜像摘要、验收环境、责任人、日期及证据链接。下列项目均需按本次交付核实。记录跳过项和原因，区分静态检查、内存模拟、隔离集成与真实节点灰度。当前源码 `0.39.0-alpha.1` 尚未发布。
 
-## P0
+## 发布前验收
 
-- [x] **P0-1 部署恢复**：HTTP 先监听，恢复在后台退避重试；恢复期间 `/api/health` 返回 `recovery`，变更接口返回 503，Agent 注册/轮询并完成恢复后自动解锁。证据：`src/server.ts`、`src/deployment-recovery.ts`、`test/deployment-lifecycle.test.js`（真实 HTTP listener + Agent poll 集成用例）。
-- [x] **P0-2 Agent 大任务**：Agent 响应上限 24 MiB，结果分段截断；旧 Agent 缺少 `task.large_payload` 时返回升级提示。证据：`agent/client.go`、`src/agent-broker.ts`。
-- [x] **P0-3 未认证错误**：未认证请求不回显或写入变更事件。证据：`src/http/application.ts`、认证/路由测试。
-- [x] **P0-4 IRR 调度**：库存读取和调度异常被捕获，保留全局 `unhandledRejection` 日志兜底。证据：`src/server.ts`。
+- [ ] 在专用构建环境核对 `package.json`、锁文件、Dockerfile、提交及变更记录。清除生产凭据和部署变量，核实 Docker 上下文与工作树。
+- [ ] 对照[持续集成配置](../.github/workflows/ci.yml)检查依赖审计、类型、构建、Shell 静态检查、Node 测试及 Go 格式、vet、竞态与覆盖率结果。审计门槛为 `npm audit --audit-level=moderate`。
+- [ ] 记录专用 MySQL 8.4 测试库、目标 BIRD 2 版本、浏览器、桌面和移动端、演示与视觉回归的结果。外部程序及真实集成仅在获准的隔离环境中测试。`npm run test:isolated` 的覆盖范围与完整套件分别记录。
+- [ ] 分别验证已发布镜像配置与 `compose.build.yml` 本地构建配置。仅在临时环境注入独立随机密码，使用 `docker compose config --quiet`，避免输出凭据。
+- [ ] 按[本机验证流程](docker-release.md#本机镜像冒烟测试)执行 `./scripts/docker-release.sh --verify-only`，核对本地镜像元数据、两项健康检查、匿名访问边界、全部 10 个 Agent 下载与摘要。保留构建和清理结果。
+- [ ] 安排独立发布批准。脚本发布预发布版也会更新 `latest`。正式推送后核对 amd64、arm64 控制器平台和版本标签、`latest` 的清单摘要。上线前固定验收通过的版本和摘要。
 
-## P1
+## P0 · 数据和控制面
 
-- [x] **P1-1 Agent 升级**：服务端固定 URL、目标路径、服务名和摘要，校验架构和完整发布包、切换前探测并保留 `.prev` 备份。证据：`src/agent-release.ts`、`src/http/mutation-routes.ts`、`agent/upgrade.go`、`agent/upgrade_test.go`。
-- [x] **P1-2 版本 GC**：Agent 只保留活动、candidate、rollback 引用的版本文件，并在连续 stage 后保持数量有界。证据：`agent/bird_files.go` 的 `gcBirdVersions`、`agent/bird_test.go`。
-- [x] **P1-3 删除回滚**：删除资源前保存 rollback，失败时恢复所有资源。证据：`agent/bird_transaction.go`、`agent/bird_transaction_test.go`、部署生命周期测试。
-- [x] **P1-4 长轮询断线**：请求取消会移除 waiter，任务投递到已断开的连接会重新入队。证据：`src/agent-broker.ts`、`src/http/agent-routes.ts`、`test/agent-broker.test.js`。
-- [x] **P1-5 长请求**：Fastify 不设置固定请求/连接超时，Agent 任务仍受任务级 deadline 约束。证据：`src/http/application.ts`、`test/http-timeout.test.js`。
-- [x] **P1-6 OpenWrt 架构**：支持 armv5/armv6、mips/mipsle、mips64/mips64le、softfloat 和 ELF 大小端识别；发布镜像包含 10 个 Agent 二进制。证据：`Dockerfile`、`scripts/docker-release.sh`、`src/agent-release.ts`、`test/agent-release.test.js`、接入脚本。
-- [x] **P1-7 TLS**：支持自定义 CA 和 `BIRDBOX_AGENT_REQUIRE_HTTPS=true`，生产部署文档要求 HTTPS。证据：`agent/main.go`、`docs/docker-deployment.md`。
-- [x] **P1-8 依赖**：锁文件已修复并通过 `npm audit --omit=dev --audit-level=high`。
+- [ ] **P0-1 部署恢复**　在隔离环境模拟提交中断、响应丢失、凭据清理失败、节点离线与重连。确认恢复期间 `/api/health` 可查询，`/api/ready` 返回 503，新部署受阻，代理仍允许 Agent 回连。核对恢复方向、库存 revision、节点进度及自动解锁。参考 [控制器集成用例](../test/deployment-lifecycle-inprocess.test.js)。
+- [ ] **P0-2 大任务与超限**　验证任务参数上限 16 MiB、Agent 读取控制器响应 24 MiB、结果请求 20 MiB，超限失败，旧节点缺少 `task.large_payload` 时有升级提示。核对代理 `client_max_body_size 20m` 及长请求读写超时 `1900s`。
+- [ ] **P0-3 认证边界**　首次访问前配置初始化令牌和来源限制。验证匿名 Dashboard 返回 401，错误不披露数据，未登录失败不会污染业务变更事件，审计能区分身份与失败。
+- [ ] **P0-4 调度与停机**　验证 IRR 调度、读取失败、重试与停机排空。核对控制器关闭期限和编排宽限期，停止后不得有第二控制器同时写入。
+- [ ] **恢复点**　已完成[停写备份及空环境恢复](docker-deployment.md#备份)，核对数据库、`birdbox_data`、原 SSH 身份、主机记录、部署日志、审计、旧镜像及相关节点状态。验证迁移和再次重启，记录回退时限。
 
-## P2
+## P1 · 节点和网络
 
-- [x] **P2-1 凭据保护**：已有 Agent 默认拒绝重新生成脚本，只有显式轮换才签发新凭据。
-- [x] **P2-2 反向代理限流**：支持 `BIRDBOX_TRUST_PROXY` 并统一使用 Fastify `request.ip`；标准 Compose 和环境模板已传递该配置。生产必须填写可信代理地址，不能设置为无条件的 `true`。
-- [x] **P2-3 首次初始化令牌**：支持可选 `BIRDBOX_SETUP_TOKEN`，未提供时保持旧部署兼容；标准 Compose 和环境模板已传递该配置。
-- [x] **P2-4 IRR 退避**：部署失败写入错误状态和下一次重试时间，并保留旧前缀集直到新结果成功部署。证据：`test/irr-as-set.test.js`。
-- [x] **P2-5 OSPF 输入校验**：密码算法、ID、控制字符和 DSCP 在规范化/渲染阶段拒绝非法值。
-- [x] **P2-6 Socket GID**：从 Socket 或系统组解析属组，不再硬编码 999。
-- [x] **P2-7 准备脚本**：架构/摘要/include/主配置回滚/路径白名单均校验；`chgrp` 缺失或失败会中止，避免产生半配置节点。
-- [x] **P2-8 legacy.exec**：生产控制器默认拒绝 root shell；Agent 只有显式 `BIRDBOX_AGENT_LEGACY_EXEC=enabled` 才注册和执行该能力。
-- [x] **P2-9 公网 URL**：校验 `BIRDBOX_PUBLIC_URL` 协议、凭据、查询和监听地址，并告警回环/明文 URL。
-- [x] **P2-10 路径钉死**：Agent 对主配置、生成配置、Socket 和 Include 基目录执行环境变量白名单校验。
+- [ ] **P1-1 Agent 升级**　核对架构、来源、路径、服务名、SHA-256、新程序探测和 `.prev` 备份。在授权节点验证升级、重启失败和版本重新注册。
+- [ ] **P1-2 版本清理**　连续暂存后验证版本数量有界，活动、候选和恢复引用仍有效。校验受管链接的目标内容及普通文件的所有者、组和权限。
+- [ ] **P1-3 删除与回滚**　验证分阶段删除、部分成功、SSH 超时、锁竞争、延迟应用和重复回滚。已关闭的部署 ID 不能重新切换。核对规则事务恢复、原有同名规则和系统规则优先级冲突。参考 [部署规则测试](../test/deployment-rules.test.js)。
+- [ ] **P1-4 长轮询**　验证断连释放等待者，未确认投递可回收，重复回执幂等，旧投递不能覆盖新结果。检查代理不会切断恢复所需的注册和轮询。
+- [ ] **P1-5 长请求**　核对 HTTP 请求头 30 秒、请求接收 120 秒和任务截止时间。区分上传超时、执行超时和代理空闲超时，测试预检取消与进行中部署的收尾。
+- [ ] **P1-6 平台**　在实际目标架构核对 CPU、字节序和构建包，包括 ARMv5/v6/v7 及 MIPS 系列。验证 systemd 或 OpenWrt procd 服务和开机恢复。
+- [ ] **P1-7 TLS**　HTTPS 入口启用 Secure Cookie、严格转发头来源和节点证书验证。核对自定义 CA、`BIRDBOX_AGENT_REQUIRE_HTTPS=true` 及数据库跨主机 TLS。`BIRDBOX_DB_SSL=true` 要求受信任且匹配的 DNS 主机名。
+- [ ] **P1-8 依赖**　核对锁文件、镜像基础摘要、构建依赖与发布 SBOM，处理未解决的审计项。
 
-## P3 与工程化
+## P2 · 运维和权限
 
-- [x] **P3-1 Agent 主循环**：不重复注册；401 退避重试不触发重启风暴；过期任务回传 `TASK_EXPIRED`，只读任务遵守 deadline。证据：`agent/client_test.go`、`test/agent-broker.test.js`、`test/agent-release.test.js`。
-- [x] **P3-2 原子写入**：临时文件、目录和关键 rename 路径执行 fsync。
-- [x] **P3-3 预检隔离**：SSH Include 与 Agent Include 预检均写入候选版本并通过临时主配置/生成文件执行 `bird -p -c`，不切换活动 generated/resource 链接；apply 才切换活动链接。证据：`src/bird-runtime.ts`、`agent/bird_config.go`、`agent/bird_test.go`、`test/bird.test.js`。
-- [x] **P3-4 离线快速失败**：后台只读 Agent RPC 在节点离线时立即返回 `AGENT_OFFLINE`。
-- [x] **P3-5 密钥回显**：Dashboard、资源响应和配置预览中的密码/密钥统一脱敏；客户端回传占位符时服务端从权威库存恢复原值。证据：`src/inventory-redaction.ts` 及其单测。
-- [x] **P3-6 持久审计与 metrics**：MySQL/内存数据库保存有界 HTTP 变更审计；登录用户可查 `/api/audit/events`；`/metrics` 提供 Prometheus 文本指标并可用 `BIRDBOX_METRICS_TOKEN` 保护；Agent 高频轮询不写入审计表。证据：`src/observability.ts`、`src/database.ts`、`src/http/audit-routes.ts`、`test/observability.test.js`。
-- [x] **P3-7 单副本约束**：Compose、`docs/architecture.md` 和 `docs/docker-deployment.md` 明确禁止多副本。
-- [x] **P3-8 工程化**：新增 GitHub Actions，运行 Node/Go 类型检查、测试、审计和构建；Docker 基础镜像固定 digest；版本改为 semver `0.38.0-alpha.1`。
-- [x] **P3-9 文档与静态资源**：Secure Cookie 默认值统一；静态资源增加 ETag/缓存策略；静态路径使用 `path.resolve` 防穿越；`pinyin-pro` 仅保留在开发依赖。
+- [ ] **P2-1 凭据**　重装签发新凭据时原连接保持，接管后旧凭据仅能完成已接受的工作。显式重置立即撤销旧凭据。验证安装链接的过期、次数和撤销。
+- [ ] **P2-2 代理**　只信任实际代理 IP 或 CIDR，代理覆盖转发头，限流能区分客户端。对访问日志、追踪和错误记录中的凭据脱敏。
+- [ ] **P2-3 初始化**　验证 `BIRDBOX_SETUP_TOKEN` 缺失、错误、首次成功和重复设置路径，核对现有认证不会被旧文件覆盖。
+- [ ] **P2-4 IRR**　验证查询失败保留旧前缀集、部署失败退避、库存并发冲突和任务合并。
+- [ ] **P2-5 OSPF**　验证密码算法、密钥 ID、控制字符和 DSCP 输入，保证错误提示与预览不回显密钥。
+- [ ] **P2-6 Socket**　核实真实 Socket 的服务身份、属组、访问及重启后权限。旧 SSH 节点保持专用非 root 账户。
+- [ ] **P2-7 安装**　核对脚本架构、摘要、Include、主配置回退、权限及异常恢复。旧整文件节点先按[迁移说明](node-operations.md#旧整文件节点迁移)准备维护窗口。
+- [ ] **P2-8 远端执行**　生产控制器与目标 Agent 保持 `legacy.exec` 关闭，使用结构化方法。核对 Agent 环境文件权限、路径和凭据保管。
+- [ ] **P2-9 回连**　验证 `BIRDBOX_PUBLIC_URL` 在目标网络可达，禁用明文、通配监听及回环回连地址。
+- [ ] **P2-10 路径**　主配置、生成片段、Socket、候选、规则快照和事务文件互不冲突。快照及其 `.transaction` 同批保存。
 
-## OSPF 前端补充
+## P3 · 可观测性和维护
 
-- [x] **F-1 多域/删除入口**：工作区支持域选择、命名、新建、删除和链路删除，失败时保留草稿。
-- [x] **F-2 风险弹窗测试**：Playwright 统一处理 OSPF 风险确认。
-- [x] **F-3 组件 CSS**：Vite 固定 CSS 产物并由 `public/index.html` 引用。
-- [x] **F-4 移动端体验**：Playwright desktop/mobile 项目覆盖 320/375/390/430px，验证无水平溢出、操作按钮在视口内、拓扑和链路编辑器可见，并保存回归截图。证据：`test/e2e/ospf-workspace.spec.ts`、`public/styles.css`。
-- [x] **F-5 错误态**：节点接口查询失败在页面显示可重试错误，不再只依赖控制台。
+- [ ] **P3-1 Agent 调度**　验证轮询退避、过期拒绝、变更串行、读取取消与 SIGTERM/SIGINT 排空。已开始的应用、回滚和规则事务最多保留 8 秒，遵守原截止时间。
+- [ ] **P3-2 持久化**　检查临时文件、原子替换、目录同步和崩溃后恢复。在受控演练中核对已有规则首次接管失败后仍可恢复。
+- [ ] **P3-3 预检**　Agent 和 SSH Include 预检不切换活动链接，应用后检查 BIRD 运行态。源规则列表每节点最多 4096 条，历史超限应能读取和安全整改。
+- [ ] **P3-4 离线**　验证后台只读操作遇离线节点快速返回，其他节点仍可操作。
+- [ ] **P3-5 脱敏**　核对仪表盘、资源、日志、审计和配置预览不回显敏感字段，编辑回传占位符不会替换密钥。
+- [ ] **P3-6 审计和指标**　人工变更异步审计可分页，生产指标未配置令牌返回 404，启用后错误凭据返回 401。检查队列、超时、重投、审计丢弃与恢复告警，详见[指标清单](docker-deployment.md#日志和监控)。
+- [ ] **P3-7 单副本**　实际运行及升级切换均保持一个控制器，数据库端口仅在私网可用。
+- [ ] **P3-8 可追溯性**　核对源码提交、版本、构建时间、镜像清单及校验报告，保留原版本恢复材料。
+- [ ] **P3-9 静态资源**　检查缓存更新、浏览器入口和静态文件访问边界，验证 HTTPS 登录、刷新与退出。
 
-## 发布门槛
+## 前端操作验收
 
-```bash
-npm ci
-npm run typecheck:server
-npm run typecheck:web
-npm run typecheck:demos
-npm test
-(cd agent && go vet ./... && go test ./...)
-npm audit --omit=dev --audit-level=high
-npm run build
-```
+- [ ] **F-1 编辑流程**　验证 OSPF 多域选择、新建、删除和草稿保留。eBGP 新建与编辑均须在远端或库存变更时阻止下发，核对新旧配置后再预检。
+- [ ] **F-2 确认**　检查风险提示、可取消动作和确认对象。仅打开 IPv6 Peer 不应引入未保存修改。
+- [ ] **F-3 样式**　验证生成样式与浏览器入口匹配，升级后清除旧缓存仍能正常加载。
+- [ ] **F-4 移动端**　验收桌面及窄屏布局，检查横向溢出、可见按钮、拓扑与链路编辑器。记录压力测试实际持续时间。
+- [ ] **F-5 故障提示**　验证节点接口查询失败可重试，提交回执丢失时先核对实际保存结果，避免重复下发。
 
-上面的勾选项记录代码和回归测试的覆盖范围。生产发布前还需按[开发规范](development.md)完成数据库、浏览器和容器验收，并对真实节点进行灰度验证。
+完成以上检查后，按[开发规范](development.md)留存证据，安排授权节点灰度和独立观察窗口。记录未覆盖的硬件、网络、版本组合及回退责任人。

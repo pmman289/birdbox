@@ -4,27 +4,48 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
 
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   verify:
     runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    services:
+      mysql:
+        image: mysql:8.4@sha256:0f51e63e537a1f176423fa03ef559aabe6fa4372a53160a44bc7e75da7d15364
+        env:
+          MYSQL_DATABASE: birdbox_test
+          MYSQL_USER: birdbox_test
+          MYSQL_PASSWORD: test-${{ github.run_id }}-${{ github.run_attempt }}
+          MYSQL_RANDOM_ROOT_PASSWORD: "yes"
+        ports:
+          - 3306/tcp
+        options: >-
+          --health-cmd="mysqladmin ping -h127.0.0.1 --silent"
+          --health-interval=5s --health-timeout=5s --health-retries=30
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24
           cache: npm
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
-          go-version-file: agent/go.mod
-          cache: false # The Agent uses the standard library and has no go.sum.
+          go-version: "1.26.x"
+          cache: false # The Agent uses only the standard library.
       - name: Install BIRD parser 2.17.5
         run: |
           sudo apt-get update
-          sudo apt-get install -y build-essential autoconf automake libtool flex bison libncurses-dev libreadline-dev
+          sudo apt-get install -y build-essential autoconf automake libtool flex bison libncurses-dev libreadline-dev shellcheck fonts-noto-cjk
           curl -fsSL --retry 3 --max-time 120 https://bird.nic.cz/download/bird-2.17.5.tar.gz -o /tmp/bird.tar.gz
           echo '35f4cf658c1bea1fb2798123fd7911908f279df209bc9209431be8b9485ca96b  /tmp/bird.tar.gz' | sha256sum -c -
           mkdir /tmp/bird-src
@@ -36,10 +57,17 @@ jobs:
           /usr/local/sbin/bird --version
           echo /usr/local/sbin >> "$GITHUB_PATH"
       - run: npm ci
-      - run: npm run typecheck:server
-      - run: npm run typecheck:web
-      - run: npm run typecheck:demos
-      - name: Run npm test
+      - run: npm audit --audit-level=moderate
+      - run: npm run typecheck
+      - run: npm run build
+      - name: Check maintenance scripts
+        working-directory: scripts
+        run: |
+          for script in ./*.sh fixtures/*.bash; do bash -n "$script"; done
+          shellcheck -x ./*.sh fixtures/*.bash
+      - name: Run controller and database tests
+        env:
+          BIRDBOX_TEST_MYSQL_URL: mysql://birdbox_test:test-${{ github.run_id }}-${{ github.run_attempt }}@127.0.0.1:${{ job.services.mysql.ports['3306'] }}/birdbox_test
         run: |
           set +e
           NODE_OPTIONS=--import=tsx node --test --test-reporter=tap --test-concurrency=1 test/*.test.js > "$RUNNER_TEMP/birdbox-tests.tap" 2>&1
@@ -56,9 +84,30 @@ jobs:
                   print(f'::error::{detail}')
           PY
           exit "$test_status"
-      - run: go vet ./...
+      - name: Check Agent and run race detector
         working-directory: agent
-      - run: go test ./...
-        working-directory: agent
-      - run: npm audit --omit=dev --audit-level=high
-      - run: npm run build
+        run: |
+          test -z "$(gofmt -l .)"
+          go vet ./...
+          go test -race -count=1 -shuffle=on -cover ./...
+      - run: npx playwright install --with-deps chromium
+      - run: npm run test:e2e
+      - run: npm run test:demo
+      - run: npm run test:visual
+
+  package:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Validate both Compose configurations and build locally
+        run: |
+          MYSQL_PASSWORD=$(openssl rand -hex 32)
+          MYSQL_ROOT_PASSWORD=$(openssl rand -hex 32)
+          export MYSQL_PASSWORD MYSQL_ROOT_PASSWORD
+          docker compose --env-file .env.example -f docker-compose.yml config --quiet
+          docker compose --env-file .env.example -f docker-compose.yml -f compose.build.yml config --quiet
+          docker compose --env-file .env.example -f docker-compose.yml -f compose.build.yml build birdbox
+          test "$(docker image inspect --format '{{.Config.User}}' birdbox-local:source)" = birdbox

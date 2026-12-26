@@ -11,6 +11,8 @@ const MIME_TYPES: Record<string, string> = {
   ".mjs": "text/javascript; charset=utf-8",
   ".svg": "image/svg+xml",
 };
+// Vite reserves this directory for content-addressed, immutable chunks.
+const HASHED_CHUNK = /^migrated\/chunks\/[\w-]+-[\w-]{12}\.js$/;
 const COMPRESSIBLE = /\.(?:css|m?js)$/;
 const VERSIONED_FILE = /\/((?:[\w-]+\/)*[\w-]+\.(?:css|m?js))\?v=__BIRDBOX_VERSION__/g;
 
@@ -35,7 +37,7 @@ export function staticFiles(publicDirectory: string, version: string) {
     const stamp = [stat.dev, stat.ino, stat.size, stat.mtimeMs, stat.ctimeMs].join(":");
     const cached = cache.get(resolved);
     if (cached?.stamp === stamp) return cached.pending;
-    if (cache.size >= 16 && !cached) cache.delete(cache.keys().next().value!);
+    if (cache.size >= 32 && !cached) cache.delete(cache.keys().next().value!);
     const pending = fs.readFile(resolved).then(asset);
     cache.set(resolved, { stamp, pending });
     try {
@@ -79,7 +81,7 @@ export function staticFiles(publicDirectory: string, version: string) {
       if (compressible) reply.header("vary", "Accept-Encoding");
       const encoding = compressible ? staticEncoding(request.headers["accept-encoding"], resource.content.length) : "identity";
       if (!encoding) return reply.code(406).send();
-      const immutable = !isIndex && url.searchParams.get("v") === `${version}-${resource.hash}`;
+      const immutable = HASHED_CHUNK.test(name) || (!isIndex && url.searchParams.get("v") === `${version}-${resource.hash}`);
       const etag = encoding === "identity" ? `"${resource.hash}"` : `"${resource.hash}-${encoding}"`;
       reply.header("etag", etag).header("cache-control", immutable ? "public, max-age=31536000, immutable" : "no-cache");
       const tags = request.headers["if-none-match"]?.split(",").map(tag => tag.trim().replace(/^W\//, ""));

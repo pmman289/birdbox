@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"io"
 	"os"
 	"os/exec"
 	"time"
@@ -43,14 +44,32 @@ func runCommandInDir(parent context.Context, executable string, args []string, t
 }
 
 func runLimited(ctx context.Context, cmd *exec.Cmd, max int64) commandResult {
+	var stdout bytes.Buffer
+	writer := &limitedWriter{target: &stdout, remaining: max}
+	result := runWithOutput(ctx, cmd, writer, max)
+	result.stdout = stdout.String()
+	if result.ok && writer.truncated {
+		result.ok, result.code, result.stderr = false, "OUTPUT_LIMIT", "command output exceeded limit"
+	}
+	return result
+}
+
+func runWithOutput(ctx context.Context, cmd *exec.Cmd, output io.Writer, max int64) commandResult {
+	if err := ctx.Err(); err != nil {
+		return commandResult{code: "TIMEOUT", stderr: err.Error()}
+	}
 	// A child may exit while a descendant keeps one of its pipes open.
 	// Waiting indefinitely here would block the next serialized change.
 	cmd.WaitDelay = time.Second
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &limitedWriter{target: &stdout, remaining: max}
-	cmd.Stderr = &limitedWriter{target: &stderr, remaining: max}
+	var stderr bytes.Buffer
+	cmd.Stdout = output
+	diagnostics := &limitedWriter{target: &stderr, remaining: max}
+	cmd.Stderr = diagnostics
 	err := cmd.Run()
-	result := commandResult{stdout: stdout.String(), stderr: stderr.String(), ok: err == nil}
+	result := commandResult{stderr: stderr.String(), ok: err == nil}
+	if diagnostics.truncated {
+		result.stderr += "\n...[birdbox-agent: diagnostics truncated]"
+	}
 	if ctx.Err() != nil || errors.Is(err, exec.ErrWaitDelay) {
 		result.code = "TIMEOUT"
 		result.ok = false
@@ -67,15 +86,14 @@ func runLimited(ctx context.Context, cmd *exec.Cmd, max int64) commandResult {
 type limitedWriter struct {
 	target    *bytes.Buffer
 	remaining int64
+	truncated bool
 }
 
 func (w *limitedWriter) Write(p []byte) (int, error) {
-	if w.remaining <= 0 {
-		return len(p), nil
-	}
 	n := int64(len(p))
 	if n > w.remaining {
 		n = w.remaining
+		w.truncated = true
 	}
 	_, _ = w.target.Write(p[:n])
 	w.remaining -= n

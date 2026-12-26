@@ -9,7 +9,7 @@ type CacheEntry = Target & { expiresAt: number; interfaces: string[] };
  * connection and cannot be reused after a node has moved to a different host. */
 export function useLinkInterfaces(nodes: () => ManagedNode[], endpoints: () => Array<string | null>) {
   const cache = shallowReactive(new Map<string, CacheEntry>());
-  const requests = new Map<string, Target & { controller: AbortController }>();
+  const requests = shallowReactive(new Map<string, Target & { controller: AbortController }>());
   const targets = computed(() => {
     const selected = new Set(endpoints().filter(Boolean));
     if (!selected.size) return [];
@@ -61,5 +61,11 @@ export function useLinkInterfaces(nodes: () => ManagedNode[], endpoints: () => A
     return cache.get(id)?.interfaces.includes(value) ? "discovered" : "manual";
   }
 
-  return { interfacesForNode, interfaceSource };
+  function discoveryHint(id: string): string {
+    if (requests.has(id)) return "正在获取接口，也可手动填写。";
+    if (!cache.has(id)) return "无法自动发现接口，请手动填写。";
+    return interfacesForNode(id).length ? "" : "节点未返回可选接口，请手动填写。";
+  }
+
+  return { interfacesForNode, interfaceSource, discoveryHint };
 }

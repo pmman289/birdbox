@@ -6,6 +6,14 @@ import type { DirectProtocolOptions, KernelProtocolOptions, ManagedNode, Peer } 
 type UnknownRecord = Record<string, unknown>;
 
 const NAME_RE = /^[A-Za-z_][A-Za-z0-9_]{0,63}$/;
+const RESERVED_BIRD_NAMES = new Set([
+  "birdbox_device", "birdbox_static", "birdbox_static4", "birdbox_static6", "birdbox_bfd", "master4", "master6",
+]);
+
+export function reservedBirdName(name: string): boolean {
+  return RESERVED_BIRD_NAMES.has(name);
+}
+
 const HOST_RE = /^[A-Za-z0-9_.:@-]{1,253}$/;
 const SSH_USER_RE = /^[a-z_][a-z0-9_-]{0,31}$/i;
 const ABSOLUTE_PATH_RE = /^\/[A-Za-z0-9_./-]{1,254}$/;
@@ -118,12 +126,22 @@ export function splitScopedIPAddress(value: unknown): { address: string; base: s
   if (zoneIndex < 0) return { address, base: address, zone: null };
   const base = address.slice(0, zoneIndex);
   const zone = address.slice(zoneIndex + 1);
-  assertValidation(zone.length >= 1 && zone.length <= 80 && /^[A-Za-z0-9_.:@-]+$/.test(zone), "IPv6 Scope 接口不合法");
+  assertValidation(!base.includes("%") && zone.length >= 1 && zone.length <= 80 && /^[A-Za-z0-9_.:@-]+$/.test(zone), "IPv6 Scope 接口不合法");
   return { address, base, zone };
 }
 
 export function ipFamily(value: unknown): number {
   return net.isIP(splitScopedIPAddress(value).base);
+}
+
+/** Compare validated endpoints without changing their saved representation.
+ * A direct link-local session must already use one consistent interface. */
+export function sameEndpointAddress(local: string, remote: string): boolean {
+  const a = splitScopedIPAddress(local).base, b = splitScopedIPAddress(remote).base;
+  if (a === b) return true;
+  if (!net.isIPv6(a) || !net.isIPv6(b)) return false;
+  const canonical = (address: string) => new net.SocketAddress({ address, family: "ipv6" }).address;
+  return canonical(a) === canonical(b);
 }
 
 export function channelRequiresExtendedNextHop(peerAddress: string, family: "ipv4" | "ipv6"): boolean {

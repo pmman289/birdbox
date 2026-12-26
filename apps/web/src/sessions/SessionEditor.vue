@@ -1,13 +1,16 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, ref, watch } from "vue";
+import FormHeader from "../shared/FormHeader.vue";
+import { scrollBehavior } from "../shared/motion";
+import UiIcon from "../shared/UiIcon.vue";
+import { computed, onBeforeUnmount, ref, shallowRef, watch } from "vue";
 
 import type {
   AddressFamily,
-  ChannelPolicy,
   PolicyFunction,
 } from "@birdbox/contracts/inventory";
 import type {
   ChangeEvent,
+  DashboardResponse,
   SessionEditorContext,
   SessionApplyResponse,
   SessionDeleteResponse,
@@ -16,20 +19,28 @@ import type {
 import type { BgpSession } from "@birdbox/contracts/inventory";
 
 import { editorSessionSnapshot } from "../dashboard/session-control-state";
-import { loadDashboard, refreshDashboardRuntime, setDashboardSnapshot, useDashboardStore } from "../dashboard/dashboard-store";
-import { isEbgpDashboardPeer } from "../dashboard/peer-kind";
+import {
+  adoptDashboardSnapshot, loadDashboard, readDashboardSnapshot,
+  refreshDashboardRuntime, setDashboardSnapshot, useDashboardStore,
+} from "../dashboard/dashboard-store";
 import NullableNumberInput from "../shared/NullableNumberInput.vue";
 import OptionalTextInput from "../shared/OptionalTextInput.vue";
 import ProtocolWorkflow from "../shared/ProtocolWorkflow.vue";
 import { api, ApiError } from "../shared/api-client";
-import { readCommittedState } from "../shared/reconcile-write";
+import { matchingSession, text } from "../shared/receipt-shapes";
+import { needsReconciliation, readCommittedState } from "../shared/reconcile-write";
 import { dispatchToast } from "../shared/events";
 import BgpOptionsEditor from "./BgpOptionsEditor.vue";
+import AddressFamilyTabs from "./AddressFamilyTabs.vue";
+import { insertFunction } from "./channel-policy";
 import ChannelEditor from "./ChannelEditor.vue";
 import PolicyActionDialog from "./PolicyActionDialog.vue";
-import { channelRequiresExtendedNextHop } from "./session-draft";
+import { firstInvalidControl, revealSessionField, sessionControl } from "./session-fields";
+import { fieldForMessage, firstSessionProblem } from "./session-validation";
+import { credentialSafeSummary, SECRET_PLACEHOLDER } from "@birdbox/contracts/credential-fields";
 import { useSessionStore } from "./session-store";
 import { extractBgpProtocolConfig } from "./session-config";
+import { matchesEditorContext, peerDescription, sameEndpoint, sameSession, sessionSource, type SessionSource } from "./session-context";
 
 interface SessionErrorData {
   config?: string;
@@ -37,10 +48,14 @@ interface SessionErrorData {
   events?: ChangeEvent[];
 }
 
+const props = withDefaults(defineProps<{ active?: boolean; targetHidden?: boolean }>(), { active: true });
+const emit = defineEmits<{ locate: [] }>();
 const families: AddressFamily[] = ["ipv4", "ipv6"];
-const { dashboard, loading: dashboardLoading } = useDashboardStore();
+const { dashboard, loading: dashboardLoading, loadGeneration, inventoryChanged } = useDashboardStore();
 const {
   draft,
+  savedSource,
+  currentSource,
   dirty,
   remoteChanged,
   previewPending,
@@ -65,28 +80,28 @@ const errorField = ref<string | null>(null);
 const inventoryRevision = ref<number | null>(null);
 const contextPending = ref(false);
 const stateConflict = ref(false);
-const comparisonOpen = ref(false);
+const comparison = shallowRef<{ snapshot: DashboardResponse; source: SessionSource; generation: number } | null>(null);
 const reviewedPreview = ref<SessionPreviewResponse | null>(null);
 const lifetime = new AbortController();
 let contextGeneration = 0;
+let contextRequest: AbortController | null = null;
 let autoPreviewTimer: number | null = null;
 let autoPreviewQueued = false;
 let previewTask: Promise<boolean> | null = null;
 
 const node = computed(() => dashboard.value?.node ?? null);
-const peer = computed(() => {
-  const selected = dashboard.value?.selectedPeer;
-  return isEbgpDashboardPeer(selected) ? selected : null;
-});
-const existingSession = computed(() => peer.value?.session ?? null);
+const peer = computed(() => savedSource.value?.peer ?? null);
+const existingSession = computed(() => savedSource.value?.session ?? null);
 const unavailable = computed(() => !node.value || !peer.value || !draft.value);
 const unavailableTitle = computed(() => !node.value ? "尚未选择受管节点" : "请选择或创建 eBGP 远端");
 const pairLocal = computed(() => draft.value
   ? `${draft.value.localAddress || "自动选择"} · ${draft.value.localAsn ? `AS${draft.value.localAsn}` : "ASN 未设置"}`
   : "-");
-const pairRemote = computed(() => peer.value ? `${peer.value.address} · AS${peer.value.asn}` : "-");
-const hasConflict = computed(() => stateConflict.value || remoteChanged.value);
-const currentPreview = computed(() => reviewedPreview.value && lastPreviewSignature.value === currentPayloadSignature() ? reviewedPreview.value : null);
+const pairRemote = computed(() => peer.value ? peerDescription(peer.value) : "-");
+const hasConflict = computed(() => !!contextKey.value && (stateConflict.value || remoteChanged.value || inventoryChanged.value));
+const currentPreview = computed(() => !hasConflict.value && !contextPending.value && inventoryRevision.value !== null
+  && reviewedPreview.value?.inventoryRevision === inventoryRevision.value && lastPreviewSignature.value === currentPayloadSignature()
+  ? reviewedPreview.value : null);
 const workflowSteps = computed(() => [
   { id: "basics", title: "基础连接", detail: "确认地址与 ASN" },
   { id: "channels", title: "路由策略", detail: families.filter(family => draft.value?.channels[family].enabled).map(family => family === "ipv4" ? "IPv4" : "IPv6").join(" / ") || "尚未启用通道" },
@@ -94,11 +109,13 @@ const workflowSteps = computed(() => [
 ]);
 function focusWorkflowStep(id: string): void {
   const target = form.value?.querySelector<HTMLElement>(`[data-workflow-section="${id}"]`);
-  target?.scrollIntoView({ behavior: "smooth", block: "start" });
+  target?.scrollIntoView({ behavior: scrollBehavior(), block: "start" });
   target?.focus({ preventScroll: true });
 }
 function comparisonSummary(value: BgpSession | typeof draft.value) {
-  return value ? JSON.stringify({ protocolName: value.protocolName, enabled: value.enabled, localAddress: value.localAddress, localAsn: value.localAsn, localPort: value.localPort, channels: value.channels, bgp: { connectionMode: value.bgp.connectionMode, authentication: value.bgp.authentication, bfd: value.bgp.bfd } }, null, 2) : "会话尚未配置";
+  if (!value) return "会话尚未配置";
+  const { protocolName, enabled, localAddress, localAsn, localPort, channels, bgp } = value;
+  return credentialSafeSummary({ protocolName, enabled, localAddress, localAsn, localPort, channels, bgp });
 }
 
 function readEditorContext(nodeId: string, peerId: string, previewId?: string, signal = lifetime.signal) {
@@ -109,32 +126,62 @@ function readEditorContext(nodeId: string, peerId: string, previewId?: string, s
 
 async function loadEditorContext(compare = false): Promise<void> {
   const key = contextKey.value, nodeId = node.value?.id, peerId = peer.value?.id;
-  if (!key || !nodeId || !peerId) return;
+  if (!props.active || !key || !nodeId || !peerId || lifetime.signal.aborted) return;
+  if (!compare && hasConflict.value) return;
+  contextRequest?.abort();
+  const controller = new AbortController();
+  contextRequest = controller;
   const request = ++contextGeneration;
-  if (!compare) inventoryRevision.value = null;
+  const generation = loadGeneration.value;
+  comparison.value = null;
+  inventoryRevision.value = null;
   contextPending.value = true;
   try {
-    if (compare) await loadDashboard(nodeId, peerId);
-    const result = await readEditorContext(nodeId, peerId);
-    if (request !== contextGeneration || key !== contextKey.value) return;
-    inventoryRevision.value = result.inventoryRevision;
-    if (compare && dashboard.value && isEbgpDashboardPeer(dashboard.value.selectedPeer)) {
-      setDashboardSnapshot(editorSessionSnapshot(dashboard.value, peerId, result.session));
-      comparisonOpen.value = true;
-    } else if (JSON.stringify(result.session) !== JSON.stringify(existingSession.value)) {
+    // A comparison must not change the selected peer, discard the original
+    // session or publish a newer revision before the operator accepts it.
+    const snapshot = compare ? await readDashboardSnapshot(nodeId, peerId, controller.signal) : dashboard.value;
+    if (controller.signal.aborted) return;
+    const source = sessionSource(snapshot);
+    if (!snapshot || !source || source.peer.id !== peerId || source.peer.nodeId !== nodeId) {
       stateConflict.value = true;
-      await presentError("编辑期间服务端会话已变化，请加载最新版本并对比。", false);
+      await presentError("该 Peer 已移除或不再属于当前节点。请先核对远端和节点，草稿已保留。", false);
+      return;
     }
+    const result = await readEditorContext(nodeId, peerId, undefined, controller.signal);
+    if (controller.signal.aborted || request !== contextGeneration || key !== contextKey.value) return;
+    if (!matchesEditorContext(source, result) || (!compare && remoteChanged.value)) {
+      stateConflict.value = true;
+      await presentError("库存版本、远端或会话已变化，请重新加载最新版本并对比。", false);
+      return;
+    }
+    if (compare) comparison.value = { snapshot, source, generation };
+    else inventoryRevision.value = result.inventoryRevision;
+    clearError();
   } catch (error) {
-    if (request === contextGeneration) await presentError(error instanceof Error ? error.message : "读取编辑版本失败", false);
+    if (request !== contextGeneration || controller.signal.aborted) return;
+    if (error instanceof ApiError && [400, 404, 409].includes(error.status)) stateConflict.value = true;
+    await presentError(error instanceof Error ? error.message : "读取编辑版本失败", false);
   } finally {
-    if (request === contextGeneration) { contextPending.value = false; if (!compare) scheduleAutoPreview(0, true); }
+    if (request === contextGeneration) { contextRequest = null; contextPending.value = false; if (!compare) scheduleAutoPreview(0, true); }
   }
 }
 
 function resolveConflict(keep: boolean): void {
+  const latest = comparison.value;
+  if (!latest || contextPending.value || applyPending.value) return;
+  comparison.value = null;
+  if (!adoptDashboardSnapshot(latest.snapshot, latest.generation)) {
+    void presentError("对比期间库存已刷新，请重新加载最新版本并对比。", false);
+    return;
+  }
+  const credentials = draft.value?.bgp;
+  if (keep && credentials && (!latest.source.session || credentials.authentication !== latest.source.session.bgp.authentication)) {
+    if (credentials.password === SECRET_PLACEHOLDER) credentials.password = null;
+    if (credentials.aoKeys === SECRET_PLACEHOLDER) credentials.aoKeys = "";
+  }
   if (keep) rebaseDraft(); else resetDraft();
-  stateConflict.value = false; comparisonOpen.value = false; reviewedPreview.value = null;
+  inventoryRevision.value = latest.source.inventoryRevision;
+  stateConflict.value = false; reviewedPreview.value = null;
   clearError(); scheduleAutoPreview(0, true);
 }
 
@@ -147,110 +194,28 @@ function clearError(): void {
   errorField.value = null;
 }
 
-function fieldForMessage(message: string): string | null {
-  const mappings: Array<[RegExp, string]> = [
-    [/协议名称/, "protocolName"],
-    [/本地地址|两端地址|地址族/, "localAddress"],
-    [/本地 ASN|两端 ASN/, "localAsn"],
-    [/本地端口/, "localPort"],
-    [/IPv4 与 IPv6 Channel|至少启用/, "channels"],
-    [/Hold Time/, "holdTime"],
-    [/Keepalive/, "keepaliveTime"],
-    [/Multihop|连接方式/, "connectionMode"],
-    [/接口|Interface/, "interface"],
-    [/TCP MD5/, "password"],
-    [/TCP-AO/, "aoKeys"],
-    [/Capabilities|跨地址族/, "capabilities"],
-    [/Function|Filter|导入策略|导出策略/, "channels"],
-  ];
-  return mappings.find(([pattern]) => pattern.test(message))?.[1] ?? null;
-}
-
-async function presentError(message: string, focus = true): Promise<void> {
+async function presentError(message: string, focus = true, field = fieldForMessage(message), family?: AddressFamily): Promise<void> {
   errorMessage.value = message;
-  errorField.value = fieldForMessage(message);
-  if (!focus || !errorField.value) return;
-  await nextTick();
-  const target = form.value?.querySelector<HTMLElement>(`[data-field="${errorField.value}"] input, [data-field="${errorField.value}"] select, [data-field="${errorField.value}"] textarea, [data-field="${errorField.value}"]`);
-  revealField(target ?? null);
-  target?.scrollIntoView({ behavior: "smooth", block: "center" });
-  target?.focus({ preventScroll: true });
-}
-
-function revealField(target: HTMLElement | null): void {
-  for (let element = target?.parentElement; element; element = element.parentElement) {
-    if (element instanceof HTMLDetailsElement) element.open = true;
-    const panel = element.dataset.family;
-    if (panel === "ipv4" || panel === "ipv6") activeFamily.value = panel;
-  }
+  errorField.value = field;
+  if (!focus || !field || !form.value) return;
+  await revealSessionField(sessionControl(form.value, field, family), activeFamily);
 }
 
 function validateDraft(report: boolean): boolean {
-  clearError();
-  if (!form.value || !draft.value || !peer.value) return false;
-  if (!form.value.checkValidity()) {
+  if (!props.active || !form.value || !draft.value || !peer.value) return false;
+  const invalid = firstInvalidControl(form.value);
+  if (invalid) {
     if (report) {
-      const invalid = form.value.querySelector<HTMLElement>(":invalid");
-      revealField(invalid);
-      void presentError(invalid instanceof HTMLInputElement || invalid instanceof HTMLSelectElement || invalid instanceof HTMLTextAreaElement
-        ? invalid.validationMessage
-        : "请检查表单输入", true);
-      if (invalid instanceof HTMLInputElement || invalid instanceof HTMLSelectElement || invalid instanceof HTMLTextAreaElement) {
-        void nextTick(() => { invalid.scrollIntoView({ block: "center" }); invalid.reportValidity(); });
-      }
+      errorMessage.value = invalid.validationMessage || "请检查表单输入";
+      errorField.value = invalid.closest<HTMLElement>("[data-field]")?.dataset.field ?? null;
+      void revealSessionField(invalid, activeFamily);
     }
     return false;
   }
-  const value = draft.value;
-  const fail = (message: string, field: string): false => {
-    errorMessage.value = message;
-    errorField.value = field;
-    if (report) void presentError(message, true);
-    return false;
-  };
-  if (value.localAsn === null) return fail("本地 ASN 不能为空", "localAsn");
-  if (value.localPort === null) return fail("本地端口不能为空", "localPort");
-  if (!families.some((family) => value.channels[family].enabled)) return fail("请至少启用 IPv4 或 IPv6 Channel", "channels");
-  const hold = value.bgp.holdTime ?? 240;
-  const keepalive = value.bgp.keepaliveTime ?? Math.floor(hold / 3);
-  if (value.bgp.holdTime !== null && value.bgp.holdTime !== 0 && value.bgp.holdTime < 3) return fail("Hold Time 必须为 0 或至少 3 秒", "holdTime");
-  if (value.bgp.keepaliveTime !== null && value.bgp.keepaliveTime > hold) return fail("Keepalive 不能大于 Hold Time", "keepaliveTime");
-  if (value.bgp.minHoldTime !== null && value.bgp.minHoldTime > hold) return fail("Min Hold 不能大于 Hold Time", "holdTime");
-  if (value.bgp.minKeepaliveTime !== null && value.bgp.minKeepaliveTime > keepalive) return fail("Min Keepalive 不能大于 Keepalive", "keepaliveTime");
-  if ((value.bgp.errorWaitMin === null) !== (value.bgp.errorWaitMax === null)) return fail("错误等待时间必须同时填写下限和上限", "holdTime");
-  if (value.bgp.errorWaitMin !== null && value.bgp.errorWaitMax !== null && value.bgp.errorWaitMin > value.bgp.errorWaitMax) return fail("错误等待范围必须从小到大", "holdTime");
-  if (value.bgp.connectionMode === "direct" && (isLinkLocal(peer.value.address) || isLinkLocal(value.localAddress))
-    && !hasScope(peer.value.address) && !hasScope(value.localAddress) && !value.bgp.interface) {
-    return fail("IPv6 Link-local 会话必须指定接口，或在地址中填写 %接口", "interface");
-  }
-  if (families.some((family) => value.channels[family].enabled && channelRequiresExtendedNextHop(peer.value!, family)) && value.bgp.capabilities === "off") {
-    return fail("IPv4 Channel 通过 IPv6 邻居传输时需要 BGP Capabilities 协商", "capabilities");
-  }
-  for (const family of families) {
-    const channel = value.channels[family];
-    if (!channel.enabled) continue;
-    if (channel.nextHopKeep !== "default" && channel.nextHopKeep !== "off" && channel.nextHopSelf !== "default" && channel.nextHopSelf !== "off") {
-      return fail("Next Hop Keep 与 Next Hop Self 不能同时启用", "channels");
-    }
-    for (const policy of [channel.importPolicy, channel.exportPolicy]) {
-      if (policy.mode === "custom" && !policy.filterId && !policy.inlineFilterSource?.trim()) return fail("自定义策略必须选择 Filter 或编写当前项 Filter", "channels");
-    }
-    if (channel.exportPolicy.mode !== "custom" && channel.exportPolicy.formAction === "cidr" && !channel.exportDefineId) {
-      return fail("导出指定 CIDR 模式必须选择 CIDR Define", "channels");
-    }
-  }
-  return true;
-}
-
-function isLinkLocal(address: string | null): boolean {
-  const first = String(address ?? "").trim().split("%", 1)[0]?.split(":", 1)[0];
-  if (!first) return false;
-  const hextet = Number.parseInt(first, 16);
-  return Number.isInteger(hextet) && hextet >= 0xfe80 && hextet <= 0xfebf;
-}
-
-function hasScope(address: string | null): boolean {
-  return String(address ?? "").includes("%");
+  const problem = firstSessionProblem(draft.value, peer.value);
+  if (problem && report) void presentError(problem.message, true, problem.field, problem.family);
+  if (!problem && report) clearError();
+  return !problem;
 }
 
 function updateDashboardPreview(
@@ -276,6 +241,15 @@ function currentPayloadSignature(): string | null {
   }
 }
 
+function refreshRuntime(): void {
+  const key = contextKey.value;
+  void refreshDashboardRuntime().catch((error: unknown) => {
+    if (key !== contextKey.value || lifetime.signal.aborted || (error instanceof ApiError && error.status === 401)) return;
+    const reason = error instanceof Error ? error.message : "请稍后刷新";
+    dispatchToast("已保存会话，运行状态刷新失败。" + reason, "error");
+  });
+}
+
 async function reconcileAppliedSession(
   reviewed: SessionPreviewResponse,
   nodeId: string,
@@ -288,10 +262,19 @@ async function reconcileAppliedSession(
     result => current() ? result.matchesPreview : null,
   );
   if (!current() || !dashboard.value || !saved?.session) return false;
-  setDashboardSnapshot(editorSessionSnapshot(dashboard.value, peerId, saved.session));
+  const previous = reviewed.inventoryRevision;
+  const currentDashboard = dashboard.value;
+  if (previous === null || saved.inventoryRevision !== previous + 1 || !peer.value
+    || (saved.peer !== undefined && (!saved.peer || !sameEndpoint(saved.peer, peer.value)))
+    || saved.session.nodeId !== nodeId || saved.session.peerId !== peerId) return false;
+  const alreadyRefreshed = currentSource.value && matchesEditorContext(currentSource.value, saved);
+  if (!alreadyRefreshed && (currentDashboard.inventoryRevision !== previous || remoteChanged.value)) return false;
+  const next = editorSessionSnapshot(currentDashboard, peerId, saved.session);
+  setDashboardSnapshot({ ...next, inventoryRevision: saved.inventoryRevision });
   inventoryRevision.value = saved.inventoryRevision;
   resetDraft();
-  void refreshDashboardRuntime().catch(() => {});
+  stateConflict.value = false;
+  refreshRuntime();
   return true;
 }
 
@@ -319,6 +302,7 @@ async function performPreview(silent = false): Promise<boolean> {
     return false;
   }
   if (!payload) return false;
+  const revision = inventoryRevision.value;
   const signature = JSON.stringify(payload);
   reviewedPreview.value = null;
   previewController.value?.abort();
@@ -329,14 +313,22 @@ async function performPreview(silent = false): Promise<boolean> {
   try {
     const result = await api<SessionPreviewResponse>("/api/sessions/preview", {
       method: "POST",
-      body: JSON.stringify({ ...payload, inventoryRevision: inventoryRevision.value }),
+      body: JSON.stringify({ ...payload, inventoryRevision: revision }),
       signal: controller.signal,
-      mutationWait: !silent,
+      mutationWait: false,
     });
-    if (controller.signal.aborted || previewController.value !== controller) return false;
+    if (controller.signal.aborted || previewController.value !== controller || hasConflict.value || revision !== inventoryRevision.value) return false;
     if (signature !== currentPayloadSignature()) {
       autoPreviewQueued = true;
       return false;
+    }
+    if (result.valid !== true || result.validation?.ok !== true) {
+      throw new Error(result.validation?.stderr || result.validation?.stdout || "节点预检未通过");
+    }
+    if (!text(result.previewId) || !text(result.candidateHash) || result.inventoryRevision !== inventoryRevision.value ||
+      !matchingSession(result.session, payload) || typeof result.diff !== "string" || typeof result.config !== "string"
+      || typeof result.sessionConfig !== "string" || !Array.isArray(result.events)) {
+      throw new Error("未取得当前会话的完整预检结果，请重新预检。");
     }
     updateDashboardPreview(result.config, result.events, result.session.protocolName, result.sessionConfig);
     lastPreviewSignature.value = signature;
@@ -345,7 +337,7 @@ async function performPreview(silent = false): Promise<boolean> {
     if (!silent) dispatchToast("配置预检通过", "success");
     return true;
   } catch (error) {
-    if (controller.signal.aborted) return false;
+    if (controller.signal.aborted || hasConflict.value || revision !== inventoryRevision.value) return false;
     if (signature !== currentPayloadSignature()) {
       autoPreviewQueued = true;
       return false;
@@ -354,7 +346,7 @@ async function performPreview(silent = false): Promise<boolean> {
     if (error instanceof ApiError && error.code === "STATE_CONFLICT") stateConflict.value = true;
     updateDashboardPreview(data?.config, data?.events, draft.value?.protocolName, data?.sessionConfig);
     lastPreviewFailureSignature.value = signature;
-    if (!silent) await presentError(error instanceof Error ? error.message : "配置预检失败");
+    await presentError(error instanceof Error ? error.message : "配置预检失败", !silent);
     return false;
   } finally {
     if (previewController.value === controller) {
@@ -370,6 +362,7 @@ async function performPreview(silent = false): Promise<boolean> {
 
 function scheduleAutoPreview(delay = 500, force = false): void {
   if (autoPreviewTimer !== null) window.clearTimeout(autoPreviewTimer);
+  if (!props.active || !contextKey.value || lifetime.signal.aborted) return;
   autoPreviewTimer = window.setTimeout(() => {
     autoPreviewTimer = null;
     const signature = currentPayloadSignature();
@@ -384,7 +377,7 @@ async function openApplyDialog(): Promise<void> {
     void presentError("服务端会话已变化，请先对比最新配置并确认保留或重新加载草稿。", false);
     return;
   }
-  if (!validateDraft(true)) return;
+  if (contextPending.value || inventoryRevision.value === null || !validateDraft(true)) return;
   if (autoPreviewTimer !== null) { window.clearTimeout(autoPreviewTimer); autoPreviewTimer = null; }
   const key = contextKey.value;
   const signature = currentPayloadSignature();
@@ -395,12 +388,13 @@ async function openApplyDialog(): Promise<void> {
     // one explicit check of the current candidate, with visible errors.
     if (joinedBackgroundCheck && key === contextKey.value && signature === currentPayloadSignature() && !currentPreview.value?.valid && !hasConflict.value) await preview(false);
   }
-  if (key === contextKey.value && signature === currentPayloadSignature() && currentPreview.value?.valid && !hasConflict.value) applyDialog.value?.showModal();
+  if (props.active && key === contextKey.value && signature === currentPayloadSignature() && currentPreview.value?.valid && !hasConflict.value) applyDialog.value?.showModal();
 }
 
 function reloadSavedSession(): void {
+  if (hasConflict.value || contextPending.value || applyPending.value) return;
   if (dirty.value && !window.confirm("重新加载将放弃当前 eBGP 草稿，是否继续？")) return;
-  resetDraft(); clearError(); stateConflict.value = false; comparisonOpen.value = false; void loadEditorContext();
+  resetDraft(); clearError(); reviewedPreview.value = null; void loadEditorContext();
 }
 
 function closeApplyDialog(): void {
@@ -408,7 +402,7 @@ function closeApplyDialog(): void {
 }
 
 async function applySession(): Promise<void> {
-  if (applyPending.value || hasConflict.value || !validateDraft(true)) return;
+  if (applyPending.value || contextPending.value || hasConflict.value || !validateDraft(true)) return;
   const reviewed = currentPreview.value;
   if (!reviewed?.valid) { closeApplyDialog(); await preview(false); return; }
   if (!node.value || !peer.value) return;
@@ -421,6 +415,12 @@ async function applySession(): Promise<void> {
   try {
     const result = await api<SessionApplyResponse>("/api/sessions/apply", { method: "POST", body: JSON.stringify({ ...reviewed.session, mode: "apply", inventoryRevision: reviewed.inventoryRevision, previewId: reviewed.previewId, candidateHash: reviewed.candidateHash }) });
     if (!dashboard.value || nodeId !== node.value?.id || peerId !== peer.value?.id) return;
+    if (remoteChanged.value || dashboard.value.inventoryRevision !== reviewed.inventoryRevision
+      || result.session.nodeId !== nodeId || result.session.peerId !== peerId) {
+      stateConflict.value = true;
+      dispatchToast("会话已应用，库存已刷新，请核对最新版本。");
+      return;
+    }
     setDashboardSnapshot(editorSessionSnapshot(dashboard.value, peerId, result.session, result));
     resetDraft(false);
     reviewedPreview.value = null;
@@ -428,7 +428,7 @@ async function applySession(): Promise<void> {
     dispatchToast(result.enabled === false
       ? "会话已停用"
       : result.established ? "BGP 会话已建立" : "配置已应用，正在等待远端 Peer", result.enabled === false || result.established ? "success" : "");
-    void refreshDashboardRuntime().catch(() => {});
+    refreshRuntime();
   } catch (error) {
     if (lifetime.signal.aborted || nodeId !== node.value?.id || peerId !== peer.value?.id
       || (error instanceof ApiError && error.status === 401)) return;
@@ -444,26 +444,79 @@ async function applySession(): Promise<void> {
       return;
     }
     if (error instanceof ApiError && error.code === "STATE_CONFLICT") stateConflict.value = true;
-    await loadDashboard(nodeId, peerId).catch(() => {});
-    await presentError(error instanceof Error ? error.message : "应用会话失败");
+    let reason = error instanceof Error ? error.message : "应用会话失败";
+    try {
+      if (!stateConflict.value) await loadDashboard(nodeId, peerId);
+    } catch (refreshError) {
+      reason += "。刷新当前配置失败，请稍后重试";
+      if (refreshError instanceof Error) reason += "（" + refreshError.message + "）";
+    }
+    if (nodeId === node.value?.id && peerId === peer.value?.id) await presentError(reason);
   } finally {
     applyPending.value = false;
   }
 }
 
 async function removeSession(): Promise<void> {
-  if (!existingSession.value || !node.value || !peer.value || applyPending.value) return;
-  if (!window.confirm(`移除会话 ${existingSession.value.protocolName}？`)) return;
+  const revision = inventoryRevision.value;
+  if (!existingSession.value || !node.value || !peer.value || applyPending.value ||
+    hasConflict.value || contextPending.value || revision === null) return;
+  const { protocolName, id } = existingSession.value;
+  const nodeId = node.value.id;
+  const peerId = peer.value.id;
+  const current = () => !lifetime.signal.aborted && node.value?.id === nodeId && peer.value?.id === peerId;
+  const note = dirty.value ? "未应用的会话修改也将被丢弃。" : "";
+  if (!window.confirm(`从 ${node.value.name} 移除会话 ${protocolName}？${note}`)) return;
   applyPending.value = true;
+  previewController.value?.abort();
+  clearError();
+  reviewedPreview.value = null;
   try {
-    await api<SessionDeleteResponse>(`/api/sessions/${existingSession.value.id}`, { method: "DELETE", body: JSON.stringify({ inventoryRevision: inventoryRevision.value }) });
-    dispatchToast("会话已移除", "success");
-    await loadDashboard(node.value.id, peer.value.id);
+    let warning = "";
+    let committedRevision: number | null = null;
+    try {
+      const deleted = await api<SessionDeleteResponse>(`/api/sessions/${encodeURIComponent(id)}`, {
+        method: "DELETE", body: JSON.stringify({ inventoryRevision: revision }),
+      });
+      committedRevision = deleted.inventoryRevision ?? null;
+    } catch (error) {
+      if (!current()) return;
+      if (!needsReconciliation(error)) {
+        if (error instanceof ApiError && error.code === "STATE_CONFLICT") stateConflict.value = true;
+        await presentError(error instanceof Error ? error.message : "移除会话失败");
+        return;
+      }
+      dispatchToast("正在核对会话移除结果");
+      const saved = await readCommittedState(revision, lifetime.signal,
+        signal => readEditorContext(nodeId, peerId, undefined, signal),
+        result => current() ? result.session === null : null);
+      if (!saved) {
+        if (!current()) return;
+        stateConflict.value = true;
+        await presentError("暂时无法确认移除结果，请加载最新版本并对比。", false);
+        return;
+      }
+      committedRevision = saved.inventoryRevision;
+      if (error.committed) warning = error.message;
+    }
+    if (!current() || !dashboard.value) return;
+    // Commit and subsequent refresh have independent failure modes. Do not
+    // offer a second deletion when only the read after a successful write failed.
+    inventoryRevision.value = null;
+    const confirmed = committedRevision === revision + 1 && dashboard.value.inventoryRevision === revision && !remoteChanged.value;
+    setDashboardSnapshot(editorSessionSnapshot({
+      ...dashboard.value, config: "", inventoryRevision: confirmed ? committedRevision : dashboard.value.inventoryRevision,
+    }, peerId, null));
     resetDraft();
-    await loadEditorContext();
-  } catch (error) {
-    if (error instanceof ApiError && error.code === "STATE_CONFLICT") stateConflict.value = true;
-    await presentError(error instanceof Error ? error.message : "移除会话失败");
+    dispatchToast(warning || "会话已移除", warning ? "" : "success");
+    try {
+      await loadDashboard(nodeId, peerId);
+      if (current()) await loadEditorContext();
+    } catch (error) {
+      if (!current()) return;
+      const reason = error instanceof Error ? error.message : "请稍后刷新";
+      dispatchToast("会话已移除，读取最新配置失败。" + reason, "error");
+    }
   } finally {
     applyPending.value = false;
   }
@@ -478,32 +531,62 @@ function openPeerResources(): void {
   window.dispatchEvent(new CustomEvent("birdbox:workspace-resource-open", { detail: { target: "peers" } }));
 }
 
-function insertPolicyFunction(resource: PolicyFunction): void {
+function insertPolicyFunction(resource: PolicyFunction, revision: number | null): void {
   if (!draft.value || !policyActionContext.value) return;
   const { family, direction } = policyActionContext.value;
   const channel = draft.value.channels[family];
   const policyKey = direction === "import" ? "importPolicy" : "exportPolicy";
-  const policy: ChannelPolicy = channel[policyKey];
-  if (policy.steps.some((step) => step.type === "function" && step.functionId === resource.id)) return;
-  const steps = [...policy.steps];
-  const formIndex = steps.findIndex((step) => step.type === "form");
-  steps.splice(formIndex < 0 ? steps.length : formIndex, 0, { type: "function", functionId: resource.id, action: "execute" });
-  if (!steps.some((step) => step.type === "form")) steps.push({ type: "form" });
-  channel[policyKey] = { ...policy, mode: "combined", steps, filterId: null, inlineFilterSource: null };
+  channel[policyKey] = insertFunction(channel[policyKey], resource.id);
+  // The inline function commit is the only non-session edit we can adopt
+  // directly. It must be our own contiguous revision with an unchanged peer.
+  if (inventoryRevision.value !== null && revision === inventoryRevision.value + 1
+    && savedSource.value && currentSource.value?.inventoryRevision === revision
+    && sameSession(savedSource.value, currentSource.value)) {
+    rebaseDraft();
+    inventoryRevision.value = revision;
+  } else stateConflict.value = true;
   policyActionContext.value = null;
 }
 
 watch(draftSignature, () => {
   reviewedPreview.value = null;
+  lastPreviewSignature.value = null;
+  clearError();
   setPreviewConfig(null);
   lastPreviewFailureSignature.value = null;
   scheduleAutoPreview();
 });
 
+watch(hasConflict, blocked => {
+  // A clean, hidden editor will adopt the latest dashboard when reopened.
+  // An edited or disputed session must retain its original comparison point.
+  if (!blocked || (!props.active && !dirty.value && !stateConflict.value && !applyPending.value)) return;
+  stateConflict.value = true;
+  inventoryRevision.value = null;
+  reviewedPreview.value = null;
+  lastPreviewSignature.value = null;
+  lastPreviewFailureSignature.value = null;
+  previewController.value?.abort();
+  setPreviewConfig(null);
+  applyDialog.value?.close();
+});
+
 // A newly selected Peer starts with an already initialized draft signature. Force
 // one preview so a new session gets a visible block before it is saved.
-watch(contextKey, () => {
-  contextGeneration++; inventoryRevision.value = null; stateConflict.value = false; comparisonOpen.value = false; reviewedPreview.value = null;
+watch([contextKey, () => props.active], ([key], [previousKey]) => {
+  contextGeneration++;
+  contextRequest?.abort();
+  contextRequest = null;
+  contextPending.value = false;
+  inventoryRevision.value = null;
+  // A round trip through read-only audit must not clear a disputed result.
+  if (key !== previousKey) stateConflict.value = false;
+  comparison.value = null;
+  policyActionContext.value = null;
+  if (props.active && !dirty.value && !stateConflict.value) resetDraft();
+  reviewedPreview.value = null;
+  if (autoPreviewTimer !== null) window.clearTimeout(autoPreviewTimer);
+  autoPreviewTimer = null;
   previewController.value?.abort();
   previewController.value = null; previewPending.value = false;
   previewTask = null;
@@ -518,6 +601,7 @@ window.addEventListener("beforeunload", protectUnload);
 
 onBeforeUnmount(() => {
   lifetime.abort();
+  contextRequest?.abort();
   contextGeneration++;
   window.removeEventListener("beforeunload", protectUnload);
   if (autoPreviewTimer !== null) window.clearTimeout(autoPreviewTimer);
@@ -528,10 +612,40 @@ onBeforeUnmount(() => {
 
 <template>
   <section class="session-section" aria-labelledby="sessionTitle">
-    <div class="section-heading compact"><div><p class="eyebrow">会话</p><h2 id="sessionTitle">会话配置</h2></div><span v-if="draft" class="compatibility-badge" role="status" data-testid="session-draft-state">{{ dirty ? '有未应用修改' : '已保存配置' }}</span></div>
-    <div v-if="hasConflict" class="protocol-notice" role="alert">服务端配置已变化，本地草稿已保留。<button class="secondary-button" type="button" :disabled="contextPending || applyPending" @click="loadEditorContext(true)">加载最新版本并对比</button></div>
+    <div class="section-heading compact">
+      <h2 id="sessionTitle"><UiIcon name="edit" :size="19" />会话配置</h2>
+      <span v-if="draft" class="compatibility-badge" :class="{ saved: existingSession && !dirty }" role="status" data-testid="session-draft-state">
+        {{ dirty ? "有未应用修改" : existingSession ? "已保存配置" : "尚未配置" }}
+      </span>
+    </div>
+    <div v-if="draft && node && peer" class="session-target">
+      <span>{{ node.name }} · {{ peer.name }}</span>
+      <code>{{ draft.protocolName || "协议名待填写" }}</code>
+    </div>
+    <div v-if="targetHidden" class="protocol-notice" role="status">
+      当前编辑的 Peer 不在本页列表中。
+      <button type="button" class="secondary-button" @click="emit('locate')">定位正在编辑的 Peer</button>
+    </div>
+    <div v-if="hasConflict" class="protocol-notice" role="alert">
+      库存版本、远端或会话已变化。本地草稿已保留，核对后才能继续。
+      <button class="secondary-button" type="button" :disabled="contextPending || dashboardLoading || applyPending" @click="loadEditorContext(true)">加载最新版本并对比</button>
+    </div>
     <div v-else-if="draft && inventoryRevision === null && !contextPending" class="protocol-notice" role="alert">暂时无法读取编辑版本，草稿已保留。<button class="secondary-button" type="button" @click="loadEditorContext()">重试读取编辑版本</button></div>
-    <section v-if="comparisonOpen" class="protocol-preview session-conflict-comparison" role="region" aria-label="eBGP 冲突对比"><h3>最新配置与本地草稿</h3><details><summary>服务端最新会话</summary><pre>{{ comparisonSummary(existingSession) }}</pre></details><details><summary>本地草稿</summary><pre>{{ comparisonSummary(draft) }}</pre></details><p>认证字段不在此处展示。保留草稿后需重新预检并确认应用。</p><div class="form-actions"><button class="secondary-button" type="button" @click="resolveConflict(false)">采用最新配置</button><button class="secondary-button" type="button" @click="resolveConflict(true)">保留草稿，重新预检</button></div></section>
+    <section v-if="comparison && savedSource" class="protocol-preview session-conflict-comparison" role="region" aria-label="eBGP 冲突对比">
+      <h3>最新配置与本地草稿</h3>
+      <dl class="session-peer-comparison">
+        <div><dt>打开时的远端 · 库存版本 {{ savedSource.inventoryRevision ?? '未知' }}</dt><dd>{{ savedSource.peer.name }} · {{ pairRemote }}</dd></div>
+        <div><dt>最新远端 · 库存版本 {{ comparison.source.inventoryRevision }}</dt><dd>{{ comparison.source.peer.name }} · {{ peerDescription(comparison.source.peer) }}</dd></div>
+      </dl>
+      <details><summary>打开时的会话</summary><pre>{{ comparisonSummary(existingSession) }}</pre></details>
+      <details><summary>服务端最新会话</summary><pre>{{ comparisonSummary(comparison.source.session) }}</pre></details>
+      <details><summary>本地草稿</summary><pre>{{ comparisonSummary(draft) }}</pre></details>
+      <p>认证字段不在此处展示。保留草稿会改用最新远端和库存中的策略，应用前需重新预检并确认。</p>
+      <div class="form-actions">
+        <button class="secondary-button" type="button" :disabled="contextPending || dashboardLoading || applyPending" @click="resolveConflict(false)">采用最新配置</button>
+        <button class="secondary-button" type="button" :disabled="contextPending || dashboardLoading || applyPending" @click="resolveConflict(true)">保留草稿，重新预检</button>
+      </div>
+    </section>
     <div class="session-preview-overlay" role="status" aria-live="polite" aria-atomic="true" :hidden="!previewPending">
       <div class="session-preview-notice"><span class="session-preview-spinner" aria-hidden="true"></span><div><strong>正在预检会话配置</strong><span>等待节点返回检查结果</span></div></div>
     </div>
@@ -541,20 +655,27 @@ onBeforeUnmount(() => {
     <form v-else-if="draft && peer" ref="form" novalidate :aria-busy="applyPending" :inert="applyPending" @submit.prevent="preview(false)">
       <ProtocolWorkflow label="eBGP 配置步骤" :steps="workflowSteps" @select="focusWorkflowStep" />
       <section class="protocol-config-section" data-workflow-section="basics" tabindex="-1" aria-label="eBGP 基础连接">
-      <div class="protocol-section-title"><span>1</span><div><h3>基础连接</h3><p>确认本机与远端，再设置本地连接参数。</p></div></div>
-      <div class="pair-summary"><div><span>本机</span><strong>{{ pairLocal }}</strong></div><i aria-hidden="true"></i><div><span>远端</span><strong>{{ pairRemote }}</strong></div></div>
-      <div class="field" data-field="protocolName" :class="{ 'field-invalid': errorField === 'protocolName' }"><label for="protocolName">BIRD 协议名称（自动，可编辑）</label><input id="protocolName" v-model.trim="draft.protocolName" required pattern="[A-Za-z_][A-Za-z0-9_]*" maxlength="64" autocomplete="off" :aria-invalid="errorField === 'protocolName'"></div>
-      <label class="toggle-row full-width session-enabled-row"><span><strong>启用会话</strong><small>关闭后不生成该会话的 BGP 配置</small></span><input v-model="draft.enabled" type="checkbox"><i aria-hidden="true"></i></label>
-      <div class="field" data-field="localAddress" :class="{ 'field-invalid': errorField === 'localAddress' }"><label for="session-localAddress">本地地址（可选）</label><OptionalTextInput id="session-localAddress" v-model="draft.localAddress" placeholder="自动选择" autocomplete="off" :aria-invalid="errorField === 'localAddress'" /></div>
-      <div class="field" data-field="localAsn" :class="{ 'field-invalid': errorField === 'localAsn' }"><label for="session-localAsn">本地 ASN</label><NullableNumberInput id="session-localAsn" v-model="draft.localAsn" min="1" max="4294967295" required :aria-invalid="errorField === 'localAsn'" /></div>
-      <div class="field" data-field="localPort" :class="{ 'field-invalid': errorField === 'localPort' }"><label for="session-localPort">本地端口</label><NullableNumberInput id="session-localPort" v-model="draft.localPort" min="1" max="65535" required :aria-invalid="errorField === 'localPort'" /></div>
+        <div class="protocol-section-title connection-heading">
+          <span>1</span>
+          <h3>基础连接</h3>
+          <label class="compact-toggle session-enabled-row" title="关闭后不生成该会话的 BGP 配置">
+            <span>启用会话</span>
+            <input v-model="draft.enabled" type="checkbox"><i aria-hidden="true"></i>
+          </label>
+        </div>
+        <p v-if="!draft.enabled" class="protocol-help">当前会话已停用，应用后不会生成此会话的 BGP 配置。</p>
+        <div class="pair-summary"><div><span>本机</span><strong :title="pairLocal">{{ pairLocal }}</strong></div><i aria-hidden="true"></i><div><span>远端</span><strong :title="pairRemote">{{ pairRemote }}</strong></div></div>
+        <div class="session-connection-fields">
+          <div class="field session-connection-field" data-field="protocolName" :class="{ 'field-invalid': errorField === 'protocolName' }"><label for="protocolName">BIRD 协议名称（自动，可编辑）</label><input id="protocolName" v-model.trim="draft.protocolName" required pattern="[A-Za-z_][A-Za-z0-9_]*" maxlength="64" autocomplete="off" :aria-invalid="errorField === 'protocolName'"></div>
+          <div class="field session-connection-field" data-field="localAddress" :class="{ 'field-invalid': errorField === 'localAddress' }"><label for="session-localAddress">本地地址（可选）</label><OptionalTextInput id="session-localAddress" v-model="draft.localAddress" placeholder="自动选择" autocomplete="off" :aria-invalid="errorField === 'localAddress'" /></div>
+          <div class="field" data-field="localAsn" :class="{ 'field-invalid': errorField === 'localAsn' }"><label for="session-localAsn">本地 ASN</label><NullableNumberInput id="session-localAsn" v-model="draft.localAsn" min="1" max="4294967295" required :aria-invalid="errorField === 'localAsn'" /></div>
+          <div class="field" data-field="localPort" :class="{ 'field-invalid': errorField === 'localPort' }"><label for="session-localPort">本地端口</label><NullableNumberInput id="session-localPort" v-model="draft.localPort" min="1" max="65535" required :aria-invalid="errorField === 'localPort'" /></div>
+        </div>
       </section>
 
       <div class="channel-editors protocol-config-section" data-field="channels" data-workflow-section="channels" tabindex="-1" :class="{ 'field-invalid': errorField === 'channels' }">
         <div class="protocol-section-title"><span>2</span><div><h3>地址族与路由策略</h3><p>IPv4 / IPv6 独立配置。导入是从远端接收，导出是向远端发布。</p></div></div>
-        <nav class="afi-tabs" role="tablist" aria-label="BGP Address Family">
-          <button v-for="family in families" :key="family" class="afi-tab" :class="{ active: activeFamily === family, disabled: !draft.channels[family].enabled }" type="button" role="tab" :aria-selected="activeFamily === family" :tabindex="activeFamily === family ? 0 : -1" @click="activeFamily = family">{{ family === "ipv4" ? "IPv4" : "IPv6" }} <span>{{ draft.channels[family].enabled ? "开启" : "关闭" }}</span></button>
-        </nav>
+        <AddressFamilyTabs v-model="activeFamily" id-prefix="ebgp" label="BGP Address Family" :channels="draft.channels" />
         <ChannelEditor
           v-for="family in families"
           :key="family"
@@ -565,6 +686,7 @@ onBeforeUnmount(() => {
           :functions="dashboard?.functions ?? []"
           :filters="dashboard?.filters ?? []"
           :defines="visibleDefines(family)"
+          id-prefix="ebgp"
           :active="activeFamily === family"
           compact-policies
           @open-policy-action="openPolicyAction(family, $event)"
@@ -575,23 +697,38 @@ onBeforeUnmount(() => {
       <section class="protocol-config-section" data-workflow-section="review" tabindex="-1" aria-label="eBGP 变更确认">
       <div class="protocol-section-title"><span>3</span><div><h3>预检与应用</h3><p>影响节点：{{ node?.name }}。预检只检查配置，确认应用后才会部署。</p></div></div>
       <p class="auth-error session-form-error" role="alert" :hidden="!errorMessage">{{ errorMessage }}</p>
-      <p v-if="currentPreview" class="protocol-help" role="status">预检通过 · {{ dirty ? '尚未应用' : '与已保存配置一致' }}</p>
+      <p v-if="currentPreview" class="protocol-help" role="status">预检通过 · {{ dirty || !existingSession ? '尚未应用' : '与已保存配置一致' }}</p>
       <details v-if="currentPreview" class="session-change-summary"><summary>查看待应用配置差异</summary><pre>{{ currentPreview.diff || '配置无变化' }}</pre></details>
       </section>
-      <div class="protocol-action-bar" role="region" aria-label="eBGP 配置操作"><span class="protocol-action-state">{{ dirty ? '有待应用修改' : '与已保存配置一致' }} · {{ currentPreview ? '预检通过' : '应用前将预检' }}</span><div class="form-actions"><button class="secondary-button" type="submit" :disabled="previewPending || applyPending || contextPending || hasConflict || inventoryRevision === null">{{ previewPending ? "正在预检" : "预检配置" }}</button><button class="primary-button" type="button" :disabled="previewPending || applyPending || contextPending || hasConflict || inventoryRevision === null" @click="openApplyDialog">应用会话变更</button></div></div>
-      <div class="form-actions protocol-maintenance-actions"><button class="secondary-button" type="button" :disabled="applyPending" @click="reloadSavedSession">重新加载已保存配置</button></div>
-      <button v-if="existingSession" class="text-danger-button" type="button" :disabled="applyPending" @click="removeSession">移除当前会话</button>
+      <div class="protocol-action-bar" role="region" aria-label="eBGP 配置操作">
+        <span class="protocol-action-state">{{ dirty ? '有待应用修改' : existingSession ? '与已保存配置一致' : '新建会话' }} · {{ currentPreview ? '预检通过' : '应用前将预检' }}</span>
+        <div class="form-actions">
+          <button class="secondary-button" type="submit" :disabled="previewPending || applyPending || contextPending || hasConflict || inventoryRevision === null">{{ previewPending ? "正在预检" : "预检配置" }}</button>
+          <button class="primary-button" type="button" :disabled="previewPending || applyPending || contextPending || hasConflict || inventoryRevision === null" @click="openApplyDialog">应用会话变更</button>
+        </div>
+      </div>
+      <div class="form-actions protocol-maintenance-actions"><button class="secondary-button" type="button" :disabled="applyPending || contextPending || hasConflict" @click="reloadSavedSession">重新加载已保存配置</button></div>
+      <button v-if="existingSession" class="text-danger-button" type="button" :disabled="applyPending || contextPending || hasConflict || inventoryRevision === null" @click="removeSession">移除当前会话</button>
     </form>
   </section>
 
-  <dialog ref="applyDialog" aria-labelledby="applyDialogTitle" @cancel.prevent="closeApplyDialog">
+  <dialog ref="applyDialog" class="editor-dialog form-dialog session-apply-dialog" aria-labelledby="applyDialogTitle" @cancel.prevent="closeApplyDialog">
     <form method="dialog" @submit.prevent="applySession">
-      <div class="dialog-head"><span class="dialog-icon">⇄</span><div><p class="eyebrow">节点部署</p><h2 id="applyDialogTitle">应用节点会话配置</h2></div></div>
-      <div class="dialog-route"><span>{{ pairLocal }}</span><i></i><span>{{ peer?.name ?? "远端" }} · AS{{ peer?.asn ?? "-" }}</span></div>
-      <p class="dialog-note">将合并此节点的全部已启用会话，重新预检后更新该节点。仅应用当前已预检草稿。</p>
-      <details v-if="currentPreview" class="session-apply-diff"><summary>查看配置差异</summary><pre>{{ currentPreview.diff || '配置无变化' }}</pre></details>
-      <div class="dialog-actions"><button class="secondary-button" type="button" @click="closeApplyDialog">取消</button><button class="primary-button" type="submit">确认应用</button></div>
+      <FormHeader title-id="applyDialogTitle" title="应用节点会话配置" icon="transfer" :busy="applyPending" @close="closeApplyDialog">
+        eBGP · 仅应用当前已预检草稿
+      </FormHeader>
+      <div class="form-body">
+        <div class="session-target">
+          <span>{{ node?.name }} · {{ node?.id }}</span>
+          <code>{{ currentPreview?.session.protocolName }}</code>
+        </div>
+        <div class="dialog-route"><span>{{ pairLocal }}</span><i></i><span>{{ peer?.name ?? "远端" }} · {{ pairRemote }}</span></div>
+        <p class="dialog-note">将合并此节点的全部已启用会话，重新预检后更新该节点。</p>
+        <details v-if="currentPreview" class="session-apply-diff"><summary>查看配置差异</summary><pre>{{ currentPreview.diff || '配置无变化' }}</pre></details>
+      </div>
+      <div class="dialog-actions form-footer"><button class="secondary-button" type="button" @click="closeApplyDialog">取消</button><button class="primary-button" type="submit" :disabled="!currentPreview || applyPending">确认应用</button></div>
     </form>
   </dialog>
-  <PolicyActionDialog ref="policyActionDialog" :local-asn="draft?.localAsn ?? null" @saved="insertPolicyFunction" />
+  <PolicyActionDialog ref="policyActionDialog" :local-asn="draft?.localAsn ?? null" :inventory-revision="inventoryRevision" :conflict="hasConflict"
+    @conflict="stateConflict = true" @saved="insertPolicyFunction" />
 </template>

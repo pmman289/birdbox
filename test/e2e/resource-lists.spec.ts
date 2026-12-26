@@ -1,7 +1,8 @@
+import { reviewHeaders, deploymentReport } from "./review-fixtures";
 import { expect, test, type Page } from '@playwright/test';
 test.afterEach(async ({ page }) => { await page.unrouteAll({ behavior: 'ignoreErrors' }); await page.request.post('/api/auth/logout'); });
 
-async function fixture(page: Page, staticCount = 47, withReferences = false) {
+async function fixture(page: Page, staticCount = 47, withReferences = false, agentCount = 25) {
  const statics = Array.from({ length: staticCount }, (_, offset) => {
   const i = offset + 1, family = i % 2 ? 'ipv4' : 'ipv6';
   return { id: `list_static_${i}`, nodeId: i <= 30 ? 'local' : 'edge', name: `list_static_${i}`, label: `业务路由 ${String(i).padStart(2, '0')}`, family, defineId: null, action: null, routeActions: {}, routeFilters: {}, import: 'all', export: 'none', raw: '', enabled: i % 3 !== 0, importPolicy: { mode: 'form', formAction: 'all', steps: [], filterId: null }, table: { name: family === 'ipv4' ? 'master4' : 'master6', source: 'existing' }, routes: [{ id: `r${i}`, prefix: family === 'ipv4' ? `198.18.${i}.0/24` : `2001:db8:${i}::/48`, type: 'blackhole', nextHops: [], recursiveVia: null, enabled: true, filter: { operations: [], custom: '' } }] };
@@ -19,7 +20,7 @@ async function fixture(page: Page, staticCount = 47, withReferences = false) {
   snapshot ??= route.fetch().then(response => response.json());
   const data = structuredClone(await snapshot);
   data.inventoryRevision = revision;
-  const agents = Array.from({ length: 25 }, (_, i) => ({ ...data.inventory.nodes[0], id: `list_agent_${i + 1}`, name: `Agent ${String(i + 1).padStart(2, '0')}`, transport: 'agent', routerId: `192.0.2.${i + 40}` }));
+  const agents = Array.from({ length: agentCount }, (_, i) => ({ ...data.inventory.nodes[0], id: `list_agent_${i + 1}`, name: `Agent ${String(i + 1).padStart(2, '0')}`, transport: 'agent', routerId: `192.0.2.${i + 40}` }));
   data.inventory.nodes.push(...agents); data.inventory.staticProtocols = statics; data.staticProtocols = statics; data.inventory.defines = defines;
   if (withReferences) {
     data.inventory.functions.push({ id: 'fn_ref', name: 'fn_ref', label: '引用测试', source: 'function fn_ref() { return true; }', enabled: true, nodeIds: null });
@@ -36,22 +37,24 @@ async function fixture(page: Page, staticCount = 47, withReferences = false) {
   if (body.inventoryRevision !== revision) return route.fulfill({ status: 409, json: { code: 'STATE_CONFLICT', error: '库存已变化' } });
   revision++;
   const index = defines.findIndex(d => d.id === id), target = index + (body.direction === 'down' ? 1 : -1); [defines[index], defines[target]] = [defines[target]!, defines[index]!];
-  await route.fulfill({ json: {} });
+  await route.fulfill({ json: { resource: defines[target], inventoryRevision: revision, inventory: { defines }, deployment: deploymentReport() } });
  });
  await page.route(/\/api\/statics(?:[/?].*)?$/, async route => {
   const url = new URL(route.request().url()), method = route.request().method();
-  if (url.pathname.endsWith('/preview')) { const body = route.request().postDataJSON(); return route.fulfill({ json: { valid: true, previewId: 'list-preview', inventoryRevision: 1, resource: { ...body, id: body.id ?? 'new_static' }, configs: [{ nodeId: 'local', config: `protocol static ${body.name} { ipv4; }`, diff: '+ route', validation: { ok: true, stdout: 'Syntax OK', stderr: '' } }] } }); }
+  if (url.pathname.endsWith('/preview')) { const body = route.request().postDataJSON(); return route.fulfill({ headers: reviewHeaders(route), json: { valid: true, previewId: 'list-preview', candidateHash: 'reviewed-static', inventoryRevision: revision, resource: { ...body, id: body.id ?? 'new_static' }, configs: [{ nodeId: body.nodeId, config: `protocol static ${body.name} { ipv4; }`, diff: '+ route', validation: { ok: true, stdout: 'Syntax OK', stderr: '' } }] } }); }
   const id = url.pathname.split('/').at(-1);
-  if (method === 'DELETE') { statics.splice(statics.findIndex(s => s.id === id), 1); return route.fulfill({ json: {} }); }
+  if (method === 'DELETE') { statics.splice(statics.findIndex(s => s.id === id), 1); return route.fulfill({ json: { inventoryRevision: ++revision, inventory: { staticProtocols: statics }, deployment: deploymentReport() } }); }
   const body = route.request().postDataJSON(); writes.push(body);
   if (method === 'PUT') { const index = statics.findIndex(s => s.id === id); statics[index] = { ...statics[index], ...body }; }
   else statics.push({ ...body, id: 'new_static' });
-  await route.fulfill({ json: { resource: method === 'PUT' ? statics.find(s => s.id === id) : statics.at(-1), deployment: { applied: true, nodeIds: ['local'] } } });
+  await route.fulfill({ json: { inventoryRevision: ++revision, inventory: { staticProtocols: statics }, resource: method === 'PUT' ? statics.find(s => s.id === id) : statics.at(-1), deployment: deploymentReport() } });
  });
  await page.goto('/'); const title = page.locator('#authTitle'); await expect(title).toHaveText(/^(设置管理密码|登录 Birdbox)$/);
  await page.locator('#authPassword').fill('playwright-admin-password'); if (await title.textContent() === '设置管理密码') await page.locator('#authConfirmation').fill('playwright-admin-password'); await page.locator('#authSubmitButton').click(); await expect(page.locator('#appMain')).toBeVisible(); await page.locator('#resourceWorkspaceTab').click();
  return { statics, defines, moves, writes, errors, moveElsewhere() {
-   [defines[10], defines[11]] = [defines[11], defines[10]];
+   const adjacent = defines.slice(10, 12);
+   expect(adjacent).toHaveLength(2);
+   defines.splice(10, 2, ...adjacent.reverse());
    revision++;
  } };
 }
@@ -131,6 +134,20 @@ for (const width of [375, 390, 430]) test(`resource filters, long tables and pag
  expect(h.errors).toEqual([]);
 });
 
+const upgradeTime = "2026-12-26T11:00:00Z";
+function runningUpgrade(id: string, ids: string[]) {
+  return {
+    id, status: "running", targetVersion: "new", createdAt: upgradeTime, startedAt: upgradeTime,
+    currentNodeId: ids[0], finishedAt: null, items: ids.map((nodeId, index) => ({
+      nodeId, targetVersion: "new", runningVersion: null, verifyUntil: null, error: null,
+      startedAt: index === 0 ? upgradeTime : null, finishedAt: null, status: index === 0 ? "running" : "pending",
+    })),
+  };
+}
+function upgradeReceipt(nodeId: string) {
+  return { nodeId, taskId: "upgrade_" + nodeId, ok: true, stdout: "", stderr: "", targetVersion: "new", stage: "replaced" };
+}
+
 test('batch Agent upgrade survives dialog close, restores completed status and fits mobile width', async ({ page }) => {
  const h = await fixture(page);
  const agentIds = Array.from({ length: 25 }, (_, i) => `list_agent_${i + 1}`);
@@ -141,11 +158,14 @@ test('batch Agent upgrade survives dialog close, restores completed status and f
   if (route.request().method() === 'POST') {
    const body = route.request().postDataJSON();
    const ids = body.nodes.map((item: any) => item.nodeId);
-   currentJob = { id: 'batch-test', status: 'running', createdAt: new Date().toISOString(), startedAt: new Date().toISOString(), finishedAt: null, currentNodeId: ids[0], items: ids.map((nodeId: string, index: number) => ({ nodeId, status: index === 0 ? 'running' : 'pending', startedAt: index === 0 ? new Date().toISOString() : null, finishedAt: null, error: null })) };
+   currentJob = runningUpgrade('batch-test', ids);
    return route.fulfill({ status: 202, json: { job: currentJob } });
   }
   if (completeJob && currentJob) {
-   currentJob = { ...currentJob, status: 'completed', currentNodeId: null, finishedAt: new Date().toISOString(), items: currentJob.items.map((item: any, index: number) => index === 0 ? { ...item, status: 'success', finishedAt: new Date().toISOString() } : index === 1 ? { ...item, status: 'skipped', error: '已是最新版本 0.38.0-alpha.16', finishedAt: new Date().toISOString() } : { ...item, status: 'skipped', error: 'Agent 当前未连接', finishedAt: new Date().toISOString() }) };
+   currentJob = { ...currentJob, status: 'completed', currentNodeId: null, finishedAt: upgradeTime,
+     items: currentJob.items.map((item: any, index: number) => index === 0
+       ? { ...item, status: 'success', runningVersion: 'new', result: upgradeReceipt(item.nodeId), finishedAt: upgradeTime }
+       : { ...item, status: 'skipped', error: index === 1 ? '已是最新版本 new' : 'Agent 当前未连接', finishedAt: upgradeTime }) };
   }
   return route.fulfill({ json: { job: currentJob } });
  });
@@ -170,10 +190,9 @@ test("batch Agent dialog separates overlapping selections and stops following a 
   const nodeId = "list_agent_1";
   const starts: string[][] = [];
   let reads = 0;
-  const completed = {
-    id: "previous", status: "completed", currentNodeId: null,
-    items: [nodeId, "list_agent_2"].map(id => ({ nodeId: id, status: "failed", error: "unrelated job" })),
-  };
+  const old = runningUpgrade("previous", [nodeId, "list_agent_2"]);
+  const completed = { ...old, status: "completed", currentNodeId: null, finishedAt: upgradeTime,
+    items: old.items.map(item => ({ ...item, startedAt: upgradeTime, finishedAt: upgradeTime, status: "failed", error: "unrelated job" })) };
   await page.route("**/api/agent/status", route => route.fulfill({
     json: { agents: [{ nodeId, connected: true, architecture: "mips64el", agentVersion: "old" }] },
   }));
@@ -181,9 +200,7 @@ test("batch Agent dialog separates overlapping selections and stops following a 
     if (route.request().method() === "POST") {
       const body = route.request().postDataJSON() as { nodes: { nodeId: string }[] };
       starts.push(body.nodes.map(node => node.nodeId));
-      return route.fulfill({ status: 202, json: { job: {
-        id: "mine", status: "running", currentNodeId: nodeId, items: [{ nodeId, status: "running" }],
-      } } });
+      return route.fulfill({ status: 202, json: { job: runningUpgrade("mine", [nodeId]) } });
     }
     reads++;
     return route.fulfill({ json: { job: completed } });
@@ -206,6 +223,52 @@ test("batch Agent dialog separates overlapping selections and stops following a 
   expect(h.errors).toEqual([]);
 });
 
+test("cross-page Agent selection above one hundred requires a smaller batch", async ({ page }) => {
+  await fixture(page, 47, false, 101);
+  await page.getByRole("button", { name: "选择全部筛选结果（101 个 Agent）", exact: true }).click();
+  await expect(page.getByText("每批最多 100 个 Agent", { exact: false })).toBeVisible();
+  const start = page.getByRole("button", { name: "批量升级 Agent", exact: true });
+  await expect(start).toBeDisabled();
+  await page.locator("#managementNodeRows input[type=checkbox]").first().uncheck();
+  await expect(start).toBeEnabled();
+});
+
+for (const lost of [true, false]) test(`batch refresh after ${lost ? "lost POST" : "409"} never accepts an old completion or a wrong terminal item`, async ({ page }) => {
+  await fixture(page);
+  const nodeId = "list_agent_1";
+  const initial = runningUpgrade("prior", [nodeId]);
+  const done = { ...initial, status: "completed", finishedAt: upgradeTime, currentNodeId: null, items: [
+    { ...initial.items[0]!, status: "success", finishedAt: upgradeTime, result: upgradeReceipt(nodeId), runningVersion: "new" },
+  ] };
+  let writes = 0;
+  let reads = 0;
+  await page.route("**/api/agent/status", route => route.fulfill({ json: { agents: [{ nodeId, connected: true, agentVersion: "old" }] } }));
+  await page.route("**/api/agent/upgrades/batch", route => {
+    if (route.request().method() === "POST") {
+      writes++;
+      return lost ? route.abort("failed") : route.fulfill({ status: 409, json: { code: "BATCH_UPGRADE_RUNNING", error: "任务进行中" } });
+    }
+    reads++;
+    if (reads === 1) return route.fulfill({ json: { job: done } });
+    if (reads === 2) return route.fulfill({ json: { job: { ...done, id: "next", items: [{ ...done.items[0]!, runningVersion: "old" }] } } });
+    return route.fulfill({ json: { job: done } });
+  });
+  await page.locator("#managementNodeRows tr").filter({ hasText: "Agent 01" }).getByRole("checkbox").check();
+  await page.getByRole("button", { name: "批量升级 Agent", exact: true }).click();
+  const dialog = page.getByRole("dialog", { name: "批量升级 Agent" });
+  await dialog.getByRole("button", { name: "再次批量升级" }).click();
+  const refresh = dialog.getByRole("button", { name: "刷新状态" });
+  await expect(refresh).toBeEnabled();
+  await expect(dialog).not.toContainText("成功 1");
+  await refresh.click();
+  await expect(dialog).toContainText("任务记录不完整");
+  await refresh.click();
+  await expect(dialog).toContainText("本次提交结果待核实");
+  await expect(dialog).not.toContainText("成功 1");
+  await expect(dialog.getByRole("button", { name: "开始批量升级" })).toBeEnabled();
+  expect(writes).toBe(1);
+});
+
 test("closing a loading batch dialog cannot start background status polls from a late read", async ({ page }) => {
   const h = await fixture(page);
   let reads = 0;
@@ -215,9 +278,7 @@ test("closing a loading batch dialog cannot start background status polls from a
   await page.route("**/api/agent/upgrades/batch", async route => {
     reads++;
     await held;
-    await route.fulfill({ json: { job: {
-      id: "previous", status: "running", currentNodeId: "list_agent_1", items: [{ nodeId: "list_agent_1", status: "running" }],
-    } } });
+    await route.fulfill({ json: { job: runningUpgrade("previous", ["list_agent_1"]) } });
   });
   await page.locator("#managementNodeRows tr").filter({ hasText: "Agent 01" }).getByRole("checkbox").check();
   const open = page.getByRole("button", { name: "批量升级 Agent", exact: true });
@@ -237,4 +298,32 @@ test("closing a loading batch dialog cannot start background status polls from a
   await expect(dialog).toContainText("升级中");
   await dialog.getByRole("button", { name: "关闭，后台继续" }).click();
   expect(h.errors).toEqual([]);
+});
+
+test('keyboard directory clears one filter at a time and reviews selected Agents across pages', async ({ page }) => {
+  const h = await fixture(page);
+  await page.locator('#resourceNodesTab').focus();
+  await page.keyboard.press('ArrowDown');
+  await expect(page.locator('#resourcePeersTab')).toBeFocused();
+  await page.keyboard.press('ArrowRight');
+  await page.keyboard.press('ArrowRight');
+  await expect(page.locator('#resourceStaticsTab')).toBeFocused();
+  await page.locator('#resourceFamilyFilter').selectOption('ipv6');
+  await page.locator('#resourceStatusFilter').selectOption('disabled');
+  await page.getByRole('button', { name: '清除地址族筛选 IPv6', exact: true }).click();
+  await expect(page.locator('#resourceFamilyFilter')).toBeFocused();
+  await expect(page.locator('#resourceFamilyFilter')).toHaveValue('');
+  await expect(page.locator('#resourceStatusFilter')).toHaveValue('disabled');
+  await page.locator('#resourceNodesTab').click();
+  await page.locator('#managementNodeRows input[type=checkbox]').first().check();
+  await page.getByRole('button', { name: '下一页', exact: true }).click();
+  await page.locator('#managementNodeRows input[type=checkbox]').first().check();
+  await page.getByRole('button', { name: '仅看已选', exact: true }).click();
+  await expect(page.locator('#managementNodeRows > tr')).toHaveCount(2);
+  await expect(page.locator('#managementNodeRows input:checked')).toHaveCount(2);
+  await page.getByRole('button', { name: '清除选择', exact: true }).click();
+  await expect(page.locator('#managementNodeRows > tr')).toHaveCount(20);
+  await expect(page.getByRole('button', { name: '批量升级 Agent', exact: true })).toBeDisabled();
+  expect(h.errors).toEqual([]);
+  expect(h.writes).toHaveLength(0);
 });

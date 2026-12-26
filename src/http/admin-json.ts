@@ -43,3 +43,8 @@ export function readSignal(reply: FastifyReply): AbortSignal {
 export function readCancelled(reply: FastifyReply): boolean {
   return responseSignals.get(reply)?.aborted === true;
 }
+
+export function validId(value: unknown): string {
+  if (typeof value !== "string" || !/^[A-Za-z_][A-Za-z0-9_]*$/.test(value)) fail(404, "接口不存在");
+  return value;
+}

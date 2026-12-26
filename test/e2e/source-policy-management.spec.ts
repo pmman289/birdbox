@@ -1,3 +1,4 @@
+import { reviewHeaders } from "./review-fixtures";
 import { expect, test, type Page } from '@playwright/test';
 
 test.afterEach(async ({ page }) => {
@@ -8,37 +9,48 @@ async function fixture(page: Page) {
  let revision = 1, fail = false, failPreflight = false;
  const writes: any[] = [], errors: string[] = [];
  page.on('pageerror', error => errors.push(error.message));
- const plan = (candidate: any) => ({ operation: 'reconcile', resourceId: candidate.id, resourceLabel: candidate.label, nodeId: 'local', nodeName: 'E2E Router', platform: 'linux', birdConfig: 'protocol static SERVER_CANDIDATE {}', rules: [], removeRules: [], gatewayRules: [], removeGatewayRules: [], managedRules: [], removeManagedRules: [], applyScript: null, cleanupScript: '', systemdUnit: null, systemdInstallScript: null, instructions: [], management: 'agent', upgradeRequired: false, warning: null });
+ const scopeNodes = [{ id: 'local', name: 'E2E Router', transport: 'agent' }, { id: 'edge', name: 'Edge Router', transport: 'agent' }];
+ const deployment = { applied: true, nodeIds: ['local'], nodes: [scopeNodes[0]], sessions: [] };
+ const plan = (candidate: any, operation: string, node = scopeNodes[0]!) => ({ operation, resourceId: candidate.id, resourceLabel: candidate.label, nodeId: node.id, nodeName: node.name, platform: 'linux', birdConfig: 'protocol static SERVER_CANDIDATE {}', rules: [], removeRules: [], gatewayRules: [], removeGatewayRules: [], managedRules: [], removeManagedRules: [], applyScript: null, cleanupScript: '', systemdUnit: null, systemdInstallScript: null, instructions: [], management: 'agent', upgradeRequired: false, warning: null });
  const runtime = () => ({ resourceId: resource.id, nodes: resource.nodeIds.map((nodeId: string) => ({ nodeId, lastCheckedAt: '2026-10-19T00:00:00Z', rules: { expected: 2, installed: nodeId === 'edge' ? null : 2, missing: [], unexpected: [], persistence: nodeId === 'edge' ? 'unknown' : 'ready', error: nodeId === 'edge' ? '节点离线' : null, raw: '[]' }, groups: resource.groups.map((g: any) => ({ groupId: g.id, egressAddress: g.egressAddress, table: `bb_${g.id}`, kernelTable: g.kernelTable, skipped: false, protocols: [{ name: `static_${g.id}`, kind: 'Static', state: nodeId === 'edge' ? 'error' : 'up', raw: 'Native protocol detail', error: nodeId === 'edge' ? '节点离线' : null }], kernelRoutes: nodeId === 'edge' ? [] : [{ prefix: 'default', gateway: g.egressAddress, interface: 'eth1', type: 'unicast', raw: JSON.stringify({ gateway: g.egressAddress }) }], routesTruncated: false, routeError: nodeId === 'edge' ? '节点离线' : null })) })) });
  await page.route('**/api/source-policies/*/runtime', route => route.fulfill({ json: runtime() }));
  await page.route('**/api/source-policies/*/routes?*', route => {
   const params = new URL(route.request().url()).searchParams, groupId = params.get('groupId');
   return route.fulfill({ json: { resourceId: resource.id, nodeId: params.get('nodeId'), family: 'ipv4', table: `bb_${groupId}`, routes: [{ prefix: groupId === 'gateway_second' ? '198.18.222.0/24' : '198.18.111.0/24', summary: 'blackhole', details: `group=${groupId} target=${params.get('target')}` }], truncated: false, limit: 200 } });
  });
- await page.route('**/api/dashboard**', async route => { const response = await route.fetch(); const data = await response.json(); data.inventory.sourcePolicies = resource ? [resource] : []; await route.fulfill({ response, json: data }); });
- await page.route('**/api/source-policies/editor-context*', route => route.fulfill({ json: { inventoryRevision: revision, resource: new URL(route.request().url()).searchParams.has('id') ? resource : null } }));
+ await page.route('**/api/source-policy-tasks', route => route.fulfill({ json: { inventoryRevision: revision, tasks: [] } }));
+ await page.route('**/api/dashboard**', async route => { const response = await route.fetch(); const data = await response.json(); data.inventoryRevision = revision; data.inventory.sourcePolicies = resource ? [resource] : []; await route.fulfill({ response, json: data }); });
+ await page.route('**/api/source-policies/editor-context*', route => route.fulfill({ json: { inventoryRevision: revision, scopeNodes, resource: new URL(route.request().url()).searchParams.has('id') ? resource : null } }));
  await page.route('**/api/source-policies/preview', async route => {
   const body = route.request().postDataJSON();
-  if (body.inventoryRevision !== revision) return route.fulfill({ status: 409, json: { code: 'STATE_CONFLICT', error: '库存已变化，草稿保留' } });
+  if (body.inventoryRevision !== revision) return route.fulfill({ headers: reviewHeaders(route), status: 409, json: { code: 'STATE_CONFLICT', error: '库存已变化，草稿保留' } });
   const candidate = { ...body, id: body.id ?? 'new_mapping', rulePriorityBase: 12048, groups: body.groups.map((g: any) => ({ ...g, id: g.id ?? 'new_gateway', kernelTable: g.kernelTable ?? 50100, ruleSlot: 0 })) };
   const { mode: _mode, inventoryRevision: _revision, ...normalized } = candidate;
+  const affected = scopeNodes.filter(node => !body.nodeIds || body.nodeIds.includes(node.id) || resource?.nodeIds.includes(node.id));
+  const manualPlans = affected.map(node => plan(normalized, body.id ? 'update' : 'create', node));
+  const before = resource?.groups[0].sources[0], after = normalized.groups[0].sources[0];
+  const rule = (source: string) => ({ kind: 'source', source, destination: null, priority: 12048, table: 50100, groupId: 'gateway_demo', egressAddress: '192.0.2.100' });
+  const ruleChanges = manualPlans.map(({ resourceId, nodeId, nodeName, management }) => ({
+    resourceId, nodeId, nodeName, management,
+    removeRules: before && before !== after ? [rule(before)] : [], addRules: before !== after ? [rule(after)] : [],
+  }));
   if (body.mode !== 'plan' && failPreflight) {
    failPreflight = false;
-   return route.fulfill({ json: { resource: normalized, inventoryRevision: revision, manualPlans: [plan(normalized)], valid: false, configs: [
+   return route.fulfill({ headers: reviewHeaders(route), json: { resource: normalized, inventoryRevision: revision, manualPlans, ruleChanges, valid: false, configs: [
     { nodeId: 'local', config: 'candidate', diff: '+ candidate', validation: { ok: true, stdout: '', stderr: '' } },
     { nodeId: 'edge', config: 'candidate', diff: '+ candidate', validation: { ok: false, stdout: '', stderr: '节点预检超时，未应用配置' } },
    ] } });
   }
-  return route.fulfill({ json: { resource: normalized, manualPlans: [plan(normalized)], inventoryRevision: revision, ...(body.mode === 'plan' ? {} : { valid: true, previewId: 'source_preflight', candidateHash: 'hash', configs: [{ nodeId: 'local', config: 'SERVER_GENERATED', diff: '+ SERVER_GENERATED', validation: { ok: true, stdout: '', stderr: '' } }] }) } });
+  return route.fulfill({ headers: reviewHeaders(route), json: { resource: normalized, manualPlans, ruleChanges, inventoryRevision: revision, ...(body.mode === 'plan' ? {} : { valid: true, previewId: 'source_preflight', candidateHash: 'hash', configs: [{ nodeId: 'local', config: 'SERVER_GENERATED', diff: '+ SERVER_GENERATED', validation: { ok: true, stdout: '', stderr: '' } }] }) } });
  });
  await page.route(/\/api\/source-policies(?:\/[^/?]+)?$/, async route => {
   const path = new URL(route.request().url()).pathname; if (path.endsWith('/preview') || path.endsWith('/editor-context')) return route.fallback();
   const body = route.request().postDataJSON(); writes.push({ method: route.request().method(), body });
   if (fail) { fail = false; revision++; resource.label = '服务端最新出口'; return route.fulfill({ status: 409, json: { code: 'STATE_CONFLICT', error: '版本冲突，草稿保留' } }); }
-  if (route.request().method() === 'DELETE') { const deleted = resource; resource = null; revision++; return route.fulfill({ json: { manualPlans: [plan(deleted)], inventoryRevision: revision } }); }
+  if (route.request().method() === 'DELETE') { const deleted = resource; resource = null; revision++; return route.fulfill({ json: { manualPlans: [plan(deleted, 'delete')], manualTasks: [], inventoryRevision: revision, deployment, inventory: { sourcePolicies: [] } } }); }
   const { mode: _mode, inventoryRevision: _revision, previewId: _preview, candidateHash: _hash, ...normalized } = body;
   resource = normalized; revision++;
-  return route.fulfill({ json: { resource, manualPlans: [plan(resource)], inventoryRevision: revision, deployment: { applied: true, nodeIds: ['local'] } } });
+  return route.fulfill({ json: { resource, manualPlans: [plan(resource, route.request().method() === 'POST' ? 'create' : 'update')], manualTasks: [], inventoryRevision: revision, deployment, inventory: { sourcePolicies: [resource] } } });
  });
  await page.goto('/'); await expect(page.locator('#authTitle')).toHaveText(/^(设置管理密码|登录 Birdbox)$/);
  await page.locator('#authPassword').fill('playwright-admin-password'); if (await page.locator('#authTitle').textContent() === '设置管理密码') await page.locator('#authConfirmation').fill('playwright-admin-password');
@@ -56,6 +68,12 @@ test('source policy preview stays readonly, protects edits and applies the revie
  page.once('dialog', d => d.dismiss()); await page.getByRole('button', { name: '关闭', exact: true }).click(); await expect(page.locator('#sourcePolicyDialog')).toBeVisible();
  await page.getByRole('button', { name: '预检并查看变更', exact: true }).click(); await expect(page.locator('#sourcePolicyPreflight')).toBeVisible();
  expect(h.writes).toHaveLength(0); await expect(page.locator('#sourcePolicyPreflight')).toContainText('预检通过');
+ const changes = page.getByRole('region', { name: '系统规则变更' });
+ await expect(changes.getByRole('region', { name: '移除规则' })).toContainText('198.18.100.0/24');
+ await expect(changes.getByRole('region', { name: '新增规则' })).toContainText('198.18.101.0/24');
+ await expect(changes).toContainText('优先级 12048');
+ await expect(changes).toContainText('路由表 50100');
+ await expect(changes).toContainText('Agent 自动下发');
  await page.locator('#sourcePolicyLabel').fill('更新业务出口'); await expect(page.locator('#sourcePolicyPreflight')).toHaveCount(0);
  await page.getByRole('button', { name: '预检并查看变更', exact: true }).click(); await expect(page.locator('#sourcePolicyPreflight')).toBeVisible();
  page.on('dialog', d => d.accept()); await page.getByRole('button', { name: '确认应用', exact: true }).click();
@@ -127,6 +145,26 @@ test('source policy runtime discards route responses for a previously selected g
   await expect(page.locator('#sourcePolicyRuntimeDialog')).not.toContainText('STALE_ROUTE'); expect(h.writes).toHaveLength(0); expect(h.errors).toEqual([]);
  } finally { release(); }
 });
+test('explicit source policy preflight supersedes a pending background plan without writing', async ({ page }) => {
+ const h = await fixture(page); await edit(page);
+ let release!: () => void;
+ const held = new Promise<void>(resolve => { release = resolve; });
+ let checks = 0;
+ await page.route('**/api/source-policies/preview', async route => {
+  if (route.request().postDataJSON().mode === 'plan') await held;
+  else checks++;
+  await route.fallback();
+ });
+ try {
+  const plan = page.waitForRequest(r => r.url().endsWith('/api/source-policies/preview') && r.postDataJSON()?.mode === 'plan');
+  await page.locator('#sourcePolicySource0_0').fill('198.18.109.0/24');
+  await plan;
+  await page.getByRole('button', { name: '预检并查看变更', exact: true }).click();
+  await expect(page.locator('#sourcePolicyPreflight')).toContainText('预检通过');
+  expect(checks).toBe(1);
+  expect(h.writes).toHaveLength(0);
+ } finally { release(); }
+});
 test('source policy isolates failed nodes and discards obsolete preflight when the source CIDRs change', async ({ page }) => {
  const h = await fixture(page); await edit(page); h.failPreflight();
  await page.getByRole('button', { name: '预检并查看变更', exact: true }).click();
@@ -136,7 +174,7 @@ test('source policy isolates failed nodes and discards obsolete preflight when t
  let release!: () => void; const barrier = new Promise<void>(r => { release = r; });
  await page.route('**/api/source-policies/preview', async route => {
   if (route.request().postDataJSON().mode === 'plan') return route.fallback();
-  await barrier; await route.fulfill({ json: { valid: true, configs: [{ nodeId: 'local', config: 'STALE_RESPONSE' }] } });
+  await barrier; await route.fulfill({ headers: reviewHeaders(route), json: { valid: true, configs: [{ nodeId: 'local', config: 'STALE_RESPONSE' }] } });
  });
  try {
   const started = page.waitForRequest(r => r.url().endsWith('/api/source-policies/preview') && r.postDataJSON()?.mode !== 'plan');

@@ -18,14 +18,21 @@ import type {
   OspfVersion,
 } from "./inventory.js";
 import type { DefineReference } from "./define-references.js";
+import type { SourcePolicyRuleChange, SourcePolicyTask } from "./source-policy-tasks.js";
+export type * from "./source-policy-tasks.js";
+
+/** Nodes from the very same inventory read as the saved resource. */
+export type EditorScopeNode = Pick<ManagedNode, "id" | "name" | "transport"> & Partial<Pick<ManagedNode, "routerId">>;
+
 
 export type SystemProtocolKind = "directs" | "kernels";
 export interface RpkiEditorContext {
+  scopeNodes: EditorScopeNode[];
   inventoryRevision: number | null;
   resource: RpkiSource | null;
   references: Array<{ kind: Exclude<DefineReference["kind"], "sourcePolicies">; id: string; label: string; symbols: string[] }>;
 }
-export interface RpkiPreviewResponse extends RpkiEditorContext {
+export interface RpkiPreviewResponse extends Omit<RpkiEditorContext, "scopeNodes"> {
   valid: boolean;
   previewId: string;
   candidateHash: string;
@@ -47,10 +54,11 @@ export interface RpkiRoaResponse {
   truncated: boolean; limit: number;
 }
 export interface SystemProtocolEditorContext {
+  scopeNodes: EditorScopeNode[];
   inventoryRevision: number | null;
   resource: DirectProtocol | KernelProtocol | null;
 }
-export interface SystemProtocolPreviewResponse extends SystemProtocolEditorContext {
+export interface SystemProtocolPreviewResponse extends Omit<SystemProtocolEditorContext, "scopeNodes"> {
   valid: boolean;
   previewId: string;
   candidateHash: string;
@@ -75,6 +83,7 @@ export interface SystemProtocolRuntimeResponse {
 }
 
 export interface PolicyResourceEditorContext {
+  scopeNodes: EditorScopeNode[];
   inventoryRevision: number | null;
   resource: PolicyDefine | PolicyFunction | PolicyFilter | null;
   references: DefineReference[];
@@ -83,7 +92,7 @@ export interface DefineEditorContext extends PolicyResourceEditorContext {
   resource: PolicyDefine | null;
 }
 
-export interface PolicyResourcePreviewResponse extends PolicyResourceEditorContext {
+export interface PolicyResourcePreviewResponse extends Omit<PolicyResourceEditorContext, "scopeNodes"> {
   valid: boolean;
   previewId: string;
   candidateHash: string;
@@ -192,7 +201,14 @@ export interface DashboardPeer extends Peer {
   protocol: ProtocolRuntime | null;
 }
 
+export interface NodeHealthResponse {
+  inventoryRevision: number | null;
+  nodeStatuses: NodeHealthSummary[];
+}
+
 export interface DashboardResponse {
+  /** Omitted for a complete response. The console requests the selected node first. */
+  healthScope?: "selected";
   /** Revision at the last complete inventory load. Runtime refreshes do not advance it. */
   inventoryRevision: number | null;
   inventory: Inventory;
@@ -218,6 +234,7 @@ export interface DashboardResponse {
 }
 
 export interface DashboardRuntimeResponse {
+  inventoryRevision?: number | null;
   nodeId: string;
   runtime: NodeRuntime;
   sessions: BgpSession[];
@@ -324,6 +341,8 @@ export interface OspfRuntimeResponse {
 
 export interface SessionEditorContext {
   inventoryRevision: number | null;
+  /** Remote endpoint from the same inventory read. Older controllers omit it. */
+  peer?: Peer;
   session: BgpSession | null;
   /** Omitted for normal reads, null when the preview is no longer available. */
   matchesPreview?: boolean | null;
@@ -345,6 +364,8 @@ export interface SessionPreviewResponse {
 }
 
 export interface SessionApplyResponse {
+  inventoryRevision: number;
+  deployment: DeploymentReport;
   applied: true;
   enabled: boolean;
   established: boolean;
@@ -357,11 +378,15 @@ export interface SessionApplyResponse {
 }
 
 export interface SessionDeleteResponse {
+  inventoryRevision: number;
+  deployment: DeploymentReport;
   inventory: Inventory;
   events: ChangeEvent[];
 }
 
 export interface ResourceMutationResponse<Resource> {
+  /** Revision of the committed inventory, when returned by this controller. */
+  inventoryRevision?: number | null;
   resource: Resource;
   inventory: Inventory;
   deployment: DeploymentReport;
@@ -392,7 +417,7 @@ export interface SourcePolicyManualPlan {
   removeRules: SourcePolicyRuleInstruction[];
   gatewayRules: SourcePolicyRuleInstruction[];
   removeGatewayRules: SourcePolicyRuleInstruction[];
-  /** Complete node-level rule set used by generated scripts and Agent reconcile. */
+  /** Agent plans report the full node rule set. Manual plans include this resource and its gateway dependencies. */
   managedRules: SourcePolicyRuleInstruction[];
   removeManagedRules: SourcePolicyRuleInstruction[];
   applyScript: string | null;
@@ -409,16 +434,19 @@ export interface SourcePolicyManualPlan {
 export interface SourcePolicyMutationResponse extends ResourceMutationResponse<SourcePolicyEgress> {
   inventoryRevision: number | null;
   manualPlans: SourcePolicyManualPlan[];
+  manualTasks: SourcePolicyTask[];
 }
 
 export interface SourcePolicyEditorContext {
+  scopeNodes: EditorScopeNode[];
   resource: SourcePolicyEgress | null;
   inventoryRevision: number | null;
 }
 
-export interface SourcePolicyPreviewResponse extends SourcePolicyEditorContext {
+export interface SourcePolicyPreviewResponse extends Omit<SourcePolicyEditorContext, "scopeNodes"> {
   resource: SourcePolicyEgress;
   manualPlans: SourcePolicyManualPlan[];
+  ruleChanges: SourcePolicyRuleChange[];
   valid?: boolean;
   previewId?: string;
   candidateHash?: string;
@@ -458,6 +486,7 @@ export interface SourcePolicyRuntimeResponse {
 }
 
 export interface NodeMutationResponse {
+  inventoryRevision?: number | null;
   node: ManagedNode;
   agentToken?: string;
   inventory: Inventory;
@@ -499,9 +528,19 @@ export interface AgentStatus {
 
 export interface AgentStatusResponse {
   agents: AgentStatus[];
+  /** Release served by this controller, independent of the last upgrade. */
+  targetVersion?: string;
+  /** Last single-node attempt. Absence of a record is not proof of success. */
+  upgrade?: AgentBatchUpgradeItem | null;
+  upgradeWarning?: string;
 }
 
 export interface AgentUpgradeResponse {
+  nodeId: string;
+  taskId: string;
+  targetVersion: string;
+  /** A replacement acknowledgement precedes the service restart. */
+  stage: "replaced" | "failed";
   ok: boolean;
   stdout: string;
   stderr: string;
@@ -511,7 +550,11 @@ export interface AgentUpgradeResponse {
 
 export interface AgentBatchUpgradeItem {
   nodeId: string;
-  status: "pending" | "running" | "success" | "failed" | "skipped";
+  targetVersion: string;
+  status: "pending" | "running" | "verifying" | "success" | "failed" | "skipped" | "unconfirmed";
+  /** Only a fresh registration after the replacement can set this field. */
+  runningVersion: string | null;
+  verifyUntil: string | null;
   startedAt: string | null;
   finishedAt: string | null;
   error: string | null;
@@ -520,6 +563,7 @@ export interface AgentBatchUpgradeItem {
 
 export interface AgentBatchUpgradeJob {
   id: string;
+  targetVersion: string;
   status: "running" | "completed";
   createdAt: string;
   startedAt: string | null;
@@ -530,6 +574,7 @@ export interface AgentBatchUpgradeJob {
 
 export interface AgentBatchUpgradeResponse {
   job: AgentBatchUpgradeJob | null;
+  upgradeWarning?: string;
 }
 
 export interface NodeTestResponse {
@@ -541,6 +586,7 @@ export interface NodeTestResponse {
 }
 
 export interface PeerMutationResponse {
+  inventoryRevision?: number | null;
   peer: Peer;
   inventory: Inventory;
   deployment?: DeploymentReport;
@@ -548,6 +594,7 @@ export interface PeerMutationResponse {
 }
 
 export interface ResourceDeleteResponse {
+  inventoryRevision?: number | null;
   inventory: Inventory;
   deployment: DeploymentReport;
   events: ChangeEvent[];
@@ -581,7 +628,10 @@ export interface IbgpDomainPreviewResponse {
   inventoryRevision?: number | null;
   previewId?: string;
   candidateHash?: string;
+  /** Targets requiring remote validation. */
   affectedNodeIds: string[];
+  /** Other members of the saved or candidate domain whose bundles matched. */
+  unchangedNodeIds?: string[];
   configs?: Array<{ nodeId: string; nodeName: string; config: string; previousConfig: string; diff: string; checked: boolean; validation: NodeCommandResponse }>;
   valid: boolean;
   domain: IbgpDomain;

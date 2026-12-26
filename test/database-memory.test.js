@@ -100,3 +100,37 @@ test("reversed CAS pairs do not deadlock and confirmation waits for a pending wr
   assert.equal((await confirmation).value, 1);
   assert.equal((await database.readState("b")).value, 1);
 });
+
+test("confirmation of a later companion waits for the whole queued transaction, including an insert", async () => {
+  const database = new MemoryDatabase();
+  await database.createState("a", { version: 1 });
+  const held = Promise.withResolvers();
+  const pause = database.mutateState("a", null, async () => {
+    await held.promise;
+    return {};
+  });
+  const archive = { key: "z", expectedRevision: 0, value: { version: 1 } };
+  const replacement = database.replaceState("a", 1, { version: 2 }, archive);
+  const readArchive = database.readState("z", { waitForWriter: true });
+  archive.value.version = 99;
+  assert.equal(await database.readState("z"), null);
+  held.resolve();
+  await Promise.all([pause, replacement]);
+  assert.deepEqual(await readArchive, { revision: 1, value: { version: 1 } });
+  await assert.rejects(database.replaceState("a", 2, { version: 3 }, archive), { code: "STATE_CONFLICT" });
+  assert.deepEqual(await database.readState("A"), { revision: 2, value: { version: 2 } });
+});
+
+test("concurrent mutation failure does not poison following writes or leak partial changes", async () => {
+  const database = new MemoryDatabase();
+  await database.createState("shared", { count: 0 });
+  const operations = await Promise.allSettled(Array.from({ length: 200 }, (_, index) =>
+    database.mutateState("shared", {}, async current => {
+      current.count++;
+      await Promise.resolve();
+      if (index % 10 === 0) throw new Error("simulated cancellation");
+      return { value: current };
+    })));
+  assert.equal(operations.filter(result => result.status === "rejected").length, 20);
+  assert.deepEqual(await database.readState("shared"), { revision: 181, value: { count: 180 } });
+});

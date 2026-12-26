@@ -5,6 +5,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"strconv"
@@ -31,10 +32,10 @@ func parseIPRule(value any) (ipRuleInput, error) {
 	if !pok || !tok || p != float64(int64(p)) || t != float64(int64(t)) {
 		return ipRuleInput{}, fmt.Errorf("invalid rule fields")
 	}
-	if sourceOK == destinationOK || (!sourceOK && !destinationOK) {
+	if sourceOK == destinationOK || raw["source"] != nil && !sourceOK || raw["destination"] != nil && !destinationOK {
 		return ipRuleInput{}, fmt.Errorf("exactly one rule selector is required")
 	}
-	if kindOK && ((kind != "source" && kind != "gateway") || (kind == "source" && !sourceOK) || (kind == "gateway" && !destinationOK)) {
+	if raw["kind"] != nil && !kindOK || kindOK && ((kind != "source" && kind != "gateway") || (kind == "source" && !sourceOK) || (kind == "gateway" && !destinationOK)) {
 		return ipRuleInput{}, fmt.Errorf("rule kind does not match selector")
 	}
 	priority, table := int64(p), int64(t)
@@ -77,6 +78,10 @@ func ipRuleArgs(action string, rule ipRuleInput) []string {
 }
 
 func networkIPRulesTask(parent context.Context, params map[string]any, r result) result {
+	return newIPRuleManager(r.NodeID).task(parent, params, r, false)
+}
+
+func (m ipRuleManager) task(parent context.Context, params map[string]any, r result, transactional bool) result {
 	removed, okRemoved := params["removeRules"].([]any)
 	desired, okDesired := params["rules"].([]any)
 	if !okRemoved || !okDesired || len(removed) > maxManagedIPRules || len(desired) > maxManagedIPRules {
@@ -104,11 +109,30 @@ func networkIPRulesTask(parent context.Context, params map[string]any, r result)
 		r.Stderr, r.Code = err.Error(), "INVALID_IP_RULE"
 		return r
 	}
-	manager := newIPRuleManager(r.NodeID)
-	ipRulesMutex.Lock()
-	defer ipRulesMutex.Unlock()
-	if err := manager.apply(parent, remove, rules); err != nil {
+	unlock, err := lockIPRules(parent)
+	if err != nil {
+		r.Stderr, r.Code = err.Error(), "TIMEOUT"
+		return r
+	}
+	defer unlock()
+	if transactional {
+		id, _ := params["deploymentId"].(string)
+		direction, _ := params["direction"].(string)
+		saved, savedOK := params["useSavedRules"].(bool)
+		if !validRuleTransactionID(id) || direction != "forward" && direction != "rollback" ||
+			params["useSavedRules"] != nil && !savedOK || saved && len(remove) != 0 {
+			r.Stderr, r.Code = "invalid rule deployment parameters", "INVALID_IP_RULES"
+			return r
+		}
+		err = m.transact(parent, id, direction, remove, rules, saved)
+	} else {
+		err = m.apply(parent, remove, rules)
+	}
+	if err != nil {
 		r.Stderr, r.Code = err.Error(), "IP_RULES_FAILED"
+		if errors.As(err, &ipRulesUnchanged{}) {
+			r.Code = "IP_RULES_NOT_STARTED"
+		}
 		return r
 	}
 	r.OK, r.Stdout = true, "IPv4 policy rules applied and saved for restart recovery"

@@ -382,3 +382,119 @@ test("one offline rollback does not strand earlier routers or reapply recovered 
   ]);
   assert.equal((await h.deploymentService.readJournal()).active, null);
 });
+
+test("a lost response when recording a rollback journal cannot replay any unstarted legacy switch", async t => {
+  const h = await setupResourceApi(t);
+  const mutate = h.database.mutateState.bind(h.database);
+  const intercept = t.mock.method(h.database, "mutateState", async (key, ...args) => {
+    const result = await mutate(key, ...args);
+    if (key === "deployment_journal") throw new Error("journal acknowledgement lost");
+    return result;
+  });
+  await assert.rejects(h.deploymentService.mutateAndApply(change, ["one", "two"]), /journal acknowledgement lost/);
+  intercept.mock.restore();
+  assert.deepEqual(h.calls.map(call => call.method), ["bird.stage", "bird.stage"]);
+  const { active } = await h.deploymentService.readJournal();
+  assert.equal(active.direction, "rollback");
+  assert.equal(active.beforeRevision, h.store.revisionOf(await h.store.read()));
+  assert.ok(active.rollbackCursorRevision > 0);
+  h.calls.length = 0;
+  await h.deploymentService.recover();
+  assert.deepEqual(h.calls, []);
+  assert.equal((await h.deploymentService.readJournal()).active, null);
+});
+
+test("the cursor bounds legacy rollback even when recording pending node IDs failed", async t => {
+  const h = await setupResourceApi(t);
+  const mutate = h.database.mutateState.bind(h.database);
+  const intercept = t.mock.method(h.database, "mutateState", (key, initial, update) =>
+    mutate(key, initial, async current => {
+      const result = await update(current);
+      if (result.value?.active?.pendingRollbackNodeIds) throw new Error("cannot checkpoint pending IDs");
+      return result;
+    }));
+  h.failures.set("one:bird.apply", "lost switch");
+  h.failures.set("one:bird.rollback", "offline");
+  await assert.rejects(h.deploymentService.mutateAndApply(change, ["one", "two"]), /lost switch/);
+  intercept.mock.restore();
+  const { active } = await h.deploymentService.readJournal();
+  assert.equal(active.pendingRollbackNodeIds, undefined);
+  const cursor = await h.database.readState("deployment_cursor");
+  assert.deepEqual(cursor.value, { version: 1, id: active.id, count: 1 });
+  assert.equal(cursor.revision, active.rollbackCursorRevision + 1);
+  h.calls.length = 0;
+  h.failures.clear();
+  await h.deploymentService.recover();
+  assert.deepEqual(h.calls.map(call => [call.nodeId, call.method]), [["one", "bird.stage"], ["one", "bird.apply"]]);
+  assert.equal((await h.deploymentService.readJournal()).active, null);
+});
+
+test("a cursor from another deployment cannot authorize remote recovery", async t => {
+  const h = await setupResourceApi(t);
+  h.failures.set("one:bird.apply", "lost switch");
+  h.failures.set("one:bird.rollback", "offline");
+  await assert.rejects(h.deploymentService.mutateAndApply(change, ["one"]), /lost switch/);
+  const { active } = await h.deploymentService.readJournal();
+  await h.database.mutateState("deployment_cursor", {}, () => ({ value: { version: 1, id: "other", count: 1 } }));
+  h.calls.length = 0;
+  h.failures.clear();
+  await assert.rejects(h.deploymentService.recover(), { status: 503, code: "DEPLOYMENT_CURSOR_INVALID" });
+  assert.deepEqual(h.calls, []);
+  assert.equal((await h.deploymentService.readJournal()).active.id, active.id);
+});
+
+test("live recovery refuses equal contents at a different revision instead of overwriting a later writer", async t => {
+  const h = await setupResourceApi(t);
+  h.failures.set("one:bird.apply", "reload failed");
+  h.failures.set("one:bird.rollback", "offline");
+  await assert.rejects(h.deploymentService.mutateAndApply(change, ["one"]), /reload failed/);
+  const { active } = await h.deploymentService.readJournal();
+  await assert.rejects(h.deploymentService.setJournalDirection(active, "forward"), /只能在库存事务中改变/);
+  const state = await h.store.read();
+  await h.store.replace(state, state);
+  h.calls.length = 0;
+  h.failures.clear();
+  await assert.rejects(h.deploymentService.recover(), { status: 503, code: "DEPLOYMENT_RECOVERY_CONFLICT" });
+  assert.equal((await h.deploymentService.readJournal()).active.id, active.id);
+  assert.deepEqual(h.calls, []);
+});
+
+test("journal snapshots reject future formats, unowned file deletions and invalid lock or cursor identities", async t => {
+  const h = await setupResourceApi(t);
+  const before = await h.store.read();
+  const active = await h.deploymentService.beginJournal(before, before, ["one"]);
+  for (const change of [
+    plan => { plan.before.version = 32; },
+    plan => { plan.after.version = 32; },
+    plan => { plan.forwardTargets[0].config.removedResources = ["define_unowned.conf"]; },
+    plan => { plan.rollbackTargets[0].config.removedResources = ["define_unowned.conf"]; },
+    plan => { plan.lockedNodeIds = ["unrelated"]; },
+    plan => { plan.lockedNodeIds = ["one", "one"]; },
+    plan => { plan.beforeRevision = -1; },
+    plan => { plan.rollbackCursorRevision = 1; },
+  ]) {
+    const broken = structuredClone(active);
+    change(broken);
+    assert.throws(() => readDeploymentJournal({ version: 1, active: broken }), change.toString());
+  }
+  assert.deepEqual(h.calls, []);
+});
+
+test("a new incident signalled during the idle notification gets a separate recovery run", async () => {
+  let attempts = 0;
+  let second;
+  const runner = createDeploymentRecoveryRunner({
+    pending: false,
+    recover: async () => { attempts++; },
+    onStateChange: state => {
+      if (state === "idle" && !second) second = runner.run();
+    },
+  });
+  const first = runner.run();
+  await first;
+  await second;
+  assert.notEqual(first, second);
+  assert.equal(attempts, 2);
+  assert.equal(runner.state, "idle");
+  runner.stop();
+});

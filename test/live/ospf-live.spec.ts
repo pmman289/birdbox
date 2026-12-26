@@ -26,9 +26,11 @@ test('OSPF real HTTP topology, independent endpoints, draft reload, reviewed app
   await page.getByRole('button', { name: '保存并应用', exact: true }).click();
   const dialog = page.locator('.ospf-apply-dialog');
   await expect(dialog).toBeVisible();
-  await expect(dialog.locator('.ospf-apply-node small')).toHaveText(expectedNodes);
+  const changes = expectedNodes.map(id => new RegExp('^' + id + ' · \\+\\d+ / −\\d+ 行$'));
+  await expect(dialog.locator('.ospf-apply-node small')).toHaveText(changes);
+  const reviewed = await dialog.locator('.ospf-apply-node small').allTextContents();
   await dialog.getByRole('button', { name: '确认应用', exact: true }).click();
-  await expect(dialog.locator('.status-success .ospf-apply-node small')).toHaveText(expectedNodes);
+  await expect(dialog.locator('.status-success .ospf-apply-node small')).toHaveText(reviewed);
   await dialog.getByRole('button', { name: '完成', exact: true }).click();
  };
  try {
@@ -47,7 +49,13 @@ test('OSPF real HTTP topology, independent endpoints, draft reload, reviewed app
   const advanced = page.locator('.ospf-link-advanced');
   await advanced.locator(':scope > summary').click();
   await advanced.getByLabel('Priority', { exact: true }).fill('41');
-  await page.getByRole('button', { name: '编辑对端参数', exact: true }).click();
+  const endpoints = advanced.getByRole('group', { name: '正在编辑的 OSPF 端点' });
+  const source = endpoints.getByRole('button', { name: 'A Core Router A', exact: true });
+  const target = endpoints.getByRole('button', { name: 'B Core Router B', exact: true });
+  await expect(source).toHaveAttribute('aria-pressed', 'true');
+  await target.click();
+  await expect(source).toHaveAttribute('aria-pressed', 'false');
+  await expect(target).toHaveAttribute('aria-pressed', 'true');
   await advanced.getByLabel('Priority', { exact: true }).fill('52');
   for (const node of ['Core Router A', 'Core Router B']) {
    await page.locator('.ospf-topology-node').filter({ hasText: node }).click();
@@ -63,6 +71,15 @@ test('OSPF real HTTP topology, independent endpoints, draft reload, reviewed app
   await page.reload(); await openWorkspace();
   await page.locator('.ospf-domain-picker select').selectOption(domainId!);
   await expect(page.getByRole('textbox', { name: 'OSPF 域名称' })).toHaveValue(name);
+  await page.route('**/api/ospf/preview', async route => {
+   const response = await route.fetch();
+   const result = await response.json();
+   await route.fulfill({ response, json: { ...result, configs: result.configs.slice(0, 1) } });
+  }, { times: 1 });
+  await page.getByRole('button', { name: '预检配置', exact: true }).click();
+  await expect(page.locator('.ospf-preview-dialog')).toContainText('节点预检结果不完整');
+  await page.getByRole('button', { name: '关闭 OSPF 配置预览', exact: true }).click();
+  await expect(page.locator('.ospf-preview-dialog').getByRole('button', { name: '查看应用计划', includeHidden: true })).toHaveCount(0);
   await preflight();
   stored = await read(); expect(stored.inventory.ospfDomains).toEqual(before.inventory.ospfDomains);
   await apply(['core_a', 'core_b']);

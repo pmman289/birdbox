@@ -239,3 +239,98 @@ test("a reviewed source policy edit cannot be sent to the create endpoint", asyn
   assert.equal(h.calls.length, 0);
   assert.deepEqual(await h.store.read(), before);
 });
+
+test("automatic egress allocation reserves Kernel and explicit table IDs before preview, then survives edit and read", async (t) => {
+  const h = await setupResourceApi(t);
+  await h.service.createKernel({
+    label: "Other", name: "owned_kernel", nodeIds: ["one"], ipv4: true, ipv6: false, table: 200,
+  });
+  const p = await preview(h, input({
+    groups: [
+      { egressAddress: "192.0.2.102", sources: ["198.18.101.0/24"] },
+      { egressAddress: "192.0.2.103", sources: ["198.18.102.0/24"], kernelTable: 201, ruleSlot: 0 },
+    ],
+  }));
+  const { groups } = p.resource;
+  assert.deepEqual(groups.map(({ kernelTable, ruleSlot }) => [kernelTable, ruleSlot]), [[202, 1], [201, 0]]);
+  const response = await h.request("POST", "/api/source-policies", accepted(p));
+  assert.equal(response.statusCode, 201, response.body);
+  const saved = (await h.store.read()).sourcePolicies[0];
+  assert.deepEqual(saved.groups, groups);
+  const changed = await preview(h, { ...saved, groups: [...groups].reverse().map(({ id, sources, egressAddress }) => ({ id, sources, egressAddress })) });
+  assert.deepEqual(changed.resource.groups, [...groups].reverse());
+  const update = await h.request("PUT", `/api/source-policies/${saved.id}`, accepted(changed));
+  assert.equal(update.statusCode, 200, update.body);
+  const latest = await h.store.read();
+  assert.deepEqual(latest.sourcePolicies[0].groups, changed.resource.groups);
+  assert.equal(latest.kernelProtocols[0].table, 200);
+});
+
+test("Agent rule limits reject a 4097th rule before preview or apply, preserving historical node isolation", async t => {
+  const h = await setupResourceApi(t);
+  const policies = Array.from({ length: 4 }, (_, index) => input({
+    id: "policy_" + index, nodeIds: ["one"], rulePriorityBase: 10000 + index * 1024,
+    groups: Array.from({ length: 16 }, (_, slot) => ({
+      id: "gateway_" + slot, egressAddress: "172.20.0." + (slot + 1), kernelTable: 400 + index * 16 + slot, ruleSlot: slot,
+      sources: Array.from({ length: slot === 0 ? 60 : 64 }, (_, i) => `10.${index}.${slot}.${i}/32`),
+    })),
+  }));
+  await h.store.mutate(state => { state.sourcePolicies = structuredClone(policies); });
+  const change = policies[0];
+  change.groups[0].sources.push("10.0.0.60/32");
+  for (const [method, path] of [["POST", "preview"], ["PUT", change.id]]) {
+    const response = await h.request(method, "/api/source-policies/" + path, change);
+    assert.equal(response.statusCode, 400);
+    assert.equal(response.json().code, "IP_RULE_LIMIT");
+    assert.match(response.json().error, /4097.*4096/);
+  }
+  assert.deepEqual(h.calls, []);
+  const unchanged = await h.store.read();
+  assert.equal(sourcePolicyManagedRules(unchanged.sourcePolicies).length, 4096);
+  await h.store.mutate(state => { state.sourcePolicies = structuredClone(policies); });
+  assert.equal(sourcePolicyManagedRules((await h.store.read()).sourcePolicies).length, 4097);
+  const other = await preview(h, input({ nodeIds: ["two"] }));
+  assert.equal(other.valid, true);
+  assert.ok(h.calls.every(call => call.nodeId === "two"));
+  const reduced = structuredClone(change);
+  reduced.groups[0].sources.pop();
+  const fix = await preview(h, reduced);
+  assert.equal(fix.valid, true);
+  assert.equal(fix.manualPlans[0].managedRules.length, 4096);
+});
+
+test("a manual plan upgrades only installed legacy helpers and never replays old source rules on a normal restart", async t => {
+  const h = await setupResourceApi(t);
+  const resource = index => input({
+    id: "policy_" + index, nodeIds: ["one"], rulePriorityBase: 10000 + index * 1024,
+    groups: [{ id: "gw", egressAddress: "172.20.0.1", sources: [`10.${index}.0.0/24`], kernelTable: 400 + index, ruleSlot: 0 }],
+  });
+  await h.store.mutate(state => {
+    Object.assign(state.nodes[0], { transport: "local", deploymentMode: "legacy" });
+    state.sourcePolicies = [resource(1), resource(2)];
+  });
+  const change = resource(1);
+  change.groups[0].sources = ["10.1.1.0/24"];
+  const result = await preview(h, { ...change, mode: "plan" });
+  assert.equal(result.manualPlans[0].applyScript, null);
+  assert.equal(result.manualPlans[0].systemdInstallScript, null);
+  assert.deepEqual(result.ruleChanges[0].removeRules.map(rule => rule.source), ["10.1.0.0/24"]);
+  assert.deepEqual(result.ruleChanges[0].addRules.map(rule => rule.source), ["10.1.1.0/24"]);
+  const saved = await h.request("PUT", "/api/source-policies/" + change.id, change);
+  assert.equal(saved.statusCode, 200, saved.body);
+  const [plan] = saved.json().manualPlans;
+  assert.equal(plan.management, "local");
+  assert.deepEqual(plan.managedRules.map(rule => rule.kind), ["gateway", "source"]);
+  assert.doesNotMatch(plan.applyScript, /10\.2\.0\.0/);
+  const installer = plan.systemdInstallScript;
+  assert.match(installer, /if .*policy_2\.service.*grep -Fq.*policy_2\.sh.*then/);
+  assert.match(installer, /systemctl try-restart 'birdbox-source-policy-policy_2\.service'/);
+  assert.doesNotMatch(installer, /systemctl enable 'birdbox-source-policy-policy_2/);
+  const helper = installer.split("write_file '/usr/local/lib/birdbox/source-policy-policy_1.sh'").at(-1).split("\nBIRDBOX_SOURCE_POLICY_HELPER")[0];
+  assert.match(helper, /10\.1\.1\.0\/24/);
+  assert.doesNotMatch(helper, /10\.2\.0\.0|10\.1\.0\.0|172\.20\.0\.1/);
+  assert.match(installer, /rule del .*10\.1\.0\.0/);
+  const { spawnSync } = await import("node:child_process");
+  assert.equal(spawnSync("/bin/sh", ["-n"], { input: installer, encoding: "utf8" }).status, 0);
+  assert.deepEqual(h.calls, []);
+});

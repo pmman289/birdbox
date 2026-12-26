@@ -1,3 +1,4 @@
+import { reviewHeaders } from "./review-fixtures";
 import { expect, test } from "@playwright/test";
 test.afterEach(async ({ page }) => { await page.unrouteAll({ behavior: 'ignoreErrors' }); await page.request.post('/api/auth/logout'); });
 
@@ -20,6 +21,7 @@ async function authenticate(
 test("iBGP 工作区提供拓扑连接、双端配置和保存前预检", async ({ page }, testInfo) => {
   const pageErrors: string[] = [];
   page.on("pageerror", (error) => pageErrors.push(error.message));
+  const adjacencyId = "ibgp_existing_pair";
   const existingDomain = {
     id: "ibgp_existing",
     name: "Existing Core",
@@ -29,7 +31,7 @@ test("iBGP 工作区提供拓扑连接、双端配置和保存前预检", async 
       { nodeId: "edge", address: "192.0.2.22" },
     ],
     adjacencies: [{
-      id: "ibgp_existing_pair",
+      id: adjacencyId,
       leftNodeId: "local",
       rightNodeId: "edge",
       enabled: true,
@@ -54,7 +56,7 @@ test("iBGP 工作区提供拓扑连接、双端配置和保存前预检", async 
     },
     enabled: true,
     sessionType: "ibgp" as const,
-    managedBy: { kind: "ibgp-domain" as const, domainId: existingDomain.id, adjacencyId: existingDomain.adjacencies[0].id },
+    managedBy: { kind: "ibgp-domain" as const, domainId: existingDomain.id, adjacencyId },
   }));
   await page.route("**/api/ibgp-domains", async (route) => {
     if (route.request().method() !== "GET") return route.continue();
@@ -81,16 +83,25 @@ test("iBGP 工作区提供拓扑连接、双端配置和保存前预检", async 
   await page.route("**/api/ibgp-domains/preview", async (route) => {
     previewCount++;
     const body = route.request().postDataJSON() as Record<string, any>;
-    const domain = { ...body, id: body.id || "ibgp_preview" };
-    delete domain.sessionUpdates;
-    const sessions = (body.sessionUpdates ?? []).map(
+    const { sessionUpdates = [], ...fields } = body;
+    const domain = { ...fields, id: fields.id || "ibgp_preview" };
+    const sessions = sessionUpdates.map(
       (session: Record<string, any>) => ({
         ...session,
         managedBy: { ...session.managedBy, domainId: domain.id },
       }),
     );
+    const sides = sessions.map((session: Record<string, any>, index: number) => ({
+      side: index === 0 ? "left" : "right",
+      nodeId: session.nodeId,
+      nodeName: index === 0 ? "E2E Router" : "E2E Edge",
+      session,
+      config: `protocol bgp ${session.protocolName} {\n  local as 64512;\n  neighbor 192.0.2.${index + 1} as 64512;\n}`,
+      validation: { ok: true, stdout: "", stderr: "", code: 0 },
+    }));
     await route.fulfill({
       status: 200,
+      headers: reviewHeaders(route),
       contentType: "application/json",
       body: JSON.stringify({
         valid: true,
@@ -98,20 +109,13 @@ test("iBGP 工作区提供拓扑连接、双端配置和保存前预检", async 
         previewId: "review",
         candidateHash: "hash",
         affectedNodeIds: ["local", "edge"],
-        configs: sessions.map((session: { nodeId: string }) => ({
-          nodeId: session.nodeId, nodeName: session.nodeId, diff: "+ protocol bgp",
-          validation: { ok: true, stdout: "", stderr: "" },
+        unchangedNodeIds: [],
+        configs: sides.map(({ nodeId, nodeName, config, validation }: typeof sides[number]) => ({
+          nodeId, nodeName, config, validation, previousConfig: "# previous", checked: true, diff: "+ protocol bgp",
         })),
         domain,
         sessions,
-        sides: sessions.map((session: Record<string, any>, index: number) => ({
-          side: index === 0 ? "left" : "right",
-          nodeId: session.nodeId,
-          nodeName: index === 0 ? "E2E Router" : "E2E Edge",
-          session,
-          config: `protocol bgp ${session.protocolName} {\n  local as 64512;\n  neighbor 192.0.2.${index + 1} as 64512;\n}`,
-          validation: { ok: true, stdout: "", stderr: "", code: 0 },
-        })),
+        sides,
       }),
     });
   });
@@ -121,6 +125,7 @@ test("iBGP 工作区提供拓扑连接、双端配置和保存前预检", async 
     "iBGP 管理",
     "OSPF 管理",
     "资源管理",
+    "操作审计",
   ]);
   await page.locator("#ibgpWorkspaceTab").click();
   await expect(page.locator("#ibgpWorkspace")).toBeVisible();

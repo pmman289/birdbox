@@ -7,6 +7,7 @@ import path from "node:path";
 import { MemoryDatabase } from "../src/database.js";
 import { InventoryStore } from "../src/store.js";
 import { DeploymentService } from "../src/deployment-service.js";
+import { createIrrResolver } from "../src/irr-as-set.js";
 import { createResourceApplicationService } from "../src/resource-application-service.js";
 import { mutationRoutes } from "../src/http/mutation-routes.js";
 import { sessionRuntimeRoutes } from "../src/http/session-runtime-routes.js";
@@ -15,7 +16,7 @@ import { configBundleForNode, findNode } from "../src/inventory-domain.js";
 import { validateInventory } from "../src/bird.js";
 const node = id => ({ id, name: id, transport: "agent", routerId: id === "one" ? "192.0.2.1" : "192.0.2.2", deploymentMode: "include", mainConfigPath: "/etc/bird/bird.conf", generatedConfigPath: "/var/lib/birdbox/generated.conf", socketPath: "/run/bird.ctl" });
 const fail = (status, message) => { throw Object.assign(new Error(message), { status }); };
-async function setup(t) {
+async function setup(t, resolveIrr = () => assert.fail("unexpected IRR lookup")) {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), "birdbox-define-api-"));
   t.after(() => fs.rm(root, { recursive: true, force: true }));
   const database = new MemoryDatabase();
@@ -35,7 +36,7 @@ async function setup(t) {
   const deploymentService = new DeploymentService({ database, store, withDeploymentLock: lock, configForNode: configBundleForNode, emptyConfigForNode: () => ({ main: "", resources: [] }), findNode, validationError: (_config, diagnostic) => String(diagnostic), addEvent: () => {}, fail });
   await deploymentService.initialize();
   let sequence = 0;
-  const service = createResourceApplicationService({ store, deploymentService, nodeOnboarding: {}, sessions: {}, withDeploymentLock: lock, makeId: prefix => `${prefix}_${++sequence}`, addEvent: () => ({}), getEvents: () => [] });
+  const service = createResourceApplicationService({ resolveIrr, store, deploymentService, nodeOnboarding: {}, sessions: {}, withDeploymentLock: lock, makeId: prefix => `${prefix}_${++sequence}`, addEvent: () => ({}), getEvents: () => [] });
   const app = Fastify();
   app.setErrorHandler((error, _request, reply) => reply.code(error.status ?? 500).send({ error: error.message, code: error.code }));
   const options = { authStore: { isAuthenticated: async token => token === "test" }, secureCookieSetting: false };
@@ -175,58 +176,135 @@ test('Same-named Defines on different nodes can be reviewed, renamed and deleted
  assert.equal(protectedDelete.statusCode, 409, protectedDelete.body);
  assert.deepEqual((await h.store.read()).defines, [second]);
 });
+// Replace only the bgpq4 process. Request normalization, parsed output, locks,
+// preview tickets, storage and the deployment/refresh services all stay real.
+async function irrFixture(t) {
+  const registry = { prefix: "203.0.113.0/24", calls: [] };
+  const resolveIrr = createIrrResolver(async args => {
+    registry.calls.push(args);
+    registry.onLookup?.();
+    const prefix = await registry.prefix;
+    if (prefix === null) throw new Error("IRR offline");
+    return JSON.stringify({ prefixes: [{ prefix, exact: true }] });
+  });
+  return { ...await setup(t, resolveIrr), registry };
+}
 test('IRR metadata/disable reuses saved snapshot offline; preview and apply freeze a single expansion', async t => {
- const h = await setup(t); const root = await fs.mkdtemp(path.join(os.tmpdir(), 'birdbox-define-bgpq-')); t.after(() => fs.rm(root, { recursive: true, force: true }));
- const bin = path.join(root, 'bgpq4'), count = path.join(root, 'count'), oldPath = process.env.PATH;
- await fs.writeFile(bin, `#!/bin/sh\necho call >> '${count}'\nprintf '%s\\n' '{"prefixes":[{"prefix":"203.0.113.0/24","exact":true}]}'\n`, { mode: 0o755 });
- process.env.PATH = `${root}:${oldPath}`; t.after(() => { process.env.PATH = oldPath; });
+ const h = await irrFixture(t);
  const source = { kind: 'irr-as-set', asSet: 'AS-EXAMPLE', server: 'rr.example', databases: [], refreshIntervalSeconds: 900, prefixLimit: 100, allowMoreSpecific: false };
  const p = (await h.service.previewDefine(define({ entrySource: source }))).payload;
  assert.equal(p.valid, true); assert.match(p.configs[0].diff, /203\.0\.113/);
  const created = await h.service.createPolicy('defines', previewBody(p)); const id = created.payload.resource.id;
- assert.equal((await fs.readFile(count, 'utf8')).trim().split('\n').length, 1, 'apply must use the preflighted snapshot without another IRR lookup');
+ assert.deepEqual(h.registry.calls, [["-h", "rr.example", "-4", "-j", "-l", "birdbox_prefixes", "AS-EXAMPLE"]], "apply must use the preflighted snapshot without another IRR lookup");
  const files = h.calls.filter(c => c.method === 'bird.stage').at(-1).params.resources; assert.match(files[0].content, /203\.0\.113/);
- await fs.writeFile(bin, '#!/bin/sh\nexit 1\n', { mode: 0o755 });
+ h.registry.prefix = null;
  const edited = await h.service.updatePolicy('defines', id, { label: '离线修改备注' }); assert.equal(edited.payload.resource.label, '离线修改备注');
  const disabled = await h.service.updatePolicy('defines', id, { enabled: false }); assert.equal(disabled.payload.resource.enabled, false);
  const stale = created.payload.resource;
  const current = (await h.store.read()).defines[0]; assert.deepEqual(current.entries, stale.entries); assert.deepEqual(current.sync, stale.sync);
- await assert.rejects(() => h.service.previewDefine({ id, entrySource: { ...source, asSet: 'AS-OTHER' } }));
+ assert.equal(h.registry.calls.length, 1);
+ await assert.rejects(() => h.service.previewDefine({ id, entrySource: { ...source, asSet: 'AS-OTHER' } }), /IRR offline/);
+ assert.equal(h.registry.calls.length, 2);
  assert.deepEqual((await h.store.read()).defines[0].entries, stale.entries);
 });
 test('IRR explicit refresh previews new prefixes and binds the reviewed snapshot to apply; stale delete is rejected', async t => {
- const h = await setup(t); const root = await fs.mkdtemp(path.join(os.tmpdir(), 'birdbox-define-refresh-')); t.after(() => fs.rm(root, { recursive: true, force: true }));
- const bin = path.join(root, 'bgpq4'), oldPath = process.env.PATH;
- const output = prefix => fs.writeFile(bin, `#!/bin/sh\nprintf '%s\\n' '{"prefixes":[{"prefix":"${prefix}","exact":true}]}'\n`, { mode: 0o755 });
- process.env.PATH = `${root}:${oldPath}`; t.after(() => { process.env.PATH = oldPath; });
- await output('203.0.113.0/24');
+ const h = await irrFixture(t);
  const first = await h.service.createPolicy('defines', define({ entrySource: { kind: 'irr-as-set', asSet: 'AS-EXAMPLE', server: 'rr.example', refreshIntervalSeconds: 900, prefixLimit: 100 } }));
  const id = first.payload.resource.id;
- await output('198.51.100.0/24');
+ h.registry.prefix = '198.51.100.0/24';
  const ordinary = (await h.service.previewDefine({ id })).payload; assert.equal(ordinary.changes.addedCount, 0);
  const fresh = (await h.service.previewDefine({ id, refreshSnapshot: true })).payload;
  assert.deepEqual(fresh.changes.added, ['198.51.100.0/24']); assert.deepEqual(fresh.changes.removed, ['203.0.113.0/24']);
  assert.deepEqual((await h.store.read()).defines[0].entries, ['203.0.113.0/24']);
- await fs.writeFile(bin, '#!/bin/sh\nexit 1\n', { mode: 0o755 });
+ assert.equal(h.registry.calls.length, 2);
+ h.registry.prefix = null;
  await h.service.updatePolicy('defines', id, previewBody(fresh));
+ assert.equal(h.registry.calls.length, 2);
  assert.deepEqual((await h.store.read()).defines[0].entries, ['198.51.100.0/24']);
  h.calls.length = 0;
  const rejected = await h.request('DELETE', `/api/defines/${id}`, { inventoryRevision: fresh.inventoryRevision }); assert.equal(rejected.statusCode, 409); assert.equal(rejected.json().code, 'STATE_CONFLICT');
  assert.equal(h.calls.some(c => c.method === 'bird.apply'), false);
 });
 test('IRR synchronization rejects a response from the old node scope and leaves the current scope/snapshot intact', async t => {
- const h = await setup(t), root = await fs.mkdtemp(path.join(os.tmpdir(), 'birdbox-define-scope-race-')); t.after(() => fs.rm(root, { recursive: true, force: true }));
- const bin = path.join(root, 'bgpq4'), started = path.join(root, 'started'), release = path.join(root, 'release'), oldPath = process.env.PATH;
- await fs.writeFile(bin, `#!/bin/sh\nprintf '%s\\n' '{"prefixes":[{"prefix":"203.0.113.0/24","exact":true}]}'\n`, { mode: 0o755 });
- process.env.PATH = `${root}:${oldPath}`; t.after(() => { process.env.PATH = oldPath; });
+ const h = await irrFixture(t);
  const d = (await h.service.createPolicy('defines', define({ entrySource: { kind: 'irr-as-set', asSet: 'AS-EXAMPLE', server: 'rr.example', refreshIntervalSeconds: 900, prefixLimit: 100 } }))).payload.resource;
- await fs.writeFile(bin, `#!/bin/sh\ntouch '${started}'\nwhile [ ! -f '${release}' ]; do sleep 0.01; done\nprintf '%s\\n' '{"prefixes":[{"prefix":"198.51.100.0/24","exact":true}]}'\n`, { mode: 0o755 });
+ const gate = Promise.withResolvers(), started = Promise.withResolvers();
+ h.registry.prefix = gate.promise;
+ h.registry.onLookup = started.resolve;
  const result = h.service.syncIrrDefine(d.id).then(value => ({ value }), error => ({ error }));
- for (let attempt = 0; attempt < 100; attempt++) { if (await fs.stat(started).then(() => true, () => false)) break; await new Promise(resolve => setTimeout(resolve, 10)); }
- assert.ok(await fs.stat(started));
- await h.service.updatePolicy('defines', d.id, { nodeIds: ['two'] }); h.calls.length = 0;
- await fs.writeFile(release, 'ready'); const finished = await result;
+ await started.promise;
+ try {
+   await h.service.updatePolicy('defines', d.id, { nodeIds: ['two'] });
+   h.calls.length = 0;
+ } finally {
+   gate.resolve("198.51.100.0/24");
+ }
+ const finished = await result;
+ assert.equal(h.registry.calls.length, 2);
  assert.match(finished.error.message, /节点范围/);
  const current = (await h.store.read()).defines[0]; assert.deepEqual(current.nodeIds, ['two']); assert.deepEqual(current.entries, ['203.0.113.0/24']);
  assert.equal(h.calls.some(c => c.method === 'bird.apply'), false);
+});
+
+test("Define rejects malformed source selectors and an IRR snapshot cannot be supplied by the browser", async t => {
+  const h = await irrFixture(t);
+  const source = { kind: "irr-as-set", asSet: "AS-LAB", server: "rr.example" };
+  const untrusted = define({ entrySource: { ...source, kind: ["irr-as-set"] }, sync: { status: "ready", contentHash: "client-owned" } });
+  await assert.rejects(h.service.createPolicy("defines", untrusted), { status: 400 });
+  assert.deepEqual(h.registry.calls, []);
+  assert.deepEqual(h.calls, []);
+  const preview = (await h.service.previewDefine({ ...untrusted, entrySource: source })).payload;
+  assert.equal(h.registry.calls.length, 1);
+  assert.deepEqual(preview.resource.entries, ["203.0.113.0/24"]);
+  const result = await h.service.createPolicy("defines", { ...previewBody(preview), sync: untrusted.sync });
+  assert.equal(result.status, 201);
+  const saved = (await h.store.read()).defines[0];
+  assert.equal(saved.sync.contentHash, preview.resource.sync.contentHash);
+  assert.notEqual(saved.sync.contentHash, "client-owned");
+  assert.equal(h.registry.calls.length, 1);
+});
+
+test("Define discards an IRR response arriving after cancellation or a concurrent inventory edit", async t => {
+  const h = await irrFixture(t);
+  const input = define({ entrySource: { kind: "irr-as-set", asSet: "AS-LAB", server: "rr.example" } });
+  for (const cancel of [true, false]) {
+    const gate = Promise.withResolvers(), started = Promise.withResolvers();
+    h.registry.onLookup = started.resolve;
+    h.registry.prefix = gate.promise;
+    const controller = new AbortController();
+    const pending = h.service.previewDefine(input, controller.signal);
+    await started.promise;
+    try {
+      if (cancel) controller.abort();
+      else await h.store.mutate(draft => { draft.nodes[0].name = "Other writer"; });
+    } finally {
+      gate.resolve("203.0.113.0/24");
+    }
+    await assert.rejects(pending, cancel ? { name: "AbortError" } : { code: "STATE_CONFLICT" });
+    assert.deepEqual((await h.store.read()).defines, []);
+    assert.deepEqual(h.calls, []);
+  }
+  assert.equal(h.registry.calls.length, 2);
+});
+
+test("IRR refresh crossing 256 exact prefixes keeps the Static configuration readable and deploys once", async t => {
+  const entries = Array.from({ length: 257 }, (_, i) => ({ prefix: `10.${Math.floor(i / 256)}.${i % 256}.0/24`, exact: true }));
+  let count = 256;
+  const h = await setup(t, createIrrResolver(async () => JSON.stringify({ prefixes: entries.slice(0, count) })));
+  const resource = (await h.service.createPolicy("defines", define({
+    entrySource: { kind: "irr-as-set", asSet: "AS-LAB", server: "rr.example", prefixLimit: 1000 },
+  }))).payload.resource;
+  await h.service.createStatic({ nodeId: "one", name: "irr_static", defineId: resource.id, action: "blackhole",
+    routeActions: { "10.0.1.0/24": "unreachable" } });
+  h.calls.length = 0;
+  count = 257;
+  const refreshed = await h.service.syncIrrDefine(resource.id);
+  assert.equal(refreshed.status, 200);
+  assert.deepEqual(h.calls.map(call => call.method), ["bird.stage", "bird.apply"]);
+  const current = await h.store.read();
+  assert.equal(current.defines[0].entries.length, 257);
+  assert.deepEqual(current.staticProtocols[0].routeActions, { "10.0.1.0/24": "unreachable" });
+  assert.deepEqual(validateInventory(JSON.parse(JSON.stringify(current))), current);
+  assert.match(h.calls[0].params.config, /route 10\.1\.0\.0\/24 blackhole;/);
+  assert.match(h.calls[0].params.config, /route 10\.0\.1\.0\/24 unreachable;/);
 });

@@ -10,6 +10,7 @@ SKIP_TESTS=0
 SKIP_SMOKE=0
 OVERWRITE_VERSION=0
 DRY_RUN=0
+VERIFY_ONLY=0
 
 usage() {
   cat <<'USAGE'
@@ -18,7 +19,8 @@ Usage: scripts/docker-release.sh [options]
 Build and publish the current package.json version, then update the latest tag.
 
 Options:
-  --skip-tests          Skip npm test (npm ci and npm run build still run).
+  --verify-only         Build and verify a separate local image without publishing.
+  --skip-tests          Skip the test suites (npm ci and npm run build still run).
   --skip-smoke          Skip the local Compose smoke test.
   --overwrite-version  Allow replacing an existing version tag.
   --dry-run             Print release metadata and exit before Docker/npm work.
@@ -52,6 +54,9 @@ run() {
 
 while (($# > 0)); do
   case "$1" in
+    --verify-only)
+      VERIFY_ONLY=1
+      ;;
     --skip-tests)
       SKIP_TESTS=1
       ;;
@@ -86,8 +91,12 @@ VERSION=$(node -p "const p = JSON.parse(require('fs').readFileSync('package.json
 [[ "$VERSION" =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$ ]] || die "invalid package version: $VERSION"
 [[ "$VERSION" != latest ]] || die 'package version must not be latest'
 [[ "$IMAGE_REPOSITORY" =~ ^[A-Za-z0-9._/-]+$ ]] || die "invalid image repository: $IMAGE_REPOSITORY"
-[[ "$SMOKE_PORT" =~ ^[0-9]+$ ]] && ((10#$SMOKE_PORT >= 1 && 10#$SMOKE_PORT <= 65535)) || die "invalid smoke port: $SMOKE_PORT"
-[[ "$SMOKE_TIMEOUT" =~ ^[0-9]+$ ]] && ((10#$SMOKE_TIMEOUT >= 1)) || die "invalid smoke timeout: $SMOKE_TIMEOUT"
+if ! [[ "$SMOKE_PORT" =~ ^[0-9]{1,5}$ ]] || ((10#$SMOKE_PORT < 1 || 10#$SMOKE_PORT > 65535)); then
+  die "invalid smoke port: $SMOKE_PORT"
+fi
+if ! [[ "$SMOKE_TIMEOUT" =~ ^[0-9]{1,6}$ ]] || ((10#$SMOKE_TIMEOUT < 1)); then
+  die "invalid smoke timeout: $SMOKE_TIMEOUT"
+fi
 
 command -v git >/dev/null 2>&1 || die 'git is required'
 GIT_STATUS=$(git status --porcelain=v1)
@@ -97,6 +106,9 @@ if [[ -n "$GIT_STATUS" ]]; then
 fi
 VCS_REF=$(git rev-parse --short=12 HEAD)
 BUILD_DATE=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+if ((VERIFY_ONLY)); then
+  IMAGE_REPOSITORY=birdbox-verify
+fi
 VERSION_IMAGE="${IMAGE_REPOSITORY}:${VERSION}"
 LATEST_IMAGE="${IMAGE_REPOSITORY}:latest"
 
@@ -114,7 +126,9 @@ done
 docker buildx version >/dev/null 2>&1 || die 'Docker Buildx is required'
 docker compose version >/dev/null 2>&1 || die 'Docker Compose is required'
 
-if ((OVERWRITE_VERSION == 0)); then
+if ((VERIFY_ONLY)); then
+  note "registry checks and publication disabled"
+elif ((OVERWRITE_VERSION == 0)); then
   inspect_status=0
   inspect_output=$(docker buildx imagetools inspect "$VERSION_IMAGE" 2>&1) || inspect_status=$?
   if ((inspect_status == 0)); then
@@ -132,18 +146,24 @@ fi
 if docker buildx inspect --builder "$BUILDER" >/dev/null 2>&1; then
   note "using existing Buildx builder $BUILDER"
 else
-  run docker buildx create --name "$BUILDER" --driver docker-container --driver-opt network=host --use
+  run docker buildx create --name "$BUILDER" --driver docker-container
 fi
 run docker buildx inspect --builder "$BUILDER" --bootstrap >/dev/null
 
 run npm ci
 if ((SKIP_TESTS == 0)); then
-  run npm run typecheck:demos
+  command -v go >/dev/null 2>&1 || die 'Go is required for release verification'
+  run npm audit --audit-level=moderate
+  run npm run typecheck
   run npm test
+  (cd agent && run go vet ./... && run go test -race -shuffle=on ./...)
 else
-  note 'npm test skipped'
+  note 'test suites skipped by explicit request'
 fi
 run npm run build
+if ((SKIP_TESTS == 0)); then
+  run npm run test:e2e
+fi
 
 run docker buildx build \
   --builder "$BUILDER" \
@@ -189,7 +209,14 @@ SMOKE_TMP=''
 SMOKE_CLEANUP=0
 SMOKE_PASSWORD=$(node -e 'process.stdout.write(require("crypto").randomBytes(24).toString("hex"))')
 SMOKE_ROOT_PASSWORD=$(node -e 'process.stdout.write(require("crypto").randomBytes(24).toString("hex"))')
+SMOKE_SETUP_TOKEN=$(node -e 'process.stdout.write(require("crypto").randomBytes(24).toString("hex"))')
 SMOKE_ENV=(
+  "BIRDBOX_SETUP_TOKEN=$SMOKE_SETUP_TOKEN"
+  'BIRDBOX_METRICS_TOKEN='
+  'BIRDBOX_DB_SSL=false'
+  'BIRDBOX_TRUST_PROXY=false'
+  'BIRDBOX_IRR_SCHEDULER_INTERVAL_MS=60000'
+  'BIRDBOX_SHUTDOWN_TIMEOUT_MS=60000'
   "BIRDBOX_IMAGE_TAG=$VERSION"
   'MYSQL_DATABASE=birdbox'
   'MYSQL_USER=birdbox'
@@ -201,16 +228,19 @@ SMOKE_ENV=(
   'BIRDBOX_SECURE_COOKIE=false'
 )
 
-compose() {
-  env "${SMOKE_ENV[@]}" docker compose --env-file "$ENV_FILE" --file "$COMPOSE_FILE" --project-name "$SMOKE_PROJECT" "$@"
-}
+compose() (
+  export "${SMOKE_ENV[@]}"
+  docker compose --env-file "$ENV_FILE" --file "$COMPOSE_FILE" --file "$SMOKE_TMP/local.yml" --project-name "$SMOKE_PROJECT" "$@"
+)
 
 cleanup() {
   status=$?
   set +e
   if ((SMOKE_CLEANUP)); then
-    compose down --volumes --remove-orphans >/dev/null 2>&1
-    docker volume rm "$SMOKE_MYSQL_VOLUME" "$SMOKE_DATA_VOLUME" >/dev/null 2>&1
+    if ! compose down --volumes; then
+      printf 'release: cleanup failed for isolated project %s\n' "$SMOKE_PROJECT" >&2
+      status=1
+    fi
   fi
   if [[ -n "$SMOKE_TMP" ]]; then
     rm -rf -- "$SMOKE_TMP"
@@ -236,17 +266,20 @@ wait_for_healthy() {
 }
 
 if ((SKIP_SMOKE == 0)); then
-  existing_containers=$(compose ps -aq 2>/dev/null || true)
+  SMOKE_TMP=$(mktemp -d "${TMPDIR:-/tmp}/birdbox-release.XXXXXX")
+  # Never let a custom repository accidentally verify the public image.
+  printf 'services:\n  birdbox:\n    image: "%s"\n    pull_policy: never\n' "$VERSION_IMAGE" > "$SMOKE_TMP/local.yml"
+  compose config --quiet
+  existing_containers=$(docker ps -aq --filter "label=com.docker.compose.project=$SMOKE_PROJECT")
   [[ -z "$existing_containers" ]] || die "smoke Compose project already has containers: $SMOKE_PROJECT"
   if docker volume inspect "$SMOKE_MYSQL_VOLUME" >/dev/null 2>&1 || docker volume inspect "$SMOKE_DATA_VOLUME" >/dev/null 2>&1; then
     die "smoke volume already exists for project $SMOKE_PROJECT; choose another RELEASE_SMOKE_PROJECT"
   fi
-  SMOKE_TMP=$(mktemp -d "${TMPDIR:-/tmp}/birdbox-release.XXXXXX")
+  if docker network inspect "${SMOKE_PROJECT}_default" >/dev/null 2>&1; then
+    die "smoke network already exists for project $SMOKE_PROJECT"
+  fi
   SMOKE_CLEANUP=1
   note "starting isolated smoke project $SMOKE_PROJECT on 127.0.0.1:$SMOKE_PORT"
-  run docker volume create "$SMOKE_MYSQL_VOLUME" >/dev/null
-  run docker volume create "$SMOKE_DATA_VOLUME" >/dev/null
-  run docker run --rm --user 0:0 --volume "$SMOKE_DATA_VOLUME:/var/lib/birdbox" --entrypoint /bin/sh "$VERSION_IMAGE" -c 'chown -R 10001:10001 /var/lib/birdbox && chmod 0750 /var/lib/birdbox'
   compose up -d
   wait_for_healthy db
   wait_for_healthy birdbox
@@ -255,9 +288,14 @@ if ((SKIP_SMOKE == 0)); then
   base_url="http://127.0.0.1:$SMOKE_PORT"
   health_response=$(curl -fsS --retry 30 --retry-all-errors --retry-delay 1 "$base_url/api/health")
   node -e 'const value = JSON.parse(process.argv[1]); if (value.status !== "ok") process.exit(1)' "$health_response"
+  ready_response=$(curl -fsS --retry 10 --retry-all-errors --retry-delay 1 "$base_url/api/ready")
+  node -e 'const value = JSON.parse(process.argv[1]); if (value.status !== "ready") process.exit(1)' "$ready_response"
   auth_response=$(curl -fsS --retry 10 --retry-all-errors --retry-delay 1 "$base_url/api/auth/status")
-  node -e 'const value = JSON.parse(process.argv[1]); if (typeof value.authenticated !== "boolean") process.exit(1)' "$auth_response"
+  node -e 'const value = JSON.parse(process.argv[1]); if (value.authenticated !== false || value.setupTokenRequired !== true) process.exit(1)' "$auth_response"
 
+  html=$(curl -fsS "$base_url/")
+  [[ "$html" == *'/migrated/app-root.js?v='* ]] || die 'missing browser entry'
+  [[ $(curl -sS -o /dev/null -w '%{http_code}' "$base_url/api/dashboard") == 401 ]] || die 'dashboard not protected'
   for arch in amd64 arm64 arm armv6 armv5 mips mipsle mips64 mips64le riscv64; do
     binary_file="$SMOKE_TMP/birdbox-agent-$arch"
     download_url="$base_url/api/agent/releases/latest/download?arch=$arch"
@@ -271,6 +309,11 @@ if ((SKIP_SMOKE == 0)); then
   note 'local health, auth, Agent inventory, download, and checksum checks passed'
 else
   note 'Compose smoke test skipped'
+fi
+
+if ((VERIFY_ONLY)); then
+  note "verified local image $VERSION_IMAGE; no tags were published"
+  exit 0
 fi
 
 run docker buildx build \

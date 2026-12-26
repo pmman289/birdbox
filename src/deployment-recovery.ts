@@ -37,7 +37,6 @@ export function createDeploymentRecoveryRunner(options: DeploymentRecoveryRunner
     while (!shutdown.signal.aborted) {
       try {
         await options.recover();
-        setState("idle");
         return;
       } catch (error) {
         if (shutdown.signal.aborted) return;
@@ -49,6 +48,7 @@ export function createDeploymentRecoveryRunner(options: DeploymentRecoveryRunner
           if (!shutdown.signal.aborted) throw sleepError;
           return;
         }
+        if (shutdown.signal.aborted) return;
         delayMs = Math.min(delayMs * 2, maxDelayMs);
         setState("pending");
       }
@@ -60,7 +60,14 @@ export function createDeploymentRecoveryRunner(options: DeploymentRecoveryRunner
     run() {
       if (running) return running;
       if (shutdown.signal.aborted) return Promise.resolve();
-      running = Promise.resolve().then(recover).finally(() => { running = null; });
+      running = Promise.resolve().then(recover).then(() => {
+        // Publish the idle state only once the next incident can be started.
+        running = null;
+        if (!shutdown.signal.aborted) setState("idle");
+      }, error => {
+        running = null;
+        throw error;
+      });
       setState("pending");
       return running;
     },

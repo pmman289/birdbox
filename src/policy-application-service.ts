@@ -6,20 +6,22 @@ import {
 import type { PolicyCollection, PolicyDefine } from "../packages/contracts/src/inventory.js";
 import { resourceSingleNodeId } from "../packages/contracts/src/resource-scope.js";
 import type { MutationService } from "./application-contracts.js";
-import { normalizeDefine } from "./bird-policy-resources.js";
+import { normalizeDefine, normalizePolicyFilter, normalizePolicyFunction } from "./bird-policy-resources.js";
 import { validateInventory } from "./bird.js";
-import { enabledResourceProbe, resourcePreview } from "./config-preflight.js";
+import { defineHash, irrRequest, materializeDefine } from "./define-snapshot.js";
+import { commitResourceChange, previewResourceChange, resourceDraft, resourceReceipt } from "./resource-change.js";
+import { ResourceReviews } from "./resource-review.js";
+import { resolveSubmittedSecrets, reviewedCredentials } from "./inventory-redaction.js";
 import { fail } from "./errors.js";
 import {
   findPolicyResource,
-  normalizePolicyResource,
   policyResources,
   putResource,
   resourceReferencesSymbol,
 } from "./inventory-domain.js";
-import { normalizeIrrResolveRequest, type resolveIrrAsSet, type IrrResolveRequest } from "./irr-as-set.js";
-import { assertInventoryRevision, PreviewCache, previewHash } from "./preview-cache.js";
-import { resourceChangeNodeIds, resourceNodeIds } from "./resource-impact.js";
+import type { resolveIrrAsSet } from "./irr-as-set.js";
+import { assertInventoryRevision, previewHash } from "./preview-cache.js";
+import { editorScopeNodes, resourceNodeIds } from "./resource-impact.js";
 import type { ResourceOperations } from "./resource-operations.js";
 
 type Operations = Pick<
@@ -49,161 +51,75 @@ export function createPolicyApplicationService(
   operations: ResourceOperations,
   resolveIrr: typeof resolveIrrAsSet,
 ): Operations {
-  const { store, makeId, mutateResources, assertPrepared, previewConfigs, checkDisabled, event, events } = operations;
+  const { store, makeId, mutateResources, assertPrepared, checkDisabled, event } = operations;
 
-  const definePreviews = new PreviewCache<{ resource: PolicyDefine }>(100);
-  const defineHash = (resource: PolicyDefine): string =>
-    previewHash(resource.type === "expression" ? resource : { ...resource, sync: undefined });
+  const definePreviews = new ResourceReviews<PolicyDefine>({
+    label: "Define", staleCode: "DEFINE_PREVIEW_STALE", optionalHash: true, capacity: 100,
+  });
   async function prepareDefine(body: Record<string, unknown>, resourceId?: string, signal?: AbortSignal) {
     const current = await store.read();
-    assertInventoryRevision(body, store.revisionOf(current), "Define");
+    const revision = store.revisionOf(current);
+    const review = definePreviews.open(body, revision, resourceId);
     const previous = resourceId ? current.defines.find((item) => item.id === resourceId) : null;
     if (resourceId && !previous) fail(404, "Define 不存在");
-    const token = definePreviews.get(body.previewId);
-    if (body.mode !== undefined && body.mode !== "apply") fail(400, "Define 保存模式不合法");
-    if ((body.mode === "apply" || body.previewId !== undefined) && !token)
-      fail(409, "预检已失效，请重新预检当前草稿", "DEFINE_PREVIEW_STALE");
-    if (token && token.revision !== store.revisionOf(current))
-      fail(409, "库存已变化，请加载最新版本并对比后重新预检", "STATE_CONFLICT");
-    const id = resourceId ?? token?.resource.id ?? makeId("define");
-    const input: Record<string, unknown> = {
-      ...previous,
-      ...body,
+    const id = resourceId ?? review?.id ?? makeId("define");
+    if (!resourceId && current.defines.some(item => item.id === id)) fail(409, "Define 已存在，请重新加载", "STATE_CONFLICT");
+    if (body.value && typeof body.value === "object") fail(400, "Define 表达式必须是文本或标量");
+    // Only the expression is source. Avoid walking large IRR prefix arrays.
+    const restored = Object.hasOwn(body, "value")
+      ? resolveSubmittedSecrets({ value: body.value }, review?.data ?? previous) : {};
+    const input = {
+      ...previous, ...body, ...restored,
       ...(Object.hasOwn(body, "nodeId") && !Object.hasOwn(body, "nodeIds") ? { nodeIds: body.nodeId } : {}),
       id,
     };
     let resource: PolicyDefine;
-    if (token) {
-      resource = normalizeDefine({
-        ...input,
-        ...(token.resource.type !== "expression" ? { sync: token.resource.sync } : {}),
-      });
-      if (
-        token.resource.id !== id ||
-        defineHash(resource) !== token.hash ||
-        (body.candidateHash !== undefined && body.candidateHash !== token.hash)
-      )
-        fail(409, "Define 草稿已变化，请重新预检", "DEFINE_PREVIEW_STALE");
-      resource = structuredClone(token.resource);
-    } else if (
-      input.type !== "expression" &&
-      (input.entrySource as { kind?: string } | undefined)?.kind === "irr-as-set"
-    ) {
-      // Validate settings before doing network I/O. Never accept client-owned sync metadata.
-      const seed = normalizeDefine({
-        ...input,
-        entries: [input.type === "cidr6" ? "2001:db8::/32" : "192.0.2.0/24"],
-        sync: {},
-      });
-      const reusable =
-        body.refreshSnapshot !== true &&
-        previous &&
-        previous.type !== "expression" &&
-        previous.entrySource.kind === "irr-as-set" &&
-        previous.type === seed.type &&
-        JSON.stringify(normalizeIrrResolveRequest(irrRequest(previous as unknown as Record<string, unknown>))) ===
-          JSON.stringify(normalizeIrrResolveRequest(irrRequest(input)));
-      const materialized = reusable
-        ? { entries: previous.entries, sync: previous.sync }
-        : await materializeIrrBody(input, signal);
-      resource = normalizeDefine({ ...input, entries: materialized.entries, sync: materialized.sync });
-      if (
-        reusable &&
-        resource.type !== "expression" &&
-        resource.entrySource.kind === "irr-as-set" &&
-        previous.entrySource.kind === "irr-as-set" &&
-        resource.entrySource.refreshIntervalSeconds !== previous.entrySource.refreshIntervalSeconds
-      ) {
-        resource.sync.nextRefreshAt = new Date(
-          Date.now() + resource.entrySource.refreshIntervalSeconds * 1000,
-        ).toISOString();
-      }
-    } else resource = normalizeDefine(input);
+    if (review) {
+      const normalized = normalizeDefine({ ...input, sync: review.data.type === "expression" ? undefined : review.data.sync });
+      review.verify(normalized.id, defineHash(normalized));
+      resource = review.data;
+    } else {
+      resource = await materializeDefine(input, previous, resolveIrr, signal);
+    }
     if (
       previous &&
       resource.name !== previous.name &&
       resourceReferencesSymbol(current, previous.name, previous.id, previous)
     )
       fail(409, `请先更新引用 Define ${previous.name} 的资源`);
-    return { current, previous, resource, revision: store.revisionOf(current) };
+    return { current, previous, resource, revision, review };
   }
 
   type PolicySourceKind = "functions" | "filters";
-  const policyPreviews = new PreviewCache<{ kind: PolicySourceKind; resourceId: string }>();
+  const policyReview = { label: "策略", staleCode: "POLICY_PREVIEW_STALE", requireRevision: true };
+  const policyPreviews = {
+    functions: new ResourceReviews<unknown>(policyReview),
+    filters: new ResourceReviews<unknown>(policyReview),
+  };
   async function preparePolicy(kind: PolicySourceKind, body: Record<string, unknown>, resourceId?: string) {
     const current = await store.read();
-    assertInventoryRevision(body, store.revisionOf(current), "策略");
-    const previous = resourceId ? policyResources(current, kind).find((item) => item.id === resourceId) : null;
+    const revision = store.revisionOf(current);
+    const review = policyPreviews[kind].open(body, revision, resourceId);
+    const resources = current[kind];
+    const previous = resourceId ? resources.find(item => item.id === resourceId) : null;
     if (resourceId && !previous) fail(404, "策略资源不存在");
-    const token = policyPreviews.get(body.previewId);
-    if (body.mode !== undefined && body.mode !== "apply") fail(400, "策略保存模式不合法");
-    if (
-      (body.mode === "apply" || body.previewId !== undefined) &&
-      (!token || token.kind !== kind || body.candidateHash !== token.hash || body.inventoryRevision !== token.revision)
-    )
-      fail(409, "策略预检已失效，请重新预检当前草稿", "POLICY_PREVIEW_STALE");
-    if (token && token.revision !== store.revisionOf(current))
-      fail(409, "策略库存已变化，请对比后重新预检", "STATE_CONFLICT");
-    const id = resourceId ?? token?.resourceId ?? makeId(kind === "functions" ? "function" : "filter");
+    const id = resourceId ?? review?.id ?? makeId(kind === "functions" ? "function" : "filter");
+    if (!resourceId && resources.some(item => item.id === id)) fail(409, "策略资源已存在，请重新加载", "STATE_CONFLICT");
     const input = {
       ...previous,
-      ...body,
+      ...resolveSubmittedSecrets(body, review ? review.data : previous),
       ...(Object.hasOwn(body, "nodeId") && !Object.hasOwn(body, "nodeIds") ? { nodeIds: body.nodeId } : {}),
       id,
     };
-    const resource = normalizePolicyResource(kind, input);
-    if (token && (token.resourceId !== id || previewHash(resource) !== token.hash))
-      fail(409, "策略草稿已变化，请重新预检", "POLICY_PREVIEW_STALE");
+    const resource = kind === "functions" ? normalizePolicyFunction(input) : normalizePolicyFilter(input);
+    review?.verify(resource.id, previewHash(resource));
     if (
       previous &&
       resource.name !== previous.name &&
       resourceReferencesSymbol(current, previous.name, previous.id, previous)
     )
       fail(409, "请先更新引用该策略名称的资源");
-    return { current, previous, resource, revision: store.revisionOf(current) };
-  }
-
-  function irrRequest(body: Record<string, unknown>): IrrResolveRequest {
-    const entrySource =
-      body.entrySource && typeof body.entrySource === "object" && !Array.isArray(body.entrySource)
-        ? (body.entrySource as Record<string, unknown>)
-        : body;
-    return {
-      family: String(body.type) === "cidr6" || Number(body.family) === 6 ? 6 : 4,
-      asSet: String(entrySource.asSet ?? ""),
-      server: String(entrySource.server ?? "rr.ntt.net"),
-      databases: Array.isArray(entrySource.databases)
-        ? entrySource.databases.map(String)
-        : String(entrySource.databases ?? "").split(","),
-      prefixLimit: Number(entrySource.prefixLimit ?? 10_000),
-      allowMoreSpecific: entrySource.allowMoreSpecific === true,
-    };
-  }
-
-  async function materializeIrrBody(
-    body: Record<string, unknown>,
-    signal?: AbortSignal,
-  ): Promise<Record<string, unknown>> {
-    const source =
-      body.entrySource && typeof body.entrySource === "object" && !Array.isArray(body.entrySource)
-        ? (body.entrySource as Record<string, unknown>)
-        : null;
-    if (source?.kind !== "irr-as-set") return body;
-    const result = await resolveIrr(irrRequest(body), undefined, signal);
-    const now = new Date();
-    const interval = Number(source.refreshIntervalSeconds ?? 86400);
-    return {
-      ...body,
-      entries: result.entries,
-      sync: {
-        status: "ready",
-        lastAttemptAt: now.toISOString(),
-        lastSuccessAt: now.toISOString(),
-        nextRefreshAt: new Date(now.getTime() + interval * 1000).toISOString(),
-        error: null,
-        contentHash: result.contentHash,
-      },
-    };
+    return { current, previous, resource, revision, review };
   }
 
   async function savePolicy(collection: PolicyCollection, body: Record<string, unknown>, resourceId?: string) {
@@ -211,23 +127,11 @@ export function createPolicyApplicationService(
       collection === "defines"
         ? await prepareDefine(body, resourceId)
         : await preparePolicy(collection, body, resourceId);
-    const { resource, previous, revision } = prepared;
+    const { resource, previous } = prepared;
     const kind = policyNames[collection];
-    const { state, deployment } = await mutateResources(
-      async (draft, before) => {
-        assertPrepared(revision, before);
-        const resources = policyResources(draft, collection);
-        if (!previous && resources.some((item) => item.id === resource.id)) {
-          fail(409, `${kind} 已存在，请重新加载`, "STATE_CONFLICT");
-        }
-        putResource(resources, resource);
-        if (!resource.enabled) await checkDisabled(validateInventory(draft), collection, resource.id);
-        return resourceChangeNodeIds(before, previous ?? resource, resource);
-      },
-      (scope) => scope,
-    );
+    const { state, deployment } = await commitResourceChange(operations, collection, prepared);
     event("success", `${previous ? "已更新" : "已添加"} ${kind} ${resource.name}`, resourceSingleNodeId(resource));
-    return { status: previous ? 200 : 201, payload: { resource, inventory: state, deployment, events: events() } };
+    return { status: previous ? 200 : 201, payload: { resource, ...resourceReceipt(operations, state, deployment) } };
   }
 
   return {
@@ -244,36 +148,23 @@ export function createPolicyApplicationService(
         payload: {
           resource,
           inventoryRevision: store.revisionOf(current),
+          scopeNodes: editorScopeNodes(current),
           references: resource ? policyResourceReferences(current, resource, kind) : [],
         },
       };
     },
     async previewPolicy(kind, body, signal) {
       const prepared = await preparePolicy(kind, body, body.id ? String(body.id) : undefined);
-      const { current, previous, resource, revision } = prepared;
-      const candidate = structuredClone(current);
+      const { current, resource, revision } = prepared;
+      const candidate = resourceDraft(current, kind);
       putResource(policyResources(candidate, kind), resource);
       const inventory = validateInventory(candidate);
-      const enabledProbe = enabledResourceProbe(inventory, kind, resource.id);
-      const affected = previous
-        ? resourceChangeNodeIds(inventory, previous, resource)
-        : resourceNodeIds(inventory, resource);
-      const configs = (await previewConfigs(current, inventory, affected, { signal, probe: enabledProbe })).map(
-        resourcePreview,
-      );
-      const valid = configs.length > 0 && configs.every((item) => item.validation.ok);
-      const candidateHash = previewHash(resource);
-      const previewId = policyPreviews.issue(
-        valid ? { kind, resourceId: resource.id, hash: candidateHash, revision } : null,
-      );
+      const { valid, configs } = await previewResourceChange(operations, kind, current, inventory, prepared, { signal });
+      const ticket = policyPreviews[kind].issue(valid, resource.id, revision, previewHash(resource), reviewedCredentials(resource));
       return {
         status: 200,
         payload: {
-          valid,
-          resource,
-          inventoryRevision: revision,
-          previewId,
-          candidateHash,
+          ...ticket, resource,
           configs,
           references: policyResourceReferences(inventory, resource, kind),
           changes: { added: [], removed: [], addedCount: 0, removedCount: 0 },
@@ -289,6 +180,7 @@ export function createPolicyApplicationService(
         payload: {
           inventoryRevision: store.revisionOf(current),
           resource,
+          scopeNodes: editorScopeNodes(current),
           references: resource ? defineReferences(current, resource) : [],
         },
       };
@@ -298,31 +190,19 @@ export function createPolicyApplicationService(
       const prepared = await prepareDefine(body, body.id ? String(body.id) : undefined, signal);
       assertPrepared(prepared.revision, await store.read());
       const { current, previous, resource, revision } = prepared;
-      const candidate = structuredClone(current);
+      const candidate = resourceDraft(current, "defines");
       putResource(candidate.defines, resource);
       const inventory = validateInventory(candidate);
-      const affected = previous
-        ? resourceChangeNodeIds(inventory, previous, resource)
-        : resourceNodeIds(inventory, resource);
-      const probeInventory = enabledResourceProbe(inventory, "defines", resource.id);
-      const configs = (
-        await previewConfigs(current, inventory, affected, { signal, probe: probeInventory, style: "compact" })
-      ).map(resourcePreview);
+      const { valid, configs } = await previewResourceChange(operations, "defines", current, inventory, prepared, { signal, style: "compact" });
       const oldEntries = new Set(previous && previous.type !== "expression" ? previous.entries : []);
       const newEntries = new Set(resource.type !== "expression" ? resource.entries : []);
       const added = [...newEntries].filter((entry) => !oldEntries.has(entry)),
         removed = [...oldEntries].filter((entry) => !newEntries.has(entry));
-      const valid = configs.length > 0 && configs.every((item) => item.validation.ok);
-      const candidateHash = defineHash(resource);
-      const previewId = definePreviews.issue(valid ? { resource, hash: candidateHash, revision } : null);
+      const ticket = definePreviews.issue(valid, resource.id, revision, defineHash(resource), resource);
       return {
         status: 200,
         payload: {
-          valid,
-          previewId,
-          candidateHash,
-          resource,
-          inventoryRevision: revision,
+          ...ticket, resource,
           references: defineReferences(inventory, resource),
           changes: {
             added: added.slice(0, 200),
@@ -337,17 +217,24 @@ export function createPolicyApplicationService(
 
     async movePolicy(collection, resourceId, direction, body = {}) {
       const kind = collection === "functions" ? "Function" : "Define";
+      if (direction !== "up" && direction !== "down") fail(400, "排序方向不合法");
+      const snapshot = await store.read();
+      const revision = assertInventoryRevision(body, store.revisionOf(snapshot), kind);
+      const items = policyResources(snapshot, collection);
+      const index = items.findIndex(item => item.id === resourceId);
+      const selected = items[index];
+      if (!selected) fail(404, `${kind} 不存在`);
+      const targetIndex = index + (direction === "up" ? -1 : 1);
+      if (!items[targetIndex]) {
+        const unchanged = { applied: false, nodeIds: [], nodes: [], sessions: [] };
+        return { status: 200, payload: { resource: selected, ...resourceReceipt(operations, snapshot, unchanged) } };
+      }
       const { state, result, deployment } = await mutateResources(
         async (draft, before) => {
-          assertInventoryRevision(body, store.revisionOf(before), kind);
+          assertPrepared(revision, before);
           const resources = policyResources(draft, collection);
-          const index = resources.findIndex((item) => item.id === resourceId);
-          const current = resources[index];
-          if (!current) fail(404, `${kind} 不存在`);
-          const targetIndex = index + (direction === "up" ? -1 : 1);
-          const target = resources[targetIndex];
-          if (!target) return { resource: current, scope: [] };
-          resources[index] = target;
+          const current = resources[index]!;
+          resources[index] = resources[targetIndex]!;
           resources[targetIndex] = current;
           if (!current.enabled) await checkDisabled(validateInventory(draft), collection, resourceId);
           return { resource: current, scope: resourceNodeIds(before, current) };
@@ -360,10 +247,7 @@ export function createPolicyApplicationService(
         status: 200,
         payload: {
           resource,
-          inventory: state,
-          inventoryRevision: store.revisionOf(state),
-          deployment,
-          events: events(),
+          ...resourceReceipt(operations, state, deployment),
         },
       };
     },
@@ -385,7 +269,7 @@ export function createPolicyApplicationService(
         (change) => change.scope,
       );
       event("success", `已删除 ${kind} ${result.target.name}`, resourceSingleNodeId(result.target));
-      return { status: 200, payload: { inventory: state, deployment, events: events() } };
+      return { status: 200, payload: resourceReceipt(operations, state, deployment) };
     },
 
     async resolveIrrDefine(body, signal) {

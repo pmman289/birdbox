@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 
+import { defaultBgpOptions, defaultChannel } from "../apps/web/src/sessions/session-draft.ts";
 import { ApiError, api, invalidateApiSession } from "../apps/web/src/shared/api-client.ts";
 import { readCommittedState, reconcileDomain } from "../apps/web/src/shared/reconcile-write.ts";
 
@@ -158,11 +159,17 @@ test("reconciles a deployment whose successful or gateway response is not JSON",
   assert.equal(browser.events.filter((event) => event.type === "birdbox:unknown-mutation-outcome").length, 2);
 });
 
-test("still dispatches authentication expiry when a proxy returns non-JSON 401", async (context) => {
-  const browser = installBrowserFakes(async () => new Response("unauthorized", { status: 401 }));
-  context.after(() => browser.restore());
-  await assert.rejects(api("/api/dashboard"), (error) => error instanceof ApiError && error.status === 401);
-  assert.deepEqual(browser.events.map((event) => event.type), ["birdbox:auth-required"]);
+test("a failed proxy authentication response cannot expire an otherwise valid controller session", async context => {
+  let body = "";
+  const browser = installBrowserFakes(async () => new Response(body, { status: 401 }));
+  context.after(browser.restore);
+  for (body of ["", "unauthorized", "<html>Sign in</html>", "{}"]) {
+    await assert.rejects(api("/api/auth/status"), error => error instanceof ApiError && error.status === 401);
+    assert.deepEqual(browser.events, []);
+  }
+  body = JSON.stringify({ code: "AUTH_REQUIRED" });
+  await assert.rejects(api("/api/dashboard"), error => error instanceof ApiError && error.status === 401);
+  assert.deepEqual(browser.events.map(event => event.type), ["birdbox:auth-required"]);
 });
 
 test("Pipe mutations refresh unknown outcomes but read-only previews do not", async (context) => {
@@ -254,6 +261,8 @@ test("committed inventory with cleanup pending refreshes as a known outcome", as
 test("gateway JSON without a controller result cannot confirm a failed write", async t => {
   const messages = [
     Response.json({ error: "upstream timeout" }, { status: 504 }),
+    Response.json({ error: "timeout", ok: false, code: "UPSTREAM_TIMEOUT" }, { status: 504 }),
+    Response.json({ error: "timeout", ok: false }, { status: 502 }),
     Response.json({ error: "connection reset" }, { status: 520 }),
     Response.json({ error: "failed", deployment: { applied: false } }, { status: 502 }),
     Response.json({ error: "recovering", events: [] }, { status: 503 }),
@@ -261,22 +270,24 @@ test("gateway JSON without a controller result cannot confirm a failed write", a
   ];
   const browser = installBrowserFakes(async () => messages.shift());
   t.after(() => browser.restore());
-  for (const unknown of [true, true, false, false, false]) {
+  for (const unknown of [true, true, true, true, false, false, false]) {
     await assert.rejects(api("/api/ospf", { method: "POST", body: "{}" }),
       e => e instanceof ApiError && e.unknownOutcome === unknown);
   }
-  assert.equal(browser.events.filter(e => e.type === "birdbox:unknown-mutation-outcome").length, 2);
+  assert.equal(browser.events.filter(e => e.type === "birdbox:unknown-mutation-outcome").length, 4);
 });
 
 test("domain reconciliation only reads, retries an unchanged revision, and stops on expiry or other writes", async t => {
   const calls = [];
+  const domain = { id: "core", name: "Core", nodeConfigs: [], links: [], layout: {} };
+  const empty = { domains: [], drafts: {}, inventory: { ospfDomains: [] } };
   const responses = [
-    { inventoryRevision: 1, matchesPreview: false, domains: [] },
-    { inventoryRevision: 2, matchesPreview: true, domains: [{ id: "core" }] },
+    { ...empty, inventoryRevision: 1, matchesPreview: false },
+    { inventoryRevision: 2, matchesPreview: true, domains: [domain], drafts: {}, inventory: { ospfDomains: [domain] } },
     { inventoryRevision: 2, matchesPreview: false, domains: [] },
     { inventoryRevision: 1, matchesPreview: null, domains: [] },
-    { inventoryRevision: 2, domains: [], drafts: { core: {} } },
-    { inventoryRevision: 2, domains: [], drafts: {} },
+    { ...empty, inventoryRevision: 2, drafts: { core: {} } },
+    { ...empty, inventoryRevision: 2 },
   ];
   const browser = installBrowserFakes(async (path, options) => {
     calls.push([path, options.method ?? "GET"]);
@@ -301,6 +312,25 @@ test("domain reconciliation only reads, retries an unchanged revision, and stops
   assert.deepEqual(browser.events, []);
 });
 
+test("incomplete lists, strings and unadvanced revisions cannot confirm writes after disconnection", async t => {
+  const domain = { id: "core", name: "Core", nodeConfigs: [], links: [], layout: {} };
+  const full = { inventoryRevision: 2, matchesPreview: true, domains: [domain], drafts: {}, inventory: { ospfDomains: [domain] } };
+  let response;
+  const browser = installBrowserFakes(async () => Response.json(response));
+  t.after(browser.restore);
+  const read = action => reconcileDomain("/api/ospf", "core", 1, action, new AbortController().signal);
+  for (const patch of [{ inventoryRevision: 1 }, { matchesPreview: "false" }, { inventory: {} }, { domains: [{ id: "core" }] }]) {
+    response = { ...full, ...patch };
+    assert.equal(await read({ kind: "apply", previewId: "v" }), null);
+  }
+  for (response of [{ domains: [] }, { inventoryRevision: 2, domains: [] }, { ...full, domains: [] }]) {
+    assert.equal(await read({ kind: "delete" }), null);
+  }
+  response = { inventoryRevision: 1, domains: [], drafts: {}, inventory: { ospfDomains: [] } };
+  assert.equal(await read({ kind: "delete" }), null);
+  assert.deepEqual(await read({ kind: "delete", draftOnly: true }), response);
+});
+
 test("a stale editor cannot accept a late match or continue retrying after it closes", async t => {
   const browser = installBrowserFakes();
   t.after(() => browser.restore());
@@ -315,4 +345,245 @@ test("a stale editor cannot accept a late match or continue retrying after it cl
   read.resolve({ matchesPreview: true, inventoryRevision: 2 });
   assert.equal(await result, null);
   assert.equal(count, 1);
+});
+
+test("links failed changes to an audited request without copying form values or URLs to events", async t => {
+  const id = "300fb726-cacc-4484-a0d4-d02aa77c6776";
+  const browser = installBrowserFakes(async () => Response.json({ code: "INVALID", error: "验证失败" }, {
+    status: 400, headers: { "x-request-id": id },
+  }));
+  t.after(browser.restore);
+  await assert.rejects(api("/api/functions/preview?origin=peer", {
+    method: "POST", body: JSON.stringify({ password: "do not copy" }), mutationWait: false,
+  }), error => error instanceof ApiError && error.requestId === id && error.message === "验证失败");
+  await assert.rejects(api("/api/dashboard"), error => error.requestId === id);
+  assert.deepEqual(browser.events.map(event => [event.type, event.detail]), [["birdbox:operation-failed", { id }]]);
+});
+
+test("Peer writes and Agent credential rotation reconcile lost or incomplete receipts once", async t => {
+  const rotate = JSON.stringify({ id: "node1", rotateCredential: true });
+  for (const [method, path, body] of [
+    ["POST", "/api/nodes/node1/peers", "{}"], ["DELETE", "/api/peers/peer1", "{}"],
+    ["PUT", "/api/peers/peer1", "{}"], ["POST", "/api/nodes/setup-script", rotate],
+  ]) {
+    for (const reply of [
+      () => Response.json({ error: "gateway timeout" }, { status: 504 }),
+      () => { throw new TypeError("offline"); },
+      () => new Response(""),
+      () => Response.json({}),
+    ]) {
+      const browser = installBrowserFakes(async () => reply());
+      try {
+        await assert.rejects(api(path, { method, body }), e => e instanceof ApiError && e.unknownOutcome, path);
+        assert.deepEqual(browser.events.filter(e => e.type === "birdbox:unknown-mutation-outcome").map(e => e.detail), [{ path, method }]);
+      } finally { browser.restore(); }
+    }
+  }
+  const browser = installBrowserFakes(async () => Response.json({ script: "# installer", nodeId: "different" }));
+  t.after(() => browser.restore());
+  await assert.rejects(api("/api/nodes/setup-script", { method: "POST", body: rotate }),
+    e => e.code === "INVALID_RESPONSE" && e.unknownOutcome);
+});
+
+test("an uncertain account operation never claims success or starts a deployment refresh", async t => {
+  let send;
+  const browser = installBrowserFakes(async () => send());
+  t.after(() => browser.restore());
+  for (const action of ["logout", "password", "setup", "login", "sessions", "sessions/one"]) {
+    const method = action.startsWith("sessions") ? "DELETE" : "POST";
+    for (send of [
+      () => Response.json({}), () => new Response(""), () => Response.json({ error: "timeout" }, { status: 504 }),
+      () => Response.json({ code: "AUTH_COMMIT_OUTCOME_UNKNOWN" }, { status: 503 }),
+      () => { throw new TypeError("offline"); },
+    ]) {
+      await assert.rejects(api("/api/auth/" + action, { method }), e => e instanceof ApiError && e.unknownOutcome, action);
+    }
+  }
+  assert.equal(browser.events.some(e => e.type === "birdbox:unknown-mutation-outcome"), false);
+});
+
+test("only explicit authentication status can end a console session", async t => {
+  const { readAuthStatus } = await import("../apps/web/src/auth/auth-status.ts");
+  let value;
+  const browser = installBrowserFakes(async () => Response.json(value));
+  t.after(() => browser.restore());
+  for (value of [{}, null, { authenticated: false }, { configured: false, authenticated: true },
+    { configured: "true", authenticated: false }, { configured: true, authenticated: "false" }]) {
+    await assert.rejects(readAuthStatus(), /登录状态响应不完整/);
+  }
+  assert.equal(browser.events.length, 0);
+  value = { configured: true, authenticated: false };
+  assert.deepEqual(await readAuthStatus(), value);
+});
+
+test("2xx alone never confirms a write to a node, protocol, draft, layout or selected resource", async t => {
+  let receipt;
+  const browser = installBrowserFakes(async () => Response.json(receipt));
+  t.after(() => browser.restore());
+  const revision = { inventoryRevision: 7 };
+  const node = { id: "r1" };
+  const deployment = { nodeIds: ["r1"], nodes: [{ id: "r1", name: "Edge" }], sessions: [], applied: true };
+  const removed = { ...revision, deployment, cleanupRequired: false, inventory: { nodes: [] } };
+  const forced = { ...removed, cleanupRequired: true, deployment: { ...deployment, applied: false } };
+  const saved = { ...revision, deployment, resource: { id: "a" }, inventory: { staticProtocols: [{ id: "a" }] } };
+  const confirmation = { ...revision, confirmed: true, taskId: "task_1" };
+  const base = { inventoryRevision: 6 };
+  const skipped = { applied: false, nodeIds: [], nodes: [], sessions: [] };
+  const ospf = { id: "domain", name: "OSPF", nodeConfigs: [], links: [], layout: {} };
+  const ibgp = { id: "domain", name: "iBGP", asn: 64512, members: [], adjacencies: [], layout: {} };
+  const draft = { ...revision, domain: ospf, draft: true, deployment: skipped, savedAt: "2026-12-26T00:00:01Z" };
+  const discard = { ...revision, draft: true, deletedDraftId: ospf.id, deployment: skipped, inventory: { ospfDomains: [] } };
+  const applied = { ...revision, domain: ospf, inventory: { ospfDomains: [ospf] }, deployment };
+  const mesh = { ...revision, domain: ibgp, inventory: { ibgpDomains: [ibgp] }, deployment };
+  const session = {
+    id: "s1", nodeId: "r1", peerId: "p1", enabled: true, protocolName: "external",
+    localAsn: 64512, localPort: 179, localAddress: null, sessionType: "ebgp", bgp: defaultBgpOptions(), channels: { ipv4: defaultChannel(), ipv6: defaultChannel() },
+  };
+  const connected = {
+    ...revision, applied: true, enabled: true, established: false, session, config: "cfg", sessionConfig: "s", events: [],
+    deployment: { ...deployment, sessions: [{ id: "s1", nodeId: "r1", protocolName: "external" }] },
+  };
+  const promoted = { ...revision, deployment: skipped, node: { ...node, transport: "agent" }, inventory: { nodes: [{ ...node, transport: "agent" }] } };
+  const scoped = { ...saved, resource: { id: "a", nodeIds: ["r1"] }, inventory: { staticProtocols: [{ id: "a", nodeIds: ["r1"] }] } };
+  const cases = [
+    ["/api/nodes/r1", "DELETE", {}, removed, [
+      forced, { ...removed, inventory: { nodes: [node] } }, { ...removed, cleanupRequired: undefined },
+      { ...removed, inventoryRevision: "7" }, { ...removed, deployment: { ...deployment, nodeIds: ["r2"] } },
+    ]],
+    ["/api/nodes/r1?force=true", "DELETE", {}, forced, [removed, { ...forced, cleanupRequired: false }]],
+    ["/api/nodes/r1?force=false", "DELETE", {}, removed, [forced]],
+    ["/api/nodes/r1", "PUT", node, { ...revision, node, inventory: { nodes: [node] }, deployment },
+      [{ ...revision, node: { id: "r2" } }]],
+    ["/api/nodes/r1/promote-agent", "POST", revision, promoted, [
+      { ...promoted, inventoryRevision: 8 }, { ...promoted, deployment },
+      { ...promoted, inventory: { nodes: [{ ...node, transport: "ssh" }] } },
+    ]],
+    ["/api/nodes", "POST", { ...base, ...node, transport: "agent" }, { ...promoted, agentToken: "temporary" }, [
+      promoted, { ...promoted, agentToken: "temporary", inventoryRevision: 6 },
+    ]],
+    ["/api/peers/p1", "DELETE", {}, { ...revision, deployment, inventory: { peers: [] } },
+      [{ ...revision, inventory: { peers: [{ id: "p1" }] } }]],
+    ["/api/nodes/r1/peers", "POST", { candidateId: "p1" }, { ...revision, deployment, peer: { id: "p1", nodeId: "r1" }, inventory: { peers: [{ id: "p1", nodeId: "r1" }] } },
+      [{ ...revision, peer: { id: "p2", nodeId: "r1" } }, { ...revision, peer: { id: "p1", nodeId: "r3" } }]],
+    ["/api/ospf/domain", "PUT", { ...revision, mode: "draft" }, draft, [
+      { ...draft, savedAt: null }, { ...draft, draft: false }, { ...draft, domain: { id: "domain" } }, { ...draft, domain: { ...ospf, id: "other" } },
+      { ...draft, deployment }, { ...draft, inventoryRevision: 8 },
+    ]],
+    ["/api/ospf/domain", "DELETE", { ...revision, draftOnly: true }, discard,
+      [{ ...discard, deletedDraftId: "other" }, { ...discard, draft: false }, { ...discard, deployment }]],
+    ["/api/ospf/domain", "DELETE", { ...base, draftOnly: false }, { ...revision, deployment, inventory: { ospfDomains: [] } }, [discard]],
+    ["/api/ospf/domain", "PUT", { ...base, mode: "apply" }, applied, [
+      draft, { ...applied, domain: { id: "domain" } }, { ...applied, inventoryRevision: 6 },
+      { ...applied, deployment: skipped }, { ...applied, inventory: { ospfDomains: [{ id: "domain" }] } },
+      { ...applied, domain: { ...ospf, nodeConfigs: [null] } },
+    ]],
+    ["/api/ospf/layout", "PATCH", {}, { ...revision, layout: {} }, [{ ...revision, layout: "invalid" }, { ...revision, layout: { r1: {} } }]],
+    ["/api/ibgp-domains/domain/layout", "PATCH", {}, { ...revision, domain: ibgp },
+      [{ ...revision, domain: { id: "domain" } }, { ...revision, domain: { ...ibgp, id: "another" } }]],
+    ["/api/ibgp-domains/domain", "PUT", base, mesh, [
+      { ...mesh, domain: { id: "domain" } }, { ...mesh, inventoryRevision: 6 }, { ...mesh, inventory: undefined },
+      { ...mesh, deployment: undefined }, { ...mesh, domain: { ...ibgp, members: [{}] } },
+    ]],
+    ["/api/sessions/apply", "POST", { ...session, ...base }, connected, [
+      { ...connected, session: { ...session, peerId: "p2" } }, { ...connected, inventoryRevision: 8 },
+      { ...connected, session: { id: "s1", nodeId: "r1", peerId: "p1" } }, { ...connected, enabled: false },
+      { ...connected, deployment }, { ...connected, deployment: undefined }, { ...connected, deployment: skipped },
+      { ...connected, sessionConfig: undefined }, { ...connected, session: { ...session, channels: {} } },
+      { ...connected, session: { ...session, channels: { ipv4: {}, ipv6: {} } } },
+      { ...connected, session: { ...session, localAsn: 64513 } }, { ...connected, session: { ...session, bgp: {} } },
+    ]],
+    ["/api/sessions/s1", "DELETE", base, { ...revision, inventory: { sessions: [] }, deployment },
+      [{ ...revision, inventory: { sessions: [] } }, { ...revision, inventory: { sessions: [] }, deployment: skipped }]],
+    ["/api/sessions/s1/control", "POST", { action: "disable" }, { sessionId: "s1", action: "disable", enabled: false, result: { ok: true } },
+      [{ sessionId: "s1", action: "enable", enabled: true, result: { ok: true } }]],
+    ["/api/statics/a", "PUT", { id: "a", inventoryRevision: 6 }, saved, [
+      { ...revision, resource: { id: "a" } }, { ...saved, deployment: undefined }, { ...saved, inventory: undefined },
+      { ...saved, inventoryRevision: 6 }, { ...saved, inventoryRevision: 8 }, { ...saved, deployment: { applied: true } },
+      { ...saved, deployment: { ...deployment, applied: false } },
+      { ...saved, deployment: { ...deployment, nodeResults: [] } },
+      ...["failed", "rolled_back", "not_attempted", "unknown"].map(status =>
+        ({ ...saved, deployment: { ...deployment, nodeResults: [{ nodeId: "r1", status }] } })),
+      { ...saved, deployment: { ...deployment, nodeResults: [{ nodeId: "r2", status: "success" }] } },
+      { ...saved, deployment: { ...deployment, rollback: { attempted: true, succeeded: true } } },
+      { ...saved, deployment: { ...deployment, nodeResults: [{ nodeId: "r1", status: "success", error: "failed" }] } },
+      { ...saved, deployment: { ...deployment, nodes: [] } }, { ...saved, deployment: { ...deployment, sessions: null } },
+      { ...saved, deployment: { ...deployment, nodes: [{ id: "another", name: "router" }] } },
+      { ...saved, deployment: { ...deployment, sessions: [{}] } }, { ...saved, resource: { id: "other" } },
+      { ...revision, resource: { id: "b" } }, { ...revision, resource: { id: "a" }, inventory: { staticProtocols: [] } },
+    ]],
+    ["/api/statics/a", "PUT", { ...base, id: "a", nodeIds: ["r1"] }, scoped, [
+      { ...scoped, resource: { id: "a", nodeIds: null } },
+      { ...scoped, inventory: { staticProtocols: [{ id: "a", nodeIds: ["r2"] }] } },
+    ]],
+    ["/api/defines/a/move", "POST", { ...revision, direction: "up" },
+      { ...saved, inventory: { defines: [saved.resource] }, deployment: skipped },
+      [{ ...saved, inventory: { defines: [saved.resource] } }]],
+    ["/api/source-policy-tasks/task_1/confirm", "POST", { ...revision, taskRevision: 2 }, confirmation,
+      [{ ...confirmation, confirmed: false }, { ...confirmation, taskId: "task_2" }, { ...confirmation, inventoryRevision: 8 }]],
+    ["/api/pipes/one", "DELETE", {}, { ...revision, deployment, inventory: { pipeProtocols: [] } },
+      [{ ...revision, inventory: { pipeProtocols: [{ id: "one" }] } }]],
+    ["/api/agent/nodes/r1/upgrade", "POST", {},
+      { nodeId: "r1", taskId: "upgrade_1", targetVersion: "new", stage: "replaced", ok: true, stdout: "", stderr: "" },
+      [{ ok: false }, { ok: true, stdout: "", stderr: "" },
+        { nodeId: "r2", taskId: "upgrade_1", targetVersion: "new", stage: "replaced", ok: true, stdout: "", stderr: "" }]],
+    ["/api/agent/upgrades/batch", "POST", { nodes: [{ nodeId: "r1" }] },
+      { job: { id: "j", targetVersion: "new", status: "running", currentNodeId: "r1", createdAt: "2026-02-01T12:00:00Z",
+        startedAt: "2026-02-01T12:00:00Z", finishedAt: null, items: [{ nodeId: "r1", targetVersion: "new", status: "running",
+          runningVersion: null, verifyUntil: null, startedAt: "2026-02-01T12:00:00Z", finishedAt: null, error: null }] } },
+      [{ job: { id: "j", status: "running", items: [{ nodeId: "r2", status: "running" }] } }]],
+  ];
+  for (const [path, method, body, valid, invalid] of cases) {
+    const options = { method, body: JSON.stringify(body) };
+    for (receipt of [{ ok: true }, { message: "success" }, ...invalid]) {
+      await assert.rejects(api(path, options), e => e instanceof ApiError && e.code === "INVALID_RESPONSE"
+        && e.unknownOutcome, method + " " + path + " accepted " + JSON.stringify(receipt));
+    }
+    receipt = valid;
+    assert.deepEqual(await api(path, options), valid);
+  }
+});
+
+test("consecutive checks of the same object and revision cannot accept one another's successful review", async t => {
+  const ids = [];
+  const header = "x-birdbox-review-id";
+  const valid = { valid: true, inventoryRevision: 7, candidateHash: "A", previewId: "ticket" };
+  const browser = installBrowserFakes(async (_path, options) => {
+    ids.push(options.headers.get(header));
+    return Response.json(valid, { headers: ids.length === 3 ? {} : { [header]: ids[0] } });
+  });
+  t.after(browser.restore);
+  const check = asn => api("/api/sessions/preview?peer=peer", {
+    method: "POST", body: JSON.stringify({ inventoryRevision: 7, localAsn: asn }), mutationWait: false,
+  });
+  assert.deepEqual(await check(64511), valid);
+  for (const asn of [64512, 64513]) {
+    await assert.rejects(check(asn), error => error.code === "PREVIEW_REQUEST_MISMATCH" && !error.unknownOutcome);
+  }
+  assert.equal(new Set(ids).size, 3);
+  for (const id of ids) assert.match(id, /^[0-9a-f]{32}$/);
+});
+
+test("eBGP preflight diagnostics returned as HTTP 422 explain the failed check", async t => {
+  const browser = installBrowserFakes(async () => Response.json({
+    valid: false, validation: { ok: false, stderr: "line 42: invalid BGP parameter", stdout: "parser output" },
+  }, { status: 422 }));
+  t.after(() => browser.restore());
+  for (const path of ["/api/sessions/preview", "/api/sessions/apply"]) {
+    await assert.rejects(api(path, { method: "POST", body: "{}" }), e =>
+      e instanceof ApiError && e.status === 422 && !e.unknownOutcome && e.message.includes("line 42"));
+  }
+});
+
+test("a failed business preflight remains readable and links to the matching audit event even on HTTP 200", async t => {
+  const id = "300fb726-cacc-4484-a0d4-d02aa77c6776";
+  const body = { valid: false, configs: [{ nodeId: "first", validation: { ok: false } }] };
+  const browser = installBrowserFakes(async () => Response.json(body, {
+    headers: { "x-request-id": id, "x-birdbox-audit-outcome": "error" },
+  }));
+  t.after(browser.restore);
+  const options = { method: "POST", body: "{}", mutationWait: false };
+  assert.deepEqual(await api("/api/ospf/preview", options), body);
+  await api("/api/ospf/render", options);
+  await api("/api/dashboard");
+  assert.deepEqual(browser.events.map(event => [event.type, event.detail]), [["birdbox:operation-failed", { id }]]);
 });

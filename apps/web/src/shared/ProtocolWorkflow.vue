@@ -11,10 +11,9 @@ const emit = defineEmits<{ select: [id: string] }>();
   <nav class="protocol-workflow" :aria-label="label">
     <ol>
       <li v-for="(step, index) in steps" :key="step.id">
-        <button type="button" :disabled="disabled || step.disabled" @click="emit('select', step.id)">
+        <button type="button" :title="step.detail" :disabled="disabled || step.disabled" @click="emit('select', step.id)">
           <span class="protocol-step-number" aria-hidden="true">{{ index + 1 }}</span>
-          <span><strong>{{ step.title }}</strong><small>{{ step.detail }}</small></span>
-          <span class="protocol-step-arrow" aria-hidden="true">↗</span>
+          <span><strong>{{ step.title }}</strong><small class="visually-hidden">{{ step.detail }}</small></span>
         </button>
       </li>
     </ol>
