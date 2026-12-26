@@ -13,11 +13,9 @@
 
 ## 首次部署
 
-以下步骤用于新环境。在可信来源取得目标版本后，进入项目目录。只在没有 `.env` 时创建，已有部署按[升级和回滚](#升级和回滚)操作。
+以下步骤用于新环境。构建本次未发布版本时，请进入已核验的完整交付工作树根目录，确认包含本次改动、`Dockerfile`、`docker-compose.yml` 和 `compose.build.yml`。直接克隆远端默认分支无法保证取得这些改动。部署已发布版本时，使用对应标签的部署文件。只在没有 `.env` 时创建，已有部署按[升级和回滚](#升级和回滚)操作。
 
 ```bash
-git clone https://github.com/pmman289/birdbox.git
-cd birdbox
 (
   set -euC
   umask 077
@@ -52,7 +50,7 @@ cd birdbox
 
 两种方式任选一种。在 `.env` 中**增加**对应的 `COMPOSE_FILE`，后续备份、启动、恢复都使用同一设置。Linux 通过 `:` 合并文件。确认 Shell 中没有同名变量覆盖 `.env`，固定并记录项目名，避免换目录后误用新卷。参见 [Compose 环境变量](https://docs.docker.com/compose/how-tos/environment-variables/envvars/)和[项目名优先级](https://docs.docker.com/compose/how-tos/project-name/)。
 
-配置检查始终使用 [`docker compose config --quiet`](https://docs.docker.com/reference/cli/docker/compose/config/)。直接输出展开后的完整配置可能泄露数据库密码和令牌。任一步失败都应停止，修复后重新检查。
+使用 [`docker compose config --quiet` 校验配置、`docker compose config --images` 仅列出镜像](https://docs.docker.com/reference/cli/docker/compose/config/)。确认实际镜像与选定的来源和版本一致。直接输出完整配置、环境变量或容器详情可能泄露数据库密码和令牌。任一步失败都应停止，修复后重新检查。
 
 ### 已发布镜像
 
@@ -62,6 +60,7 @@ cd birdbox
 (
   set -eu
   docker compose config --quiet
+  docker compose config --images
   docker compose pull
 )
 ```
@@ -74,6 +73,7 @@ cd birdbox
 (
   set -eu
   docker compose config --quiet
+  docker compose config --images
   docker compose pull db
   docker compose build birdbox
 )
@@ -173,6 +173,8 @@ curl -fsS http://127.0.0.1:3000/api/ready
 ## 备份
 
 **采用停写备份。** 先冻结变更和外部数据库写入，等待部署结束、恢复状态为 `idle`，记录库存版本、会话数、镜像摘要、项目名与 SSH 公钥指纹。随后停止唯一控制器，确认已退出。内置 MySQL 只保留给备份连接，期间禁止其他写入和 DDL。仅看到 `deploymentLocked=false` 不能保证后续没有定时任务。
+
+升级前的基线版本 `0.38.0-alpha.21` 仅检查 `/api/health`，确认 `status=ok`、`deploymentLocked=false` 且 `recovery=idle`。更早版本缺少恢复状态字段时，通过该版日志、数据库与节点实际状态确认没有待完成部署。
 
 一个恢复点包括数据库、整个 `birdbox_data`、镜像及对应的部署配置。数据库含认证、Agent 凭据摘要、草稿、审计与恢复日志，数据卷含 SSH 身份和 `known_hosts`。另外保留覆盖文件、证书、代理与防火墙设置、镜像来源及节点现场。独立备份节点上的 BIRD 配置、Include、事务标记、Agent 环境与系统规则。控制器备份不能恢复节点上的文件。
 
@@ -325,14 +327,84 @@ birdbox_check_new_project() (
 
 成功后按[只读核对步骤](storage.md#升级和核验)比对迁移版本、库存、会话和恢复方向，核验 SSH 公钥指纹、私钥与 `known_hosts`。有受管 SSH 目标或待恢复的 SSH 目标时，缺少原身份或对应主机记录会阻止启动。SSH 目录权限为 `0700`，私钥和 `known_hosts` 为 `0600`，公钥为 `0644`，文件应由控制器持有且不得是符号链接或多重硬链接。
 
-核对通过后，仍在隔离环境中执行 `docker compose up -d --no-deps --no-build --pull never birdbox`。检查探针、管理员登录、审计、草稿和路由配置。存在待恢复部署时，隔离状态下可能无法完成恢复。先核对日志、节点上的文件与实际状态，再安排唯一控制器接通目标完成恢复。评估备份之后的改密、会话撤销和 Agent 凭据轮换，必要时重新作废旧凭据。确认 `recovery=idle` 后才放行变更。
+核对通过后，仍在隔离环境中执行 `docker compose up -d --no-deps --no-build --pull never birdbox`。检查该版本支持的探针、管理员登录、审计、草稿和路由配置。存在待恢复部署时，隔离状态下可能无法完成恢复。先核对日志、节点上的文件与实际状态，再安排唯一控制器接通目标完成恢复。评估备份之后的改密、会话撤销和 Agent 凭据轮换，必要时重新作废旧凭据。确认 `recovery=idle` 后才放行变更。
 
 ## 升级和回滚
 
-1. 阅读[数据兼容说明](data-compatibility.md)，在隔离副本演练升级、重启和恢复。记录实际生效配置和镜像，锁定变更窗口，完成[同批备份](#备份)并保持旧控制器停机。
-2. 保持原项目名、两个卷、数据库版本与凭据。已发布镜像修改 `BIRDBOX_IMAGE_TAG`，执行 `docker compose config --quiet` 和 `docker compose pull birdbox`。私有构建改用唯一的 `BIRDBOX_LOCAL_TAG`，确认覆盖文件仍生效，执行 `docker compose config --quiet` 和 `docker compose build birdbox`。不要连带更新 MySQL。
-3. 所有检查通过且原库健康后，执行 `docker compose up -d --no-deps --no-build --pull never birdbox`。核对恢复日志、库存版本、会话数与 SSH 指纹。检查重启不会重复迁移，按节点分批核验实际状态。控制器更新不会自动替换已安装的 Agent。
-4. 如需回退，停止新版本并保全现场。先用能识别当前日志的版本处理未完成部署。将升级前的数据库、控制器卷和配置一起[恢复](#恢复)给匹配的旧镜像。逐项核对升级后已下发的路由和凭据变化，再切换入口。仅改镜像标签无法撤销库内迁移和节点变更。`inventory_before_v31_rN` 仅含旧库存，不足以恢复整个系统。
+### 在原项目建立恢复点
+
+阅读[数据兼容说明](data-compatibility.md)，先在隔离副本演练升级、重启和恢复。以下步骤适用于仓库默认的两个命名卷和内置 MySQL。使用自定义卷、额外挂载或外部数据库时，先按实际部署调整备份和卷名检查，并在演练中确认映射正确。
+
+锁定变更窗口，在**旧目录、原 Docker 上下文和原 Compose 参数**下，先[查询运行中容器](https://docs.docker.com/reference/cli/docker/compose/ps/)。按顺序记录控制器与数据库的完整容器 ID、[项目标签](https://docs.docker.com/reference/compose-file/container-spec/#labels)中的项目名、镜像 ID 和卷名。
+
+```bash
+docker inspect --format '{{.Id}} {{index .Config.Labels "com.docker.compose.project"}} {{.Image}}{{range .Mounts}}{{if eq .Type "volume"}} {{.Destination}}={{.Name}}{{end}}{{end}}' \
+  "$(docker compose ps -q birdbox)" "$(docker compose ps -q db)"
+```
+
+两个服务应各有一个容器且属于同一项目。完成[同批备份](#备份)，保留旧镜像及配置。确认旧控制器正常退出并保持停机，数据库继续运行。不要在新目录执行首次部署或初始化。
+
+### 固定项目名和镜像来源
+
+在目标版本的独立目录使用原 `.env` 的受保护副本，权限保持 `0600`。保留数据库名、用户、密码及现有入口设置，对照新版 `.env.example` 补齐缺项。**旧版 `.env` 可能没有 `COMPOSE_FILE`。** 仅加载 `docker-compose.yml` 时，`birdbox` 没有构建配置，`docker compose build birdbox` 可能跳过构建。
+
+本次未发布工作树使用以下设置。将 `birdbox-prod` 改成刚记录的项目名，选择从未使用过的本地标签。每个键只保留一行。
+
+```dotenv
+COMPOSE_PROJECT_NAME=birdbox-prod
+COMPOSE_FILE=docker-compose.yml:compose.build.yml
+BIRDBOX_LOCAL_TAG=0.39.0-alpha.1-local2
+```
+
+升级到已发布镜像时同样固定原项目名，改用 `COMPOSE_FILE=docker-compose.yml` 和已核实的 `BIRDBOX_IMAGE_TAG`。检查 Shell 变量、`-p` 与 `-f` 参数没有覆盖所选配置。始终使用同一 Docker 上下文，不要用 `source .env` 导入配置。
+
+### 只替换控制器
+
+在当前 Bash 中把 `OLD_APP_ID`、`OLD_DB_ID` 分别设为刚记录的完整容器 ID。按预定目标设置 `EXPECTED_IMAGE`，上述本地示例使用 `EXPECTED_IMAGE=birdbox-local:0.39.0-alpha.1-local2`，已发布版填入完整的 `pmman/birdbox:版本标签@sha256:清单摘要`。不要从检查命令的结果反填预期值。
+
+以下命令先确认原容器、卷和目标镜像名，再[只更新控制器](https://docs.docker.com/reference/cli/docker/compose/up/)。保留[目标镜像 ID](https://docs.docker.com/reference/cli/docker/image/inspect/)和[运行中容器的 ID 与镜像 ID](https://docs.docker.com/reference/cli/docker/inspect/)，用容器的 `.Image` 核对本地镜像的 `.Id`。
+
+```bash
+(
+  set -euo pipefail
+  : "${OLD_APP_ID:?}" "${OLD_DB_ID:?}" "${EXPECTED_IMAGE:?}"
+  docker compose config --quiet
+  images=$(docker compose config --images)
+  printf '%s\n' "$images"
+  grep -Fxq -- "$EXPECTED_IMAGE" <<< "$images"
+  app=$(docker compose ps --all -q birdbox)
+  db=$(docker compose ps -q db)
+  test "$(docker inspect --format '{{.Id}}' "$app")" = "$OLD_APP_ID"
+  test "$(docker inspect --format '{{.Id}}' "$db")" = "$OLD_DB_ID"
+  test "$(docker inspect --format '{{.State.Status}}:{{.State.ExitCode}}' "$app")" = exited:0
+  test "$(docker inspect --format '{{.State.Health.Status}}' "$db")" = healthy
+  project=$(docker inspect --format '{{index .Config.Labels "com.docker.compose.project"}}' "$app")
+  test -n "$project"
+  volume='{{range .Mounts}}{{if eq .Type "volume"}}{{.Destination}}={{.Name}}{{end}}{{end}}'
+  test "$(docker inspect --format "$volume" "$app")" = "/var/lib/birdbox=${project}_birdbox_data"
+  test "$(docker inspect --format "$volume" "$db")" = "/var/lib/mysql=${project}_birdbox_mysql"
+  case "$EXPECTED_IMAGE" in
+    birdbox-local:*) docker compose build birdbox ;;
+    pmman/birdbox:*@sha256:*) docker compose pull birdbox ;;
+    *) exit 1 ;;
+  esac
+  image_id=$(docker image inspect --format '{{.Id}}' "$EXPECTED_IMAGE")
+  test -n "$image_id"
+  printf '目标镜像 ID %s\n' "$image_id"
+  docker compose up -d --no-deps --no-build --pull never birdbox
+  running=$(docker compose ps -q birdbox)
+  docker inspect --format '控制器 ID {{.Id}} 使用镜像 ID {{.Image}}' "$running"
+  test "$(docker inspect --format '{{.Image}}' "$running")" = "$image_id"
+  test "$(docker inspect --format "$volume" "$running")" = "/var/lib/birdbox=${project}_birdbox_data"
+  test "$(docker compose ps -q db)" = "$db"
+)
+```
+
+检查失败时保持变更冻结，先核对实际容器、镜像和卷。通过后按新版探针检查 `/api/health` 与 `/api/ready`，核对恢复日志、库存版本、会话数与 SSH 指纹。确认 `recovery=idle` 并检查重启不会重复迁移，按节点分批核验实际状态。控制器更新不会自动替换已安装的 Agent。
+
+### 回滚
+
+如需回退，停止新版本并保全现场。先用能识别当前日志的版本处理未完成部署。将升级前的数据库、控制器卷和配置一起[恢复](#恢复)给匹配的旧镜像。**回到基线版本时仅请求 `/api/health`，该版本没有 `/api/ready`。** 逐项核对升级后已下发的路由和凭据变化，再切换入口。仅改镜像标签无法撤销库内迁移和节点变更。`inventory_before_v31_rN` 仅含旧库存，不足以恢复整个系统。
 
 停机时先排空控制器，再停止数据库。不要使用 `docker compose down -v`、手工删除恢复日志或强行改低数据库版本。
 
