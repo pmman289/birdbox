@@ -21,7 +21,10 @@ type pathState struct {
 	target string
 	data   []byte
 	mode   os.FileMode
+	owner  *birdFileOwner
 }
+
+type birdFileOwner struct{ uid, gid int }
 
 func absoluteSafePath(value string) bool {
 	if value == "" || strings.ContainsAny(value, "\x00\n\r") || !filepath.IsAbs(value) {
@@ -52,18 +55,30 @@ func readBirdFile(path string, allowLink bool) ([]byte, error) {
 		return nil, err
 	}
 	defer file.Close()
+	state, err := readBirdRegular(file, path)
+	return state.data, err
+}
+
+// Capture metadata from the descriptor that supplied the bytes. A rename
+// between Lstat and Open must never mix two files' ownership and contents.
+func readBirdRegular(file *os.File, path string) (pathState, error) {
 	info, err := file.Stat()
 	if err != nil {
-		return nil, err
+		return pathState{}, err
 	}
-	if !info.Mode().IsRegular() || info.Size() > maxBirdConfig {
-		return nil, fmt.Errorf("invalid or oversized BIRD file: %s", path)
+	stat, ok := info.Sys().(*syscall.Stat_t)
+	if !ok || !info.Mode().IsRegular() || info.Size() > maxBirdConfig {
+		return pathState{}, fmt.Errorf("invalid or oversized BIRD file: %s", path)
 	}
 	data, err := io.ReadAll(io.LimitReader(file, maxBirdConfig+1))
-	if len(data) > maxBirdConfig {
-		return nil, fmt.Errorf("BIRD file exceeds size limit: %s", path)
+	if err != nil {
+		return pathState{}, err
 	}
-	return data, err
+	if len(data) > maxBirdConfig {
+		return pathState{}, fmt.Errorf("BIRD file exceeds size limit: %s", path)
+	}
+	return pathState{kind: "file", data: data, mode: info.Mode().Perm(),
+		owner: &birdFileOwner{int(stat.Uid), int(stat.Gid)}}, nil
 }
 
 func capturePath(path string) (pathState, error) {
@@ -84,11 +99,12 @@ func capturePath(path string) (pathState, error) {
 	if !info.Mode().IsRegular() {
 		return pathState{}, fmt.Errorf("managed path is not a regular file")
 	}
-	data, readErr := readBirdFile(path, false)
-	if readErr != nil {
-		return pathState{}, readErr
+	file, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK|syscall.O_NOFOLLOW, 0)
+	if err != nil {
+		return pathState{}, err
 	}
-	return pathState{kind: "file", data: data, mode: info.Mode().Perm()}, nil
+	defer file.Close()
+	return readBirdRegular(file, path)
 }
 
 func removePath(path string) error {
@@ -110,6 +126,9 @@ func restorePath(path string, state pathState, gid int) error {
 	case "symlink":
 		return replaceSymlink(path, state.target)
 	case "file":
+		if state.owner != nil {
+			return atomicWriteOwned(path, state.data, state.mode, *state.owner)
+		}
 		return atomicWrite(path, state.data, state.mode, gid)
 	default:
 		return fmt.Errorf("unknown path state")
@@ -151,6 +170,10 @@ func syncDirectory(path string) error {
 }
 
 func atomicWrite(path string, data []byte, mode os.FileMode, gid int) error {
+	return atomicWriteOwned(path, data, mode, birdFileOwner{-1, gid})
+}
+
+func atomicWriteOwned(path string, data []byte, mode os.FileMode, owner birdFileOwner) error {
 	if !absoluteSafePath(path) {
 		return fmt.Errorf("invalid file path")
 	}
@@ -163,14 +186,11 @@ func atomicWrite(path string, data []byte, mode os.FileMode, gid int) error {
 	}
 	tmpPath := tmp.Name()
 	defer os.Remove(tmpPath)
-	if gid >= 0 {
-		err = tmp.Chown(-1, gid)
+	if _, err = tmp.Write(data); err == nil && (owner.uid != -1 || owner.gid != -1) {
+		err = tmp.Chown(owner.uid, owner.gid)
 	}
 	if err == nil {
 		err = tmp.Chmod(mode)
-	}
-	if err == nil {
-		_, err = tmp.Write(data)
 	}
 	if err == nil {
 		err = tmp.Sync()

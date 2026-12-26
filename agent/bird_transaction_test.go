@@ -53,6 +53,10 @@ func TestBirdTransactionRestoresEveryFileKindAndRejectsStaleRollback(t *testing.
 				if err := restorePath(path, state, -1); err != nil {
 					t.Fatal(err)
 				}
+				if state.kind == "file" {
+					state.owner = &birdFileOwner{os.Geteuid(), os.Getegid()}
+					original[path] = state
+				}
 			}
 			checkFiles := func(wantOriginal bool) {
 				t.Helper()

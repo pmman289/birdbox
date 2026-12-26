@@ -139,8 +139,14 @@ func prepareBirdRollback(bundle birdBundle, generated, base, deploymentID string
 		if record.Kinds != nil && record.Kinds[path] != state.kind {
 			return nil, fmt.Errorf("missing or changed rollback for %s", path)
 		}
-		if record.Digests != nil && record.Digests[path] != rollbackDigest(state) {
-			return nil, fmt.Errorf("rollback contents changed for %s", path)
+		if record.Digests != nil {
+			digest, err := snapshotDigest(path, generated, state, record.DigestVersion)
+			if err != nil {
+				return nil, err
+			}
+			if record.Digests[path] != digest {
+				return nil, fmt.Errorf("rollback contents changed for %s", path)
+			}
 		}
 		if record.Kinds == nil && state.kind == "missing" {
 			if path == generated {
