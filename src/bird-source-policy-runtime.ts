@@ -6,7 +6,10 @@ import {
   sourcePolicyManagedRules,
   sourcePolicyManagedRulesForNode,
   sourcePolicyNames,
+  SOURCE_POLICY_PRIORITY_MAX,
+  SOURCE_POLICY_TABLE_MAX,
 } from "./bird-source-policy.js";
+import { canonicalIPv4Cidr } from "./bird-source-selectors.js";
 import { mapRuntimeNodes, protocolOutput, timedRead, RUNTIME_READ_TIMEOUT_MS } from "./runtime-query.js";
 import { parseSystemProtocolRuntime } from "./bird-system-runtime.js";
 import { executeNodeCommand, executeNodeRpc } from "./node-executor.js";
@@ -23,25 +26,41 @@ const message = (e: unknown) => (e instanceof Error ? e.message : "节点检查�
 const key = (r: { priority: number; table: number; source?: string | null; destination?: string | null }) =>
   `${r.priority}|${r.source ?? ""}|${r.destination ?? ""}|${r.table}`;
 
+// Match installedIPRule in agent/network_state.go. An omitted selector is
+// distinct from a malformed selector, which must never become a catch-all.
+function selector(address: unknown, length: unknown): string | undefined | null {
+  if (length !== undefined &&
+      (typeof length !== "number" || !Number.isInteger(length) || length < 0 || length > 32)) return null;
+  if (address === undefined || address === "all") return length === undefined || length === 0 ? undefined : null;
+  if (typeof address !== "string" || !address || address.length > 18 || address.trim() !== address) return null;
+  const slash = address.indexOf("/");
+  if (slash >= 0 && length !== undefined && address.slice(slash + 1) !== String(length)) return null;
+  if (address === "0.0.0.0/0") return undefined;
+  try {
+    return canonicalIPv4Cidr(slash >= 0 ? address : `${address}/${length ?? 32}`);
+  } catch {
+    return null;
+  }
+}
+
+const ruleFields = new Set(["priority", "src", "srclen", "dst", "dstlen", "table", "protocol"]);
+
 function manualRule(raw: Record<string, unknown>): ActualRule | null {
-  if (Object.keys(raw).some(key => !["priority", "src", "dst", "table", "protocol"].includes(key))) return null;
-  const table = raw.table === "main" ? 254 : Number(raw.table),
-    priority = Number(raw.priority);
-  if (!Number.isSafeInteger(table) || !Number.isSafeInteger(priority)) return null;
-  const cidr = (value: unknown) =>
-    typeof value === "string" && value !== "all" && value !== "0.0.0.0/0"
-      ? value.includes("/")
-        ? value
-        : `${value}/32`
-      : undefined;
-  const source = cidr(raw.src),
-    destination = cidr(raw.dst);
-  return {
-    table,
-    priority,
-    ...(source ? { source } : destination || table === 254 ? {} : { source: "0.0.0.0/0" }),
-    ...(destination ? { destination } : {}),
-  };
+  if (Object.keys(raw).some(field => !ruleFields.has(field))) return null;
+  const { priority } = raw;
+  if (typeof priority !== "number" || !Number.isInteger(priority) || priority < 1 || priority > SOURCE_POLICY_PRIORITY_MAX)
+    return null;
+  const table = raw.table === "main" ? 254
+    : typeof raw.table === "string" && /^\+?\d+$/.test(raw.table) ? Number(raw.table) : raw.table;
+  if (typeof table !== "number" || !Number.isInteger(table) || table < 1 || table > SOURCE_POLICY_TABLE_MAX ||
+      table === 253 || table === 255) return null;
+  const source = selector(raw.src, raw.srclen);
+  const destination = selector(raw.dst, raw.dstlen);
+  if (source === null || destination === null) return null;
+  // Only the gateway exception uses the main table. If both ends are
+  // wildcarded the table determines which /0 the rule represents.
+  if (table === 254) return source ? null : { priority, table, destination: destination ?? "0.0.0.0/0" };
+  return destination ? null : { priority, table, source: source ?? "0.0.0.0/0" };
 }
 
 async function inspectSystem(
@@ -82,8 +101,9 @@ async function inspectSystem(
   }
   const rules = await executeNodeCommand(node, "ip -j -4 rule show", { timeout: RUNTIME_READ_TIMEOUT_MS, signal });
   if (!rules.ok) throw new Error(rules.stderr || rules.stdout || "无法读取 Linux 策略规则");
-  const rawRules = (JSON.parse(rules.stdout) as Array<Record<string, unknown>>).filter(rule =>
-    priorities.includes(Number(rule.priority)),
+  const wanted = new Set(priorities);
+  const rawRules = (JSON.parse(rules.stdout) as Array<Record<string, unknown>>).filter(
+    rule => typeof rule?.priority === "number" && wanted.has(rule.priority),
   );
   return {
     rules: rawRules.map(manualRule).filter((r): r is ActualRule => r !== null),
@@ -189,9 +209,16 @@ export async function inspectSourcePolicyRuntime(
         return groups;
       })();
       const [system, groups] = await Promise.all([systemPromise, groupsPromise]);
-      const actual = system.value?.rules ?? [],
-        actualKeys = new Set(actual.map(key));
-      const missing = expected.filter(rule => !actualKeys.has(key(rule)));
+      // One kernel entry satisfies all owners of a shared gateway. Any
+      // further copy is unexpected, including a duplicate of an owned rule.
+      const installed = new Set<string>();
+      const unexpected: ActualRule[] = [];
+      for (const rule of system.value?.rules ?? []) {
+        const id = key(rule);
+        if (!allExpected.has(id) || installed.has(id)) unexpected.push(rule);
+        else installed.add(id);
+      }
+      const missing = expected.filter(rule => !installed.has(key(rule)));
       return {
         nodeId: node.id,
         lastCheckedAt: new Date().toISOString(),
@@ -199,7 +226,7 @@ export async function inspectSourcePolicyRuntime(
           expected: expected.length,
           installed: system.error ? null : expected.length - missing.length,
           missing: system.error ? [] : missing,
-          unexpected: actual.filter(rule => !allExpected.has(key(rule))),
+          unexpected,
           persistence: system.value?.persistence.state ?? "unknown",
           error: system.error ?? system.value?.persistence.error ?? null,
           raw: system.value ? JSON.stringify(system.value.rawRules, null, 2) : "",

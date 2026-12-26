@@ -111,20 +111,70 @@ check_candidate() {
 }
 `.trim();
 
-function reloadCommand(node: ManagedNode): string {
+function reloadFunctions(node: ManagedNode): string {
   if (node.deploymentMode === "include") {
-    return `birdc -s '${node.socketPath}' 'configure check' && birdc -s '${node.socketPath}' configure`;
+    return `reload_bird() {
+  birdc -s '${node.socketPath}' 'configure check' && birdc -s '${node.socketPath}' configure
+}`;
   }
   const socket = normalizeAbsolutePath(RUNTIME.socketPath, "BIRD 控制套接字", "");
   const pid = normalizeAbsolutePath(RUNTIME.pidPath, "BIRD PID 文件", "");
-  return `if [ ! -f "$main" ]; then
-    if [ -S '${socket}' ]; then birdc -s '${socket}' down; fi
-  elif [ -S '${socket}' ] && birdc -s '${socket}' 'show status' >/dev/null 2>&1; then
-    birdc -s '${socket}' configure
+  if (node.socketPath !== socket || socket === pid) {
+    return `check_legacy_instance() {
+  echo '旧节点 Socket 与控制器路径不一致或与 PID 路径冲突，请核对原实例和 BIRDBOX_SOCKET_PATH、BIRDBOX_PID_PATH' >&2
+  return 1
+}
+reload_bird() { return 1; }`;
+  }
+  // A failed probe is not evidence of a stopped daemon. Recheck while
+  // holding the transaction lock, including when finish runs under set +e.
+  // A failed start can have forked already. Never retry it in the exit trap.
+  const directories = [...new Set([path.posix.dirname(socket), path.posix.dirname(pid)])];
+  return `legacy_state=unchecked
+check_legacy_instance() {
+  for runtime_dir in ${directories.map(dir => `'${dir}'`).join(" ")}; do
+    if [ ! -d "$runtime_dir" ] || [ ! -x "$runtime_dir" ]; then
+      echo "无法检查 BIRD 运行目录，请核对挂载和访问权限：$runtime_dir" >&2
+      return 1
+    fi
+  done
+  if [ -L '${socket}' ] || [ -L '${pid}' ] || { [ -e '${pid}' ] && [ ! -f '${pid}' ]; }; then
+    echo 'BIRD Socket 或 PID 文件类型异常，请核对运行目录和挂载' >&2
+    return 1
+  fi
+  if [ -S '${socket}' ]; then
+    case "$legacy_state" in
+      unchecked|running) ;;
+      *) echo '部署期间出现新的 BIRD Socket，请核对运行实例' >&2; return 1 ;;
+    esac
+    birdc -s '${socket}' 'show status' >/dev/null 2>&1 || {
+      echo 'BIRD 控制 Socket 存在但状态查询失败，请核对进程和访问权限' >&2
+      return 1
+    }
+    legacy_state=running
+  elif [ -e '${socket}' ] || [ -e '${pid}' ] || [ "$legacy_state" = running ] || [ "$legacy_state" = starting ]; then
+    echo '无法确认 BIRD 已停止，请核对控制 Socket、PID 文件和原进程' >&2
+    return 1
   else
-    rm -f '${socket}' '${pid}' || return 1
-    bird -c "$main" -s '${socket}' -P '${pid}' -u bird -g bird 9<&-
-  fi`;
+    legacy_state=stopped
+  fi
+}
+reload_bird() {
+  check_legacy_instance || return 1
+  if [ -f "$main" ]; then
+    if [ "$legacy_state" = running ]; then
+      birdc -s '${socket}' configure
+    elif [ "\${1:-}" != recovery ]; then
+      legacy_state=starting
+      bird -c "$main" -s '${socket}' -P '${pid}' -u bird -g bird 9<&-
+    fi
+  elif [ -e "$main" ] || [ -L "$main" ]; then
+    echo '主配置类型异常，请核对原文件' >&2
+    return 1
+  elif [ "$legacy_state" = running ]; then
+    birdc -s '${socket}' down
+  fi
+}`;
 }
 
 function writeTransactionMarker(main: string, value: string, backupHeader?: string, stageHeader?: string): string {
@@ -212,7 +262,7 @@ finish() {
       for active in $files; do
         restore_path "$active" "$active.${backup}" || { restored=0; echo "无法恢复 $active" >&2; }
       done
-      reload_bird >/dev/null || { restored=0; echo "无法重新加载原 BIRD 配置" >&2; }
+      reload_bird recovery >/dev/null || { restored=0; echo "无法重新加载原 BIRD 配置" >&2; }
     ${neverStarted}
     fi
   fi
@@ -248,12 +298,11 @@ export function birdFileTransaction(
     ...(deploymentId ? [checkClosedDeployment(tags, !apply)] : []),
     `verify_link_content=${deploymentId ? 1 : 0}`,
     fileOperations,
-    `reload_bird() {
-  ${reloadCommand(node)}
-}`,
+    reloadFunctions(node),
     finishTransaction(tags, apply, !!deploymentId),
     ...(files.length > 1 ? [`test ! -L '${directory}/resources' || { echo '资源目录不能是符号链接' >&2; exit 1; }`] : []),
     checkTransaction(tags, apply, !!deploymentId),
+    ...(!include ? ["check_legacy_instance || exit 1"] : []),
     ...(apply ? [
       ...(include ? includeChecks(node) : []),
       verifyCandidate,

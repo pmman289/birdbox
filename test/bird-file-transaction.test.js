@@ -18,6 +18,51 @@ import {
 
 const node = normalizeNode({ id: "local", name: "Local", transport: "local", routerId: "192.0.2.1" });
 
+for (const transport of ["local", "ssh"]) {
+  test(`legacy ${transport} guards the live instance before switching and during reload, recovery and rollback`, () => {
+    const legacy = normalizeNode({ ...node, transport, sshHost: "router.example", deploymentMode: "legacy" });
+    const socket = `'${RUNTIME.socketPath}'`, pid = `'${RUNTIME.pidPath}'`;
+    for (const action of ["apply", "rollback"]) {
+      for (const id of ["", "guarded-deployment"]) {
+        const script = birdFileTransaction(legacy, { main: "router id 192.0.2.1;", resources: [] }, action, id);
+        const parsed = spawnSync("/bin/sh", ["-n"], { input: script, encoding: "utf8" });
+        assert.equal(parsed.status, 0, parsed.stderr);
+        assert.ok(!script.split("\n").some(line => /\brm\b/.test(line) && (line.includes(socket) || line.includes(pid))));
+        const guard = script.indexOf("\ncheck_legacy_instance || exit 1\n");
+        assert.ok(guard > script.indexOf("trap finish 0"));
+        assert.ok(guard < script.indexOf('do save_path "$active"'));
+        assert.ok(guard < script.indexOf("\nswitching=1\n"));
+        const probe = script.slice(script.indexOf("check_legacy_instance()"), script.indexOf("reload_bird()"));
+        assert.ok(probe.includes('[ ! -x "$runtime_dir" ]'));
+        assert.ok(probe.includes(`[ -L ${socket} ] || [ -L ${pid} ]`));
+        assert.ok(probe.includes(`[ -e ${pid} ] && [ ! -f ${pid} ]`));
+        assert.ok(probe.includes(`if [ -S ${socket} ]; then`));
+        assert.match(probe, /'show status'[^\n]+\|\| \{[^}]+return 1[^}]*\}\s+legacy_state=running/);
+        assert.ok(probe.includes(`[ -e ${socket} ] || [ -e ${pid} ]`));
+        assert.match(probe, /\[ "\$legacy_state" = running \] \|\| \[ "\$legacy_state" = starting \][\s\S]*?return 1\s+else\s+legacy_state=stopped/);
+        assert.match(script, /reload_bird\(\) \{\s+check_legacy_instance \|\| return 1/);
+        assert.match(script, /reload_bird recovery >\/dev\/null \|\| \{ restored=0/);
+        assert.ok(script.includes(`birdc -s ${socket} configure`));
+        assert.ok(script.includes(`birdc -s ${socket} down`));
+        assert.equal(script.match(/\bbird -c /g)?.length, 1);
+        assert.match(script, /!= recovery \]; then\s+legacy_state=starting\s+bird -c "\$main" .*9<&-/);
+      }
+    }
+  });
+
+  test(`legacy ${transport} never targets the default Socket when the saved instance differs`, () => {
+    const legacy = normalizeNode({ ...node, transport, sshHost: "router.example", socketPath: "/run/other.ctl" });
+    for (const action of ["apply", "rollback"]) {
+      const script = birdFileTransaction(legacy, { main: "router id 192.0.2.1;", resources: [] }, action, "mismatch");
+      const parsed = spawnSync("/bin/sh", ["-n"], { input: script, encoding: "utf8" });
+      assert.equal(parsed.status, 0, parsed.stderr);
+      assert.doesNotMatch(script, /\bbirdc? -[cs] /);
+      assert.match(script, /BIRDBOX_SOCKET_PATH[^\n]*\n  return 1/);
+      assert.ok(script.includes("check_legacy_instance || exit 1"));
+    }
+  });
+}
+
 function mockNodeCommands(context, respond = () => ({})) {
   const calls = [];
   const mock = context.mock.method(childProcess, "execFile", (executable, args, options, callback) => {
@@ -109,6 +154,7 @@ for (const deploymentMode of ["include", "legacy"]) {
     const switchStart = apply.indexOf("\nswitching=1\n");
     assert.ok(switchStart > 0);
     if (include) {
+      assert.doesNotMatch(apply, /check_legacy_instance|\bbird -c |\bbirdc .* down/);
       const prerequisite = apply.indexOf("BIRD 主配置缺少活动 Include");
       assert.ok(prerequisite > apply.indexOf("trap finish 0"));
       assert.ok(prerequisite < apply.indexOf('do save_path "$active"'));
