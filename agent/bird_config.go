@@ -258,13 +258,15 @@ func prepareIncludeValidationConfig(mainPath, generated string, bundle birdBundl
 	return tempMain, tempGenerated, tempDir, nil
 }
 
-func runIncludeBirdCheckWith(parent context.Context, executable, mainPath, generated string, bundle birdBundle, base string, gid int) commandResult {
+type parserRunner func(context.Context, string, []string, time.Duration, int64, string) commandResult
+
+func runIncludeBirdCheckWith(parent context.Context, run parserRunner, mainPath, generated string, bundle birdBundle, base string, gid int) commandResult {
 	tempMain, _, tempDir, err := prepareIncludeValidationConfig(mainPath, generated, bundle, base, gid)
 	if err != nil {
 		return commandResult{stderr: err.Error(), code: "STAGE_FAILED", ok: false}
 	}
 	defer os.RemoveAll(tempDir)
-	return runCommandInDir(parent, executable, []string{"-p", "-c", tempMain}, 120*time.Second, 8*1024*1024, filepath.Dir(mainPath))
+	return run(parent, "bird", []string{"-p", "-c", tempMain}, 120*time.Second, 8*1024*1024, filepath.Dir(mainPath))
 }
 
 func stageBirdTask(parent context.Context, params map[string]any, r result) result {
@@ -302,7 +304,7 @@ func stageBirdTask(parent context.Context, params map[string]any, r result) resu
 	if mode == "legacy" {
 		main = ""
 	}
-	check := runIncludeBirdCheckWith(parent, "bird", main, generated, bundle, base, gid)
+	check := runIncludeBirdCheckWith(parent, runCommandInDir, main, generated, bundle, base, gid)
 	r.Stdout, r.Stderr, r.OK, r.Code = check.stdout, check.stderr, check.ok, check.code
 	if parent.Err() != nil {
 		r.OK, r.Stderr, r.Code = false, parent.Err().Error(), "TIMEOUT"

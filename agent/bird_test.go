@@ -3,11 +3,13 @@ package main
 import (
 	"context"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"syscall"
 	"testing"
+	"time"
 )
 
 func TestInterfaceNamesPreservesVlanAndPeerNames(t *testing.T) {
@@ -360,39 +362,74 @@ func TestPrepareIncludeValidationConfigKeepsActiveLinksUntouched(t *testing.T) {
 		t.Fatalf("temporary generated config did not point to candidate resource: %s", generatedData)
 	}
 
-	// Execute the same isolated parser command through a fake BIRD binary. The
-	// production path invokes the real `bird -p`; this verifies the command
-	// receives the temporary main config and never needs to switch active links.
-	fakeBird := filepath.Join(directory, "bird-check")
-	marker := filepath.Join(directory, "parser-input.conf")
-	if err := os.WriteFile(fakeBird, []byte("#!/bin/sh\n[ \"$1\" = \"-p\" ] && [ \"$2\" = \"-c\" ] || exit 2\ncat \"$3\" > \""+marker+"\"\nexit 0\n"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	check := runIncludeBirdCheckWith(context.Background(), fakeBird, mainPath, generated, bundle, configDir, -1)
-	if !check.ok {
-		t.Fatalf("isolated BIRD preflight failed: %#v", check)
-	}
-	parserInput, err := os.ReadFile(marker)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !strings.Contains(string(parserInput), "/birdbox-check-") || strings.Contains(string(parserInput), generated) {
-		t.Fatalf("parser did not receive the isolated main config: %s", parserInput)
-	}
-	activeTarget, err = os.Readlink(generated)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if activeTarget != "versions/generated.current.conf" {
-		t.Fatalf("active generated target changed while executing preflight: %q", activeTarget)
-	}
-	activeTarget, err = os.Readlink(activeResource)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if activeTarget != "versions/define.current.conf" {
-		t.Fatalf("active resource target changed while executing preflight: %q", activeTarget)
-	}
+	t.Run("parser command and cleanup", func(t *testing.T) {
+		var parserInput []byte
+		var candidate string
+		checkParser := func(ctx context.Context, program string, args []string, timeout time.Duration, max int64, cwd string) commandResult {
+			if program != "bird" || len(args) != 3 || args[0] != "-p" || args[1] != "-c" || cwd != filepath.Dir(mainPath) {
+				t.Fatalf("unexpected preflight command %q %q, directory %q", program, args, cwd)
+			}
+			if ctx.Err() != nil || timeout != 120*time.Second || max != 8*1024*1024 {
+				t.Fatalf("unexpected execution bounds: %v, %v, %v", ctx.Err(), timeout, max)
+			}
+			candidate = args[2]
+			input, err := os.ReadFile(candidate)
+			if err != nil {
+				t.Fatal(err)
+			}
+			parserInput = input
+			return commandResult{ok: true}
+		}
+		check := runIncludeBirdCheckWith(context.Background(), checkParser, mainPath, generated, bundle, configDir, -1)
+		if !check.ok {
+			t.Fatalf("isolated BIRD preflight failed: %#v", check)
+		}
+		if _, err := os.Stat(filepath.Dir(candidate)); !os.IsNotExist(err) {
+			t.Fatalf("temporary parser directory not cleaned up: %v", err)
+		}
+		if !strings.Contains(string(parserInput), "/birdbox-check-") || strings.Contains(string(parserInput), generated) {
+			t.Fatalf("parser did not receive the isolated main config: %s", parserInput)
+		}
+		activeTarget, err = os.Readlink(generated)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if activeTarget != "versions/generated.current.conf" {
+			t.Fatalf("active generated target changed while executing preflight: %q", activeTarget)
+		}
+		activeTarget, err = os.Readlink(activeResource)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if activeTarget != "versions/define.current.conf" {
+			t.Fatalf("active resource target changed while executing preflight: %q", activeTarget)
+		}
+	})
+
+	t.Run("native parser", func(t *testing.T) {
+		_, err := exec.LookPath("bird")
+		if err != nil {
+			t.Skip("optional native validation requires the BIRD 2 parser")
+		}
+		// Only the candidate declares a device protocol. The main file selects
+		// the router ID. This parser-only check never launches a daemon.
+		if err := os.WriteFile(mainPath, []byte("router id 192.0.2.1;\ninclude \""+generated+"\";\n"), 0o640); err != nil {
+			t.Fatal(err)
+		}
+		if result := runIncludeBirdCheckWith(context.Background(), runCommandInDir, mainPath, generated, bundle, configDir, -1); !result.ok {
+			t.Fatalf("BIRD rejected the isolated candidate: %#v", result)
+		}
+		if err := os.WriteFile(resourceCandidate, []byte("not valid BIRD;\n"), 0o640); err != nil {
+			t.Fatal(err)
+		}
+		if result := runIncludeBirdCheckWith(context.Background(), runCommandInDir, mainPath, generated, bundle, configDir, -1); result.ok {
+			t.Fatal("invalid candidate unexpectedly passed; the active resource may have been used")
+		}
+		if target, err := os.Readlink(activeResource); err != nil || target != "versions/define.current.conf" {
+			t.Fatalf("active link changed after rejected preflight: %q, %v", target, err)
+		}
+	})
+
 }
 
 func TestRouteTargetRetainsProtocolSelector(t *testing.T) {
