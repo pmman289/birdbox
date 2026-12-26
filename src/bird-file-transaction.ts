@@ -18,11 +18,12 @@ export function pruneStagedVersions(active: string, prefix: string): string {
   return `current_file=$(readlink -f '${active}' 2>/dev/null || true)
 candidate_file=$(readlink -f '${active}.candidate' 2>/dev/null || true)
 rollback_file=$(readlink -f '${active}.rollback' 2>/dev/null || true)
+recovery_file=$(readlink -f '${active}.recovery' 2>/dev/null || true)
 for file in '${prefix}.'${suffix}.conf '${prefix}.'${suffix}.conf.tmp; do
   [ -f "$file" ] && [ ! -L "$file" ] || continue
   [ ! -L '${path.posix.dirname(prefix)}' ] || continue
   resolved=$(readlink -f "$file") || continue
-  case "$resolved" in "$current_file"|"$candidate_file"|"$rollback_file") continue ;; esac
+  case "$resolved" in "$current_file"|"$candidate_file"|"$rollback_file"|"$recovery_file") continue ;; esac
   rm -f -- "$file"
 done`;
 }
@@ -68,6 +69,11 @@ backup_digests() {
       link_value=$(readlink "$backup_file") || return 1
       digest=$(printf '%s' "$link_value" | sha256sum) || return 1
       printf 'link %s\\n' "\${digest%% *}"
+      if [ "$verify_link_content" = 1 ]; then
+        test -f "$backup_file" || return 1
+        digest=$(sha256sum < "$backup_file") || return 1
+        printf 'content %s\\n' "\${digest%% *}"
+      fi
     elif [ -f "$backup_file" ]; then
       digest=$(sha256sum < "$backup_file") || return 1
       printf 'file %s\\n' "\${digest%% *}"
@@ -120,15 +126,16 @@ function reloadCommand(node: ManagedNode): string {
   fi`;
 }
 
-function writeTransactionMarker(main: string, value: string, backup = false): string {
+function writeTransactionMarker(main: string, value: string, backupHeader?: string): string {
   const stamp = `printf '%s\\n' '${value}' > "$marker"`;
-  const record = backup ? `if command -v sha256sum >/dev/null 2>&1; then
-    printf 'v2-%s\\n' '${value}' > "$marker"
+  const record = backupHeader ? `if command -v sha256sum >/dev/null 2>&1; then
+    printf '%s\\n' '${backupHeader}' > "$marker"
     backup_digests >> "$marker" || exit 1
   else
     ${stamp}
   fi` : stamp;
   return `(
+  test ! -L '${main}.rollback.id' && test ! -d '${main}.rollback.id' || exit 1
   marker=$(mktemp '${main}.rollback.id.XXXXXX')
   trap 'rm -f "$marker"' 0
   trap 'exit 1' 1 2 15
@@ -139,7 +146,16 @@ function writeTransactionMarker(main: string, value: string, backup = false): st
 
 /** While this marker survives, no active file has been switched. */
 export function markDeploymentStaged(main: string, deploymentId: string): string {
-  return writeTransactionMarker(main, `staged-${digest(deploymentId)}`);
+  const attempt = digest(deploymentId);
+  // Replaying the same forward plan must not turn its existing backup
+  // marker into a staged-only marker, even if the first reply was lost.
+  return `(
+  if [ -f '${main}.rollback.id' ] && [ ! -L '${main}.rollback.id' ]; then
+    IFS= read -r header < '${main}.rollback.id' || exit 1
+    case "$header" in 'v3-${attempt}-'*) exit 0 ;; esac
+  fi
+  ${writeTransactionMarker(main, `staged-${attempt}`)}
+)`;
 }
 
 export const APPLY_NOT_STARTED = "BIRDBOX_APPLY_NOT_STARTED";
@@ -159,12 +175,16 @@ export function birdFileTransaction(
   const removed = (bundle.removedResources ?? []).map(resource);
   const files = [...updates.map(item => item.file), ...removed, main];
   const transaction = digest(JSON.stringify([deploymentId, files]));
+  const attempt = digest(deploymentId);
+  const snapshot = digest(JSON.stringify([files, digest(bundle.main), updates.map(item => digest(item.text))]));
+  const header = deploymentId ? `v3-${attempt}-${snapshot}` : `v2-${transaction}`;
   const apply = action === "apply";
   const backup = apply ? "rollback" : "recovery";
   const link = include ? (bundle.main ? `versions/${versionName(path.posix.basename(main), bundle.main)}` : "") : "regular";
 
   return [
     "set -eu", "umask 0077", `main='${main}'`, `files='${files.join(" ")}'`,
+    `verify_link_content=${deploymentId ? 1 : 0}`,
     fileOperations,
     `reload_bird() {
   ${reloadCommand(node)}
@@ -172,6 +192,7 @@ export function birdFileTransaction(
     // The failure trap is active during the switch and the reload. Try all
     // paths even when restoring one of them encounters a filesystem error.
     `switching=0
+restored=1
 finish() {
   result=$?
   trap - 0 1 2 15
@@ -179,18 +200,21 @@ finish() {
   if [ "$result" -ne 0 ]; then
     if [ "$switching" -eq 1 ]; then
       for active in $files; do
-        restore_path "$active" "$active.${backup}" || echo "无法恢复 $active" >&2
+        restore_path "$active" "$active.${backup}" || { restored=0; echo "无法恢复 $active" >&2; }
       done
-      reload_bird >/dev/null || echo "无法重新加载原 BIRD 配置" >&2
+      reload_bird >/dev/null || { restored=0; echo "无法重新加载原 BIRD 配置" >&2; }
     ${apply ? `else
       echo '${APPLY_NOT_STARTED}' >&2` : ""}
     fi
   fi
-  ${apply ? "" : `for active in $files; do rm -f "$active.recovery" "$active.recovery.missing"; done`}
+  ${apply ? "" : `if [ "$switching" -eq 1 ] && [ "$restored" -eq 1 ]; then
+    for active in $files; do rm -f "$active.recovery" "$active.recovery.missing"; done
+  fi`}
   exit "$result"
 }
 trap finish 0
 trap 'exit 1' 1 2 15`,
+    ...(files.length > 1 ? [`test ! -L '${directory}/resources' || { echo '资源目录不能是符号链接' >&2; exit 1; }`] : []),
     ...(apply ? [
       // Run these on the same SSH connection as the switch, after installing
       // the failure trap but before replacing any previous rollback files.
@@ -203,21 +227,41 @@ trap 'exit 1' 1 2 15`,
     ] : [
       'test -f "$main.rollback.id" && test ! -L "$main.rollback.id" || { echo "缺少回滚记录" >&2; exit 1; }',
       'saved=$(cat "$main.rollback.id")',
-      ...(deploymentId ? [`if [ "$saved" = 'staged-${digest(deploymentId)}' ]; then exit 0; fi`] : []),
+      ...(deploymentId ? [`if [ "$saved" = 'staged-${attempt}' ]; then echo '${APPLY_NOT_STARTED}'; exit 0; fi`] : []),
       // Keep accepting the original one-line record on older installations.
       `case "$saved" in
   '${transaction}')
     for active in $files; do check_backup "$active.rollback" || { echo "缺少回滚文件 $active" >&2; exit 1; }; done ;;
   'v2-${transaction}'*)
+    verify_link_content=0
     actual=$(backup_digests) || { echo '无法校验回滚文件' >&2; exit 1; }
     test "$saved" = "v2-${transaction}
 $actual" || { echo '回滚文件内容已变化' >&2; exit 1; } ;;
+  ${deploymentId ? `'${header}'*)
+    actual=$(backup_digests) || { echo '无法校验回滚文件' >&2; exit 1; }
+    test "$saved" = "${header}
+$actual" || { echo '回滚文件内容已变化' >&2; exit 1; } ;;` : ""}
   *) echo '回滚记录与部署不匹配' >&2; exit 1 ;;
 esac`,
     ]),
+    ...(apply ? [
+      "reuse=0",
+      ...(deploymentId ? [`if [ -f "$main.rollback.id" ] && [ ! -L "$main.rollback.id" ]; then
+  saved=$(cat "$main.rollback.id")
+  case "$saved" in
+    'v3-${attempt}-'*)
+      actual=$(backup_digests) || { echo '无法校验回滚文件' >&2; exit 1; }
+      test "$saved" = "${header}
+$actual" || { echo '同次部署的候选配置或回滚内容已变化' >&2; exit 1; }
+      reuse=1 ;;
+  esac
+fi`] : []),
+      'if [ "$reuse" -eq 0 ]; then',
+    ] : []),
     `for active in $files; do save_path "$active" "$active.${backup}"; done`,
     ...(apply ? [
-      writeTransactionMarker(main, transaction, true),
+      writeTransactionMarker(main, transaction, header),
+      "fi",
       "switching=1",
       ...updates.map(({ file }) => `copy_path '${file}.candidate' '${file}'`),
       ...removed.map(file => `rm -f '${file}'`),

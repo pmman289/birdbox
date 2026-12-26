@@ -2,6 +2,7 @@ import { NodeOnboardingService } from "../src/node-onboarding-service.js";
 import { DeploymentService } from "../src/deployment-service.js";
 import { SshTargets, sshFileLocks } from "../src/ssh-targets.js";
 import { configBundleForNode } from "../src/inventory-domain.js";
+import { birdFileTransaction } from "../src/bird-file-transaction.js";
 import { validateInventory } from "../src/bird.js";
 import test from "node:test";
 import assert from "node:assert/strict";
@@ -74,6 +75,13 @@ for (const deploymentMode of ["include", "legacy"]) {
     const stage = calls.at(-1);
     assert.equal(stage.input, bundle.main);
     assert.equal(calls.at(-2).input, bundle.resources[0].content);
+    if (!include) {
+      for (const transfer of calls.slice(-2)) {
+        const create = transfer.command.indexOf("if [ ! -d '" + directory + "' ]; then");
+        assert.ok(create > 0 && create < transfer.command.indexOf("install -d -o bird"));
+        assert.ok(!transfer.command.includes("chmod 0750 '" + directory + "'"));
+      }
+    }
     assert.match(stage.command, /check_dir=\$\(mktemp -d/);
     assert.match(stage.command, /bird -p -c/);
     assert.match(stage.command, /awk -v targets=.*define_new\.conf/);
@@ -82,6 +90,10 @@ for (const deploymentMode of ["include", "legacy"]) {
       assert.doesNotMatch(call.command, /\beval\b|\.switch\b|sed "s\|/);
       if (call.command.includes("current_file=")) {
         assert.match(call.command, /rollback_file=/);
+        assert.match(call.command, /recovery_file=/);
+        assert.match(call.command, /cmp -s "\$tmp" "\$version"/);
+        assert.match(call.command, /ln "\$tmp" "\$version"/);
+        assert.doesNotMatch(call.command, /mv .*"\$version"/);
         const glob = call.command.split("\n").find(line => line.startsWith("for file in "));
         assert.ok(glob.includes("[0123456789abcdef]".repeat(16) + ".conf"));
         assert.doesNotMatch(glob, /\*/);
@@ -155,6 +167,44 @@ test("a failed candidate check is distinguishable from a failed switch or lost r
   stderr = "connection lost";
   const unknown = await applyStagedConfig(node, "test");
   assert.notEqual(unknown.code, "APPLY_NOT_STARTED");
+});
+
+test("replay keeps the first rollback files and binds the marker to the ordered snapshot and deployment", async context => {
+  const bundle = {
+    main: "main",
+    resources: [
+      { relativePath: "define_one.conf", content: "first" },
+      { relativePath: "define_two.conf", content: "second" },
+    ],
+    removedResources: ["define_old.conf"],
+  };
+  const deploymentId = "same-attempt";
+  const calls = mockNodeCommands(context, () => ({ stdout: "BIRDBOX_APPLY_NOT_STARTED\n" }));
+  const generate = (input = bundle, id = deploymentId) => birdFileTransaction(node, input, "apply", id);
+  const apply = generate();
+  const header = apply.match(/v3-([0-9a-f]{64})-[0-9a-f]{64}/);
+  assert.ok(header);
+  assert.equal(generate(), apply);
+  assert.match(apply, /verify_link_content=1/);
+  assert.match(apply, /test -f "\$backup_file"[\s\S]*?printf 'content /);
+  assert.match(apply, /actual=\$\(backup_digests\)[\s\S]*?reuse=1/);
+  assert.match(apply, /if \[ "\$reuse" -eq 0 \]; then\nfor active in \$files; do save_path/);
+  assert.ok(!generate(bundle, "different-attempt").includes(header[0]));
+  for (const change of [
+    { main: "new main" },
+    { removedResources: [] },
+    { resources: [...bundle.resources].reverse() },
+    { resources: bundle.resources.map(item => ({ ...item, content: "changed" })) },
+  ]) assert.ok(!generate({ ...bundle, ...change }).includes(header[0]));
+
+  assert.equal((await stageAndValidate(node, bundle, { deploymentId })).ok, true);
+  assert.ok(calls.at(-1).command.includes("'v3-" + header[1] + "-'*) exit 0"));
+  const rollback = await rollbackNode(node, bundle, { deploymentId });
+  assert.equal(rollback.ok, true);
+  assert.equal(rollback.code, "APPLY_NOT_STARTED");
+  assert.equal(rollback.stdout, "");
+  assert.ok(calls.at(-1).command.includes(header[0]));
+  assert.ok(!birdFileTransaction(node, bundle, "rollback", "other").includes(header[0]));
 });
 
 test("cancelling preflight prevents later file transfers and never starts an aborted RPC", async context => {

@@ -91,10 +91,10 @@ export function parseProtocolStatus(raw: unknown): ProtocolStatus {
 
 export function parseProtocolStatuses(raw: unknown): ProtocolRuntime[] {
   const text = String(raw ?? "");
-  const headers = [...text.matchAll(/^1002-([^\s]+)\s+BGP\b/gm)];
+  const headers = [...text.matchAll(/^1002-([^\s]+)[ \t]+(\S+)/gm)];
   return headers.flatMap((match, index) => {
     const name = match[1];
-    if (!name || match.index === undefined) return [];
+    if (!name || match[2] !== "BGP" || match.index === undefined) return [];
     const end = headers[index + 1]?.index ?? text.length;
     return [{ name, ...parseProtocolStatus(text.slice(match.index, end)) }];
   });
@@ -109,9 +109,24 @@ export function extractProtocolDetails(raw: unknown, protocolName: string): stri
     return match?.[1] ? { name: match[1], index } : null;
   }).filter((item): item is { name: string; index: number } => item !== null);
   const header = headers.find((item) => item.name === protocolName);
-  if (!header) return text.trim();
+  if (!header) return headers.length ? "" : text.trim();
   const next = headers.find((item) => item.index > header.index);
   return lines.slice(header.index, next?.index ?? lines.length).join("\n").trim();
+}
+
+/** Older nodes may still send an entire route table. Do not allocate one
+ * string per row or scan past the first complete page and its lookahead. */
+function* responseLines(text: string): Generator<string> {
+  let start = 0;
+  while (start < text.length) {
+    const end = text.indexOf("\n", start);
+    if (end === -1) {
+      yield text.slice(start);
+      break;
+    }
+    yield text.slice(start, text.charCodeAt(end - 1) === 13 ? end - 1 : end);
+    start = end + 1;
+  }
 }
 
 export function parseRouteDetails(raw: unknown, family: AddressFamily, limit = 200, offset = 0): ParsedRouteDetails {
@@ -131,8 +146,8 @@ export function parseRouteDetails(raw: unknown, family: AddressFamily, limit = 2
     current = null;
   };
 
-  for (const inputLine of String(raw ?? "").split(/\r?\n/)) {
-    if (inputLine.trim() === "---BIRDBOX-ROUTE-PAGED---") {
+  for (const inputLine of responseLines(String(raw ?? ""))) {
+    if (!routeCount && inputLine.trim() === "---BIRDBOX-ROUTE-PAGED---") {
       // New Agents trim skipped routes before sending the response. Older
       // Agents send the complete output, so only the explicit marker changes
       // the parser's offset behavior.
@@ -141,7 +156,7 @@ export function parseRouteDetails(raw: unknown, family: AddressFamily, limit = 2
     }
     if (inputLine.trim() === "---BIRDBOX-ROUTE-TRUNCATED---") {
       truncated = true;
-      continue;
+      break;
     }
     const line = inputLine.replace(/^\d{4}[- ]/, "");
     const tableMatch = line.match(/^Table\s+([^:]+):\s*$/i);
@@ -150,9 +165,10 @@ export function parseRouteDetails(raw: unknown, family: AddressFamily, limit = 2
       continue;
     }
     if (/^BIRD\s+\S+\s+ready\.?$/i.test(line.trim()) || /^\d{4}\s*$/.test(line.trim())) continue;
-    const routeMatch = line.match(/^\s*([0-9A-Fa-f:.]+\/(\d+))\s+(.+)$/);
+    const routeMatch = line.match(/^\s*([0-9A-Fa-f:.]+\/(\d{1,3})(?:-\d{1,3})?)\s+(.+)$/);
     const prefix = routeMatch?.[1];
-    if (prefix && net.isIP(prefix.slice(0, prefix.lastIndexOf("/"))) === expectedFamily) {
+    if (prefix && Number(routeMatch[2]) <= (expectedFamily === 4 ? 32 : 128)
+      && net.isIP(prefix.slice(0, prefix.lastIndexOf("/"))) === expectedFamily) {
       pushCurrent();
       routeCount += 1;
       if (routeCount <= effectiveOffset) {
@@ -160,7 +176,7 @@ export function parseRouteDetails(raw: unknown, family: AddressFamily, limit = 2
       }
       if (routes.length >= limit) {
         truncated = true;
-        continue;
+        break;
       }
       current = { prefix, summary: routeMatch[3]?.trim() ?? "", details: [] };
       continue;

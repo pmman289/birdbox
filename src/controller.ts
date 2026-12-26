@@ -29,6 +29,8 @@ import { createDeploymentRecoveryRunner } from "./deployment-recovery.js";
  * may supply isolated adapters without mutating process-wide modules. */
 export interface ControllerAdapters {
   runNodeProcess?: typeof nodeProcess.run;
+  runSshKeygen?: (args: readonly string[]) => Promise<string>;
+  bindHttp?: (app: Awaited<ReturnType<typeof createHttpApplication>>) => Promise<string>;
   createAgentBroker?: (options: AgentBrokerOptions, store: InventoryStore) => AgentBroker;
   resolveIrr?: typeof resolveIrrAsSet;
 }
@@ -96,6 +98,7 @@ function createServices({ database, settings, adapters }: ControllerOptions) {
   });
   const controllerSshIdentity = new ControllerSshIdentity({
     store,
+    runKeygen: adapters?.runSshKeygen,
     sshDirectory: controllerSshDirectory,
     identityFile: controllerSshKeyPath,
     knownHostsFile: controllerKnownHostsPath,
@@ -189,7 +192,12 @@ async function initializeController(options: ControllerOptions): Promise<Running
 
   let address: string;
   try {
-    address = await app.listen({ port, host });
+    if (options.adapters?.bindHttp) {
+      await app.ready();
+      address = await options.adapters.bindHttp(app);
+    } else {
+      address = await app.listen({ port, host });
+    }
   } catch (error) {
     await app.close().catch(cause => logger.error("监听失败后关闭 HTTP 服务出错", errorContext(cause)));
     throw error;
