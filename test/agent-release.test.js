@@ -38,3 +38,60 @@ test("builds fixed Agent upgrade parameters from the registered architecture", a
     (error) => error?.code === "AGENT_ARCH_UNSUPPORTED" && error?.status === 409,
   );
 });
+
+test("release checks are coalesced and replacing the same size and mtime never returns an old digest", async t => {
+  const { promises: fs } = await import("node:fs");
+  const { createHash } = await import("node:crypto");
+  const { agentBinaryDigest } = await import("../src/agent-release.ts");
+  const directory = await mkdtemp(path.join(os.tmpdir(), "birdbox-agent-digest-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const file = path.join(directory, "release");
+  const timestamp = new Date(1_700_000_000_000);
+  const bytes = Buffer.alloc(1024 * 1024 + 1, 0x32);
+  const hash = () => createHash("sha256").update(bytes).digest("hex");
+  await writeFile(file, bytes);
+  await fs.utimes(file, timestamp, timestamp);
+  const open = fs.open.bind(fs);
+  const reads = t.mock.method(fs, "open", open);
+  const receipts = await Promise.all(Array.from({ length: 36 }, () => agentBinaryDigest(file)));
+  assert.deepEqual(new Set(receipts), new Set([hash()]));
+  assert.equal(reads.mock.calls.filter(call => call.arguments[0] === file).length, 1);
+  bytes[bytes.length - 1] = 0x45;
+  await writeFile(file + ".next", bytes);
+  await fs.utimes(file + ".next", timestamp, timestamp);
+  await fs.rename(file + ".next", file);
+  assert.notEqual(hash(), receipts[0]);
+  assert.equal(await agentBinaryDigest(file), hash());
+  await fs.truncate(file, 128 * 1024 * 1024 + 1);
+  await assert.rejects(agentBinaryDigest(file), { code: "AGENT_RELEASE_INVALID" });
+  await fs.truncate(file, 0);
+  await assert.rejects(agentBinaryDigest(file), { code: "AGENT_RELEASE_INVALID" });
+  await assert.rejects(agentBinaryDigest(directory), { code: "AGENT_RELEASE_INVALID" });
+});
+
+test("changing an artifact during its read invalidates only that receipt and permits retry", async t => {
+  const { promises: fs } = await import("node:fs");
+  const { createHash } = await import("node:crypto");
+  const { agentBinaryDigest } = await import("../src/agent-release.ts");
+  const directory = await mkdtemp(path.join(os.tmpdir(), "birdbox-agent-reread-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const file = path.join(directory, "fixture");
+  await writeFile(file, "before");
+  const open = fs.open.bind(fs);
+  let replaced = false;
+  t.mock.method(fs, "open", async (...args) => {
+    const handle = await open(...args);
+    if (args[0] === file && !replaced) {
+      const read = handle.read.bind(handle);
+      handle.read = async (...parameters) => {
+        const result = await read(...parameters);
+        replaced = true;
+        await writeFile(file, "after");
+        return result;
+      };
+    }
+    return handle;
+  });
+  await assert.rejects(agentBinaryDigest(file), { code: "AGENT_RELEASE_CHANGED" });
+  assert.equal(await agentBinaryDigest(file), createHash("sha256").update("after").digest("hex"));
+});

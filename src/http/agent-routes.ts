@@ -1,10 +1,9 @@
 import type { FastifyPluginAsync, FastifyReply, FastifyRequest } from "fastify";
-import { promises as fs } from "node:fs";
 import process from "node:process";
 
 import type { AgentBroker } from "../agent-broker.js";
 import { AGENT_ID, MAX_RESULT_BYTES, type AgentRegistration, type AgentTaskResult } from "../agent-protocol.js";
-import { agentBinaryDigest, agentBinaryFile, normalizeAgentArch } from "../agent-release.js";
+import { agentBinaryDigest, agentBinaryFile, normalizeAgentArch, openAgentRelease } from "../agent-release.js";
 import { fail, isPublicError, safeErrorMessage } from "../errors.js";
 
 interface AgentRoutesOptions { broker: AgentBroker; binaryPath?: string; }
@@ -116,14 +115,13 @@ export const agentRoutes: FastifyPluginAsync<AgentRoutesOptions> = async (app, {
   app.get<{ Querystring: { arch?: string } }>("/api/agent/releases/latest/download", async (request, reply) => {
     if (!binaryPath) return reply.code(404).send({ error: "Agent 二进制尚未发布" });
     try {
-      const file = await fs.open(binaryForArch(binaryPath, request.query.arch ?? process.arch), "r");
+      const { handle, size } = await openAgentRelease(binaryForArch(binaryPath, request.query.arch ?? process.arch));
       try {
         // Stream the same file that supplied the length even during replacement.
-        const stat = await file.stat();
-        if (!stat.isFile()) throw new Error("Agent 二进制不存在");
-        return reply.type("application/octet-stream").header("content-length", stat.size).send(file.createReadStream());
+        return reply.type("application/octet-stream").header("content-length", size)
+          .send(handle.createReadStream({ start: 0, end: size - 1 }));
       } catch (error) {
-        await file.close();
+        await handle.close();
         throw error;
       }
     } catch { return reply.code(404).send({ error: "Agent 二进制不存在" }); }
