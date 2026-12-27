@@ -260,7 +260,7 @@ onBeforeUnmount(() => {
 <template>
   <dialog ref="dialog" class="editor-dialog form-dialog batch-upgrade-dialog" aria-labelledby="batchUpgradeTitle" @cancel.prevent="close">
     <FormHeader title-id="batchUpgradeTitle" title="批量升级 Agent" icon="arrowUp" close-label="返回节点列表" @close="close">
-      {{ job?.status === 'completed' ? '筛选仅影响结果显示，再次升级会提交原选的全部节点。' : '关闭窗口不会中断已提交的任务。' }}
+      {{ job?.status === 'completed' ? `筛选仅影响显示，再次升级会提交全部 ${job.items.length} 台。` : '关闭窗口不会中断已提交的任务。' }}
     </FormHeader>
     <div class="form-body batch-content">
       <div v-if="warning || checkError || notice" class="batch-warning" :role="warning || checkError ? 'alert' : 'status'">

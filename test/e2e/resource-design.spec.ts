@@ -101,6 +101,13 @@ test("批量升级置顶版本不符的节点，单独复核运行版本保留�
   await expect(dialog).toContainText("后续节点未启动");
   await dialog.getByRole("button", { name: /失败 1/ }).click();
   await expect(dialog.locator(".batch-row")).toHaveCount(1);
+  if (info.project.name === "mobile") {
+    await page.setViewportSize({ width: 320, height: 690 });
+    await expect(dialog.locator(".batch-count")).toBeHidden();
+  }
+  const scope = dialog.locator(".form-caption");
+  await expect(scope).toContainText("再次升级会提交全部 15 台");
+  await expect(scope).toBeInViewport({ ratio: 1 });
   const verify = dialog.getByRole("button", { name: "核对运行版本" });
   await verify.click();
   await expect(dialog).toContainText("异常节点中 1 / 1 台已匹配目标");

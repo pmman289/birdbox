@@ -3,6 +3,7 @@ dialog.batch-upgrade-dialog {
   max-height: min(842px, 100dvh - 2 * var(--form-margin));
   overflow-wrap: anywhere;
 }
+.batch-upgrade-dialog .form-caption { text-wrap: balance; }
 .batch-upgrade-dialog .batch-content {
   display: flex; flex-direction: column; padding: 0; overflow: auto;
 }
