@@ -90,6 +90,7 @@ export function useIbgpChanges(options: ChangeOptions) {
     const candidate = review.accepted.value;
     if (blocked() || !draft || !candidate || candidate.inventoryRevision !== state.inventoryRevision.value) return;
     const selected = options.selectedId();
+    if (selected && !options.dirty() && !candidate.affectedNodeIds.length) return;
     const positions = draft.layout;
     const { path, method, payload, saveExtraPositions } = ibgpApplyRequest(selected, candidate, positions);
     saving.value = true;

@@ -1,6 +1,7 @@
 import type { RoutePathEntry, RoutePathResponse } from "@birdbox/contracts/api";
 import type { ManagedNode } from "@birdbox/contracts/inventory";
 import type { EditorLink } from "./domain-draft";
+import { noRoute, routeAction } from "../shared/route-evidence";
 
 export type PathNode = Pick<ManagedNode, "id" | "name" | "routerId" | "igpAddress">;
 
@@ -9,11 +10,16 @@ export interface PathStep {
   route: RoutePathEntry;
   nextNodeId: string | null;
   linkId: string | null;
+  table: string;
+  checkedAt?: string;
+  alternatives: RoutePathEntry[];
 }
 
 export interface PathResult {
   steps: PathStep[];
   error: string;
+  notice?: string;
+  retryable?: boolean;
 }
 
 interface TraceOptions {
@@ -88,16 +94,29 @@ export async function traceRoutePath(options: TraceOptions): Promise<PathResult>
     } catch (cause) {
       signal.throwIfAborted();
       const error = cause instanceof Error ? cause.message : "路径查询失败";
-      return { steps, error: `${at} · ${error}` };
+      return { steps, error: `${at} · ${error}`, retryable: true };
     }
     signal.throwIfAborted();
-    const route = response.routes[0];
-    if (response.node.id !== id) return { steps, error: `${at} 返回的节点信息不匹配` };
-    if (response.reachable === false || !route || response.error) {
-      return { steps, error: `${at} · ${response.error || "没有找到到达该目标 IP 的路径"}` };
+    if (response?.node?.id !== id || (response.target && response.target !== target)) {
+      return { steps, error: `${at} 返回的节点信息或目标不匹配` };
     }
-    const step: PathStep = { nodeId: id, route, nextNodeId: null, linkId: null };
+    if (response.status === "unparsed" || !Array.isArray(response.routes)
+      || response.routes.some(item => typeof item?.summary !== "string" || !Array.isArray(item.nextHops))) {
+      return { steps, error: `${at} · ${response.error || "未能解析节点返回的路由内容"}` };
+    }
+    const selected = response.routes.filter(item => /(?:^|\s)\*(?:\s|$)/.test(item.summary));
+    const route = selected[0] ?? response.routes[0];
+    if (noRoute(response)) return { steps, error: "", notice: `${at} · ${response.table} 没有匹配路由` };
+    if (response.reachable === false || !route || response.error) {
+      return { steps, error: `${at} · ${response.error || "没有找到到达该目标 IP 的路径"}`, retryable: true };
+    }
+    const step: PathStep = { nodeId: id, route, nextNodeId: null, linkId: null, table: response.table,
+      checkedAt: response.checkedAt, alternatives: response.routes.filter(item => item !== route) };
     steps.push(step);
+    if ((response.routes.length > 1 || response.truncated) && selected.length !== 1) {
+      return { steps, error: `${at} 存在多条候选路由，无法唯一确定选路，已停止绘制` };
+    }
+    if (routeAction(route)) return { steps, error: "" };
     if (route.nextHops.length > 1) {
       return { steps, error: `${at} 存在多个下一跳，无法唯一绘制拓扑路径` };
     }

@@ -33,7 +33,15 @@ test('Define reference graph includes OSPF, source policies and indirect policy 
  i.sourcePolicies.push({ id: 'src', label: 'Source', nodeIds: null, internalDefineIds: ['d'] });
  i.ospfDomains.push({ id: 'ospf', name: 'OSPF', nodeConfigs: [{ nodeId: 'one', exportDefineIds: { ospfv2: 'd' }, importPolicies: { ospfv2: {} }, exportPolicies: { ospfv2: { mode: 'form', formAction: 'cidr' }, ospfv3: {} } }] });
  assert.deepEqual(defineReferences(i, define).map(r => r.kind), ['functions', 'filters', 'sessions', 'statics', 'sourcePolicies', 'pipes', 'ospf']);
- assert.deepEqual(defineReferences(i, define).find(r => r.kind === 'pipes').via, ['Match', 'Allow']);
+ const refs = defineReferences(i, define);
+ assert.deepEqual(refs.find(r => r.kind === 'pipes').via, ['Match', 'Allow']);
+ assert.deepEqual(refs.find(r => r.kind === 'sessions').locations, [
+   { nodeId: 'one', family: 'ipv4', direction: 'export', via: [] },
+   { nodeId: 'one', family: 'ipv4', direction: 'import', via: ['Match', 'Allow'] },
+ ]);
+ assert.deepEqual(refs.find(r => r.kind === 'ospf').locations, [
+   { nodeId: 'one', family: 'ipv4', direction: 'export', via: [] },
+ ]);
 });
 test('Define reference scan ignores comments, strings, unrelated symbols and terminates on cycles', () => {
  const i = base(); i.defines.push(define);

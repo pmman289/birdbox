@@ -79,3 +79,88 @@ test("审计按本机日期分组，异常详情可逐条核对且不重复查�
   await expect(page.locator(".audit-summary")).toContainText("1 条已受理，升级结果需另行核对");
   await expect(page.locator(".audit-summary")).not.toContainText("无失败");
 });
+
+test("审计折叠同一候选的相邻预检，展开后可复制各请求，再按节点和时间精确查询", async ({ page }) => {
+  const events = [3, 2, 1].map(id => ({
+    id: String(id), actor: "admin", occurredAt: "2026-12-26T16:00:02.800Z", status: 200,
+    method: "POST", path: "/api/sessions/preview", outcome: "success",
+    requestId: "4b9cf41c-76e4-41e1-a481-e4346690cd4" + id, detail: null, stage: id === 1 ? "manual_preview" : "auto_preview",
+    previewGroup: "abc1".repeat(8), objectId: "ix_north", nodeIds: ["edge"], remoteAddress: null, userAgent: null,
+  }));
+  let query = new URLSearchParams();
+  await page.route("**/api/audit/page?**", route => {
+    query = new URL(route.request().url()).searchParams;
+    return route.fulfill({ json: { events, nextBefore: null } });
+  });
+  await signIn(page);
+  await page.locator("#auditWorkspaceTab").click();
+  await expect(page.locator(".audit-row:visible")).toHaveCount(2);
+  await page.getByRole("button", { name: "展开 2 次相同预检" }).click();
+  await expect(page.locator(".audit-row:visible")).toHaveCount(3);
+  await page.locator(".audit-row").nth(1).click();
+  await expect(page.locator(".audit-dialog")).toContainText(events[1]!.requestId);
+  await page.evaluate(() => Object.defineProperty(navigator, "clipboard", {
+    configurable: true, value: { writeText: async (value: string) => { document.body.dataset.copied = value; } },
+  }));
+  await page.getByRole("button", { name: "复制请求编号" }).click();
+  await expect(page.locator("body")).toHaveAttribute("data-copied", events[1]!.requestId);
+  await page.getByRole("button", { name: "关闭操作详情" }).click();
+  await page.locator(".audit-more summary").click();
+  await page.getByLabel("节点 ID", { exact: true }).fill("edge");
+  await page.getByLabel("对象 ID", { exact: true }).fill("ix_north");
+  await page.getByLabel("操作阶段").selectOption("auto_preview");
+  await page.getByLabel("起始时间").fill("2026-12-27T00:00");
+  await page.getByRole("button", { name: "查询", exact: true }).click();
+  await expect.poll(() => query.get("from")).toBe("2026-12-26T16:00:00.000Z");
+  expect(query.get("nodeId")).toBe("edge");
+  expect(query.get("objectId")).toBe("ix_north");
+  expect(query.get("stage")).toBe("auto_preview");
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBeTruthy();
+});
+
+
+test("节点退役后在审计按 ID 查询、导出交接清单并单独核对主机清理", async ({ page }) => {
+  const id = "ffeeddcc-aaaa-bbbb-cccc-123456789012";
+  const entry = {
+    nodeId: "router_east", requestId: id, transport: "agent", deploymentMode: "include",
+    managedConfig: "cleared", recordedAt: "2026-12-26T16:00:00.000Z", checkedAt: null as string | null, openWrt: false,
+  };
+  const audit = {
+    id: "7", actor: "admin", occurredAt: entry.recordedAt, status: 200, method: "DELETE", path: "/api/nodes/router_east",
+    outcome: "success", requestId: id, detail: null, nodeIds: [entry.nodeId], remoteAddress: null, userAgent: null,
+  };
+  await page.route("**/api/audit/page?**", route => route.fulfill({ json: { events: [audit], nextBefore: null } }));
+  await page.route("**/api/retirements**", route => {
+    if (route.request().method() === "POST") {
+      expect(route.request().postDataJSON()).toEqual({ confirmed: true, nodeId: entry.nodeId });
+      expect(route.request().url()).toContain("/" + id + "/confirm");
+      entry.checkedAt = "2026-12-27T16:01:00.000Z";
+      return route.fulfill({ json: { entry } });
+    }
+    return route.fulfill({ json: { entries: [entry] } });
+  });
+  await signIn(page);
+  await page.locator("#auditWorkspaceTab").click();
+  await page.locator(".audit-row").click();
+  const inspector = page.locator(".audit-dialog");
+  await expect(inspector).toContainText("受管配置已清空");
+  await expect(inspector).toContainText("主机清理待人工核对");
+  await expect(inspector).toContainText("birdbox-agent");
+  await expect(inspector).toContainText("对应 include");
+  const download = page.waitForEvent("download");
+  await inspector.getByRole("button", { name: "导出交接清单" }).click();
+  expect((await download).suggestedFilename()).toContain("router_east");
+  await inspector.getByRole("button", { name: "关闭操作详情" }).click();
+  await page.reload();
+  await page.locator("#auditWorkspaceTab").click();
+  await page.locator(".audit-retirements summary").click();
+  await page.getByLabel("按节点 ID 查交接").fill("router");
+  await expect(page.locator(".audit-retirements")).toContainText("没有符合条件");
+  await page.getByLabel("按节点 ID 查交接").fill("router_east");
+  page.once("dialog", dialog => dialog.accept());
+  await page.getByRole("button", { name: "确认主机清理已核对" }).click();
+  await expect(page.locator(".audit-retirements")).toContainText("主机清理已人工核对");
+  await page.locator(".audit-row").click();
+  await expect(inspector).toContainText("主机清理已人工核对");
+  await expect(inspector.getByRole("button", { name: "确认主机清理已核对" })).toHaveCount(0);
+});

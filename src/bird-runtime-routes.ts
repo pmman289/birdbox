@@ -26,6 +26,7 @@ interface RouteInspectionResult {
 }
 
 export interface RoutePathResult {
+  status: "found" | "no_match" | "unparsed" | "failed";
   reachable: boolean;
   error: string | null;
   target: string;
@@ -101,6 +102,18 @@ async function readPage(node: ManagedNode, query: RouteQuery, signal?: AbortSign
   return result;
 }
 
+// A valid empty reply may contain a BIRD greeting, the requested table and
+// the end-of-response code. An unknown format must not be reported as empty.
+function lookupIssue(raw: string, table: string, parsed: { table: string | null; routes: RouteDetail[]; truncated: boolean }) {
+  if (parsed.table && parsed.table !== table) return "返回的路由表与查询不一致，未采用该结果。";
+  if (parsed.routes.length) return null;
+  const unexpected = parsed.truncated || raw.split(/\r?\n/).some(input => {
+    const line = input.replace(/^\d{4}[- ]/, "").trim();
+    return !!line && !/^(?:BIRD\s+\S+\s+ready\.?|Table\s+[^:]+:|0000|Network not found\.?)$/i.test(line);
+  });
+  return unexpected ? "未能解析节点返回的路由内容，请核对 BIRD 版本和路由表输出。" : null;
+}
+
 export async function inspectProtocolRoutes(
   nodeInput: unknown,
   protocolNameInput: unknown,
@@ -124,9 +137,11 @@ export async function inspectProtocolRoutes(
   const result = await readPage(node, {
     table, limit, offset, ...(target && { target }), ...(!tableOnly && { protocolName, direction }),
   }, options.signal);
+  const parsed = parseRouteDetails(result.stdout, family, limit, offset);
+  const issue = result.ok && target && !offset ? lookupIssue(result.stdout, table, parsed) : null;
   return {
-    ok: result.ok, ...parseRouteDetails(result.stdout, family, limit, offset), offset,
-    error: result.ok ? null : redactDiagnostic(result.stderr || result.stdout || "无法读取 BIRD 路由明细"),
+    ok: result.ok && !issue, ...parsed, offset,
+    error: result.ok ? issue : redactDiagnostic(result.stderr || result.stdout || "无法读取 BIRD 路由明细"),
   };
 }
 
@@ -138,10 +153,13 @@ export async function inspectRoutePath(nodeInput: unknown, targetInput: unknown,
   const table = family === "ipv4" ? "master4" : "master6";
   const limit = 16;
   const result = await readPage(node, { table, target, limit, offset: 0 }, signal, true);
-  const { routes, truncated } = parseRoutePath(result.stdout, family, limit);
+  const parsed = parseRoutePath(result.stdout, family, limit);
+  const issue = result.ok ? lookupIssue(result.stdout, table, parsed) : null;
+  const status = !result.ok ? "failed" : issue ? "unparsed" : parsed.routes.length ? "found" : "no_match";
   return {
-    reachable: result.ok && routes.length > 0, target, family, table, routes, truncated, limit,
-    error: result.ok ? (routes.length ? null : "路由表中没有到达该目标 IP 的路径")
+    status, reachable: status === "found", target, family, table,
+    routes: status === "found" ? parsed.routes : [], truncated: parsed.truncated, limit,
+    error: result.ok ? issue ?? (parsed.routes.length ? null : "路由表中没有到达该目标 IP 的路径")
       : redactDiagnostic(result.stderr || result.stdout || "无法读取 BIRD 路由"),
   };
 }

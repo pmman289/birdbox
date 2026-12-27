@@ -24,6 +24,31 @@ const filtered = computed(() => {
   return roas.value?.entries.filter(entry => `${entry.prefix} AS${entry.asn}`.toLowerCase().includes(keyword)) ?? [];
 });
 const labels = { ...runtimeLabels, start: "连接中" };
+const alerts = computed(() => {
+  const byNode = new Map<string, string>();
+  if (resource.value?.sourceType !== "server") return byNode;
+  for (const node of runtime.value?.nodes ?? []) {
+    const issues = new Set<string>();
+    if (!node.protocols.length) issues.add("连接状态未知");
+    for (const instance of node.protocols) {
+      if (instance.state === "disabled") issues.add("来源已停用");
+      else if (instance.state === "error" || instance.state === "unknown") issues.add("连接状态未知");
+      else if (instance.state !== "up" || !/^established$/i.test(instance.rtrState ?? "")) {
+        issues.add(instance.rtrState ? "连接异常 · " + instance.rtrState : "连接未确认");
+      }
+      for (const channel of instance.channels) {
+        if (channel.state?.toUpperCase() !== "UP") issues.add((channel.family === "ipv4" ? "IPv4" : "IPv6") + " 通道 " + (channel.state ?? "未知"));
+      }
+    }
+    if (issues.size) byNode.set(node.nodeId, "RTR " + [...issues].join(" · "));
+  }
+  return byNode;
+});
+const activeAlert = computed(() => {
+  if (resource.value?.sourceType !== "server") return "";
+  if (error.value || !runtime.value?.nodes.some(node => node.nodeId === nodeId.value)) return "RTR 连接状态待核对";
+  return alerts.value.get(nodeId.value) ?? "";
+});
 
 function close() {
   reset();
@@ -54,8 +79,10 @@ onBeforeUnmount(() => window.removeEventListener("birdbox:rpki-runtime-open", op
     </RuntimeHeader>
     <div class="protocol-runtime-content rpki-runtime-content">
       <section v-for="node in runtime?.nodes ?? []" :key="node.nodeId" class="protocol-runtime-card">
-        <h3>{{ nodes.find(n => n.id === node.nodeId)?.name ?? node.nodeId }}</h3>
-        <p>检查时间：{{ new Date(node.lastCheckedAt).toLocaleString() }}</p>
+        <h3>{{ nodes.find(n => n.id === node.nodeId)?.name ?? node.nodeId }}
+          <span v-if="alerts.has(node.nodeId)" class="rtr-warning">{{ alerts.get(node.nodeId) }}</span>
+        </h3>
+        <p>本次检查时间 {{ new Date(node.lastCheckedAt).toLocaleString() }}<template v-if="resource?.sourceType === 'server'"> · 最后同步成功时间未知</template></p>
         <article v-for="instance in node.protocols" :key="instance.name">
           <h4>{{ instance.name }} · {{ labels[instance.state] }}</h4>
           <p v-if="instance.error" class="protocol-error" role="alert">{{ instance.error }}</p>
@@ -68,6 +95,7 @@ onBeforeUnmount(() => window.removeEventListener("birdbox:rpki-runtime-open", op
       </section>
       <div class="protocol-runtime-section-title">
         <h3>ROA Table 明细</h3>
+        <p v-if="activeAlert" class="rtr-warning" role="status">{{ activeAlert }}。表中可能保留旧记录，无法确认数据已同步。</p>
         <p class="protocol-help">显示前缀、允许的最大长度与授权 ASN。搜索只筛选本次读取结果。</p>
       </div>
       <p v-if="!nodes.length" role="status">当前作用域没有可查询的节点。</p>
@@ -104,6 +132,7 @@ onBeforeUnmount(() => window.removeEventListener("birdbox:rpki-runtime-open", op
 
 <style scoped>
 .rpki-roa-table { overflow: auto; margin-top: 14px; max-height: 45dvh; }
+.rtr-warning { display: block; width: fit-content; margin: 5px 0; border-left: 3px solid var(--amber); border-radius: 4px; background: var(--amber-soft); padding: 6px 9px; color: var(--amber-text); font-size: 12px; line-height: 1.55; overflow-wrap: anywhere; }
 table { width: 100%; border-collapse: collapse; font: 12px var(--font-mono); white-space: nowrap; }
 td, th { padding: 10px; text-align: left; border-bottom: 1px solid var(--line); }
 th { position: sticky; top: 0; background: var(--surface-soft); color: var(--ink-soft); }

@@ -445,3 +445,63 @@ test("readiness rechecks shutdown and recovery after an in-flight storage probe"
     assert.deepEqual(response.json(), { status: "unavailable" });
   }
 });
+
+test("audit scopes previews by exact node and resource, safely grouping only identical candidates", async t => {
+  const { app, get, headers } = await fixture(t, {
+    mutationService: { previewStatic: async body => ({ status: 200, payload: {
+      valid: true, candidateHash: "private-configuration-" + body.variant, inventoryRevision: 2,
+      resource: { id: "demo_static4", nodeIds: [body.nodeId] }, configs: [{ nodeId: body.nodeId, config: "unpublished" }],
+    } }) },
+  });
+  const post = (nodeId, variant, trigger) => app.inject({
+    method: "POST", url: "/api/statics/preview", headers: { ...headers, "x-birdbox-preview-trigger": trigger },
+    payload: { nodeId, variant, secret: "unpublished" },
+  });
+  for (const args of [["edge", "a", "auto"], ["edge", "a", "auto"], ["edge_1", "a", "auto"], ["edge", "b", "manual"]]) {
+    assert.equal((await post(...args)).statusCode, 200);
+  }
+  await setImmediate();
+  const exact = async q => (await get("/api/audit/page?" + new URLSearchParams(q))).json().events;
+  const entries = await exact({ search: "预检 Static", nodeId: "edge", objectId: "demo_static4" });
+  assert.deepEqual(entries, await exact({ search: "statics/preview", nodeId: "edge" }));
+  assert.equal(entries.length, 3);
+  assert.equal(entries[0].stage, "manual_preview");
+  assert.ok(entries[0].previewGroup);
+  assert.notEqual(entries[0].previewGroup, entries[1].previewGroup);
+  assert.equal(entries[1].previewGroup, entries[2].previewGroup);
+  assert.equal((await exact({ stage: "auto_preview", nodeId: "edge" })).length, 2);
+  assert.deepEqual(await exact({ objectId: "demo_static" }), []);
+  assert.doesNotMatch(JSON.stringify(entries), /private-configuration|unpublished/);
+});
+
+
+test("retirement handoff is private, exact, durable and cannot confirm a replacement node by mistake", async t => {
+  const { app, database, headers, get } = await fixture(t);
+  const requestId = "00000000-0000-4000-8000-000000001234";
+  await database.createState("inventory_retirements", [{
+    requestId, nodeId: "old", transport: "agent", deploymentMode: "include", managedConfig: "manual",
+    openWrt: false, recordedAt: new Date().toISOString(), checkedAt: null, token: "unpublished",
+  }]);
+  const path = "/api/retirements";
+  assert.equal((await app.inject({ method: "GET", url: path })).statusCode, 401);
+  const before = await get(path + "?nodeId=old");
+  assert.equal(before.statusCode, 200);
+  assert.doesNotMatch(before.body, /unpublished|token/);
+  assert.equal(before.json().entries[0].checkedAt, null);
+  assert.deepEqual((await get(path + "?nodeId=old_1")).json().entries, []);
+  const confirm = (nodeId, confirmed) => app.inject({
+    method: "POST", url: path + "/" + requestId + "/confirm", headers, payload: { nodeId, confirmed },
+  });
+  assert.equal((await confirm("old", false)).statusCode, 400);
+  assert.equal((await confirm("new", true)).statusCode, 404);
+  const result = await confirm("old", true);
+  assert.equal(result.statusCode, 200);
+  const { entry } = result.json();
+  assert.equal(entry.managedConfig, "manual");
+  assert.ok(entry.checkedAt);
+  assert.deepEqual((await get(path + "?requestId=" + requestId)).json().entries, [entry]);
+  await setImmediate();
+  const audit = (await get("/api/audit/page?nodeId=old&outcome=success")).json().events;
+  assert.equal(audit[0].path, path + "/" + requestId + "/confirm");
+  assert.equal(audit[0].objectId, "old");
+});

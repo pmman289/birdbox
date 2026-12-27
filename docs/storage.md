@@ -16,7 +16,8 @@ Birdbox 的一个环境使用一个控制器和一个 MySQL 8.4 库。InnoDB 负
 | `inventory_source_policy_tasks` | v1 手工规则任务，首次产生时创建。按节点、目标和映射保留历史规则，最多 2,048 项或 4 MiB。与库存同事务保存，数据库不存生成的命令和安装脚本 |
 | `inventory_ibgp_layouts`、`inventory_ospf_layouts` | UI 坐标，按域和节点合并，与库存版本独立 |
 | `auth`、`agent_credentials` | 管理员认证和节点凭据摘要。登录会话及旧文件导入规则见[兼容说明](data-compatibility.md) |
-| `agent_upgrade_status` | v1 最近一次单节点升级与最近一批核验摘要。重启后等待已确认替换的节点重新注册，未知结果不会重放 |
+| `inventory_retirements` | 随节点移除一起提交。保留未核对的交接事项，每次移除时还保留此前最近 1,000 条已核对记录 |
+| `agent_upgrade_status` | v1 最近一次单节点升级、最近一批与此前最多五批的核验摘要。重启后等待已确认替换的节点重新注册，未知结果不会重放 |
 | `deployment_journal` | v1 恢复记录，保留事务 ID、方向、双向快照、节点目标、备份标记和未恢复节点 |
 | `deployment_cursor` | 缺少节点本地切换标记时记录部署 ID、已进入下发阶段的目标数量，复用一行，不复制配置正文 |
 | `birdbox_audit_events` | 自增主键及时间、路径索引。单个事件只写入有界字段，按插入序号定期清理，目标保留最近 50,000 条 |
@@ -112,7 +113,7 @@ SQL 超时、回滚失败和未能确认解锁的连接会被销毁。只有已�
 
 审计保存请求编号、时间、操作者、方法、去除查询参数的路径、状态码、结果和受限的来源信息。新增枚举不复制表单、配置、脚本、令牌或原始错误。控制器在形成响应时排队写入，客户端提前断开仍可记录之后完成的提交。审计异步写入，查询不到近期请求时可稍后刷新。若持续缺失，检查 `birdbox_audit_pending` 和 `birdbox_audit_errors_total`。队列过载或存储失败可能造成记录缺失，不能据此判定变更未提交。
 
-登录后查询 `GET /api/audit/page`，默认 25 条，每页 1–100 条。可选 `actor`、`outcome` 及 `search`，后者按路径或请求 ID 做忽略大小写的字面量子串检索。保持筛选条件不变，将响应的 `nextBefore` 原样作为下页 `before`，为 `null` 时结束。ID 和游标使用十进制字符串，不要转换成浏览器数字。旧 `GET /api/audit/events` 继续提供最近 1–1000 条，超出安全整数范围的可选数字 ID 省略。
+登录后查询 `GET /api/audit/page`，默认 25 条，每页 1–100 条。可选 `actor`、`outcome` 及 `search`，支持操作名、协议名、对象 ID、路径或请求 ID 检索。eBGP 预检和应用仅提取响应中通过校验的协议标识符。还可用 `objectId` 和 `nodeId` 精确匹配已记录的标识。`stage` 区分 `auto_preview`、`manual_preview`、`preview` 和 `commit`。时间区间从 `from` 开始，到 `until` 之前为止，使用包含毫秒的 UTC ISO 时间。旧记录不补造缺失的节点和对象信息。保持筛选条件不变，将响应的 `nextBefore` 原样作为下页 `before`，为 `null` 时结束。ID 和游标使用十进制字符串，不要转换成浏览器数字。旧 `GET /api/audit/events` 继续提供最近 1–1000 条，超出安全整数范围的可选数字 ID 省略。
 
 ## 隔离验证
 

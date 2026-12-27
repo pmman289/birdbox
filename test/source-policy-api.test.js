@@ -334,3 +334,86 @@ test("a manual plan upgrades only installed legacy helpers and never replays old
   assert.equal(spawnSync("/bin/sh", ["-n"], { input: installer, encoding: "utf8" }).status, 0);
   assert.deepEqual(h.calls, []);
 });
+
+test("three-router exit move restores the full rule set on refusal and leaves no routes after disable", async t => {
+  const { validateInventory } = await import("../src/bird.js");
+  const { configBundleForNode } = await import("../src/inventory-domain.js");
+  const ids = ["a", "b", "c"];
+  const inventory = validateInventory({
+    nodes: ids.map((id, index) => ({
+      id, name: id, transport: "agent", deploymentMode: "include",
+      routerId: "192.0.2." + (index + 1), igpAddress: "10.0.0." + (index + 1),
+    })),
+    defines: [{ id: "internal", nodeIds: ids, name: "INTERNAL_LAN", label: "内部地址",
+      type: "cidr4", entries: ["10.0.0.0/8"], enabled: true }],
+  });
+  const h = await setupResourceApi(t, { inventory });
+  const files = state => state.nodes.map(node => configBundleForNode(state, node).main);
+  const original = files(await h.store.read());
+  const payload = input({ nodeIds: ids, internalDefineIds: ["internal"], copyInternalRoutes: true, groups: [
+    { egressAddress: "10.0.0.2", sources: ["198.18.1.0/24"] },
+    { egressAddress: "10.0.0.3", sources: ["198.18.1.0/24"] },
+  ] });
+  const conflict = await h.request("POST", "/api/source-policies/preview", payload);
+  assert.equal(conflict.statusCode, 400, conflict.body);
+  assert.deepEqual(h.calls, []);
+  payload.groups[1].sources = ["198.18.2.0/24"];
+  const plan = await preview(h, payload);
+  const tableIds = resource => resource.groups.map(group => group.kernelTable);
+  assert.deepEqual(tableIds(plan.resource), [200, 201]);
+  const created = await h.request("POST", "/api/source-policies", accepted(plan));
+  assert.equal(created.statusCode, 201, created.body);
+  const before = await h.store.read();
+  const beforeFiles = files(before);
+  assert.equal(beforeFiles[0].match(/if net ~ INTERNAL_LAN then accept;/g)?.length, 2);
+  const rulesFor = id => h.calls.filter(call => call.nodeId === id && call.method === "network.ip_rules")
+    .map(call => call.params.rules);
+  const lastRules = () => ids.map(id => rulesFor(id).at(-1));
+  const originalRules = lastRules();
+  function checkRules(rules, exits) {
+    for (let i = 0; i < ids.length; i++) {
+      const local = "10.0.0." + (i + 1);
+      const expected = [];
+      for (const [index, gateway] of exits.entries()) {
+        if (gateway === local) continue;
+        expected.push(gateway + "/32 main", "198.18." + (index + 1) + ".0/24 " + (200 + index));
+      }
+      assert.deepEqual(rules[i].map(item => item.kind === "gateway"
+        ? item.destination + " " + (item.table === 254 ? "main" : item.table)
+        : item.source + " " + item.table).sort(), expected.sort());
+    }
+  }
+  checkRules(originalRules, ["10.0.0.2", "10.0.0.3"]);
+  assert.doesNotMatch(beforeFiles[1], /recursive 10\.0\.0\.2;/);
+  assert.doesNotMatch(beforeFiles[2], /recursive 10\.0\.0\.3;/);
+  const edit = structuredClone(plan.resource);
+  const url = "/api/source-policies/" + edit.id;
+  edit.groups[0].egressAddress = "10.0.0.1";
+  const moved = await preview(h, edit);
+  assert.deepEqual(tableIds(moved.resource), [200, 201]);
+  h.calls.length = 0;
+  h.failures.set("b:bird.apply", { ok: false, stdout: "", stderr: "refused", code: "APPLY_NOT_STARTED" });
+  const failed = await h.request("PUT", url, accepted(moved));
+  assert.equal(failed.statusCode, 502, failed.body);
+  assert.deepEqual(rulesFor("a").map(rules => rules.length), [2, 4]);
+  assert.deepEqual(rulesFor("a").at(-1), originalRules[0]);
+  assert.ok(h.calls.some(call => call.nodeId === "a" && call.method === "bird.rollback"));
+  assert.ok(!h.calls.some(call => call.nodeId === "c" && ["network.ip_rules", "bird.apply"].includes(call.method)));
+  const restored = failed.json().deployment.nodeResults.find(row => row.nodeId === "a");
+  assert.equal(restored.configRollback, "confirmed");
+  assert.equal(restored.rulesRollback, "confirmed");
+  const afterFailure = await h.store.read();
+  assert.equal(h.store.revisionOf(afterFailure), h.store.revisionOf(before));
+  assert.deepEqual(files(afterFailure), beforeFiles);
+  h.failures.clear();
+  const retry = await h.request("PUT", url, accepted(await preview(h, edit)));
+  assert.equal(retry.statusCode, 200, retry.body);
+  checkRules(lastRules(), ["10.0.0.1", "10.0.0.3"]);
+  const off = await preview(h, { ...retry.json().resource, enabled: false });
+  const disabled = await h.request("PUT", url, accepted(off));
+  assert.equal(disabled.statusCode, 200, disabled.body);
+  assert.deepEqual(lastRules(), [[], [], []]);
+  const final = await h.store.read();
+  assert.equal(h.store.revisionOf(final), h.store.revisionOf(before) + 2);
+  assert.deepEqual(files(final), original);
+});

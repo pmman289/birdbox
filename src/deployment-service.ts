@@ -44,7 +44,7 @@ export interface DeploymentHooks {
   assertReady?(): void;
   checkNode?(node: ManagedNode): Promise<void>;
   /** Related UI state to consume only if the inventory is committed. */
-  prepareState?(): Promise<StateReplacement | undefined>;
+  prepareState?(): Promise<StateReplacement | StateReplacement[] | undefined>;
   /** A no-op save can still require an older manual cleanup plan. */
   policyReview?: PolicyReview;
   apply?(node: ManagedNode, inventory: Inventory): Promise<void>;
@@ -292,6 +292,7 @@ export class DeploymentService {
             this.#options.fail(409, "整文件 SSH 迁移需要支持事务回滚的 Agent，请先升级 Agent", "AGENT_ROLLBACK_REQUIRED");
           }
           if (validation.rollbackPrepared) (plan.rollbackPreparedNodeIds ??= []).push(node.id);
+          currentNode.preflight = "passed";
           delete currentNode.phase;
           currentNode = undefined;
         }
@@ -312,11 +313,15 @@ export class DeploymentService {
           const attempt: Attempt = { step, rulesStarted: false, hookStarted: false };
           await progress?.mark(node.id);
           attempted.push(attempt);
+          currentNode.write = "attempted";
           if (bird) {
             const applied = await applyStagedConfig(node, config, { deploymentId: plan.id });
             if (!applied.ok) {
               currentNode.code = taskFailureCode(applied);
-              if (applied.code === "APPLY_NOT_STARTED") attempted.pop();
+              if (applied.code === "APPLY_NOT_STARTED") {
+                attempted.pop();
+                currentNode.write = "not_started";
+              }
               const message = applied.stderr || applied.stdout || `${node.name} 的 BIRD 配置应用失败`;
               this.#options.fail(hooks.applyFailureStatus ?? 502, message, currentNode.code ?? undefined);
             }
@@ -329,7 +334,10 @@ export class DeploymentService {
               if (error instanceof RulesNotStarted) {
                 attempt.rulesStarted = false;
                 await this.#records.rememberUntouchedRules(plan, node.id);
-                if (!bird) attempted.pop();
+                if (!bird) {
+                  attempted.pop();
+                  currentNode.write = "not_started";
+                }
               }
               throw error;
             }
@@ -339,6 +347,7 @@ export class DeploymentService {
             await hooks.apply(node, after);
           }
           currentNode.status = "success";
+          currentNode.write = "confirmed";
           delete currentNode.phase;
           currentNode = undefined;
         }
@@ -346,7 +355,7 @@ export class DeploymentService {
         committing = true;
         const changes: StateReplacement[] = [];
         if (journalRevision !== undefined) changes.push(this.#records.forward(plan, journalRevision));
-        if (related) changes.push(related);
+        if (related) changes.push(...(Array.isArray(related) ? related : [related]));
         if (policyTasks?.change) changes.push(policyTasks.change);
         const state = await this.#options.store.replace(before, after, ...changes);
         report.applied = true;
@@ -363,6 +372,7 @@ export class DeploymentService {
         const error = cause instanceof Error ? cause : new Error("部署失败", { cause });
         const code = errorCode(error);
         if (currentNode) {
+          if (currentNode.phase === "preflight") currentNode.preflight = "failed";
           currentNode.status = "failed";
           currentNode.error = error.message;
           currentNode.code ??= code ?? taskFailureCode({ stderr: error.message });
@@ -415,8 +425,10 @@ export class DeploymentService {
       const result = results.get(node.id)!;
       const failures: string[] = [];
       result.phase = "rollback";
+      if (bird) result.configRollback = "unknown";
       try {
         const rollback = bird ? await rollbackNode(node, config, { deploymentId: plan.id }) : null;
+        if (rollback?.ok) result.configRollback = "confirmed";
         if (rollback && !rollback.ok) {
           result.code = taskFailureCode(rollback);
           failures.push(rollback.stderr || rollback.stdout || "节点回滚失败");
@@ -426,8 +438,10 @@ export class DeploymentService {
         failures.push(error instanceof Error ? error.message : "节点回滚异常");
       }
       if (rules && rulesStarted) {
+        result.rulesRollback = "unknown";
         try {
           await deploySourcePolicyRules(rules, "rollback", plan);
+          result.rulesRollback = "confirmed";
         } catch (error) {
           result.code = errorCode(error);
           failures.push(error instanceof Error ? error.message : "系统规则回滚失败");

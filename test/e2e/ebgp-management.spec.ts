@@ -1,7 +1,8 @@
 import { expect, test, type Page } from '@playwright/test';
-import { reviewHeaders, deploymentReport } from "./review-fixtures";
+import { reviewHeaders, deploymentReport, scopeNodes } from "./review-fixtures";
 test.afterEach(async({page})=>{await page.unrouteAll({behavior:'ignoreErrors'});await page.request.post('/api/auth/logout');});
 async function fixture(page:Page, options: { empty?: boolean; ipv6?: boolean; changeBeforeContext?: boolean } = {}){
+ let newDefine: any;
  let saved:any, seed:any, revision=1, failure='', loseResponse=false, valid=true, hold=false, release=()=>{};let barrier=Promise.resolve();const writes:any[]=[],previews:any[]=[],errors:string[]=[];
  let peer: { id: string; address: string; asn: number; port: number };
  let changePending = options.changeBeforeContext;
@@ -23,6 +24,10 @@ async function fixture(page:Page, options: { empty?: boolean; ipv6?: boolean; ch
      saved = options.empty ? null : structuredClone(seed);
    }
    d.inventoryRevision = revision;
+   if (newDefine) {
+     d.inventory.defines.push(newDefine);
+     d.cidrDefines.ipv4.push(newDefine);
+   }
    d.inventory.sessions = saved ? [saved] : [];
    d.inventory.peers = d.inventory.peers.map((p:any) => p.id === peer.id ? peer : p);
    d.peers = d.peers.map((p:any) => p.id === peer.id ? { ...p, ...peer, session: saved } : { ...p, session: null });
@@ -50,8 +55,31 @@ async function fixture(page:Page, options: { empty?: boolean; ipv6?: boolean; ch
  await page.goto('/');await expect(page.locator('#authTitle')).toHaveText(/^(设置管理密码|登录 Birdbox)$/);await page.locator('#authPassword').fill('playwright-admin-password');if(await page.locator('#authTitle').textContent()==='设置管理密码')await page.locator('#authConfirmation').fill('playwright-admin-password');await page.locator('#authSubmitButton').click();
  await expect(page.locator('#protocolName')).toHaveValue(options.empty ? /.+/ : 'e2e_peer');
  if (options.changeBeforeContext) await expect(page.getByRole('button',{name:'加载最新版本并对比',exact:true})).toBeVisible();
- else await expect(page.getByRole('button',{name:'应用会话变更',exact:true})).toBeEnabled();
- return {writes,previews,errors,changePeer,fail(code='DEPLOYMENT_FAILED'){failure=code;},loseNext(){loseResponse=true;},invalid(){valid=false;},hold(){hold=true;barrier=new Promise(r=>{release=r;});},release(){hold=false;release();},remoteChange(){revision++;saved={...saved,localAsn:64599};}};
+ else await expect(page.getByRole('button',{name: options.empty ? '应用会话变更' : '重新下发会话',exact:true})).toBeEnabled();
+ return {writes,previews,errors,changePeer,
+   async withDefine() {
+     await page.route("**/api/defines/editor-context*", route => route.fulfill({
+       json: { scopeNodes, inventoryRevision: revision, resource: null, references: [] },
+     }));
+     await page.route("**/api/defines/preview", route => {
+       const body = route.request().postDataJSON();
+       expect(body.nodeIds).toEqual(["local"]);
+       expect(body.type).toBe("cidr4");
+       const resource = { ...body, id: "new_prefix", entries: [body.entries] };
+       return route.fulfill({ headers: reviewHeaders(route), json: {
+         valid: true, inventoryRevision: revision, previewId: "define_preview", candidateHash: "define_hash",
+         resource, references: [], changes: { added: resource.entries, removed: [], addedCount: 1, removedCount: 0 },
+         configs: [{ nodeId: "local", config: "define prefix", diff: "+ define prefix", validation: { ok: true, stdout: "", stderr: "" } }],
+       } });
+     });
+     await page.route("**/api/defines", route => {
+       newDefine = route.request().postDataJSON();
+       expect(newDefine.inventoryRevision).toBe(revision);
+       expect(newDefine.previewId).toBe("define_preview");
+       return route.fulfill({ json: { resource: newDefine, inventory: { defines: [newDefine] }, inventoryRevision: ++revision, deployment: deploymentReport(), events: [] } });
+     });
+   },
+   fail(code='DEPLOYMENT_FAILED'){failure=code;},loseNext(){loseResponse=true;},invalid(){valid=false;},hold(){hold=true;barrier=new Promise(r=>{release=r;});},release(){hold=false;release();},remoteChange(){revision++;saved={...saved,localAsn:64599};}};
 }
 const local=(page:Page)=>page.locator('#sessionEditorApp [data-field=localAddress] input');
 async function ready(page:Page){await expect(page.getByRole('button',{name:'预检配置',exact:true})).toBeEnabled();}
@@ -212,7 +240,7 @@ test('eBGP lost apply response reconciles saved server state without submitting 
  const h=await fixture(page);
  await page.route('**/api/nodes/*/runtime', r => r.abort('connectionreset'));
  await local(page).fill('192.0.2.44');await preflight(page);h.loseNext();
- await apply(page);expect(h.writes).toHaveLength(1);await expect(local(page)).toHaveValue('192.0.2.44');await expect(page.locator('.toast-region')).toContainText('会话变更已生效');expect(h.errors).toEqual([]);
+ await apply(page);expect(h.writes).toHaveLength(1);await expect(local(page)).toHaveValue('192.0.2.44');await expect(page.locator('.toast-region')).toContainText('已核对保存的配置 · 修订号 2');await expect(page.locator('.toast-region')).not.toContainText('正在自动刷新');expect(h.errors).toEqual([]);
 });
 test('eBGP policy summaries start collapsed, preserve both directions/families and reveal invalid hidden fields',async({page})=>{
  const h=await fixture(page);const v4=page.locator('[data-family=ipv4]'),imports=v4.locator('.channel-policy-disclosure').nth(0),exports=v4.locator('.channel-policy-disclosure').nth(1);
@@ -223,8 +251,12 @@ test('eBGP policy summaries start collapsed, preserve both directions/families a
 });
 test('eBGP editor version request can be retried without discarding typed fields',async({page})=>{
  const h=await fixture(page);let failOnce=true;await page.route('**/api/sessions/editor-context*',async r=>{if(!failOnce)return r.fallback();failOnce=false;await r.fulfill({status:503,json:{error:'编辑版本服务暂时不可用'}});});
- await page.getByRole('button',{name:'重新加载已保存配置',exact:true}).click();await expect(page.getByRole('button',{name:'重试读取编辑版本',exact:true})).toBeVisible();await expect(page.getByRole('button',{name:'应用会话变更',exact:true})).toBeDisabled();
- await local(page).fill('192.0.2.61');await page.getByRole('button',{name:'重试读取编辑版本',exact:true}).click();await expect(page.getByRole('button',{name:'重试读取编辑版本',exact:true})).toHaveCount(0);await expect(local(page)).toHaveValue('192.0.2.61');expect(h.writes).toHaveLength(0);expect(h.errors).toEqual([]);
+ await page.getByRole('button',{name:'重新加载已保存配置',exact:true}).click();
+ await expect(page.getByRole('button',{name:'重试读取编辑版本',exact:true})).toBeVisible();
+ await expect(page.getByRole('button',{name:'重新下发会话',exact:true})).toBeDisabled();
+ await local(page).fill('192.0.2.61');
+ await expect(page.getByRole('button',{name:'应用会话变更',exact:true})).toBeDisabled();
+ await page.getByRole('button',{name:'重试读取编辑版本',exact:true}).click();await expect(page.getByRole('button',{name:'重试读取编辑版本',exact:true})).toHaveCount(0);await expect(local(page)).toHaveValue('192.0.2.61');expect(h.writes).toHaveLength(0);expect(h.errors).toEqual([]);
 });
 test('eBGP invalidated preview never appears as the saved configuration while the next preview is pending',async({page})=>{
  const h=await fixture(page);await local(page).fill('192.0.2.10');await preflight(page);await expect(page.locator('#localConfig')).toContainText('192.0.2.10');
@@ -362,5 +394,105 @@ test('a rejected eBGP preflight identifies the BIRD line and a read-only audit v
   await dialog.getByRole('button', { name: '确认应用' }).click();
   await expect(page.locator('.session-form-error')).toContainText('line 53');
   await expect(local(page)).toHaveValue('192.0.2.65');
+  expect(h.errors).toEqual([]);
+});
+
+test('eBGP distinguishes resync from a local port change and cancellation never writes', async ({ page }) => {
+  const h = await fixture(page);
+  const dialog = page.getByRole("dialog", { name: "应用节点会话配置" });
+  await page.getByRole("button", { name: "重新下发会话" }).click();
+  await expect(dialog).toContainText("表单未改");
+  await expect(dialog).toContainText("未核实节点运行态");
+  await dialog.getByRole("button", { name: "取消" }).click();
+  const port = page.locator("#session-localPort");
+  const before = await port.inputValue();
+  await port.fill("7179");
+  await page.getByRole("button", { name: "应用会话变更" }).click();
+  const list = dialog.getByRole("region", { name: "会话变更摘要" });
+  await expect(list).toContainText(before + " → 7179");
+  await expect(list).not.toContainText("导出范围扩大");
+  await dialog.getByRole("button", { name: "取消" }).click();
+  await port.fill(before);
+  await expect(page.getByRole("button", { name: "重新下发会话" })).toBeVisible();
+  expect(h.writes).toHaveLength(0);
+});
+
+test('mobile notifications leave navigation clickable while preserving the eBGP draft', async ({ page }) => {
+  const h = await fixture(page);
+  await local(page).fill("192.0.2.88");
+  for (const width of [320, 390, 430]) {
+    await page.setViewportSize({ width, height: 760 });
+    await page.evaluate(w => {
+      window.scrollTo({ top: 0, behavior: "instant" });
+      for (const type of ["success", "error"]) window.dispatchEvent(new CustomEvent("birdbox:toast",
+        { detail: { type, message: "通知 " + type + w } }));
+    }, width);
+    const refresh = page.locator("#refreshButton");
+    await expect(page.locator("#toastRegion").getByRole("alert").last()).toBeVisible();
+    await expect(refresh).toBeEnabled();
+    const hit = await refresh.evaluate(button => {
+      const rect = button.getBoundingClientRect();
+      return button.contains(document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2));
+    });
+    expect(hit).toBe(true);
+    const read = page.waitForRequest(r => r.url().includes("/api/dashboard"));
+    await refresh.click();
+    await read;
+    await expect(refresh).toBeEnabled();
+    await expect(local(page)).toHaveValue("192.0.2.88");
+    await expect(page.locator("#toastRegion")).toContainText("通知 error" + width);
+    await page.locator("#toastRegion").getByRole("button", { name: "关闭通知" }).last().click();
+  }
+  expect(h.writes).toHaveLength(0);
+});
+
+test("eBGP 新建 Define 后保留两次往返的会话草稿，手动选用才生成新版本预检", async ({ page }) => {
+  const h = await fixture(page);
+  await h.withDefine();
+  await page.locator("#protocolName").fill("draft_peer");
+  const asn = page.locator("#sessionEditorApp [data-field=localAsn] input");
+  await asn.fill("64534");
+  await page.locator("#session-localPort").fill("3179");
+  const v4 = page.locator("#ebgp-ipv4");
+  const imports = v4.locator(".channel-policy-disclosure").nth(0);
+  await imports.locator("summary").click();
+  await imports.locator(".policy-form-fields select").first().selectOption("none");
+  await preflight(page);
+  const exports = v4.locator(".channel-policy-disclosure").nth(1);
+  await exports.locator("summary").click();
+  await exports.locator(".policy-form-fields select").first().selectOption("cidr");
+  const original = await exports.locator('[id$="-exportDefineId"]').inputValue();
+  for (let i = 0; i < 2; i++) {
+    await exports.getByRole("button", { name: /管理 Define/ }).click();
+    await page.getByRole("button", { name: "返回会话草稿" }).click();
+    await expect(page.locator("#protocolName")).toHaveValue("draft_peer");
+    await expect(asn).toHaveValue("64534");
+    await expect(page.locator("#session-localPort")).toHaveValue("3179");
+    await expect(imports.locator("summary")).toContainText("禁止接收");
+    await expect(exports.locator(".policy-form-fields select").first()).toHaveValue("cidr");
+  }
+  await ready(page);
+  await exports.getByRole("button", { name: "新建 Define" }).click();
+  const editor = page.locator("#policyResourceDialog");
+  await expect(editor).toHaveCount(1);
+  await expect(editor).toContainText("请手动选择");
+  await editor.locator("#policyResourceLabel").fill("新网段");
+  await editor.locator("#policyResourceSource").fill("192.0.2.0/24");
+  await editor.locator("#savePolicyResourceButton").click();
+  await expect(editor.locator("#savePolicyResourceButton")).toHaveText("确认应用");
+  page.once("dialog", dialog => dialog.accept());
+  await editor.locator("#savePolicyResourceButton").click();
+  await expect(editor).not.toBeVisible();
+  const select = exports.locator('[id$="-exportDefineId"]');
+  await expect(select).toContainText("新网段");
+  await expect(select).toHaveValue(original);
+  await expect(page.locator(".session-change-summary").filter({ hasText: "SERVER_REVIEWED_DIFF" })).toHaveCount(0);
+  await select.selectOption("new_prefix");
+  await preflight(page);
+  expect(h.previews.at(-1)).toMatchObject({
+    inventoryRevision: 2, protocolName: "draft_peer", localAsn: 64534, localPort: 3179,
+    channels: { ipv4: { importPolicy: { formAction: "none" }, exportDefineId: "new_prefix" } },
+  });
+  expect(h.writes).toEqual([]);
   expect(h.errors).toEqual([]);
 });

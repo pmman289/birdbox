@@ -99,3 +99,22 @@ test("a prepared demo has no open setup window and cleans its private identity o
   }
   await assert.rejects(stat(options.settings.dataDirectory), { code: "ENOENT" });
 });
+
+test("demo Kernel displays the same set transferred through Pipe and counted in protocol status", async t => {
+  const current = demoInventory(fixture);
+  const broker = demoAdapters(current).createAgentBroker({ database: new MemoryDatabase() }, { read: async () => current });
+  t.after(() => broker.close());
+  const kernel = current.kernelProtocols.find(item => item.id === "demo_kernel_business");
+  kernel.tables.ipv4 = { name: "acceptance4", source: "managed" };
+  const pipe = current.pipeProtocols.find(item => item.id === "demo_pipe4");
+  pipe.peerTable = { name: "acceptance4", source: "existing" };
+  const params = { protocolName: kernel.name + "4", table: "acceptance4", direction: "export" };
+  const routes = async target => (await broker.dispatch("core_a", "bird.routes", { ...params, target })).stdout;
+  const status = (await broker.dispatch("core_a", "bird.protocol", params)).stdout;
+  const detail = await routes();
+  assert.ok(detail.includes("198.51.100.0/24"));
+  assert.equal(Number(status.match(/(\d+) exported/)[1]), detail.match(/^\S+\/\d+ /gm).length);
+  assert.doesNotMatch(await routes("100.64.77.1"), /^\S+\/\d+ /m);
+  pipe.exportPolicy.formAction = "none";
+  assert.doesNotMatch(await routes(), /198\.51\.100\.0\/24/);
+});

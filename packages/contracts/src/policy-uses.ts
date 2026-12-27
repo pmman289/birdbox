@@ -1,4 +1,5 @@
 import type {
+  AddressFamily,
   ChannelPolicy,
   Inventory,
   PolicyCollection,
@@ -26,6 +27,7 @@ export interface ProtocolPolicyUse {
   label: string;
   name: string;
   scope: NodeScopedResource;
+  location?: PolicyUseLocation;
   enabled: boolean;
   ids: Record<PolicyCollection, string[]>;
   symbols: Set<string>;
@@ -64,65 +66,98 @@ function policyUse(
   return { kind, id, name: name ?? label ?? id, label: label ?? name ?? id, scope: resource, enabled, ids, symbols };
 }
 
-export function* protocolPolicyUses(inventory: ProtocolPolicyInventory): Generator<ProtocolPolicyUse> {
+export interface PolicyUseLocation {
+  nodeId?: string;
+  family?: AddressFamily;
+  direction: "import" | "export" | "routes" | "internal" | "raw";
+}
+
+interface Part extends PolicyUseLocation {
+  policy?: ChannelPolicy;
+  defines?: (string | null)[];
+  sources?: (string | null | undefined)[];
+}
+
+// Existing validators need a single set of IDs and symbols per protocol.
+// The reference index keeps each position to explain direct and indirect uses.
+function* collect(kind: ProtocolKind, resource: Resource, parts: Part[], byLocation: boolean) {
+  if (!byLocation) {
+    yield policyUse(kind, resource, parts.map(part => part.policy),
+      parts.flatMap(part => part.defines ?? []), parts.flatMap(part => part.sources ?? []));
+    return;
+  }
+  for (const { policy, defines, sources, ...location } of parts) {
+    const use = policyUse(kind, resource, [policy], defines, sources);
+    if (!use.symbols.size && !Object.values(use.ids).some(ids => ids.length)) continue;
+    if ("nodeId" in resource && resource.nodeId) location.nodeId = resource.nodeId;
+    yield { ...use, location };
+  }
+}
+
+const families = ["ipv4", "ipv6"] as const;
+
+export function* protocolPolicyUses(inventory: ProtocolPolicyInventory, byLocation = false): Generator<ProtocolPolicyUse> {
   for (const session of inventory.sessions ?? []) {
-    const channels = Object.values(session.channels);
-    yield policyUse(
-      "sessions",
-      { id: session.id, nodeId: session.nodeId, enabled: session.enabled, name: session.protocolName },
-      channels.flatMap((channel) => [channel.importPolicy, channel.exportPolicy]),
-      channels.map((channel) => channel.exportDefineId),
-      [session.bgp?.raw, ...channels.map((channel) => channel.raw)],
-    );
+    const parts: Part[] = [{ direction: "raw", sources: [session.bgp?.raw] }];
+    for (const family of families) {
+      const channel = session.channels[family];
+      if (channel) parts.push(
+        { family, direction: "import", policy: channel.importPolicy },
+        { family, direction: "export", policy: channel.exportPolicy, defines: [channel.exportDefineId] },
+        { family, direction: "raw", sources: [channel.raw] },
+      );
+    }
+    yield* collect("sessions", { id: session.id, nodeId: session.nodeId, enabled: session.enabled, name: session.protocolName }, parts, byLocation);
   }
   for (const item of inventory.staticProtocols ?? []) {
-    yield policyUse(
-      "statics",
-      item,
-      [item.importPolicy],
-      [item.defineId],
-      [
-        item.raw,
-        ...Object.values(item.routeFilters ?? {}).map((filter) => filter.custom),
-        ...(item.routes ?? []).map((route) => route.filter?.custom),
-      ],
-    );
+    const { family } = item;
+    yield* collect("statics", item, [
+      { family, direction: "import", policy: item.importPolicy },
+      { family, direction: "routes", defines: [item.defineId], sources: [
+        ...Object.values(item.routeFilters ?? {}).map(filter => filter.custom),
+        ...(item.routes ?? []).map(route => route.filter?.custom),
+      ] },
+      { family, direction: "raw", sources: [item.raw] },
+    ], byLocation);
   }
   for (const item of inventory.sourcePolicies ?? []) {
-    yield policyUse("sourcePolicies", item, [], item.internalDefineIds);
+    yield* collect("sourcePolicies", item, [{ direction: "internal", defines: item.internalDefineIds }], byLocation);
   }
   for (const item of inventory.pipeProtocols ?? []) {
-    yield policyUse("pipes", item, [item.importPolicy, item.exportPolicy]);
+    yield* collect("pipes", item, [
+      { family: item.family, direction: "import", policy: item.importPolicy },
+      { family: item.family, direction: "export", policy: item.exportPolicy },
+    ], byLocation);
   }
   for (const item of inventory.kernelProtocols ?? []) {
-    const imports = item.importPolicies ? Object.values(item.importPolicies) : [item.importPolicy];
-    const exports = item.exportPolicies
-      ? Object.values(item.exportPolicies).flatMap((entry) => (entry.mode === "visual" ? [entry.policy] : []))
-      : [item.exportPolicy];
-    yield policyUse("kernels", item, [...imports, ...exports]);
+    const parts: Part[] = [];
+    if (item.importPolicies) {
+      for (const family of families) parts.push({ family, direction: "import", policy: item.importPolicies[family] });
+    } else parts.push({ direction: "import", policy: item.importPolicy });
+    if (item.exportPolicies) {
+      for (const family of families) {
+        const entry = item.exportPolicies[family];
+        if (entry?.mode === "visual") parts.push({ family, direction: "export", policy: entry.policy });
+      }
+    } else parts.push({ direction: "export", policy: item.exportPolicy });
+    yield* collect("kernels", item, parts, byLocation);
   }
-  // OSPF policies belong to an endpoint. Inactive node drafts can contain
-  // obsolete IDs and are validated when the endpoint is enabled again.
+  // Inactive OSPF drafts can contain obsolete IDs and are validated when
+  // their endpoint is enabled again.
   for (const domain of inventory.ospfDomains ?? []) {
     for (const config of domain.nodeConfigs) {
       if (config.enabled === false) continue;
-      const versions = ["ospfv2", "ospfv3"] as const;
-      const defines = versions.map((version) => {
+      const parts: Part[] = [];
+      for (const version of ["ospfv2", "ospfv3"] as const) {
+        const family = version === "ospfv2" ? "ipv4" : "ipv6";
         const policy = config.exportPolicies[version];
-        return policy?.mode !== "custom" && policy?.formAction === "cidr" ? config.exportDefineIds[version] : null;
-      });
-      yield policyUse(
-        "ospf",
-        {
-          id: domain.id,
-          nodeId: config.nodeId,
-          name: `${domain.name} (${config.nodeId})`,
-          label: domain.name,
-          enabled: true,
-        },
-        versions.flatMap((version) => [config.importPolicies[version], config.exportPolicies[version]]),
-        defines,
-      );
+        const define = policy?.mode !== "custom" && policy?.formAction === "cidr" ? config.exportDefineIds[version] : null;
+        parts.push({ family, direction: "import", policy: config.importPolicies[version] },
+          { family, direction: "export", policy, defines: [define] });
+      }
+      yield* collect("ospf", {
+        id: domain.id, nodeId: config.nodeId, name: `${domain.name} (${config.nodeId})`, label: domain.name, enabled: true,
+      }, parts, byLocation);
     }
   }
 }

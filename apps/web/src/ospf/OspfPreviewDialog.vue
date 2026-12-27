@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, ref } from "vue";
 import type { NodeDiff } from "./preview-state";
+import ConfigDiff from "../shared/ConfigDiff.vue";
 
 const props = defineProps<{
   nodes: { id: string; name: string }[];
@@ -8,6 +9,8 @@ const props = defineProps<{
   diffs: Record<string, NodeDiff>;
   validated: boolean;
   error: string;
+  changes: Record<string, string[]>;
+  unchanged: boolean;
 }>();
 const emit = defineEmits<{ apply: [] }>();
 const dialog = ref<HTMLDialogElement | null>(null);
@@ -19,6 +22,7 @@ const entries = computed(() => {
   return [...ids].map(id => ({ id, name: names.get(id) ?? id, diff: props.diffs[id] }));
 });
 const selected = computed(() => entries.value.find(entry => entry.id === current.value) ?? entries.value[0]);
+const updating = computed(() => entries.value.filter(entry => entry.diff?.checked && entry.diff?.changed).length);
 const hasDiff = computed(() => !!selected.value?.diff?.unified);
 const source = computed(() => {
   if (!selected.value) return "服务端未返回节点候选配置";
@@ -27,8 +31,11 @@ const source = computed(() => {
 });
 
 function open(id: string): void {
-  current.value = entries.value.find(entry => entry.diff?.valid === false)?.id ?? id;
-  view.value = "config";
+  const failed = entries.value.find(entry => entry.diff?.valid === false);
+  const affected = entries.value.filter(entry => entry.diff?.changed);
+  const preferred = affected.find(entry => entry.id === id) ?? affected[0];
+  current.value = failed?.id ?? preferred?.id ?? id;
+  view.value = props.validated && !failed && preferred?.diff?.unified ? "diff" : "config";
   dialog.value?.showModal();
 }
 function close(): void {
@@ -43,7 +50,8 @@ defineExpose({ open, close });
       <header class="route-dialog-head">
         <div>
           <h2 id="ospfPreviewDialogTitle">OSPF 配置预览</h2>
-          <span>{{ validated ? "已通过服务端预检" : error ? "预检未通过" : "服务端生成草稿" }} · {{ entries.length }} 个节点</span>
+          <span v-if="validated">已通过服务端预检 · 检查 {{ entries.length }} 台 · 更新 {{ updating }} 台</span>
+          <span v-else>{{ error ? "预检未通过" : "服务端生成草稿" }} · {{ entries.length }} 个节点</span>
         </div>
         <button class="icon-button" type="button" title="关闭" aria-label="关闭 OSPF 配置预览" @click="close">×</button>
       </header>
@@ -57,7 +65,8 @@ defineExpose({ open, close });
             <span v-if="!node.diff">草稿</span>
             <span v-else-if="!node.diff.valid" class="field-error">预检失败：{{ node.diff.error }}</span>
             <span v-else-if="node.diff.changed">+{{ node.diff.added }} / −{{ node.diff.removed }} 行</span>
-            <span v-else>{{ node.diff.checked ? '预检通过' : '无配置变化' }}</span>
+            <span v-else>无配置变化 · 不更新</span>
+            <small v-for="(detail, i) in changes[node.id]" :key="i" class="link-intent">{{ detail }}</small>
           </button>
         </section>
         <section class="preview-source" aria-label="节点候选配置">
@@ -68,12 +77,15 @@ defineExpose({ open, close });
               <button type="button" class="secondary-button" :aria-pressed="view === 'diff'" @click="view = 'diff'">配置差异</button>
             </div>
           </div>
-          <pre :key="(selected?.id ?? '') + view" class="ospf-preview-fullscreen" tabindex="0">{{ source }}</pre>
+          <ConfigDiff v-if="selected && view === 'diff' && hasDiff" :key="selected.id" :diff="source ?? ''"
+            :config="configs[selected.id] ?? ''" class="ospf-preview-fullscreen" />
+          <pre v-else :key="selected?.id" class="ospf-preview-fullscreen" tabindex="0">{{ source }}</pre>
         </section>
       </div>
       <div v-if="validated" class="dialog-actions ospf-preview-actions">
-        <span class="field-hint">服务端已完成所有受影响节点的预检。</span>
-        <button class="primary-button" type="button" @click="emit('apply')">查看应用计划</button>
+        <span class="field-hint">{{ unchanged ? "与已生效配置一致，无需保存或下发。" : updating ? "仅更新配置发生变化的节点。" : "仅保存域信息，无需重载 BIRD。" }}</span>
+        <button v-if="!unchanged" class="primary-button" type="button" @click="emit('apply')">{{ updating ? '查看应用计划' : '查看保存内容' }}</button>
+        <button v-else class="secondary-button" type="button" @click="close">完成</button>
       </div>
     </div>
   </dialog>
@@ -86,6 +98,7 @@ defineExpose({ open, close });
 .ospf-preview-diff-summary h3 { padding: 6px 8px; }
 .ospf-preview-diff-row { width: 100%; text-align: left; border-radius: 6px; border: 1px solid transparent; padding: 10px; background: transparent; color: var(--ink); overflow-wrap: anywhere; }
 .ospf-preview-diff-row:hover { border-color: var(--line-strong); }
+.link-intent { grid-column: 1 / -1; font-size: 12px; line-height: 1.55; color: var(--ink-soft); }
 .ospf-preview-diff-row[aria-pressed="true"], .preview-views button[aria-pressed="true"] { background: var(--accent-soft); color: var(--accent); border-color: var(--accent-border); }
 .preview-source { display: flex; flex-direction: column; min-width: 0; min-height: 0; grid-column: -2 / -1; }
 .preview-views, .preview-views > div { display: flex; align-items: center; justify-content: space-between; gap: 6px; flex-wrap: wrap; }

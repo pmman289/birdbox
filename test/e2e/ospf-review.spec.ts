@@ -233,10 +233,9 @@ test('OSPF 逐节点审阅候选和差异，确认前清楚显示变更内容', 
   const original = await selected.allTextContents();
   await page.getByRole('button', { name: '预检配置', exact: true }).click();
   const preview = page.getByRole('dialog', { name: 'OSPF 配置预览' });
-  await preview.locator('.ospf-preview-diff-row').filter({ hasText: 'E2E Edge' }).click();
+  await preview.getByRole('button', { name: /^E2E Edge / }).click();
   const source = preview.locator('.ospf-preview-fullscreen');
-  await expect(source).toHaveText('candidate edge');
-  await preview.getByRole('button', { name: '配置差异' }).click();
+  await expect(preview.getByRole('button', { name: '配置差异' })).toHaveAttribute('aria-pressed', 'true');
   await expect(source).toHaveText('+ candidate');
   await preview.getByRole('button', { name: '候选配置' }).click();
   await expect(source).toHaveText('candidate edge');

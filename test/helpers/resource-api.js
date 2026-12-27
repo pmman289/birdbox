@@ -51,7 +51,10 @@ export async function setupResourceApi(t, { database = new MemoryDatabase(), inv
   const dashboard = new DashboardService({ revisionOf: state => store.revisionOf(state), getEvents: () => [] });
   await app.register(dashboardRoutes, { ...options, ping: () => database.ping(), isDeploymentLocked: () => false, loadDashboard: async (nodeId, peerId) => dashboard.load(await store.read(), nodeId, peerId) });
   await app.register(mutationRoutes, { ...options, service, agentBroker: {} });
-  await app.register(sessionRuntimeRoutes, { ...options, store, protocolTimeoutMs, withNodeOperationLock: withRuntimeLock });
+  await app.register(sessionRuntimeRoutes, {
+    ...options, store, protocolTimeoutMs, withNodeOperationLock: withRuntimeLock,
+    addEvent: serviceOptions.addEvent, getEvents: serviceOptions.getEvents,
+  });
   t.after(() => app.close());
   const request = (method, url, payload) => app.inject({ method, url, payload, headers: { cookie: "birdbox_session=test" } });
   // Cookie name follows the shared authentication contract.

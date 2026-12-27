@@ -13,11 +13,12 @@ import type {
 
 import type { ResourceEditKind } from "../shared/events";
 import { useDashboardStore } from "../dashboard/dashboard-store";
-import { nodeConnectionStatus, resourcePageLookup, type ResourceListItem } from "../shared/resource-list";
+import { abnormalNode, nodeConnectionStatus, resourcePageLookup, type ResourceListItem } from "../shared/resource-list";
 import { resourceScopeCompactLabel, resourceScopeLabel } from "../shared/resource-scope";
 
 const props = defineProps<{ kind: ResourceEditKind; selectedNodeIds?: string[]; items: ResourceListItem[]; reorderDisabled?: boolean }>();
 const emit = defineEmits<{
+  inspect: [id: string];
   "toggle-node": [nodeId: string];
   move: [collection: "defines" | "functions", id: string, direction: "up" | "down"];
 }>();
@@ -139,13 +140,13 @@ function sourcePolicySources(resource: SourcePolicyEgress): number {
     <tr v-for="node in nodes" v-else :key="node.id" :data-resource-id="node.id" :class="{ 'is-selected': selection.has(node.id) }">
       <td>
         <div class="resource-node">
-          <label v-if="node.transport === 'agent'" class="resource-node-select">
+          <div v-if="node.transport === 'agent'" class="resource-node-select">
             <input type="checkbox" :checked="selection.has(node.id)" :aria-label="`选择节点 ${node.name} 批量升级 Agent`"
               title="选择此 Agent 节点" @change="emit('toggle-node', node.id)">
-            <span><strong>{{ node.name }}</strong><small :title="node.id">{{ node.id }}</small></span>
-          </label>
+            <span><button type="button" class="resource-view-name" :aria-label="'只读查看 ' + (node.name)" @click="emit('inspect', node.id)"><strong>{{ node.name }}</strong></button><small :title="node.id">{{ node.id }}</small></span>
+          </div>
           <template v-else>
-            <UiIcon name="server" :size="17" /><span><strong>{{ node.name }}</strong><small :title="node.id">{{ node.id }}</small></span>
+            <UiIcon name="server" :size="17" /><span><button type="button" class="resource-view-name" :aria-label="'只读查看 ' + (node.name)" @click="emit('inspect', node.id)"><strong>{{ node.name }}</strong></button><small :title="node.id">{{ node.id }}</small></span>
           </template>
         </div>
       </td>
@@ -161,7 +162,9 @@ function sourcePolicySources(resource: SourcePolicyEgress): number {
       <td><code>{{ node.listenPort }}</code></td>
       <td>
         <span class="resource-state" :class="nodeConnectionStatus(nodeHealth.get(node.id))" :title="nodeHealth.get(node.id)?.error ?? undefined">{{ connectionLabel(node.id) }}</span>
-        <small v-if="nodeHealth.get(node.id)?.reachable && nodeHealth.get(node.id)?.bird2 === false" class="resource-bird-warning">BIRD 不可用</small>
+        <small v-if="nodeHealth.get(node.id)?.reachable && abnormalNode(nodeHealth.get(node.id))" class="resource-bird-warning">
+          {{ nodeHealth.get(node.id)?.bird2 === false ? "BIRD 不可用" : "状态异常" }}
+        </small>
       </td>
       <td><button class="row-edit-button" type="button" title="编辑节点" :aria-label="`编辑节点 ${node.name}`" @click="edit('nodes', node.id)"><UiIcon name="edit" :size="16" /></button></td>
     </tr>
@@ -170,7 +173,7 @@ function sourcePolicySources(resource: SourcePolicyEgress): number {
   <template v-else-if="kind === 'peers'">
     <tr v-if="!externalPeers.length"><td colspan="5" class="empty-cell">尚无 eBGP 远端</td></tr>
     <tr v-for="peer in externalPeers" v-else :key="peer.id" :data-resource-id="peer.id">
-      <td><strong>{{ peer.name }}</strong><small :title="peer.id">{{ peer.id }}</small></td>
+      <td><button type="button" class="resource-view-name" :aria-label="'只读查看 ' + (peer.name)" @click="emit('inspect', peer.id)"><strong>{{ peer.name }}</strong></button><small :title="peer.id">{{ peer.id }}</small></td>
       <td>{{ nodeNames.get(peer.nodeId) ?? peer.nodeId }}</td>
       <td><code>{{ peer.address.includes(":") ? `[${peer.address}]` : peer.address }}:{{ peer.port }}</code></td>
       <td><code>AS{{ peer.asn }}</code></td>
@@ -181,7 +184,7 @@ function sourcePolicySources(resource: SourcePolicyEgress): number {
   <template v-else-if="kind === 'defines'">
     <tr v-if="!inventory?.defines.length"><td colspan="8" class="empty-cell">尚无 Define</td></tr>
     <tr v-for="resource in defines" v-else :key="resource.id" :data-resource-id="resource.id">
-      <td><strong>{{ resource.label }}</strong><small :title="`${resource.name} · ${resource.id}`">{{ resource.name }} · {{ resource.id }}</small></td>
+      <td><button type="button" class="resource-view-name" :aria-label="'只读查看 ' + (resource.label)" @click="emit('inspect', resource.id)"><strong>{{ resource.label }}</strong></button><small :title="`${resource.name} · ${resource.id}`">{{ resource.name }} · {{ resource.id }}</small></td>
       <td>{{ defineType(resource) }}</td>
       <td :title="resourceScopeLabel(resource, nodeNames)">{{ resourceScopeCompactLabel(resource, nodeNames) }}</td>
       <td>{{ defineOrder.get(resource.id) }}</td>
@@ -199,7 +202,7 @@ function sourcePolicySources(resource: SourcePolicyEgress): number {
   <template v-else-if="kind === 'statics'">
     <tr v-if="!inventory?.staticProtocols.length"><td colspan="7" class="empty-cell">尚无 Static 资源</td></tr>
     <tr v-for="resource in staticProtocols" v-else :key="resource.id" :data-resource-id="resource.id">
-      <td><strong>{{ resource.label }}</strong><small :title="`${resource.name} · ${resource.id}`">{{ resource.name }} · {{ resource.id }}</small></td>
+      <td><button type="button" class="resource-view-name" :aria-label="'只读查看 ' + (resource.label)" @click="emit('inspect', resource.id)"><strong>{{ resource.label }}</strong></button><small :title="`${resource.name} · ${resource.id}`">{{ resource.name }} · {{ resource.id }}</small></td>
       <td>{{ nodeNames.get(resource.nodeId) ?? resource.nodeId }}</td>
       <td>{{ resource.family === "ipv4" ? "IPv4" : "IPv6" }}</td>
       <td><code>{{ staticSummary(resource) }}</code></td>
@@ -212,7 +215,7 @@ function sourcePolicySources(resource: SourcePolicyEgress): number {
   <template v-else-if="kind === 'directs'">
     <tr v-if="!inventory?.directProtocols.length"><td colspan="6" class="empty-cell">尚无 Direct 资源</td></tr>
     <tr v-for="resource in directProtocols" v-else :key="resource.id" :data-resource-id="resource.id">
-      <td><strong>{{ resource.label }}</strong><small :title="`${resource.name} · ${resource.id}`">{{ resource.name }} · {{ resource.id }}</small></td>
+      <td><button type="button" class="resource-view-name" :aria-label="'只读查看 ' + (resource.label)" @click="emit('inspect', resource.id)"><strong>{{ resource.label }}</strong></button><small :title="`${resource.name} · ${resource.id}`">{{ resource.name }} · {{ resource.id }}</small></td>
       <td>{{ nodeNames.get(resource.nodeId) ?? resource.nodeId }}</td>
       <td><code>{{ resource.interfaces.length ? resource.interfaces.join(', ') : '*' }}</code></td>
       <td>{{ [resource.ipv4 ? 'IPv4' : '', resource.ipv6 ? 'IPv6' : ''].filter(Boolean).join(' / ') }}</td>
@@ -224,7 +227,7 @@ function sourcePolicySources(resource: SourcePolicyEgress): number {
   <template v-else-if="kind === 'pipes'">
     <tr v-if="!(inventory?.pipeProtocols ?? []).length"><td colspan="7" class="empty-cell">尚无 Pipe 资源。添加 Pipe，在同一节点的两张 BIRD 路由表间传递路由。</td></tr>
     <tr v-for="resource in pipeProtocols" v-else :key="resource.id" :data-resource-id="resource.id">
-      <td><strong>{{ resource.label }}</strong><small :title="`${resource.name} · ${resource.id}`">{{ resource.name }} · {{ resource.id }}</small></td>
+      <td><button type="button" class="resource-view-name" :aria-label="'只读查看 ' + (resource.label)" @click="emit('inspect', resource.id)"><strong>{{ resource.label }}</strong></button><small :title="`${resource.name} · ${resource.id}`">{{ resource.name }} · {{ resource.id }}</small></td>
       <td :title="resourceScopeLabel(resource, nodeNames)">{{ resourceScopeCompactLabel(resource, nodeNames) }}</td>
       <td>{{ resource.family === 'ipv4' ? 'IPv4' : 'IPv6' }}</td>
       <td><code>{{ resource.table.name }} ⇄ {{ resource.peerTable.name }}</code></td>
@@ -237,7 +240,7 @@ function sourcePolicySources(resource: SourcePolicyEgress): number {
   <template v-else-if="kind === 'kernels'">
     <tr v-if="!inventory?.kernelProtocols.length"><td colspan="6" class="empty-cell">尚无 Kernel 资源</td></tr>
     <tr v-for="resource in kernelProtocols" v-else :key="resource.id" :data-resource-id="resource.id">
-      <td><strong>{{ resource.label }}</strong><small :title="`${resource.name} · ${resource.id}`">{{ resource.name }} · {{ resource.id }}</small></td>
+      <td><button type="button" class="resource-view-name" :aria-label="'只读查看 ' + (resource.label)" @click="emit('inspect', resource.id)"><strong>{{ resource.label }}</strong></button><small :title="`${resource.name} · ${resource.id}`">{{ resource.name }} · {{ resource.id }}</small></td>
       <td :title="resourceScopeLabel(resource, nodeNames)">{{ resourceScopeCompactLabel(resource, nodeNames) }}</td>
       <td>{{ [resource.ipv4 ? 'IPv4' : '', resource.ipv6 ? 'IPv6' : ''].filter(Boolean).join(' / ') }}</td>
       <td><small>Import：{{ resource.importPolicies ? [resource.ipv4 ? `v4 ${pipePolicySummary(resource.importPolicies.ipv4)}` : '', resource.ipv6 ? `v6 ${pipePolicySummary(resource.importPolicies.ipv6)}` : ''].filter(Boolean).join(' / ') : pipePolicySummary(resource.importPolicy) }}</small><small>Export：{{ kernelExportSummary(resource) }}</small><small>{{ [resource.ipv4 ? resource.tables?.ipv4.name ?? 'master4' : '', resource.ipv6 ? resource.tables?.ipv6.name ?? 'master6' : ''].filter(Boolean).join(' / ') }} → Linux {{ resource.table ?? 'main' }}</small></td>
@@ -249,7 +252,7 @@ function sourcePolicySources(resource: SourcePolicyEgress): number {
   <template v-else-if="kind === 'functions'">
     <tr v-if="!inventory?.functions.length"><td colspan="6" class="empty-cell">尚无 Function</td></tr>
     <tr v-for="resource in functions" v-else :key="resource.id" :data-resource-id="resource.id">
-      <td><strong>{{ resource.label ?? resource.name }}</strong><small :title="`${resource.name} · ${resource.id}`">{{ resource.name }} · {{ resource.id }}</small></td>
+      <td><button type="button" class="resource-view-name" :aria-label="'只读查看 ' + (resource.label ?? resource.name)" @click="emit('inspect', resource.id)"><strong>{{ resource.label ?? resource.name }}</strong></button><small :title="`${resource.name} · ${resource.id}`">{{ resource.name }} · {{ resource.id }}</small></td>
       <td :title="resourceScopeLabel(resource, nodeNames)">{{ resourceScopeCompactLabel(resource, nodeNames) }}</td>
       <td>{{ functionOrder.get(resource.id) }}</td>
       <td><span class="resource-state" :class="resource.enabled ? 'enabled' : 'disabled'">{{ status(resource, 'functions') }}</span></td>
@@ -265,7 +268,7 @@ function sourcePolicySources(resource: SourcePolicyEgress): number {
   <template v-else-if="kind === 'filters'">
     <tr v-if="!inventory?.filters.length"><td colspan="5" class="empty-cell">尚无 Filter</td></tr>
     <tr v-for="resource in filters" v-else :key="resource.id" :data-resource-id="resource.id">
-      <td><strong>{{ resource.label ?? resource.name }}</strong><small :title="`${resource.name} · ${resource.id}`">{{ resource.name }} · {{ resource.id }}</small></td>
+      <td><button type="button" class="resource-view-name" :aria-label="'只读查看 ' + (resource.label ?? resource.name)" @click="emit('inspect', resource.id)"><strong>{{ resource.label ?? resource.name }}</strong></button><small :title="`${resource.name} · ${resource.id}`">{{ resource.name }} · {{ resource.id }}</small></td>
       <td :title="resourceScopeLabel(resource, nodeNames)">{{ resourceScopeCompactLabel(resource, nodeNames) }}</td>
       <td><span class="resource-state" :class="resource.enabled ? 'enabled' : 'disabled'">{{ status(resource, 'filters') }}</span></td>
       <td>{{ referenceCounts.get(resource.id) }}</td>
@@ -276,7 +279,7 @@ function sourcePolicySources(resource: SourcePolicyEgress): number {
   <template v-else-if="kind === 'rpki'">
     <tr v-if="!inventory?.rpki.length"><td colspan="6" class="empty-cell">尚无 RPKI 来源</td></tr>
     <tr v-for="resource in rpki" v-else :key="resource.id" :data-resource-id="resource.id">
-      <td><strong>{{ resource.label }}</strong><small :title="`${resource.name} · ${resource.id}`">{{ resource.name }} · {{ resource.id }}</small></td>
+      <td><button type="button" class="resource-view-name" :aria-label="'只读查看 ' + (resource.label)" @click="emit('inspect', resource.id)"><strong>{{ resource.label }}</strong></button><small :title="`${resource.name} · ${resource.id}`">{{ resource.name }} · {{ resource.id }}</small></td>
       <td>{{ resource.sourceType === "file" ? "本地文件" : `RPKI-RTR · ${resource.remote}` }}</td>
       <td :title="resourceScopeLabel(resource, nodeNames)">{{ resourceScopeCompactLabel(resource, nodeNames) }}</td>
       <td><code>{{ [resource.roa4Table, resource.roa6Table].filter(Boolean).join(" / ") }}</code></td>
@@ -288,7 +291,7 @@ function sourcePolicySources(resource: SourcePolicyEgress): number {
   <template v-else>
     <tr v-if="!(inventory?.sourcePolicies ?? []).length"><td colspan="6" class="empty-cell">尚无源地址出口映射</td></tr>
     <tr v-for="resource in sourcePolicies" v-else :key="resource.id" :data-resource-id="resource.id">
-      <td><strong>{{ resource.label }}</strong><small :title="resource.id">{{ resource.id }}</small></td>
+      <td><button type="button" class="resource-view-name" :aria-label="'只读查看 ' + (resource.label)" @click="emit('inspect', resource.id)"><strong>{{ resource.label }}</strong></button><small :title="resource.id">{{ resource.id }}</small></td>
       <td :title="resourceScopeLabel(resource, nodeNames)">{{ resourceScopeCompactLabel(resource, nodeNames) }}</td>
       <td>{{ resource.groups.length }}</td>
       <td>{{ sourcePolicySources(resource) }}</td>

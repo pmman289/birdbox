@@ -1,5 +1,5 @@
 import type { FastifyPluginAsync } from "fastify";
-import { MAX_BATCH_AGENTS } from "../../packages/contracts/src/agent-upgrades.js";
+import { MAX_BATCH_AGENTS, knownAgentVersion } from "../../packages/contracts/src/agent-upgrades.js";
 import type { AgentBatchUpgradeInput, AgentBroker } from "../agent-broker.js";
 import { buildAgentUpgradeParams } from "../agent-release.js";
 import { fail } from "../errors.js";
@@ -36,11 +36,17 @@ export const upgradeRoutes: FastifyPluginAsync<UpgradeRouteOptions> = async (app
     }),
   );
   app.get("/api/agent/upgrades/batch", async (_request, reply) =>
-    jsonReply(reply, 200, { job: options.agentBroker.batchUpgradeStatus(), upgradeWarning: options.agentBroker.upgradeWarning?.() }),
+    jsonReply(reply, 200, {
+      job: options.agentBroker.batchUpgradeStatus(), upgradeWarning: options.agentBroker.upgradeWarning?.(),
+      history: options.agentBroker.previousBatchUpgrades?.(),
+    }),
   );
   app.post("/api/agent/upgrades/batch", async (request, reply) => {
     const body = jsonBody(request);
     const raw = body.nodes;
+    if (body.expectedTarget !== undefined && body.expectedTarget !== options.appVersion) {
+      fail(409, "主控目标已变化，请重新核对运行版本", "UPGRADE_TARGET_CHANGED");
+    }
     if (!Array.isArray(raw) || raw.length === 0 || raw.length > MAX_BATCH_AGENTS) {
       fail(400, "请选择 1 至 100 个 Agent 节点", "INVALID_BATCH_UPGRADE_NODES");
     }
@@ -60,10 +66,17 @@ export const upgradeRoutes: FastifyPluginAsync<UpgradeRouteOptions> = async (app
       )
         fail(400, "批量升级参数不合法", "INVALID_BATCH_UPGRADE_PARAMS");
       const target = options.agentBroker.currentRegistration(nodeId);
+      if (record.expectedVersion !== undefined && (!target || !knownAgentVersion(record.expectedVersion)
+        || target.status.agentVersion !== record.expectedVersion
+        || target.status.agentVersion === options.appVersion)) {
+        fail(409, "所选节点的运行版本或在线状态已变化，请重新核对", "UPGRADE_VERSION_CHANGED");
+      }
       if (!target) {
-        inputs.push({ nodeId, params: {}, skipReason: "Agent 当前未连接" });
+        inputs.push({ nodeId, params: {}, skipReason: "Agent 当前未连接", skipKind: "offline" });
+      } else if (!knownAgentVersion(target.status.agentVersion)) {
+        inputs.push({ nodeId, params: {}, skipReason: "运行版本未知，请核对 Agent 注册信息", skipKind: "version_unknown" });
       } else if (target.status.agentVersion === options.appVersion) {
-        inputs.push({ nodeId, params: {}, skipReason: `已是最新版本 ${options.appVersion}` });
+        inputs.push({ nodeId, params: {}, skipReason: `已是最新版本 ${options.appVersion}`, skipKind: "current" });
       } else {
         inputs.push({ nodeId, params: await upgradeParams(target.status.architecture), isCurrent: target.isCurrent });
       }

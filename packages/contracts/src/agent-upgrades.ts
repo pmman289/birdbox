@@ -1,6 +1,26 @@
 import type { AgentBatchUpgradeItem, AgentBatchUpgradeJob, AgentUpgradeResponse } from "./api.js";
 
 export const MAX_BATCH_AGENTS = 100;
+export const MAX_PREVIOUS_BATCHES = 5;
+const skipKinds = new Set(["current", "not_started", "offline", "version_unknown", "registration_changed", "other"]);
+
+/** Legacy registrations without a version are stored as the literal "unknown". */
+export function knownAgentVersion(value: unknown): value is string {
+  return typeof value === "string" && value.length <= 80 && !!value.trim() && value.trim().toLowerCase() !== "unknown";
+}
+
+/** Previous releases persisted only a description. Recognize their exact
+ * reasons and keep all other legacy records separate from known outcomes. */
+export function upgradeSkipKind(item: AgentBatchUpgradeItem): AgentBatchUpgradeItem["skipKind"] {
+  if (item.status !== "skipped") return;
+  if (item.skipKind) return item.skipKind;
+  if (item.error === `已是最新版本 ${item.targetVersion}`) return "current";
+  if (item.error === "前一节点升级结果待核对，后续节点未启动"
+    || item.error === "控制器已重启，未自动重发升级任务") return "not_started";
+  if (item.error === "Agent 当前未连接") return "offline";
+  if (item.error === "排队期间 Agent 已重新注册，请核对版本和架构后重新升级") return "registration_changed";
+  return "other";
+}
 export const REGISTRATION_WAIT_MS = 90_000;
 export const DOWNLOAD_WAIT_MS = 600_000;
 
@@ -22,6 +42,8 @@ export function replacementReceipt(value: unknown, nodeId: string, version?: str
 
 export function upgradeItem(value: unknown): value is AgentBatchUpgradeItem {
   if (!record(value) || !id(value.nodeId) || !text(value.targetVersion, 80)) return false;
+  if (value.skipKind !== undefined && (value.status !== "skipped"
+    || typeof value.skipKind !== "string" || !skipKinds.has(value.skipKind))) return false;
   const { startedAt, finishedAt, error, runningVersion, result, verifyUntil, nodeId, targetVersion } = value;
   const installed = replacementReceipt(result, nodeId, targetVersion);
   if (result !== undefined && !installed && (!record(result) || result.nodeId !== nodeId || result.ok !== false

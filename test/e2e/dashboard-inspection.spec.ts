@@ -248,3 +248,89 @@ test("从拓扑切换 Peer 失败时弹窗内保留检索结果并允许重试",
   await expect(graph).toBeHidden();
   await expect(page.locator(".ebgp-detail-head")).toContainText("远端 1");
 });
+
+test("路径查询区分输入、无匹配、丢弃和读取失败", async ({ page }) => {
+  await authenticate(page);
+  let reads = 0;
+  await page.route("**/api/nodes/*/route-path?**", async route => {
+    const target = new URL(route.request().url()).searchParams.get("target");
+    reads++;
+    const empty = target === "192.0.2.1";
+    if (target === "192.0.2.4") return route.fulfill({ json: {
+      target, reachable: false, status: "unparsed", node: { id: "local", name: "E2E Router" },
+      family: "ipv4", table: "master4", error: "未能解析节点返回的路由内容", routes: [], truncated: false,
+    } });
+    if (target === "192.0.2.3") return route.fulfill({ status: 502, json: { error: "路由查询超时" } });
+    await route.fulfill({ json: {
+      target, reachable: !empty, status: empty ? "no_match" : "found", node: { id: "local", name: "E2E Router" },
+      family: "ipv4", table: "master4", checkedAt: new Date().toISOString(), truncated: false,
+      routes: empty ? [] : [{ prefix: "192.0.2.0/24", summary: "blackhole [east_origin 12:00] * (200)", details: "Type: static univ", nextHops: [] }],
+    } });
+  });
+  await page.locator("#dashboardRuntimeApp").getByRole("button", { name: "查询路径" }).click();
+  const dialog = page.locator("#routePathApp dialog"), input = dialog.locator("input");
+  await input.fill("999.0.0.1");
+  await expect(dialog).toContainText("地址无效");
+  await expect(dialog.getByText("重试")).toHaveCount(0);
+  expect(reads).toBe(0);
+  await input.fill("192.0.2.1"); await input.press("Enter");
+  await expect(dialog).toContainText("无匹配路由");
+  await expect(dialog).not.toContainText("尚未查询");
+  await expect(dialog.getByText("重试")).toHaveCount(0);
+  await input.fill("192.0.2.2"); await input.press("Enter");
+  await expect(dialog).toContainText("命中丢弃路由");
+  await expect(dialog).toContainText("来源协议 east_origin");
+  await expect(dialog).not.toContainText("未解析到下一跳");
+  await input.fill("192.0.2.3"); await input.press("Enter");
+  await expect(dialog.getByRole("button", { name: "重试" })).toBeVisible();
+  await input.fill("192.0.2.4"); await input.press("Enter");
+  await expect(dialog).toContainText("无法解析");
+  await expect(dialog).not.toContainText("无匹配路由");
+  await expect(dialog.getByRole("button", { name: "重试" })).toHaveCount(0);
+});
+
+test("导出空态允许单独核对当前地址族的本地表和导出结果", async ({ page }) => {
+  const { gate } = await populated(page);
+  gate.resolve();
+  const snapshot = await page.evaluate(async () => (await fetch("/api/dashboard")).json());
+  const { id, protocolName } = snapshot.peers[0].session;
+  const reads: string[] = [];
+  await page.route("**/api/sessions/*/routes?**", async route => {
+    const params = new URL(route.request().url()).searchParams;
+    const direction = params.get("direction"), target = params.get("target"), view = params.get("view");
+    if (target) reads.push(view + "-" + target);
+    await route.fulfill({ json: {
+      session: { id, protocolName }, family: "ipv4", direction, table: "master4", limit: 200, page: 1, pageSize: 200,
+      lookup: target ? { view, target, checkedAt: new Date().toISOString(), inventoryRevision: snapshot.inventoryRevision } : undefined,
+      routes: view === "table" ? [{ prefix: "192.0.2.0/24", summary: "blackhole [local_origin 12:00] * (200)", details: "" }] : [],
+      truncated: false,
+    } });
+  });
+  await page.locator(".ebgp-peer-row-actions").getByText("路由", { exact: true }).click();
+  const dialog = page.locator("#routeDetailsApp dialog");
+  await dialog.getByRole("button", { name: "导出", exact: true }).click();
+  await dialog.getByLabel("排查目标 IP 或 CIDR").fill("192.0.2.0/24");
+  await dialog.getByRole("button", { name: "排查导出" }).click();
+  await expect(dialog).toContainText("包含目标前缀");
+  await expect(dialog).toContainText("来源 local_origin");
+  await expect(dialog).toContainText("已保存导出策略");
+  await expect(dialog).toContainText("本次目标查询未匹配");
+  expect(reads.sort()).toEqual(["protocol-192.0.2.0", "table-192.0.2.0"]);
+  await page.route("**/api/sessions/*/routes?**", async route => {
+    const params = new URL(route.request().url()).searchParams;
+    if (params.get("direction") === "export" && params.get("view") !== "table") {
+      return route.fulfill({ status: 502, json: { error: "暂时无法读取导出明细" } });
+    }
+    await route.fallback();
+  });
+  await dialog.getByRole("button", { name: "刷新路由" }).click();
+  await expect(dialog).toContainText("暂时无法读取导出明细");
+  const panel = dialog.getByRole("region", { name: "导出排查" });
+  await expect(panel.getByLabel("排查目标 IP 或 CIDR")).toBeInViewport();
+  await panel.getByLabel("排查目标 IP 或 CIDR").fill("192.0.2.0/24");
+  await panel.getByRole("button", { name: "排查导出" }).click();
+  await expect(panel.getByRole("status")).toContainText("证据不完整，策略结果未知");
+  await expect(panel).toContainText("来源 local_origin");
+  await expect(panel).not.toContainText("本次目标查询未匹配");
+  await expect(panel.getByRole("button", { name: "重试排查" })).toBeEnabled();
+});

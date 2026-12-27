@@ -328,6 +328,21 @@ test("MySQL audit keyset pagination is literal and precise above Number.MAX_SAFE
       { ...committed, id: "9007199254740999" }, { ...rejected, id: "9007199254740998" },
     ]);
     assert.equal(failed.nextBefore, null);
+    const preview = {
+      ...rejected, method: "POST", path: "/api/sessions/preview", requestId: "matched",
+      stage: "manual_preview", objectId: "transit_1", protocolName: "demo_ebgp_0", nodeIds: ["r1"],
+    };
+    await appendAuditEvent(connection, preview);
+    await appendAuditEvent(connection, { ...preview, requestId: "other", nodeIds: ["r10"] });
+    await appendAuditEvent(connection, { ...preview, requestId: "later", occurredAt: "2026-12-25T00:00:01.000Z" });
+    const exact = { limit: 10, stage: "manual_preview", nodeId: "r1", objectId: "transit_1",
+      from: preview.occurredAt, until: "2026-12-25T00:00:01.000Z" };
+    for (const search of ["预检 eBGP 会话", "sessions/preview", "DEMO_EBGP_0", "transit_1"]) {
+      const page = await listAuditPage(connection, { ...exact, search });
+      assert.deepEqual(page.events.map(row => row.requestId), ["matched"]);
+      assert.equal(page.events[0].protocolName, "demo_ebgp_0");
+    }
+    assert.deepEqual((await listAuditPage(connection, { ...exact, objectId: "TRANSIT_1" })).events, []);
   } finally {
     connection.destroy(); // Releases only this session's temporary table.
   }

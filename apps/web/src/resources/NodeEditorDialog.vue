@@ -1,6 +1,8 @@
 <script setup lang="ts">
 import UiIcon from "../shared/UiIcon.vue";
 import FormHeader from "../shared/FormHeader.vue";
+import RetirementHandoff from "../audit/RetirementHandoff.vue";
+import AgentOnboardingSteps from "./AgentOnboardingSteps.vue";
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, shallowRef, toRaw } from "vue";
 
 import type {
@@ -77,6 +79,7 @@ const {
   agentStatus, agentUpgradeStatus, alreadyCurrent, reading, upgrading, waiting, resetAgentView, loadAgentStatus, upgradeAgent,
 } = useAgentUpgrade(pending);
 const cleanupNode = ref<ManagedNode | null>(null);
+const retirementId = ref<string>();
 const cleanupRules = ref("");
 type CleanupStatus = "manual" | "cleared" | "pending";
 const cleanupStatus = ref<CleanupStatus>("pending");
@@ -613,7 +616,8 @@ async function save(): Promise<void> {
   }
 }
 
-function showCleanup(node: ManagedNode, status: CleanupStatus): void {
+function showCleanup(node: ManagedNode, status: CleanupStatus, requestId?: string): void {
+  retirementId.value = requestId;
   cleanupNode.value = node;
   cleanupStatus.value = status;
   cleanupRules.value = ruleSummary.value;
@@ -658,16 +662,16 @@ async function retire(force: boolean): Promise<void> {
   }
   pending.value = true;
   try {
-    const result = await api<ResourceDeleteResponse & { cleanupRequired: boolean }>(`/api/nodes/${encodeURIComponent(node.id)}${force ? "?force=true" : ""}`, {
+    const result = await api<ResourceDeleteResponse & { cleanupRequired: boolean; retirementRequestId?: string }>(`/api/nodes/${encodeURIComponent(node.id)}${force ? "?force=true" : ""}`, {
       method: "DELETE", body: JSON.stringify({ inventoryRevision: review.revision.value ?? undefined }),
     });
-    showCleanup(node, result.cleanupRequired ? "manual" : "cleared");
+    showCleanup(node, result.cleanupRequired ? "manual" : "cleared", result.retirementRequestId);
     await refreshAfterWrite(result.cleanupRequired ? "节点已强制删除" : "节点已删除");
   } catch (error) {
     if (error instanceof ApiError && error.committed) {
       // A committed error reports inventory persistence but omits the
       // cleanupRequired receipt. Never infer remote cleanup from the URL.
-      showCleanup(node, "pending");
+      showCleanup(node, "pending", error.requestId ?? undefined);
       closeEditor();
     } else {
       if (recordTaskConflict(error)) return;
@@ -796,6 +800,7 @@ onBeforeUnmount(() => {
           </section>
           <section v-if="!agentReview && (!editing || isAgent || isSsh)" id="nodeOnboardingPanel" class="node-onboarding full-width">
             <div class="node-onboarding-head"><strong>{{ editing && canReinstall ? "重新安装" : "节点接入" }}</strong><span :class="onboardingState" role="status">{{ onboardingStatus }}</span></div>
+            <AgentOnboardingSteps v-if="opened && isAgent" :agent-id="onboardingAgentId" :verified="verified" :managed="editing" />
             <p v-if="!editing" class="dialog-note">在目标节点以 root 执行接入脚本，等待 Agent 注册后测试连接。BIRD 和候选配置检查通过后，请在 5 分钟内保存节点，届时将下发适用的全局配置和系统规则。</p>
             <template v-else-if="canReinstall">
               <p class="dialog-note">先安装并启动 BIRD 2，再以 root 执行脚本。脚本沿用已保存的节点身份和路径，节点、会话、策略及 OSPF 配置均会保留。</p>
@@ -881,9 +886,13 @@ onBeforeUnmount(() => {
         <li v-if="cleanupNode.transport === 'agent'">停用该节点的 birdbox-agent 服务，清理它的环境文件和注册凭据。</li>
         <li v-if="cleanupNode.deploymentMode === 'include'">从主配置移除对应 include 行，执行 BIRD configure check，确认无误后重载并清理生成配置。</li>
         <li v-if="cleanupNode.transport === 'ssh'">核对 authorized_keys，移除仅供本控制器使用的公钥。</li>
-        <li v-if="cleanupNode.transport === 'ssh' && cleanupNode.mainConfigPath === '/etc/bird.conf'">如曾为 OpenWrt 修改 /etc/init.d/bird，请核对管理组参数。</li>
+        <li v-if="cleanupNode.mainConfigPath === '/etc/bird.conf'">如曾为 OpenWrt 修改 /etc/init.d/bird，请核对管理组参数。</li>
         <li>重新纳管或复用主机前核对 BIRD 当前配置。</li>
       </ul>
+      <template v-if="retirementId && cleanupNode">
+        <p class="dialog-note">稍后可在操作审计的“节点退役交接”中按节点 ID 核对主机清理。</p>
+        <RetirementHandoff :key="retirementId" :node-id="cleanupNode.id" :request-id="retirementId" compact />
+      </template>
       <div class="dialog-actions"><button class="primary-button" value="default">我已记录</button></div>
     </form>
   </dialog>

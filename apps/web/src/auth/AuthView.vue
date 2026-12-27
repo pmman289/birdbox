@@ -7,6 +7,7 @@ import { api, ApiError } from "../shared/api-client";
 import ThemeToggle from "../shared/ThemeToggle.vue";
 import UiIcon from "../shared/UiIcon.vue";
 import FlightMap from "./FlightMap.vue";
+import { clearLocation } from "../app/saved-location";
 import { readAuthStatus } from "./auth-status";
 
 defineProps<{ theme: "light" | "dark" }>();
@@ -50,6 +51,7 @@ function readCapsLock(event: KeyboardEvent): void {
 }
 
 function showAuthentication(status: Pick<AuthStatusResponse, "configured" | "setupTokenRequired">): void {
+  clearLocation();
   ++version;
   pending.value = false;
   connectionError.value = "";

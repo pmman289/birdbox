@@ -36,6 +36,9 @@ async function openNodes(page: Page) {
   });
   await signIn(page);
   await page.locator("#resourceWorkspaceTab").click();
+  await page.locator("#resourceTypeFilter").waitFor({ state: "attached" });
+  const toggle = page.locator(".resource-filter-toggle");
+  if (await toggle.isVisible()) await toggle.click();
   await page.locator("#resourceTypeFilter").selectOption("agent");
 }
 
@@ -106,14 +109,15 @@ test("批量升级置顶版本不符的节点，单独复核运行版本保留�
     await expect(dialog.locator(".batch-count")).toBeHidden();
   }
   const scope = dialog.locator(".form-caption");
-  await expect(scope).toContainText("再次升级会提交全部 15 台");
+  await expect(scope).toContainText("“再次批量升级”会提交全部 15 台");
   await expect(scope).toBeInViewport({ ratio: 1 });
   const verify = dialog.getByRole("button", { name: "核对运行版本" });
   await verify.click();
   await expect(dialog).toContainText("异常节点中 1 / 1 台已匹配目标");
-  await expect(dialog.locator(".batch-title h3")).toHaveText("原批次有 1 台异常");
+  await expect(dialog.locator(".batch-title h3")).toHaveText("当前全部在线且匹配目标");
+  await expect(dialog.getByRole("button", { name: "再次批量升级 · 全部 15 台" })).toBeVisible();
   await expect(first).toContainText("匹配目标");
-  await expect(first).toContainText("失败");
+  await expect(first).toContainText("当时失败");
   await expect(first).not.toContainText("检查 Agent 服务");
   await verify.click();
   await expect(dialog.getByRole("alert")).toContainText("无法核实运行版本");
@@ -159,7 +163,7 @@ test("等待注册时显示正在处理的节点，横屏下筛选与批次结�
   await expect(dialog.locator(".batch-row").first()).toContainText("等待注册");
   expect(await scrollDown()).toBeGreaterThan(0);
   complete = true;
-  await expect(dialog.getByRole("button", { name: /全部 15/ })).toHaveAttribute("aria-pressed", "true", { timeout: 8000 });
+  await expect(dialog.getByRole("button", { name: "全部 15", exact: true })).toHaveAttribute("aria-pressed", "true", { timeout: 8000 });
   await expect(dialog.locator(".batch-row")).toHaveCount(15);
   await expect(dialog.locator(".batch-row").first()).toContainText("失败");
   await expect(dialog.getByRole("progressbar")).toHaveAttribute("aria-valuenow", "15");
@@ -208,5 +212,98 @@ test("历史批次与当前主控目标独立，重新提交前须确认最新�
   expect(prompt.message()).toContain("原批次目标 " + targetVersion);
   expect(prompt.message()).toContain("当前主控目标 " + next);
   expect(prompt.message()).toContain("全部 15 个节点");
+  expect(writes).toBe(0);
+});
+
+test("升级复核只提交未启动的六台，保留 MiniRouter 的历史并核对全部 15 台", async ({ page }, info) => {
+  const writes: unknown[] = [];
+  const remaining = nodes.slice(9);
+  const continued = {
+    ...job, id: "continued_6",
+    items: remaining.map(({ id: nodeId }) => ({
+      nodeId, status: "success", targetVersion, runningVersion: targetVersion, error: null, verifyUntil: null,
+      startedAt: now, finishedAt: now, result: {
+        nodeId, ok: true, taskId: "task_" + nodeId, targetVersion, stage: "replaced", stdout: "", stderr: "",
+      },
+    })),
+  };
+  await page.route("**/api/agent/status", route => route.fulfill({ json: {
+    targetVersion, agents: nodes.map(({ id: nodeId }, index) => ({
+      nodeId, connected: true, agentVersion: index < 9 || writes.length ? targetVersion : previous,
+    })),
+  } }));
+  await page.route("**/api/agent/upgrades/batch", route => {
+    if (route.request().method() === "POST") writes.push(route.request().postDataJSON());
+    return route.fulfill({ json: writes.length ? { job: continued, history: [job] } : { job } });
+  });
+  await openNodes(page);
+  await page.getByRole("button", { name: /选择全部筛选结果/ }).click();
+  const open = page.getByRole("button", { name: "批量升级 Agent", exact: true });
+  await open.click();
+  const dialog = page.getByRole("dialog", { name: "批量升级 Agent" });
+  await expect(dialog.getByRole("button", { name: "已是目标版本 8" })).toBeVisible();
+  await dialog.getByRole("button", { name: "未启动 6", exact: true }).click();
+  await expect(dialog.locator(".batch-row")).toHaveCount(6);
+  await dialog.getByRole("button", { name: "核对运行版本" }).click();
+  await expect(dialog).toContainText("在线且匹配 9 / 15");
+  await dialog.screenshot({ path: info.outputPath("batch-verified.png"), animations: "disabled" });
+  await dialog.getByRole("button", { name: "继续未启动的 6 台" }).click();
+  const list = dialog.getByRole("group", { name: "继续升级的节点" });
+  await expect(list.getByRole("checkbox", { checked: true })).toHaveCount(6);
+  await expect(list).not.toContainText("MiniRouter");
+  await list.getByRole("checkbox").first().uncheck();
+  await expect(dialog.getByRole("button", { name: "确认升级 5 台" })).toBeVisible();
+  await list.getByRole("checkbox").first().check();
+  expect(writes).toHaveLength(0);
+  await dialog.getByRole("button", { name: "确认升级 6 台" }).click();
+  await expect(dialog).toContainText("成功 6");
+  expect(writes).toEqual([{ expectedTarget: targetVersion, nodes: remaining.map(({ id: nodeId }) =>
+    ({ nodeId, expectedVersion: previous })) }]);
+  await dialog.getByRole("combobox", { name: "批次记录" }).selectOption(job.id);
+  await expect(dialog).toContainText("在线且匹配 15 / 15");
+  await expect(dialog.locator(".batch-row").first()).toContainText("失败");
+  await expect(dialog.getByRole("button", { name: "选择仍未达标节点" })).toHaveCount(0);
+  await dialog.getByRole("button", { name: "关闭", exact: true }).click();
+  await open.click();
+  await expect(dialog).toContainText(job.id);
+  expect(writes).toHaveLength(1);
+});
+
+test("升级名单在确认前重新核对，离线、版本未知与恢复的节点均不派发", async ({ page }) => {
+  let recovered = false;
+  let writes = 0;
+  // The controller previously skipped lab_7 without a reported version.
+  // It has since recovered, whereas lab_13 is now missing its version.
+  const mixed = { ...job, items: job.items.map((item, index) => index === 7
+    ? { ...item, skipKind: "version_unknown", error: "运行版本未知，请核对 Agent 注册信息" } : item) };
+  await page.route("**/api/agent/status", route => route.fulfill({ json: {
+    targetVersion, agents: nodes.map(({ id: nodeId }, i) => ({
+      nodeId, connected: i !== 14, agentVersion: i < 9 || recovered ? targetVersion : i === 13 ? "unknown" : previous,
+    })),
+  } }));
+  await page.route("**/api/agent/upgrades/batch", route => {
+    if (route.request().method() === "POST") writes++;
+    return route.fulfill({ json: { job: mixed } });
+  });
+  await openNodes(page);
+  await page.getByRole("button", { name: /选择全部筛选结果/ }).click();
+  await page.getByRole("button", { name: "批量升级 Agent", exact: true }).click();
+  const dialog = page.getByRole("dialog", { name: "批量升级 Agent" });
+  const unknown = dialog.getByRole("button", { name: "版本未知 1", exact: true });
+  await unknown.click();
+  await expect(dialog.locator(".batch-row")).toHaveCount(1);
+  await expect(dialog.locator(".batch-row")).toContainText("Edge Router 8");
+  await unknown.click();
+  await dialog.getByRole("button", { name: "核对运行版本" }).click();
+  await expect(dialog).toContainText("待核实 2");
+  await expect(dialog.locator('[data-node-id="lab_13"]')).toContainText("当前在线，运行版本未知");
+  await expect(dialog.getByRole("button", { name: "继续未启动的 4 台" })).toBeVisible();
+  await dialog.getByRole("button", { name: "选择仍未达标节点" }).click();
+  await expect(dialog.getByRole("checkbox")).toHaveCount(4);
+  await expect(dialog).not.toContainText("Edge Router 14");
+  recovered = true;
+  await dialog.getByRole("button", { name: "确认升级 4 台" }).click();
+  await expect(dialog.getByRole("alert")).toContainText("未提交");
+  await expect(dialog).toContainText("在线且匹配 14 / 15");
   expect(writes).toBe(0);
 });

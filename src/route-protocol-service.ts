@@ -1,3 +1,5 @@
+import { checkProtocolSteps } from "./policy-order.js";
+import { isDeepStrictEqual } from "node:util";
 import type { Inventory, StaticRouteAction } from "../packages/contracts/src/inventory.js";
 import type { MutationService } from "./application-contracts.js";
 import { normalizeDirectProtocol, normalizeKernelProtocol } from "./bird-system-protocols.js";
@@ -25,7 +27,19 @@ type Operations = Pick<MutationService,
 function putCandidate(draft: Inventory, collection: Collection, body: Body, id: string) {
   if (collection === "directProtocols") {
     const previous = draft.directProtocols.find(item => item.id === id);
-    putResource(draft.directProtocols, normalizeDirectProtocol({ ...previous, ...body, id }));
+    const direct = normalizeDirectProtocol({ ...previous, ...body, id });
+    const scope = body.interfaceScope;
+    if (scope !== undefined && scope !== "all" && scope !== "selected") fail(400, "Direct 接口范围不合法");
+    const all = direct.interfaces.length === 0 || direct.interfaces[0] === "*";
+    const introducesWildcard = direct.interfaces.includes("*") && !isDeepStrictEqual(previous?.interfaces, direct.interfaces);
+    // Legacy all-interface configs use [] or "*". Never interpret clearing
+    // the last rule on a scoped resource as consent to widen it.
+    if ((scope === "selected" && (all || introducesWildcard)) ||
+      (!direct.interfaces.length && previous?.interfaces.length && previous.interfaces[0] !== "*" && scope !== "all")) {
+      fail(400, "请选择接口，或明确切换到全部接口。暂时停止学习可停用资源。");
+    }
+    if (scope === "all" && !all) fail(400, "全部接口模式不能同时限定接口");
+    putResource(draft.directProtocols, direct);
   } else if (collection === "kernelProtocols") {
     const previous = draft.kernelProtocols.find(item => item.id === id);
     const input = { ...previous, ...body, id };
@@ -53,6 +67,7 @@ function putCandidate(draft: Inventory, collection: Collection, body: Body, id: 
   }
   const state = validateInventory(draft);
   const resource = state[collection].find(item => item.id === id)!;
+  if ("importPolicy" in resource) checkProtocolSteps(resource);
   return { state, resource };
 }
 
@@ -93,7 +108,7 @@ export function createRouteProtocolService(options: ResourceOperations): Operati
         signal, mainOnly: !system, style: system ? "compact" : "unified",
       });
       const ticket = previews.issue(valid, resource.id, revision, previewHash(resource), reviewedCredentials(resource));
-      return { status: 200, payload: { ...ticket, resource, configs } };
+      return { status: 200, payload: { ...ticket, resource, configs, resourceChanged: !isDeepStrictEqual(change.previous, resource) } };
     }
 
     async function save(body: Body, id?: string) {

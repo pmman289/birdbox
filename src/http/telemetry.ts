@@ -7,6 +7,7 @@ import { optionalRecord } from "../errors.js";
 import { AuditWriter, MetricsRegistry } from "../observability.js";
 import { requestPath } from "./request-policy.js";
 import { wasAuthenticated } from "./request-session.js";
+import { auditContext } from "./audit-context.js";
 
 interface TelemetryOptions {
   database: StateDatabase;
@@ -106,12 +107,14 @@ export function installTelemetry(app: FastifyInstance, options: TelemetryOptions
   const expected = token ? Buffer.from("Bearer " + token) : null;
   const recorded = new WeakSet<FastifyRequest>();
   const results = new WeakMap<FastifyRequest, AuditResult>();
+  const contexts = new WeakMap<FastifyRequest, ReturnType<typeof auditContext>>();
 
   app.addHook("onClose", () => audit.flush());
-  // A preview can span several megabytes. Retain only an enum before
+  // A preview can span several megabytes. Retain only bounded metadata before
   // serialization and use the final HTTP status in onSend, including errors.
   app.addHook("preSerialization", async (request, reply, payload) => {
     if (isOperatorAction(request)) {
+      if (wasAuthenticated(request)) contexts.set(request, auditContext(request, payload));
       const result = auditResult(request.routeOptions.url, reply.statusCode, payload);
       if (result) results.set(request, result);
       else results.delete(request);
@@ -135,6 +138,7 @@ export function installTelemetry(app: FastifyInstance, options: TelemetryOptions
       status: reply.statusCode,
       outcome,
       action: authenticated ? auditAction(request) : undefined,
+      ...(authenticated ? contexts.get(request) : undefined),
       result,
       remoteAddress: request.ip ?? request.socket.remoteAddress ?? null,
       userAgent: request.headers["user-agent"] || null,

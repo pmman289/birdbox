@@ -1,14 +1,22 @@
 <script setup lang="ts">
-import { computed, nextTick, ref, shallowRef } from "vue";
+import { computed, nextTick, ref, shallowRef, watch } from "vue";
 import type { AuditEntry } from "@birdbox/contracts/audit";
 import UiIcon from "../shared/UiIcon.vue";
 import AuditInspector from "./AuditInspector.vue";
-import { actorNames, operationIcon, operationLabel, resultPresentation } from "./audit-model";
-import { useAuditLog } from "./use-audit-log";
+import RetirementHandoff from "./RetirementHandoff.vue";
+import { actorNames, operationIcon, operationLabel, previewRuns, resultPresentation, stageNames } from "./audit-model";
+import { emptyAuditFilters, useAuditLog } from "./use-audit-log";
+import { useDashboardStore } from "../dashboard/dashboard-store";
 
 const props = defineProps<{ active: boolean; failedRequest?: string }>();
+const { dashboard } = useDashboardStore();
 const { filters, pending, dirty, page, error, history, search, reset, next, previous } = useAuditLog(() => props.active);
 const results = ref<HTMLElement>();
+const handoffOpen = ref(false);
+const more = computed(() => [filters.nodeId, filters.objectId, filters.stage, filters.from, filters.until].filter(Boolean).length);
+const expanded = ref(new Set<number>());
+watch(page, () => expanded.value.clear());
+const runs = computed(() => previewRuns(page.value?.events ?? []));
 const inspection = shallowRef<{ events: AuditEntry[]; index: number; issuesOnly: boolean }>();
 
 const day = new Intl.DateTimeFormat("zh-CN", { year: "numeric", month: "2-digit", day: "2-digit" });
@@ -16,10 +24,10 @@ const weekday = new Intl.DateTimeFormat("zh-CN", { weekday: "short" });
 const time = new Intl.DateTimeFormat("zh-CN", { hour: "2-digit", minute: "2-digit", second: "2-digit", hourCycle: "h23" });
 const zone = time.resolvedOptions().timeZone;
 // Compare adjacent days rather than regrouping by time. The cursor order is authoritative.
-const rows = computed(() => (page.value?.events ?? []).map(event => {
+const rows = computed(() => (page.value?.events ?? []).map((event, index) => {
   const instant = new Date(event.occurredAt);
   return {
-    event, day: day.format(instant) + " · " + weekday.format(instant),
+    event, run: runs.value[index]!, day: day.format(instant) + " · " + weekday.format(instant),
     time: time.format(instant), ms: String(instant.getMilliseconds()).padStart(3, "0"),
     shortId: event.requestId.length > 16 ? event.requestId.slice(0, 8) + "…" + event.requestId.slice(-5) : event.requestId,
     title: operationLabel(event), icon: operationIcon(event), result: resultPresentation(event),
@@ -35,7 +43,7 @@ function inspect(index: number, issuesOnly = false): void {
 }
 function lookup(): void {
   if (!props.failedRequest) return;
-  Object.assign(filters, { actor: "", outcome: "error", search: props.failedRequest });
+  Object.assign(filters, emptyAuditFilters, { outcome: "error", search: props.failedRequest });
   search();
 }
 async function turnPage(load: typeof next): Promise<void> {
@@ -59,11 +67,15 @@ async function turnPage(load: typeof next): Promise<void> {
         <UiIcon name="refresh" :size="16" />刷新记录
       </button>
     </header>
+    <details class="audit-retirements" @toggle="handoffOpen = ($event.target as HTMLDetailsElement).open">
+      <summary>节点退役交接 · 查询与核对主机清理</summary>
+      <RetirementHandoff v-if="active && handoffOpen" />
+    </details>
 
     <div class="audit-surface">
       <form class="audit-filters" role="search" aria-label="筛选操作记录" @submit.prevent="search">
         <label class="audit-query"><UiIcon name="search" :size="17" />
-          <input v-model="filters.search" type="search" maxlength="120" autocomplete="off" placeholder="接口路径或请求编号" aria-label="接口路径或请求编号">
+          <input v-model="filters.search" type="search" maxlength="120" autocomplete="off" placeholder="操作名、协议名、对象 ID、路径或请求编号" aria-label="操作名、协议名、对象 ID、接口路径或请求编号">
         </label>
         <label class="audit-choice">
           <select v-model="filters.actor" aria-label="操作者">
@@ -80,6 +92,22 @@ async function turnPage(load: typeof next): Promise<void> {
         </label>
         <button class="primary-button" type="submit">查询</button>
         <button class="secondary-button" type="button" @click="reset">重置</button>
+        <details class="audit-more">
+          <summary>节点、对象、阶段和时间{{ more ? ' · 已选 ' + more : '' }}</summary>
+          <div>
+            <label>节点 ID<input v-model.trim="filters.nodeId" type="text" list="auditNodes" maxlength="128" placeholder="按名称选择或填完整 ID"></label>
+            <datalist id="auditNodes">
+              <option v-for="node in dashboard?.inventory.nodes" :key="node.id" :value="node.id" :label="node.name" />
+            </datalist>
+            <label>对象 ID<input v-model.trim="filters.objectId" type="text" maxlength="128" placeholder="资源或会话 ID"></label>
+            <label>操作阶段<select v-model="filters.stage"><option value="">全部阶段</option>
+              <option v-for="(name, stage) in stageNames" :key="stage" :value="stage">{{ name }}</option>
+            </select></label>
+            <label>起始时间<input v-model="filters.from" type="datetime-local"></label>
+            <label>结束时间（不含）<input v-model="filters.until" type="datetime-local"></label>
+          </div>
+          <small>按 {{ zone }} 查询。早期记录可能未保存节点、对象和操作阶段。</small>
+        </details>
       </form>
       <button v-if="failedRequest" class="audit-lookup" type="button" @click="lookup">
         <UiIcon name="warning" :size="16" />定位最近失败或待核对的操作 <code>{{ failedRequest }}</code><UiIcon name="go" :size="16" />
@@ -102,7 +130,7 @@ async function turnPage(load: typeof next): Promise<void> {
             <span v-else><UiIcon name="check" :size="16" />本页无失败或待核对记录</span>
           </div>
           <ul aria-label="审计记录">
-            <li v-for="(row, index) in rows" :key="row.event.id">
+            <li v-for="(row, index) in rows" v-show="row.run.start === index || expanded.has(row.run.start)" :key="row.event.id">
               <div v-if="rows[index - 1]?.day !== row.day" class="audit-columns">
                 <strong>{{ row.day }}</strong>
                 <span>操作与接口</span><span>操作者与来源</span><span class="audit-id">请求编号</span><span>处理结果</span>
@@ -111,8 +139,12 @@ async function turnPage(load: typeof next): Promise<void> {
                 <time :datetime="row.event.occurredAt"><span class="visually-hidden">{{ row.day }} </span>{{ row.time }}<small>.{{ row.ms }}</small></time>
                 <span class="audit-action">
                   <span class="audit-symbol"><UiIcon :name="row.icon" :size="17" /></span>
-                  <strong>{{ row.title }}</strong>
+                  <strong>{{ row.title }} <small v-if="row.event.stage">{{ stageNames[row.event.stage] }}</small></strong>
                   <code>{{ row.event.method }} {{ row.event.path }}</code>
+                  <small v-if="row.event.protocolName || row.event.objectId || row.event.nodeIds?.length" class="audit-context">
+                    {{ row.event.protocolName || row.event.objectId }} {{ row.event.nodeIds?.slice(0, 2).join(' · ') }}
+                    {{ (row.event.nodeIds?.length ?? 0) > 2 ? ' 等 ' + row.event.nodeIds?.length + ' 台' : '' }}
+                  </small>
                 </span>
                 <span class="audit-actor">{{ actorNames[row.event.actor] }}<code>{{ row.event.remoteAddress || '无来源地址' }}</code></span>
                 <code class="audit-id" :title="row.event.requestId">{{ row.shortId }}</code>
@@ -121,6 +153,10 @@ async function turnPage(load: typeof next): Promise<void> {
                   {{ row.result.label }} · {{ row.event.status }}
                 </span>
                 <UiIcon name="next" :size="16" />
+              </button>
+              <button v-if="row.run.start === index && row.run.count > 1" type="button" class="audit-fold"
+                :aria-expanded="expanded.has(index)" @click="expanded.has(index) ? expanded.delete(index) : expanded.add(index)">
+                {{ expanded.has(index) ? '折叠' : '展开' }} {{ row.run.count }} 次相同预检
               </button>
             </li>
           </ul>

@@ -177,7 +177,7 @@ test("OSPF 桌面工作区覆盖拓扑、链路、策略、预览、详情和失
   await expect(page.locator(".ospf-preview-fullscreen")).toContainText("protocol ospf");
   await page.getByRole("button", { name: "关闭 OSPF 配置预览" }).click();
   await page.getByRole("button", { name: "预检配置" }).click();
-  await expect(page.locator("#toastRegion .toast")).toContainText("OSPF 配置预检通过");
+  await expect(page.locator(".ospf-preview-dialog")).toContainText("已通过服务端预检");
   await page.getByRole("button", { name: "关闭 OSPF 配置预览" }).click();
   await page.getByRole("button", { name: "保存并应用" }).click();
   await expect(page.locator(".ospf-apply-dialog")).toBeVisible();

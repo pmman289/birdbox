@@ -301,3 +301,110 @@ test("系统强制配色时开关、策略单选、已选择项和链路仍然�
   await expect(enabled).toHaveCSS("opacity", "0");
   await expect(page.locator(".session-enabled-row i")).toBeVisible();
 });
+
+for (const scenario of ["仅 eBGP", "仅 iBGP", "同时异常"]) {
+  test("健康菜单定位正确的连接和异常端并保留草稿 · " + scenario, async ({ page }) => {
+    const external = scenario !== "仅 iBGP", internal = scenario !== "仅 eBGP";
+    let state: DashboardResponse;
+    await page.route("**/api/dashboard**", async route => {
+      state = await (await route.fetch()).json();
+      delete state.healthScope;
+      const { inventory } = state;
+      const peer = inventory.peers.find(item => item.nodeId === "local")!;
+      const saved = inventory.sessions.find(item => item.peerId === peer.id) ?? inventory.sessions[0]!;
+      const left = { ...saved, id: "pair_left", nodeId: "local", peerId: "ibgp_a", enabled: true, protocolName: "core_left",
+        localPort: 179, sessionType: "ibgp" as const, managedBy: { kind: "ibgp-domain" as const, domainId: "core", adjacencyId: "pair" } };
+      const right = { ...left, id: "pair_right", nodeId: "edge", peerId: "ibgp_b", localPort: 1179, protocolName: "core_right" };
+      inventory.ibgpDomains = [{ id: "core", name: "Core", asn: 64512,
+        members: [{ nodeId: "local", address: "192.0.2.1" }, { nodeId: "edge", address: "192.0.2.22" }],
+        adjacencies: [{ id: "pair", leftNodeId: "local", rightNodeId: "edge", enabled: true,
+          leftSessionId: left.id, rightSessionId: right.id }], layout: {} }];
+      const ext = { ...saved, id: "external_l", nodeId: peer.nodeId, peerId: peer.id, protocolName: "transit_east",
+        sessionType: "ebgp" as const, enabled: true, managedBy: undefined };
+      inventory.sessions = [ext, left, right];
+      const nodeStatuses = ["local", "edge"].map((nodeId, i) => {
+        const failed = i === 0 ? external : internal;
+        return {
+          nodeId, name: i === 0 ? "Router A" : "Router B", reachable: true, bird2: true, version: "2.17", error: null,
+          activeSessions: i ? 1 : 2, normalSessions: (i ? 1 : 2) - Number(failed), status: failed ? "warning" as const : "ready" as const,
+          abnormalSessionIds: failed ? [i ? right.id : ext.id] : [],
+        };
+      });
+      state.health = { status: "warning", totalNodes: 2, onlineNodes: 2, activeSessions: 3,
+        normalSessions: 3 - Number(external) - Number(internal), abnormalSessions: Number(external) + Number(internal), nodeStatuses };
+      await route.fulfill({ json: state });
+    });
+    await page.route("**/api/nodes/*/runtime", route => {
+      const nodeId = new URL(route.request().url()).pathname.split("/")[3];
+      const protocols = state.inventory.sessions.filter(item => item.nodeId === nodeId).map(item => ({
+        name: item.protocolName, configured: true, disabled: false, state: "Active", established: item.id === "pair_left",
+        imported: null, exported: null,
+      }));
+      return route.fulfill({ json: { nodeId, runtime: { nodeId, protocols, reachable: true, bird2: true },
+        sessions: state.inventory.sessions, config: "", events: [], inventoryRevision: state.inventoryRevision } });
+    });
+    await page.route("**/api/ibgp-domains", route => route.fulfill({ json: {
+      domains: state.inventory.ibgpDomains, inventory: state.inventory, inventoryRevision: state.inventoryRevision,
+    } }));
+    await signIn(page);
+    const address = page.locator("#session-localAddress");
+    await address.fill("192.0.2.85");
+    const menu = page.locator("#globalStateTooltip");
+    await page.locator("#globalState").click();
+    const ext = menu.getByRole("button", { name: /transit_east.*查看 eBGP/ });
+    const pair = menu.getByRole("button", { name: /core_right.*查看 iBGP/ });
+    await expect(ext).toHaveCount(Number(external));
+    await expect(pair).toHaveCount(Number(internal));
+    if (external) {
+      await ext.click();
+      await expect(page.locator(".health-inspection")).toContainText("transit_east");
+      await page.keyboard.press("Escape");
+      await expect(address).toHaveValue("192.0.2.85");
+    }
+    if (internal) {
+      if (external) await page.locator("#globalState").click();
+      await pair.click();
+      const modal = page.locator(".health-inspection");
+      await expect(modal).toContainText("Core · pair");
+      await expect(modal.locator(".origin")).toContainText("core_right");
+      await expect(modal).toContainText("已建立");
+      await expect(modal).toContainText("导入 未获取");
+      await modal.getByRole("button", { name: "定位到此连接" }).click();
+      await expect(page.locator("#ibgpName")).toHaveValue("Core");
+      await expect(page.locator(".ibgp-side-column:visible input[pattern]").first()).toHaveValue("core_right");
+      await page.locator("#sessionWorkspaceTab").click();
+      await expect(address).toHaveValue("192.0.2.85");
+    }
+  });
+}
+
+
+test("只有汇总时按需读取节点和会话，缺失读数不写成零", async ({ page }) => {
+  let state: DashboardResponse;
+  await page.route("**/api/dashboard**", async route => {
+    state = await (await route.fetch()).json();
+    delete state.healthScope;
+    state.health = { status: "warning", totalNodes: 2, onlineNodes: 2, activeSessions: 1, normalSessions: 0, abnormalSessions: 1 };
+    await route.fulfill({ json: state });
+  });
+  await page.route("**/api/nodes/health*", route => route.fulfill({ json: {
+    inventoryRevision: state.inventoryRevision, nodeStatuses: state.inventory.nodes.map((node, index) => ({
+      nodeId: node.id, name: node.name, activeSessions: index ? 0 : 1, normalSessions: 0,
+      status: index ? "ready" : "warning", reachable: true, bird2: true,
+    })),
+  } }));
+  await page.route("**/api/nodes/*/runtime", route => route.fulfill({ json: {
+    inventoryRevision: state.inventoryRevision, runtime: { nodeId: "local", reachable: true, bird2: true, protocols: [] },
+  } }));
+  await signIn(page);
+  await page.locator("#session-localAddress").fill("192.0.2.85");
+  await page.locator("#globalState").click();
+  const menu = page.locator("#globalStateTooltip");
+  await menu.getByRole("button", { name: "展开异常分布", exact: true }).click();
+  await menu.getByRole("button", { name: /展开异常分布 · E2E Router/ }).click();
+  const panel = page.locator(".health-inspection");
+  await panel.getByRole("button", { name: /e2e_peer.*查看 eBGP/ }).click();
+  await expect(panel).toContainText("导入 未获取 · 导出 未获取");
+  await page.keyboard.press("Escape");
+  await expect(page.locator("#session-localAddress")).toHaveValue("192.0.2.85");
+});

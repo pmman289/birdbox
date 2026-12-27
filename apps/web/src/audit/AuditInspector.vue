@@ -3,7 +3,8 @@ import { computed, nextTick, onMounted, ref } from "vue";
 import type { AuditEntry } from "@birdbox/contracts/audit";
 import { copyText } from "../shared/copy-text";
 import UiIcon from "../shared/UiIcon.vue";
-import { actorNames, operationIcon, operationLabel, resultPresentation } from "./audit-model";
+import RetirementHandoff from "./RetirementHandoff.vue";
+import { actorNames, operationIcon, operationLabel, resultPresentation, stageNames } from "./audit-model";
 
 const props = defineProps<{ events: AuditEntry[]; index: number; issuesOnly: boolean }>();
 defineEmits<{ close: [] }>();
@@ -69,6 +70,10 @@ onMounted(() => dialog.value?.showModal());
           <p v-if="entry.detail && entry.detail !== 'HTTP ' + entry.status">{{ entry.detail }}</p>
         </div>
         <dl>
+          <template v-if="entry.stage"><dt>操作阶段</dt><dd>{{ stageNames[entry.stage] }}</dd></template>
+          <template v-if="entry.objectId"><dt>对象 ID</dt><dd><code>{{ entry.objectId }}</code></dd></template>
+          <template v-if="entry.protocolName"><dt>协议名称</dt><dd><code>{{ entry.protocolName }}</code></dd></template>
+          <template v-if="entry.nodeIds?.length"><dt>涉及节点</dt><dd><code>{{ entry.nodeIds.join(' · ') }}</code></dd></template>
           <dt>接口</dt><dd><code>{{ entry.method }} {{ entry.path }}</code></dd>
           <dt>请求编号</dt>
           <dd>
@@ -87,6 +92,9 @@ onMounted(() => dialog.value?.showModal());
           <dt>来源地址</dt><dd><code>{{ entry.remoteAddress || '—' }}</code></dd>
           <dt>客户端</dt><dd>{{ entry.userAgent || '—' }}</dd>
         </dl>
+        <RetirementHandoff v-if="entry.method === 'DELETE' && entry.path.startsWith('/api/nodes/')
+          && (entry.outcome === 'success' || entry.result === 'cleanup_pending' || entry.result === 'commit_unknown')"
+          :key="entry.requestId" :request-id="entry.requestId" :node-id="entry.path.split('/')[3]" />
       </article>
     </div>
 

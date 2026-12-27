@@ -3,11 +3,13 @@ import "./editors.css";
 import { scrollBehavior } from "../shared/motion";
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
 
-import type { ResourceEditKind, ResourceWorkspaceTarget } from "../shared/events";
+import type { ResourceEditKind, ResourceSelection, ResourceWorkspaceTarget } from "../shared/events";
 import { MAX_BATCH_AGENTS } from "@birdbox/contracts/agent-upgrades";
 import { loadDashboard, useDashboardStore } from "../dashboard/dashboard-store";
 import { api, ApiError } from "../shared/api-client";
 import { dispatchToast } from "../shared/events";
+import type { FollowReference } from "./resource-inspection";
+import ResourceInspection from "./ResourceInspection.vue";
 import ResourceTable from "./ResourceTable.vue";
 import NodeEditorDialog from "./NodeEditorDialog.vue";
 import PeerEditorDialog from "./PeerEditorDialog.vue";
@@ -31,13 +33,26 @@ import { useResourceDirectory } from "./use-resource-directory";
 import UiIcon from "../shared/UiIcon.vue";
 import { resourceTabs as tabs } from "./resource-tabs";
 
-const props = defineProps<{ selection?: { target: ResourceWorkspaceTarget } | null }>();
+const emit = defineEmits<{ follow: [action: FollowReference]; location: [value: ResourceSelection] }>();
+const inspecting = ref<{ kind: ResourceWorkspaceTarget; id: string; keyword?: string }>();
+const props = defineProps<{ selection?: ResourceSelection | null; inlinePolicy?: boolean }>();
 const { dashboard, loading, loadGeneration } = useDashboardStore();
 const {
   active, activeTab, agents, nodes, queries, query, ordered, listItems, filteredItems, filterCount, page, visibleIds,
   selectedOnly, selectedNodeIds, offPageSelectionCount, matchingAgentIds, pageAgentIds, somePageAgentsSelected,
   allPageAgentsSelected, resetFilters, toggleNode, togglePageAgents, selectAllAgents, clearSelectedNodes,
 } = useResourceDirectory(dashboard);
+function inspectRow(id: string) {
+  inspecting.value = { kind: activeTab.value, id };
+}
+function editInspected() {
+  const item = inspecting.value;
+  inspecting.value = undefined;
+  if (item) void nextTick(() => {
+    window.dispatchEvent(new CustomEvent("birdbox:resource-edit", { detail: { kind: item.kind, id: item.id } }));
+  });
+}
+watch([activeTab, inspecting], ([target, item]) => emit("location", { target, id: item?.id }), { immediate: true });
 const needsNode = computed(() => ["peers", "statics", "directs", "kernels", "pipes", "rpki", "sourcePolicies"].includes(activeTab.value));
 const allTypes = ref(false);
 const vertical = ref(false);
@@ -76,11 +91,12 @@ const resourceCounts = computed(() => {
 const breakdown = computed(() => {
   const byFamily = activeTab.value === "peers";
   const labels = activeTab.value === "nodes"
-    ? [["online", "在线"], ["offline", "离线"], ["unknown", "未检查"]] as const
+    ? [["online", "在线"], ["offline", "离线"], ["unknown", "未检查"], ["abnormal", "异常"]] as const
     : byFamily ? [["ipv4", "IPv4"], ["ipv6", "IPv6"]] as const
       : [["enabled", "已启用"], ["disabled", "已停用"]] as const;
   const counts = new Map<string, number>();
   for (const item of listItems.value) {
+    if (item.abnormal) counts.set("abnormal", (counts.get("abnormal") ?? 0) + 1);
     const key = byFamily ? item.families[0] : item.status;
     if (key) counts.set(key, (counts.get(key) ?? 0) + 1);
   }
@@ -132,6 +148,7 @@ function revealTab(behavior: ScrollBehavior): HTMLButtonElement | undefined {
 
 function selectTab(target: ResourceWorkspaceTarget, focus = false): void {
   if (!focus) allTypes.value = false;
+  inspecting.value = undefined;
   activeTab.value = target;
   void nextTick(() => {
     const tab = revealTab(scrollBehavior());
@@ -161,12 +178,24 @@ async function openResourceTab(target: ResourceWorkspaceTarget): Promise<void> {
   highlighted.value = true;
   highlightTimer = window.setTimeout(() => { highlighted.value = false; }, 750);
 }
-watch(() => props.selection, selection => {
-  if (selection) void openResourceTab(selection.target);
+watch(() => props.selection, async selection => {
+  if (!selection) return;
+  await openResourceTab(selection.target);
+  if (selection !== props.selection || activeTab.value !== selection.target) return;
+  if (selection.keyword !== undefined || selection.id) {
+    resetFilters();
+    const item = listItems.value.find(row => row.id === selection.id);
+    query.value.keyword = selection.keyword ?? item?.label ?? "";
+    if (selection.id && item) {
+      inspecting.value = { kind: selection.target, id: item.id, keyword: selection.keyword };
+    } else if (selection.id) {
+      dispatchToast("当前目录中已找不到该资源，请刷新列表。", "error");
+    }
+  }
 }, { immediate: true });
 
 function handleTabSelect(event: CustomEvent<{ target: ResourceWorkspaceTarget }>): void {
-  void openResourceTab(event.detail.target);
+  if (!document.querySelector("#policyResourceDialog[open]")) void openResourceTab(event.detail.target);
 }
 
 function create(kind: ResourceEditKind): void {
@@ -286,7 +315,7 @@ onBeforeUnmount(() => {
       <div v-if="listItems.length" class="resource-breakdown" role="group" aria-label="按资源总数快速筛选">
         <button v-for="part in breakdown" :key="part.key" type="button"
           :class="part.key" :aria-pressed="query[shortcutField] === part.key"
-          :title="query[shortcutField] === part.key ? '清除此筛选' : '仅看' + part.label"
+          :title="part.key === 'abnormal' ? '离线、BIRD 不可用或会话异常的节点，同一节点仅计一次' : query[shortcutField] === part.key ? '清除此筛选' : '仅看' + part.label"
           :aria-label="`${part.label} ${part.count} 项，筛选${part.label}资源`" @click="toggleShortcut(part.key)">
           {{ part.label }} <strong>{{ part.count }}</strong>
         </button>
@@ -309,19 +338,21 @@ onBeforeUnmount(() => {
       <p v-if="ordered" class="resource-order-hint">
         序号为真实声明顺序。{{ filterCount || query.sort !== 'inventory' ? '清除筛选并选择“声明顺序”后，可使用上移、下移调整。' : '上移、下移会调整全局声明顺序，支持跨页移动。' }}
       </p>
-      <div v-if="active.id === 'nodes' && agents.size" class="resource-selection-toolbar" :class="{ 'has-selection': selectedNodeIds.length }">
+      <div v-if="active.id === 'nodes' && agents.size" class="resource-select-controls">
         <label class="resource-page-selection">
           <input type="checkbox" :checked="allPageAgentsSelected" :indeterminate="somePageAgentsSelected"
             :disabled="!pageAgentIds.length" @change="togglePageAgents">选择本页 Agent
         </label>
         <button class="resource-select-action" type="button" :disabled="!matchingAgentIds.length || selectedOnly"
           @click="selectAllAgents">选择全部筛选结果（{{ matchingAgentIds.length }} 个 Agent）</button>
-        <span class="selection-count" role="status">已选 {{ selectedNodeIds.length }} 个<span v-if="selectedNodeIds.length"> · 跨页保留<span v-if="offPageSelectionCount">（{{ offPageSelectionCount }} 个不在本页）</span></span></span>
-        <button v-if="selectedNodeIds.length" class="resource-select-action" type="button" :aria-pressed="selectedOnly"
+      </div>
+      <div v-if="active.id === 'nodes' && selectedNodeIds.length" class="resource-selection-toolbar has-selection">
+        <span class="selection-count" role="status">已选 {{ selectedNodeIds.length }} 个<span> · 跨页保留<span v-if="offPageSelectionCount">（{{ offPageSelectionCount }} 个不在本页）</span></span></span>
+        <button class="resource-select-action" type="button" :aria-pressed="selectedOnly"
           @click="selectedOnly = !selectedOnly">仅看已选</button>
-        <button v-if="selectedNodeIds.length" class="resource-select-action" type="button" @click="clearSelectedNodes">清除选择</button>
+        <button class="resource-select-action" type="button" @click="clearSelectedNodes">清除选择</button>
         <span v-if="selectedNodeIds.length > MAX_BATCH_AGENTS" class="field-error" role="alert">每批最多 {{ MAX_BATCH_AGENTS }} 个 Agent，请减少选择或分批升级。</span>
-        <button class="compact-command resource-batch" :class="selectedNodeIds.length ? 'primary-button' : 'secondary-button'" type="button" :disabled="!selectedNodeIds.length || selectedNodeIds.length > MAX_BATCH_AGENTS" @click="openBatchUpgrade"><UiIcon name="arrowUp" :size="15" />批量升级 Agent</button>
+        <button class="compact-command resource-batch primary-button" type="button" :disabled="!selectedNodeIds.length || selectedNodeIds.length > MAX_BATCH_AGENTS" @click="openBatchUpgrade"><UiIcon name="arrowUp" :size="15" />批量升级 Agent</button>
       </div>
       <div ref="tableWrap" class="resource-table-wrap" :class="{ 'is-empty': !page.total }"
         :aria-busy="loading || movePending" tabindex="0" aria-label="可滚动的资源列表">
@@ -347,7 +378,7 @@ onBeforeUnmount(() => {
                 </div>
               </td>
             </tr>
-            <ResourceTable v-else :kind="active.id" :items="page.items" :reorder-disabled="reorderDisabled"
+            <ResourceTable v-else @inspect="inspectRow" :kind="active.id" :items="page.items" :reorder-disabled="reorderDisabled"
               :selected-node-ids="selectedNodeIds" @toggle-node="toggleNode" @move="handleMove" />
           </tbody>
         </table>
@@ -357,7 +388,8 @@ onBeforeUnmount(() => {
   </section>
   <NodeEditorDialog @tasks="sourceTasks?.open()" />
   <PeerEditorDialog />
-  <PolicyResourceDialog />
+  <ResourceInspection v-if="inspecting" :target="inspecting" @back="inspecting = undefined" @edit="editInspected" />
+  <PolicyResourceDialog :hidden-by-session="inlinePolicy" @follow="emit('follow', $event)" />
   <StaticEditorDialog />
   <StaticRuntimeDrawer />
   <SystemProtocolRuntimeDrawer />

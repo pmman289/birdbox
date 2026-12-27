@@ -68,7 +68,7 @@ export const mutationRoutes: FastifyPluginAsync<MutationRoutesOptions> = async (
     admin.delete<NodeTarget & { Querystring: { force?: string } }>("/api/nodes/:nodeId", (req, reply) => {
       const force = req.query.force ?? "false";
       if (force !== "true" && force !== "false") fail(400, "force 必须为 true 或 false");
-      return respond(reply, service.deleteNode(validId(req.params.nodeId), force === "true", jsonBody(req)));
+      return respond(reply, service.deleteNode(validId(req.params.nodeId), force === "true", jsonBody(req), req.id));
     });
     admin.post<NodeTarget>("/api/nodes/:nodeId/peers", (req, reply) =>
       respond(reply, service.createPeer(validId(req.params.nodeId), jsonBody(req))),

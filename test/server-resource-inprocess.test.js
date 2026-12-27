@@ -38,6 +38,27 @@ test("a detached caller retains the controller's test transport even across lazy
   assert.ok(h.calls.some(call => call.command.includes('show protocols all "test_bgp"')));
 });
 
+test("targeted reads distinguish a valid empty table, malformed output and inline forwarding information", async t => {
+  let stdout = "0001 BIRD 2.17 ready.\n1007-Table master4:\n0000";
+  const { request } = await nodeController(t, {
+    inventory: inventory(), respond: ({ command }) => command.includes("master4 for") ? { stdout } : undefined,
+  });
+  const lookup = async () => (await request("GET", "/api/nodes/local/route-path?target=203.0.113.5")).body;
+  assert.equal((await lookup()).status, "no_match");
+  for (stdout of ["Table master4:\n???", "Table master6:\n203.0.113.0/24 unicast", "Table master4:\n203.0.113.0/99 invalid"]) {
+    const path = await lookup();
+    assert.equal(path.status, "unparsed");
+    assert.equal(path.reachable, false);
+    assert.deepEqual(path.routes, []);
+    const result = await request("GET", "/api/sessions/session/routes?family=ipv4&direction=export&view=table&target=203.0.113.5");
+    assert.equal(result.status, 502);
+  }
+  stdout = "203.0.113.0/24 via 192.0.2.2 on eth0 [static1 12:00] * (100)";
+  assert.deepEqual((await lookup()).routes[0].nextHops, [{ address: "192.0.2.2", interface: "eth0" }]);
+  stdout = "203.0.113.0/24 dev eth1 [direct1 12:00] * (240)";
+  assert.deepEqual((await lookup()).routes[0].nextHops, [{ address: null, interface: "eth1" }]);
+});
+
 test("authenticated runtime reads isolate verbose protocol blocks, redact config and map route directions", async t => {
   const { request, calls } = await nodeController(t, { inventory: inventory(), respond: runtime });
   const current = await request("GET", "/api/nodes/local/runtime");
@@ -116,4 +137,22 @@ test("OSPF render is local, preview validates the rendered bytes and static depe
   const changed = await h.request("PUT", "/api/defines/statics", { entries: ["203.0.113.0/24", "198.51.100.0/24+"] });
   assert.deepEqual(changed.body.inventory.staticProtocols[0].routeActions, { "203.0.113.0/24": "reject" });
   assert.equal((await h.request("DELETE", "/api/defines/statics")).status, 409);
+});
+
+test("targeted export diagnosis scopes both reads to the saved channel and validates the family", async t => {
+  const { request, calls } = await nodeController(t, { inventory: inventory(), respond: runtime });
+  const path = "/api/sessions/session/routes?family=ipv4&direction=export";
+  for (const view of ["table", "protocol"]) {
+    const result = await request("GET", path + "&target=203.0.113.5&view=" + view);
+    assert.equal(result.status, 200);
+    assert.equal(result.body.lookup.view, view);
+    assert.equal(result.body.lookup.target, "203.0.113.5");
+    assert.equal(result.body.table, "master4");
+    assert.equal(result.body.routes[0].prefix, "203.0.113.0/24");
+  }
+  assert.ok(calls.some(call => call.command.includes("master4 for 203.0.113.5 all")));
+  assert.ok(calls.some(call => call.command.includes("master4 for 203.0.113.5 export test_bgp all")));
+  for (const extra of ["&view=table", "&target=2001:db8::1", "&target=invalid", "&view=unknown"]) {
+    assert.equal((await request("GET", path + extra)).status, 400);
+  }
 });

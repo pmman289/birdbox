@@ -1,10 +1,13 @@
 <script setup lang="ts">
 import { computed, ref, watch } from "vue";
 import type { AgentBatchUpgradeItem, AgentBatchUpgradeJob, AgentStatus } from "@birdbox/contracts/api";
+import { knownAgentVersion, upgradeSkipKind } from "@birdbox/contracts/agent-upgrades";
+import type { batchObservation } from "./batch-review";
 import UiIcon, { type IconName } from "../shared/UiIcon.vue";
 
 type Status = AgentBatchUpgradeItem["status"];
 type Filter = "all" | "success" | "failed" | "skipped" | "unconfirmed" | "remaining";
+type Skip = NonNullable<AgentBatchUpgradeItem["skipKind"]>;
 const props = defineProps<{
   job: AgentBatchUpgradeJob;
   nodes: ReadonlyMap<string, { name: string }>;
@@ -12,8 +15,11 @@ const props = defineProps<{
   checking: boolean;
   checkedAt: string;
   controllerVersion: string;
+  observation: ReturnType<typeof batchObservation>;
+  history: AgentBatchUpgradeJob[];
+  locked: boolean;
 }>();
-defineEmits<{ check: [] }>();
+defineEmits<{ check: []; review: [remaining: boolean]; record: [id: string] }>();
 
 const states: Record<Status, { title: string; icon: IconName }> = {
   pending: { title: "等待中", icon: "clock" },
@@ -30,7 +36,19 @@ const groups: Record<Filter, string> = {
 function category(status: Status): Exclude<Filter, "all"> {
   return status === "pending" || status === "running" || status === "verifying" ? "remaining" : status;
 }
-const selected = ref<Filter>("all");
+const reasons: Record<Skip, string> = {
+  current: "已是目标版本", not_started: "未启动", offline: "离线", version_unknown: "版本未知",
+  registration_changed: "注册变化", other: "其他跳过",
+};
+const skipped = computed(() => {
+  const result = { current: 0, not_started: 0, offline: 0, version_unknown: 0, registration_changed: 0, other: 0 };
+  for (const item of props.job.items) {
+    const kind = upgradeSkipKind(item);
+    if (kind) result[kind]++;
+  }
+  return result;
+});
+const selected = ref<Filter | Skip>("all");
 const list = ref<HTMLElement>();
 const counts = computed(() => {
   const summary = { all: props.job.items.length, success: 0, failed: 0, unconfirmed: 0, skipped: 0, remaining: 0 };
@@ -39,12 +57,13 @@ const counts = computed(() => {
 });
 const done = computed(() => counts.value.all - counts.value.remaining);
 const completed = computed(() => props.job.status === "completed");
+const allMatched = computed(() => !!props.checkedAt && props.observation.matched === counts.value.all);
 const finishedAt = computed(() => props.job.finishedAt && new Date(props.job.finishedAt).toLocaleString("zh-CN", { hour12: false }));
 const attention = computed(() => counts.value.failed + counts.value.unconfirmed);
 const targetChanged = computed(() => !!props.controllerVersion && props.controllerVersion !== props.job.targetVersion);
 const currentTarget = computed(() => props.controllerVersion || props.job.targetVersion);
 function matchesTarget(registration?: AgentStatus) {
-  return registration?.connected && registration.agentVersion === currentTarget.value;
+  return registration?.connected && knownAgentVersion(registration.agentVersion) && registration.agentVersion === currentTarget.value;
 }
 function versionLabel(registration: AgentStatus) {
   if (!targetChanged.value) return matchesTarget(registration) ? "匹配目标" : "与目标不符";
@@ -61,7 +80,8 @@ const items = computed(() => {
     item, index, name: props.nodes.get(item.nodeId)?.name ?? item.nodeId,
     registration: props.registrations.get(item.nodeId),
   }));
-  if (selected.value !== "all") return entries.filter(({ item }) => category(item.status) === selected.value);
+  if (selected.value !== "all") return entries.filter(({ item }) =>
+    category(item.status) === selected.value || upgradeSkipKind(item) === selected.value);
   // Do not disturb a running queue. Pin exceptions after it ends and retain
   // the original sequence numbers, including nodes the controller skipped.
   if (completed.value && attention.value) {
@@ -73,6 +93,7 @@ const items = computed(() => {
 const current = computed(() => props.job.items.find(item => item.nodeId === props.job.currentNodeId));
 const phase = computed(() => {
   if (!current.value) {
+    if (allMatched.value) return "当前全部在线且匹配目标";
     if (!attention.value) return "批次已结束";
     return props.checkedAt ? `原批次有 ${attention.value} 台异常` : `批次已结束，${attention.value} 台需核对`;
   }
@@ -89,8 +110,16 @@ watch([selected, completed], () => {
 
 <template>
   <section class="batch-summary" aria-label="批次进度">
+    <label v-if="completed && history.length > 1" class="batch-history">
+      批次记录
+      <select :value="job.id" :disabled="checking" @change="$emit('record', ($event.target as HTMLSelectElement).value)">
+        <option v-for="entry in history" :key="entry.id" :value="entry.id">
+          {{ new Date(entry.createdAt).toLocaleString('zh-CN', { hour12: false }) }} · {{ entry.items.length }} 台 · {{ entry.id }}
+        </option>
+      </select>
+    </label>
     <div class="batch-title">
-      <h3 :class="{ issue: completed && attention }" aria-live="polite" aria-atomic="true">{{ phase }}</h3>
+      <h3 :class="{ issue: completed && attention && !allMatched, matched: allMatched }" aria-live="polite" aria-atomic="true">{{ phase }}</h3>
       <span>{{ targetChanged ? '批次目标' : '目标版本' }} <code>{{ job.targetVersion }}</code></span>
     </div>
     <div class="batch-meter">
@@ -123,12 +152,27 @@ watch([selected, completed], () => {
         </button>
       </template>
     </div>
+    <div v-if="counts.skipped" class="batch-reasons" role="group" aria-label="跳过原因">
+      <template v-for="(reason, key) of reasons" :key="key">
+        <button v-if="skipped[key]" type="button" :aria-pressed="selected === key"
+          @click="selected = selected === key ? 'all' : key">{{ reason }} {{ skipped[key] }}</button>
+      </template>
+    </div>
+    <div v-if="completed && checkedAt" class="batch-next">
+      <span role="status">在线且匹配 {{ observation.matched }} / {{ counts.all }}
+        <template v-if="observation.unknown"> · 待核实 {{ observation.unknown }}</template>
+      </span>
+      <button v-if="observation.remaining.length" type="button" class="primary-button" :disabled="locked"
+        @click="$emit('review', true)">继续未启动的 {{ observation.remaining.length }} 台</button>
+      <button v-if="observation.candidates.length" type="button" class="secondary-button" :disabled="locked"
+        @click="$emit('review', false)">选择仍未达标节点</button>
+    </div>
   </section>
 
   <div ref="list" class="batch-list" :class="{ 'long-batch': job.items.length > 4 }"
     :style="{ '--batch-size': job.items.length }" tabindex="0" role="region" aria-label="逐节点升级结果">
     <div v-for="{ item, index, name, registration } in items" :key="item.nodeId"
-      class="batch-row" :class="item.status" :data-node-id="item.nodeId">
+      class="batch-row" :class="[item.status, { recovered: checkedAt && matchesTarget(registration) }]" :data-node-id="item.nodeId">
       <span class="batch-number" :title="`原批次第 ${index + 1} 台`">{{ index + 1 }}</span>
       <strong>{{ name }}</strong>
       <div class="batch-detail">
@@ -145,7 +189,8 @@ watch([selected, completed], () => {
         <span v-else-if="item.status === 'running'">正在下发升级任务</span>
         <span v-else>等待前序节点完成</span>
         <span v-if="checkedAt" class="batch-observation" :class="{ match: matchesTarget(registration) }">
-          <template v-if="registration?.connected">当前在线 <code>{{ registration.agentVersion }}</code>
+          <template v-if="registration?.connected && !knownAgentVersion(registration.agentVersion)">当前在线，运行版本未知，请核对注册信息</template>
+          <template v-else-if="registration?.connected">当前在线 <code>{{ registration.agentVersion }}</code>
             · {{ versionLabel(registration) }}</template>
           <template v-else>当前离线，无法核实版本</template>
         </span>
@@ -154,7 +199,12 @@ watch([selected, completed], () => {
         </span>
       </div>
       <span :key="item.status" class="batch-state" :class="item.status">
-        <UiIcon :name="states[item.status].icon" :size="15" />{{ states[item.status].title }}
+        <UiIcon :name="states[item.status].icon" :size="15" />
+        <template v-if="item.status === 'skipped'">{{ reasons[upgradeSkipKind(item) ?? 'other'] }}</template>
+        <template v-else-if="checkedAt && matchesTarget(registration) && (item.status === 'failed' || item.status === 'unconfirmed')">
+          当时{{ states[item.status].title }}
+        </template>
+        <template v-else>{{ states[item.status].title }}</template>
       </span>
     </div>
     <p class="batch-id">任务编号 <code>{{ job.id }}</code></p>

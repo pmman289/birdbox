@@ -6,6 +6,7 @@ import { api, ApiError } from "../shared/api-client";
 import { assertEditorContext, assertReviewedResource } from "./editor-recovery";
 import { cloneReactive } from "../shared/clone-reactive";
 import { draftFromResource, policyBody, signatureOfDraft, type Draft } from "./policy-draft";
+import { prefixConflict, removingRemote } from "./prefix-conflict";
 
 interface ReviewOptions {
   draft: Draft;
@@ -40,6 +41,11 @@ export function usePolicyReview(options: ReviewOptions) {
   const contextPending = ref(false);
   const previewPending = ref(false);
   const preview = shallowRef<PolicyResourcePreviewResponse | null>(null);
+  const prefixComparison = computed(() => prefixConflict(initialResource.value, comparison.value?.resource, draft));
+  const otherAdditions = shallowRef<string[]>([]);
+  const remoteRemovals = computed(() => removingRemote(otherAdditions.value, preview.value?.resource));
+  const removalReviewed = ref(false);
+  const removalBlocked = computed(() => !!remoteRemovals.value.length && !removalReviewed.value);
   const savedSignature = ref("");
   const signature = computed(() => signatureOfDraft(collection.value, draft));
   const dirty = computed(() => signature.value !== savedSignature.value);
@@ -53,6 +59,7 @@ export function usePolicyReview(options: ReviewOptions) {
   let previewRequest: AbortController | undefined;
 
   function invalidate() {
+    removalReviewed.value = false;
     previewRequest?.abort();
     previewRequest = undefined;
     previewPending.value = false;
@@ -60,6 +67,7 @@ export function usePolicyReview(options: ReviewOptions) {
   }
 
   function end() {
+    otherAdditions.value = [];
     lifetime?.abort();
     lifetime = undefined;
     contextRequest?.abort();
@@ -76,12 +84,12 @@ export function usePolicyReview(options: ReviewOptions) {
     invalidate();
   }
 
-  function begin(kind: PolicyCollection, resource: PolicyResource | null) {
+  function begin(kind: PolicyCollection, resource: PolicyResource | null, defaults?: Partial<Pick<Draft, "nodeIds" | "type">>) {
     end();
     collection.value = kind;
     initialResource.value = resource && cloneReactive(resource);
     editingId.value = resource?.id ?? null;
-    Object.assign(draft, draftFromResource(resource));
+    Object.assign(draft, draftFromResource(resource), resource ? {} : defaults);
     savedSignature.value = signature.value;
     lifetime = new AbortController();
     return lifetime.signal;
@@ -124,9 +132,16 @@ export function usePolicyReview(options: ReviewOptions) {
     }
   }
 
-  function keepDraft() {
+  function keepDraft(merge = false) {
     if (!comparison.value || contextPending.value) return;
+    const prefixes = prefixComparison.value;
+    if (merge && !prefixes?.merged) return;
     const { resource, inventoryRevision: revision } = comparison.value;
+    if (resource && "entries" in resource) {
+      const present = new Set(resource.entries.map(entry => entry.replace(/\s+/g, "").toLowerCase()));
+      otherAdditions.value = [...new Set([...otherAdditions.value, ...prefixes?.theirs ?? []])].filter(entry => present.has(entry));
+    } else otherAdditions.value = [];
+    if (merge) Object.assign(draft, prefixes?.merged);
     inventoryRevision.value = revision;
     if (resource) {
       // An unacknowledged create may already exist. Its stable ID becomes
@@ -189,6 +204,7 @@ export function usePolicyReview(options: ReviewOptions) {
   watch(signature, invalidate, { flush: "sync" });
   onScopeDispose(end);
   return {
+    prefixComparison, otherAdditions, remoteRemovals, removalReviewed, removalBlocked,
     collection, editingId, initialResource, editorError, conflict, reconciliationId, inventoryRevision, comparison,
     scopeNodes, contextReferences, contextReady, contextPending, previewPending, preview, dirty, signature, ready,
     begin, end, loadContext, keepDraft, inspect, invalidate, signal: () => lifetime?.signal,

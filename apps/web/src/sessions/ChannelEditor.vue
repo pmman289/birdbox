@@ -29,9 +29,11 @@ const props = withDefaults(defineProps<{
   defines: PolicyDefine[];
   active: boolean;
   compactPolicies?: boolean;
+  createDefine?: boolean;
 }>(), { compactPolicies: false });
 
 const emit = defineEmits<{
+  "create-define": [];
   "open-policy-action": [direction: "import" | "export"];
 }>();
 
@@ -94,6 +96,8 @@ watch(() => props.bgp.disableAfterError, (disabledAfterError) => {
       <PolicyEditor
         :family="family"
         direction="export"
+        :create-define="createDefine"
+        @create-define="emit('create-define')"
         :policy="model.exportPolicy"
         :export-define-id="model.exportDefineId"
         :functions="functions"

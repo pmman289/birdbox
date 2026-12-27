@@ -19,6 +19,7 @@ import {
 import { deleteDomainPrompt, domainLink, domainSelection, editorLink, readDomains, rebaseDomain, type DomainSnapshot, type EditorLink as OspfLink } from "./domain-draft";
 import { useOspfMemberEditor } from "./use-ospf-member-editor";
 import { domainSignature, emptyInterfaceOptions } from "./domain-signature";
+import { ospfLinkChanges } from "./link-changes";
 import { ospfDomainNodeIds } from "../../../../packages/contracts/src/ospf-scope.js";
 import { useOspfPreview } from "./use-ospf-preview";
 import { useOspfCanvas } from "./use-ospf-canvas";
@@ -50,13 +51,14 @@ import type {
 import { resourceAppliesToNode, type NodeScopedResource } from "@birdbox/contracts/resource-scope";
 import { loadDashboard, useDashboardStore } from "../dashboard/dashboard-store";
 import { api, ApiError } from "../shared/api-client";
-import { dispatchToast } from "../shared/events";
+import { dispatchToast, type OspfFocus } from "../shared/events";
 import type { OspfDomainListResponse } from "@birdbox/contracts/api";
 
 interface OspfNode extends PathNode { health: NodeHealth }
 
 const { dashboard } = useDashboardStore();
-const props = defineProps<{ active: boolean }>();
+const props = defineProps<{ active: boolean; focusTarget?: OspfFocus }>();
+const emit = defineEmits<{ focused: [] }>();
 const {
   selectedNodeId,
   enabledVersions, enabled, routerId, bfd, gracefulRestart, redistributeStatic,
@@ -589,6 +591,7 @@ function removeSelectedLink(): void {
   selectDomainInspector();
 }
 function prepareApplyDialog() {
+  if (nothingToApply.value) return;
   closeOspfPreview();
   preparePlan(previewDiffByNode.value, new Map(nodes.value.map(node => [node.id, node.name])));
 }
@@ -624,8 +627,6 @@ async function previewOspf(): Promise<void> {
       const failed = result.configs?.find(item => item.validation?.ok === false);
       const detail = failed?.validation?.stderr || failed?.validation?.stdout || result.diagnostics?.[0]?.message;
       dispatchToast(detail ? `OSPF 配置预检失败：${detail}` : previewError.value, "error");
-    } else {
-      dispatchToast("OSPF 配置预检通过", "success");
     }
     openOspfPreview();
   } catch (error) {
@@ -648,6 +649,11 @@ const {
     return { id: next.id, nodeIds: ospfDomainNodeIds(appliedDomain.value, next) };
   },
 });
+const linkChanges = computed(() => ospfLinkChanges(appliedDomain.value?.links ?? [], domainPayload().links,
+  new Map(nodes.value.map(node => [node.id, node.name]))));
+const nothingToApply = computed(() => previewValidated.value && !!appliedDomain.value && !draftSavedAt.value &&
+  Object.values(previewDiffByNode.value).every(item => !item.changed && !item.checked) &&
+  domainSignature(appliedDomain.value) === currentDomainSignature());
 const {
   open: applyDialogOpen, error: applyDialogError, completed: applyCompleted, nodes: applyNodes,
   prepare: preparePlan, close: closeApplyDialog, saveDraft: saveDraftOspf, apply: applyOspf, remove: deleteOspfDomain,
@@ -783,6 +789,37 @@ function confirmLogout(): boolean {
   return !ospfActionPending.value && (!ospfDomainsReady.value || confirmDiscardDomainDraft());
 }
 defineExpose({ confirmLogout });
+
+watch([() => props.focusTarget, () => props.active, ospfDomainsReady], async ([target, active, ready]) => {
+  if (!target || !active || !ready) return;
+  emit("focused");
+  const domain = ospfDomains.value.find(item => item.id === target.domainId);
+  if (!domain || !domain.nodeConfigs.some(item => item.nodeId === target.nodeId)) {
+    dispatchToast("当前版本找不到被引用的 OSPF 节点，请核对域成员。", "error");
+    return;
+  }
+  if (ospfActionPending.value || (ospfDomainId.value !== domain.id && hasUnsavedDomainChanges.value)) {
+    dispatchToast("请先处理当前 OSPF 域中的未保存修改，再定位其它域的引用。", "error");
+    return;
+  }
+  if (ospfDomainId.value !== domain.id) selectOspfDomain(domain.id);
+  const node = nodes.value.find(item => item.id === target.nodeId);
+  if (!node) return;
+  selectNode(node);
+  await nextTick();
+  const part = target.location;
+  if (!part?.family || !["import", "export"].includes(part.direction)) return;
+  const family = part.family === "ipv4" ? "ospfv2" : "ospfv3";
+  const section = inspectorElement.value?.querySelector<HTMLElement>(`[data-version="${family}"] [data-direction="${part.direction}"]`);
+  const details = section?.closest("details");
+  if (!details) {
+    dispatchToast("此版本的策略未在当前草稿中启用，请核对节点的地址族。", "error");
+    return;
+  }
+  details.open = true;
+  details.scrollIntoView({ block: "center" });
+  details.querySelector("summary")?.focus({ preventScroll: true });
+}, { immediate: true, flush: "post" });
 // Returning from resource management can reveal new nodes. Reload an
 // untouched workspace, but never replace a local draft behind the operator.
 watch([() => props.active, () => dashboard.value?.inventoryRevision], ([active, revision]) => {
@@ -822,6 +859,7 @@ onBeforeUnmount(() => {
       :conflicted="!!conflictError"
       :stored-draft="storedDraft"
       :dirty="hasUnsavedDomainChanges"
+      :unchanged="nothingToApply"
       @update:domain-name="ospfDomainName = $event"
       @select="handleDomainSelectionById"
       @new="newOspfDomain"
@@ -1223,7 +1261,7 @@ onBeforeUnmount(() => {
         <div
           v-for="ospfVersion in enabledVersions"
           :key="ospfVersion"
-          class="ospf-version-policy"
+          class="ospf-version-policy" :data-version="ospfVersion"
         >
           <div class="ospf-version-heading">
             <strong>{{
@@ -1319,11 +1357,14 @@ onBeforeUnmount(() => {
       @select-node="showRuntimeNode"
     />
     <OspfPreviewDialog ref="previewDialog" :nodes="nodes" :configs="serverPreviewByNode" :diffs="previewDiffByNode"
-      :validated="previewValidated" :error="previewError" @apply="prepareApplyDialog" />
+      :validated="previewValidated" :error="previewError" :changes="linkChanges" :unchanged="nothingToApply" @apply="prepareApplyDialog" />
     <OspfApplyDialog
       :open="applyDialogOpen"
       :domain-name="ospfDomainName"
       :nodes="applyNodes"
+      :configs="serverPreviewByNode"
+      :changes="linkChanges"
+      :compared="Object.keys(previewDiffByNode).length"
       :pending="ospfActionPending === 'save'"
       :error="applyDialogError"
       :completed="applyCompleted"

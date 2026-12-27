@@ -1,6 +1,6 @@
 import type { Inventory, PolicyCollection, PolicyDefine, PolicyFunction, PolicyFilter } from "./inventory.js";
 import { birdIdentifiers } from "./bird-source-identifiers.js";
-import { policySource, protocolPolicyUses, type ProtocolKind } from "./policy-uses.js";
+import { policySource, protocolPolicyUses, type ProtocolKind, type PolicyUseLocation } from "./policy-uses.js";
 import { resourceScopeContains, scopedNodeIds, type NodeScopedResource } from "./resource-scope.js";
 
 export interface DefineReference {
@@ -9,6 +9,7 @@ export interface DefineReference {
   label: string;
   nodeIds: string[] | null;
   via: string[];
+  locations?: (PolicyUseLocation & { via: string[] })[];
 }
 
 type Policy = PolicyDefine | PolicyFunction | PolicyFilter;
@@ -19,6 +20,7 @@ interface Consumer {
   label: string;
   scope: NodeScopedResource;
   order: number;
+  location?: PolicyUseLocation;
 }
 
 function link(index: Map<string, Consumer[]>, key: string, consumer: Consumer): void {
@@ -42,7 +44,7 @@ export function indexPolicyReferences(inventory: Inventory) {
       for (const symbol of birdIdentifiers(policySource(resource))) link(bySymbol, symbol, consumer);
     }
   }
-  for (const use of protocolPolicyUses(inventory)) {
+  for (const use of protocolPolicyUses(inventory, true)) {
     const consumer = { ...use, order: order++ };
     for (const symbol of use.symbols) link(bySymbol, symbol, consumer);
     for (const kind of collections) {
@@ -67,13 +69,18 @@ export function indexPolicyReferences(inventory: Inventory) {
         if (next === key) continue;
         const existing = result.get(next);
         const nodes = scopedNodeIds(consumer.scope);
+        const location = consumer.location && { ...consumer.location, via: provider.via };
         if (existing) {
+          const positions = existing.reference.locations;
+          if (location && positions && !positions.some(part => part.family === location.family
+            && part.direction === location.direction && part.nodeId === location.nodeId)) positions.push(location);
           if (kind === "ospf" && nodes && existing.reference.nodeIds) {
             existing.reference.nodeIds = [...new Set([...existing.reference.nodeIds, ...nodes])];
           }
           continue;
         }
-        const reference = { kind, id, label, nodeIds: nodes ? [...nodes] : null, via: provider.via };
+        const reference: DefineReference = { kind, id, label, nodeIds: nodes ? [...nodes] : null, via: provider.via };
+        if (location) reference.locations = [location];
         result.set(next, { reference, order: consumer.order });
         if (kind === "defines" || kind === "functions" || kind === "filters") {
           queue.push({ key: next, name: consumer.name, scope: consumer.scope, via: [...provider.via, label] });

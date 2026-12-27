@@ -21,6 +21,7 @@ const props = defineProps<{
   ready: boolean;
   conflicted: boolean;
   dirty: boolean;
+  unchanged: boolean;
   storedDraft?: boolean;
 }>();
 
@@ -93,8 +94,8 @@ const configLabel = computed(() => {
         <button class="secondary-button" type="button" title="预检并查看变更" :disabled="actionPending !== null || !ready || conflicted" @click="emit('preview')">
           {{ actionPending === "preview" ? "正在预检" : "预检配置" }}
         </button>
-        <button class="primary-button" type="button" aria-label="保存并应用" :disabled="actionPending !== null || !ready || conflicted" @click="emit('save')">
-          <UiIcon name="check" :size="17" /><span v-if="actionPending !== 'save'">保存并</span>{{ actionPending === "save" ? "正在应用" : "应用" }}
+        <button class="primary-button" type="button" :aria-label="unchanged ? '无待应用变更' : '保存并应用'" :disabled="unchanged || actionPending !== null || !ready || conflicted" @click="emit('save')">
+          <UiIcon name="check" :size="17" />{{ unchanged ? '无待应用变更' : actionPending === "save" ? "正在应用" : "保存并应用" }}
         </button>
       </div>
     </div>

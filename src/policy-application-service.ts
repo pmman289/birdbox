@@ -12,7 +12,7 @@ import { defineHash, irrRequest, materializeDefine } from "./define-snapshot.js"
 import { commitResourceChange, previewResourceChange, resourceDraft, resourceReceipt } from "./resource-change.js";
 import { ResourceReviews } from "./resource-review.js";
 import { resolveSubmittedSecrets, reviewedCredentials } from "./inventory-redaction.js";
-import { fail } from "./errors.js";
+import { fail, isPublicError } from "./errors.js";
 import {
   findPolicyResource,
   policyResources,
@@ -49,9 +49,18 @@ const consumerNames: Record<DefineReference["kind"], string> = {
 
 export function createPolicyApplicationService(
   operations: ResourceOperations,
-  resolveIrr: typeof resolveIrrAsSet,
+  lookup: typeof resolveIrrAsSet,
 ): Operations {
   const { store, makeId, mutateResources, assertPrepared, checkDisabled, event } = operations;
+  const resolveIrr: typeof resolveIrrAsSet = async (request, timeout, signal) => {
+    try {
+      return await lookup(request, timeout, signal);
+    } catch (cause) {
+      signal?.throwIfAborted();
+      if (isPublicError(cause)) throw cause;
+      fail(502, "IRR 来源查询失败，未更新快照。请检查来源可用性后重试。", "IRR_LOOKUP_FAILED");
+    }
+  };
 
   const definePreviews = new ResourceReviews<PolicyDefine>({
     label: "Define", staleCode: "DEFINE_PREVIEW_STALE", optionalHash: true, capacity: 100,

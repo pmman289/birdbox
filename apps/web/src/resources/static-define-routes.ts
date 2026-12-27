@@ -75,6 +75,7 @@ export function useStaticDefineRoutes(selected: () => CidrDefine | null) {
   const query = ref("");
   const page = ref(1);
   const entries = computed(() => selected()?.entries.filter(isStaticPrefix) ?? []);
+  const matchingOnly = computed(() => selected()?.entries.filter(entry => !isStaticPrefix(entry)) ?? []);
   const available = computed(() => new Set(entries.value));
   const large = computed(() => entries.value.length > MAX_STATIC_OVERRIDES);
   const matching = computed(() => {
@@ -152,7 +153,7 @@ export function useStaticDefineRoutes(selected: () => CidrDefine | null) {
   }
 
   return {
-    entries, large, matching, query, page, pages, rows, action, overrides,
+    entries, matchingOnly, large, matching, query, page, pages, rows, action, overrides,
     reset, replaceVisible, setForwarding, clearFilters,
   };
 }

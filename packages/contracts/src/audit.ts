@@ -1,5 +1,15 @@
 /** A failed preflight still carries its node diagnostics in a 2xx response. */
 export const AUDIT_OUTCOME_HEADER = "x-birdbox-audit-outcome";
+export const PREVIEW_TRIGGER_HEADER = "x-birdbox-preview-trigger";
+export const auditStages = ["auto_preview", "manual_preview", "preview", "commit"] as const;
+export type AuditStage = typeof auditStages[number];
+export function auditId(value: unknown): value is string {
+  return typeof value === "string" && /^[A-Za-z_][A-Za-z0-9_-]{0,127}$/.test(value);
+}
+
+export function auditProtocolName(value: unknown): value is string {
+  return typeof value === "string" && /^[A-Za-z_][A-Za-z0-9_]{0,127}$/.test(value);
+}
 
 // Only operations sharing a method and path need a separate discriminator.
 const actions = [
@@ -16,14 +26,25 @@ export type AuditResult = typeof results[number];
 export interface AuditSemantics {
   action?: AuditAction;
   result?: AuditResult;
+  stage?: AuditStage;
+  objectId?: string;
+  protocolName?: string;
+  nodeIds?: string[];
+  previewGroup?: string;
 }
 
 export function auditSemantics(value: unknown): AuditSemantics {
   if (!value || typeof value !== "object") return {};
-  const { action, result } = value as AuditSemantics;
+  const { action, result, stage, objectId, protocolName, nodeIds, previewGroup } = value as AuditSemantics;
   return {
     ...(action && actions.includes(action) ? { action } : {}),
     ...(result && results.includes(result) ? { result } : {}),
+    ...(stage && auditStages.includes(stage) ? { stage } : {}),
+    ...(auditId(objectId) ? { objectId } : {}),
+    ...(auditProtocolName(protocolName) ? { protocolName } : {}),
+    ...(Array.isArray(nodeIds) && nodeIds.length && nodeIds.length <= 1000 && nodeIds.every(auditId)
+      ? { nodeIds: [...new Set(nodeIds)].sort() } : {}),
+    ...(typeof previewGroup === "string" && /^[a-f0-9]{32}$/.test(previewGroup) ? { previewGroup } : {}),
   };
 }
 
@@ -51,6 +72,11 @@ export interface AuditPageQuery {
   outcome?: AuditEntry["outcome"];
   actor?: AuditEntry["actor"];
   search?: string;
+  objectId?: string;
+  nodeId?: string;
+  stage?: AuditStage;
+  from?: string;
+  until?: string;
 }
 
 export interface AuditPage {
@@ -58,17 +84,36 @@ export interface AuditPage {
   nextBefore: string | null;
 }
 
-const queryKeys = new Set(["limit", "before", "actor", "outcome", "search"]);
+const queryKeys = new Set(["limit", "before", "actor", "outcome", "search", "objectId", "nodeId", "stage", "from", "until"]);
 const maxId = "18446744073709551615";
 
 /** Parse HTTP query strings and validate the same values at the storage boundary. */
 export function parseAuditPageQuery(raw: unknown): AuditPageQuery | null {
   if (raw === null || typeof raw !== "object" || Array.isArray(raw)
     || Object.keys(raw).some(key => !queryKeys.has(key))) return null;
-  const { limit = 25, before, actor, outcome, search } = raw as Record<string, unknown>;
+  const { limit = 25, before, actor, outcome, search, stage } = raw as Record<string, unknown>;
   const size = typeof limit === "string" && /^[1-9]\d{0,2}$/.test(limit) ? Number(limit) : limit;
   if (typeof size !== "number" || !Number.isInteger(size) || size < 1 || size > 100) return null;
   const query: AuditPageQuery = { limit: size };
+  const fields = raw as Record<string, unknown>;
+  for (const key of ["nodeId", "objectId"] as const) {
+    const value = fields[key];
+    if (value === undefined) continue;
+    if (!auditId(value)) return null;
+    query[key] = value;
+  }
+  if (stage !== undefined) {
+    if (!auditStages.includes(stage as AuditStage)) return null;
+    query.stage = stage as AuditStage;
+  }
+  for (const key of ["from", "until"] as const) {
+    const value = fields[key];
+    if (value === undefined) continue;
+    if (typeof value !== "string" || !/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/.test(value)
+      || !Number.isFinite(Date.parse(value)) || new Date(value).toISOString() !== value) return null;
+    query[key] = value;
+  }
+  if (query.from && query.until && query.from >= query.until) return null;
   if (before !== undefined) {
     if (typeof before !== "string" || !/^[1-9]\d{0,19}$/.test(before)
       || (before.length === maxId.length && before > maxId)) return null;

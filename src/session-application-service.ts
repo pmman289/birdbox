@@ -1,3 +1,4 @@
+import { checkSessionSteps } from "./policy-order.js";
 import { SshTargets } from "./ssh-targets.js";
 import { assertPreviewRevision, publicValidation } from "./config-preflight.js";
 import type { WithDeploymentLock } from "./deployment-coordinator.js";
@@ -237,6 +238,7 @@ export class SessionApplicationService {
       ...credentials,
       enabled: payload.enabled !== false,
     });
+    checkSessionSteps(session);
     const candidate = { ...state, sessions: state.sessions.slice() };
     const index = candidate.sessions.findIndex((item) => item.id === session.id);
     if (index >= 0) candidate.sessions[index] = session;

@@ -198,7 +198,7 @@ export function parseRoutePath(raw: unknown, family: AddressFamily, limit = 16):
   const parsed = parseRouteDetails(raw, family, limit);
   const routes = parsed.routes.map((route) => {
     const nextHops: RoutePathHop[] = [];
-    for (const line of route.details.split(/\r?\n/)) {
+    for (const line of [route.summary.split("[", 1)[0] ?? "", ...route.details.split(/\r?\n/)]) {
       const via = line.match(/^\s*via\s+(\S+)(?:\s+on\s+(\S+))?/i);
       if (via) {
         nextHops.push({ address: via[1] ?? null, interface: via[2] ?? null });

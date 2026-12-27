@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { onBeforeUnmount, ref, shallowRef } from "vue";
+import { onBeforeUnmount, ref, shallowRef, watch } from "vue";
 import type { ToastType } from "../shared/events";
 import UiIcon from "../shared/UiIcon.vue";
 
@@ -8,6 +8,24 @@ const notices = ref<Notice[]>([]);
 const host = shallowRef<HTMLElement | null>(null);
 const timers = new Map<number, number>();
 let sequence = 0;
+const offset = ref(16);
+
+// Position global notices below the actual header, including the second
+// navigation row on phones. Stop observing as soon as the queue drains.
+watch(() => !host.value && notices.value.length > 0, (visible, _, cleanup) => {
+  if (!visible) return;
+  const header = document.getElementById("appHeader");
+  if (!header) return;
+  function measure() { offset.value = Math.max(12, Math.ceil(header!.getBoundingClientRect().bottom) + 8); }
+  measure();
+  const resize = new ResizeObserver(measure);
+  resize.observe(header);
+  window.addEventListener("scroll", measure, { passive: true });
+  cleanup(() => {
+    resize.disconnect();
+    window.removeEventListener("scroll", measure);
+  });
+});
 
 // A modal dialog makes the rest of the document inert. Keep notices and
 // their dismiss buttons in the accessible part of the active editor.
@@ -38,7 +56,8 @@ function show(message: string, type: ToastType) {
   setNoticeHost(dialog?.querySelector<HTMLElement>(".form-notice-slot") ?? null);
   const duplicate = notices.value.find(item => item.type === type && item.message === message);
   if (duplicate) return resume(duplicate);
-  if (notices.value.length >= (host.value ? 1 : 4)) dismiss(notices.value[0]!.id);
+  const limit = host.value ? 1 : window.matchMedia("(max-width: 640px)").matches ? 2 : 4;
+  while (notices.value.length >= limit) dismiss((notices.value.find(n => n.type !== "error") ?? notices.value[0]!).id);
   const item = { id: ++sequence, message, type };
   notices.value.push(item);
   resume(item);
@@ -57,10 +76,10 @@ defineExpose({ show, clear });
 
 <template>
   <Teleport :to="host ?? 'body'" :disabled="!host">
-    <div id="toastRegion" class="toast-region" :class="{ embedded: host }">
+    <div id="toastRegion" class="toast-region" :class="{ embedded: host }" :style="{ '--notice-offset': offset + 'px' }">
       <TransitionGroup name="notice" :css="!host">
         <div v-for="item in notices" :key="item.id" class="toast" :class="item.type"
-          :role="item.type === 'error' ? 'alert' : 'status'"
+          :role="item.type === 'error' ? 'alert' : 'status'" aria-atomic="true"
           @mouseenter="pause(item.id)" @mouseleave="resume(item)" @focusin="pause(item.id)" @focusout="resume(item)">
           <UiIcon :name="item.type === 'error' ? 'warning' : item.type === 'success' ? 'check' : 'info'" />
           <span>{{ item.message }}</span>
@@ -73,7 +92,7 @@ defineExpose({ show, clear });
 
 <style scoped>
 .toast-region {
-  position: fixed; z-index: 30; top: max(16px, env(safe-area-inset-top)); right: var(--page-gutter);
+  position: fixed; z-index: 29; top: max(var(--notice-offset), env(safe-area-inset-top)); right: var(--page-gutter);
   display: grid; gap: 8px; width: min(380px, calc(100vw - 2 * var(--page-gutter))); pointer-events: none;
 }
 .toast {
@@ -86,6 +105,11 @@ defineExpose({ show, clear });
 .toast.success > .ui-icon { color: var(--positive); }
 .toast span { max-height: 16dvh; overflow: auto; overflow-wrap: anywhere; font-size: 13px; }
 .toast button { width: 32px; height: 32px; color: var(--muted); border: 0; }
+@media (max-width: 640px), (max-height: 540px) {
+  .toast-region:not(.embedded) .toast { gap: 7px; padding: 5px 6px 5px 11px; }
+  .toast-region:not(.embedded) .toast span { max-height: min(12dvh, 76px); }
+  .toast-region:not(.embedded) .toast button { width: 38px; height: 38px; }
+}
 .toast-region.embedded {
   position: static;
   gap: 0;

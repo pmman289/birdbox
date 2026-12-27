@@ -11,11 +11,12 @@ import type {
 } from "@birdbox/contracts/inventory";
 import { resourceAppliesToNode } from "@birdbox/contracts/resource-scope";
 
-import { firstInvalidControl, revealSessionField, sessionControl } from "../sessions/session-fields";
+import { firstInvalidControl, policyControl, revealSessionField, sessionControl } from "../sessions/session-fields";
 import { firstSessionProblem } from "../sessions/session-validation";
 import BgpOptionsEditor from "../sessions/BgpOptionsEditor.vue";
 import AddressFamilyTabs from "../sessions/AddressFamilyTabs.vue";
 import ChannelEditor from "../sessions/ChannelEditor.vue";
+import type { PairField } from "./IbgpPairSummary.vue";
 
 const props = defineProps<{
   side: "left" | "right";
@@ -27,7 +28,6 @@ const props = defineProps<{
 }>();
 
 const emit = defineEmits<{
-  dirty: [];
   "open-policy-action": [context: {
     family: AddressFamily;
     direction: "import" | "export";
@@ -54,7 +54,13 @@ function firstProblem() {
     reveal: () => revealSessionField(target, activeFamily),
   };
 }
-defineExpose({ firstProblem });
+async function jumpToField(field: PairField, direction = "export") {
+  if (!editor.value) return;
+  if (field === "ipv4" || field === "ipv6") {
+    await revealSessionField(policyControl(editor.value, field, direction), activeFamily);
+  } else await revealSessionField(sessionControl(editor.value, field), activeFamily);
+}
+defineExpose({ firstProblem, jumpToField });
 const formId = useId();
 const families = ["ipv4", "ipv6"] as const satisfies readonly AddressFamily[];
 const clusterInputId = computed(
@@ -90,7 +96,7 @@ const visibleFilters = computed(() =>
 </script>
 
 <template>
-  <section ref="editor" class="ibgp-side-editor" :data-node-id="model.nodeId" @input="emit('dirty')" @change="emit('dirty')">
+  <section ref="editor" class="ibgp-side-editor" :data-node-id="model.nodeId">
     <div class="subsection-head ibgp-side-heading">
       <div>
         <div class="ibgp-side-title"><span class="ibgp-side-label">{{ side === "left" ? "端点 A" : "端点 B" }}</span><h3>{{ nodeName }}</h3></div>
@@ -135,7 +141,7 @@ const visibleFilters = computed(() =>
       </div>
       <label class="compact-toggle"
         ><span>将对端作为 RR Client</span
-        ><input v-model="model.bgp.rrClient" type="checkbox" /><i
+        ><input v-model="model.bgp.rrClient" data-field="rr" type="checkbox" /><i
           aria-hidden="true"
         ></i
       ></label>

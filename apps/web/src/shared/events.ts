@@ -1,3 +1,4 @@
+import type { PolicyUseLocation } from "@birdbox/contracts/policy-uses";
 import type { DashboardResponse } from "@birdbox/contracts/api";
 
 export type ToastType = "" | "success" | "error";
@@ -29,8 +30,27 @@ export interface DashboardSelectionEventDetail {
   peerId: string | null;
 }
 
+export interface IbgpFocus {
+  domainId: string;
+  adjacencyId: string;
+  nodeId: string;
+  sessionId: string;
+  location?: PolicyUseLocation;
+}
+
+export interface OspfFocus {
+  domainId: string;
+  nodeId: string;
+  location?: PolicyUseLocation;
+}
+
 export type ResourceWorkspaceTarget = "nodes" | "peers" | "defines" | "statics" | "directs" | "kernels" | "pipes" | "functions" | "filters" | "rpki" | "sourcePolicies";
 export type ResourceEditKind = ResourceWorkspaceTarget;
+export interface ResourceSelection {
+  target: ResourceWorkspaceTarget;
+  keyword?: string;
+  id?: string;
+}
 
 declare global {
   interface WindowEventMap {
@@ -59,7 +79,8 @@ declare global {
     "birdbox:deployment-committed": CustomEvent<{ path: string; method: string }>;
     "birdbox:unknown-mutation-outcome": CustomEvent<{ path: string; method: string }>;
     "birdbox:toast": CustomEvent<ToastEventDetail>;
-    "birdbox:workspace-resource-open": CustomEvent<{ target: ResourceWorkspaceTarget }>;
+    "birdbox:workspace-resource-open": CustomEvent<ResourceSelection>;
+    "birdbox:workspace-session-open": CustomEvent<{ nodeId: string; peerId: string }>;
   }
 }
 
@@ -69,4 +90,8 @@ export function dispatchAuthRequired(): void {
 
 export function dispatchToast(message: string, type: ToastType = ""): void {
   window.dispatchEvent(new CustomEvent("birdbox:toast", { detail: { message, type } }));
+}
+
+export function locateStatic(id: string) {
+  window.dispatchEvent(new CustomEvent("birdbox:workspace-resource-open", { detail: { target: "statics", id } }));
 }

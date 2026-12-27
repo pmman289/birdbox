@@ -44,6 +44,16 @@ export function configuredSessions(domain: IbgpDomain, edits: Record<string, Bgp
     .map(id => edits[id]).filter((session): session is BgpSession => !!session);
 }
 
+/** Compare what is actually submitted. Selection, layout and disconnected
+ * candidates are independent of configuration. Preserve policy step order. */
+export function ibgpFormKey(domain: IbgpDomain, sessions: BgpSession[]) {
+  const { layout: _layout, ...settings } = domain;
+  return JSON.stringify([settings, sessions], (_key, value: unknown) => {
+    if (!value || typeof value !== "object" || Array.isArray(value)) return value;
+    return Object.fromEntries(Object.entries(value).sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0));
+  });
+}
+
 /** Sessions using this member's address follow an explicit endpoint edit.
  * Preserve independent source overrides held by legacy sessions. */
 export function setMemberAddress(

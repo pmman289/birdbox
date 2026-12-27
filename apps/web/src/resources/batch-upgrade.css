@@ -29,6 +29,7 @@ dialog.batch-upgrade-dialog {
 .batch-title { flex-wrap: wrap; }
 .batch-title h3 { margin: 0; font-size: 16px; line-height: 1.5; font-weight: 650; }
 .batch-title h3.issue { color: var(--red); }
+.batch-title h3.matched { color: var(--positive); }
 .batch-title > span { font-size: 12px; color: var(--muted); }
 .batch-upgrade-dialog code { font: 12px/1.48 var(--font-mono); color: inherit; }
 .batch-title code { color: var(--ink); font-weight: 600; }
@@ -96,6 +97,8 @@ dialog.batch-upgrade-dialog {
 .batch-state.success { color: var(--positive); }
 .batch-state.failed { color: var(--red); }
 .batch-state.unconfirmed { color: var(--amber-text); }
+.batch-row.recovered:is(.failed, .unconfirmed) { background: transparent; box-shadow: inset 3px 0 var(--positive); }
+.batch-row.recovered :is(.batch-state, .batch-error) { color: var(--muted); }
 .batch-state:is(.running, .verifying) { color: var(--accent); }
 .batch-state.running .ui-icon { animation: batch-send 1s var(--ease) infinite; }
 .batch-id { padding: 12px var(--form-gutter); }
@@ -132,3 +135,25 @@ dialog.batch-upgrade-dialog {
 }
 @keyframes batch-pending { from { opacity: .5; } to { opacity: 1; } }
 @keyframes batch-send { 0%, 100% { transform: translateY(2px); } 50% { transform: translateY(-2px); } }
+
+.batch-history, .batch-reasons, .batch-next {
+  display: flex; align-items: center; flex-wrap: wrap; gap: 6px; font-size: 12px; color: var(--muted);
+}
+.batch-history select { flex: 1; min-width: 0; font-size: 12px; min-height: 34px; }
+.batch-reasons button {
+  font-size: 12px; padding: 5px 9px; color: var(--ink-soft); background: var(--surface);
+  border: 1px solid var(--line); border-radius: var(--control-radius); min-height: 32px;
+}
+.batch-reasons button[aria-pressed=true] { color: var(--accent); border-color: var(--accent); }
+.batch-next span { margin-right: auto; }
+.batch-next button { padding: 6px 9px; font-size: 12px; min-height: 36px; }
+.batch-row input[type=checkbox] { width: 18px; height: 18px; accent-color: var(--accent); }
+@media (max-width: 440px) {
+  .batch-next span { flex-basis: 100%; }
+  .batch-next button { flex: 1; font-size: 12px; padding-inline: 4px; }
+}
+@media (max-height: 680px) {
+  .batch-upgrade-dialog .batch-content:has(.batch-next) { display: block; }
+  .batch-next { flex-wrap: wrap; }
+  .batch-summary:has(.batch-next) + .batch-list { height: auto; overflow: visible; }
+}

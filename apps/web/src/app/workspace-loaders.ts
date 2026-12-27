@@ -35,6 +35,7 @@ function workspace<T>(importModule: () => Promise<T>): () => Promise<T> {
 }
 
 export const loadConsole = workspace(() => import("./ConsoleShell.vue"));
+export const loadPolicyEditor = workspace(() => import("../resources/PolicyResourceDialog.vue"));
 export const loadResources = workspace(() => import("../resources/ResourceWorkspace.vue"));
 export const loadIbgp = workspace(() => import("../ibgp/IbgpWorkspace.vue"));
 export const loadOspf = workspace(() => import("../ospf/OspfWorkspace.vue"));

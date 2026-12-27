@@ -1,6 +1,11 @@
 <script setup lang="ts">
+import "./editors.css";
+import ResourceInspection from "./ResourceInspection.vue";
+import type { FollowReference, UseLocation } from "./resource-inspection";
 import FormHeader from "../shared/FormHeader.vue";
-import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref } from "vue";
+import DeploymentFailure from "../shared/DeploymentFailure.vue";
+import { deploymentFailure, type FailureDetails } from "../shared/deployment-failure";
+import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, shallowRef, watch } from "vue";
 
 import type { PolicyResource, PolicyResourceEditorContext } from "@birdbox/contracts/api";
 import type { PolicyCollection } from "@birdbox/contracts/inventory";
@@ -17,6 +22,7 @@ import MultiNodeScopeField from "../shared/MultiNodeScopeField.vue";
 import { policyResourceReferences } from "@birdbox/contracts/define-references";
 import { splitBirdPrefixEntries } from "@birdbox/contracts/prefix-entries";
 import { deploymentSummary } from "../shared/deployment";
+import { ApiError } from "../shared/api-client";
 import { dispatchToast } from "../shared/events";
 import { clearFormValidation, presentFormError, validateForm } from "../shared/form-validation";
 import {
@@ -25,8 +31,17 @@ import {
 } from "../shared/policy-references";
 import { uniqueBirdName } from "../shared/resource-names";
 
+type Reference = PolicyResourceEditorContext["references"][number];
+type NestedPolicy = { kind: PolicyCollection; resource: PolicyResource; origin: string };
+const props = defineProps<{
+  inline?: { nodeId: string; family: "ipv4" | "ipv6" };
+  nested?: NestedPolicy;
+  hiddenBySession?: boolean;
+}>();
+const emit = defineEmits<{ follow: [action: FollowReference]; dismiss: []; created: [id: string, revision: number | null] }>();
 const dialog = ref<HTMLDialogElement | null>(null);
 const form = ref<HTMLFormElement | null>(null);
+const failed = ref<FailureDetails | null>(null);
 const editor = ref<HTMLTextAreaElement | null>(null);
 const pickerKey = ref(0);
 const line = ref(1);
@@ -47,15 +62,24 @@ const {
 } = review;
 const { pending, submit } = usePolicyChanges({
   review,
-  onError: showFieldError,
+  onError(cause) {
+    failed.value = deploymentFailure(cause);
+    showFieldError(cause);
+    if (failed.value) void nextTick(() => dialog.value?.querySelector(".policy-editor-content")?.scrollTo({ top: 0 }));
+  },
   async onSuccess(method, result, resource) {
+    if (props.inline) {
+      emit("created", resource.id, result.inventoryRevision ?? null);
+      dismiss();
+      return;
+    }
     const signal = review.signal();
     const selected = resource.nodeIds?.[0] ?? dashboard.value?.node?.id ?? null;
     await loadDashboard(selected, dashboard.value?.selectedPeer?.id ?? null).catch(() => {
       if (!signal?.aborted) dispatchToast("操作已成功，请刷新资源列表", "error");
     });
     if (signal?.aborted) return;
-    window.dispatchEvent(new CustomEvent("birdbox:resource-tab-select", { detail: { target: collection.value } }));
+    if (!props.nested) window.dispatchEvent(new CustomEvent("birdbox:resource-tab-select", { detail: { target: collection.value } }));
     dismiss();
     const message = method === "DELETE" ? "已删除"
       : (method === "PUT" ? "已更新，" : "已添加，") + deploymentSummary(result.deployment);
@@ -74,7 +98,13 @@ const affectedNodeIds = computed(() => {
   const previous = initialResource.value ? initialResource.value.nodeIds ?? all : [];
   return [...new Set([...previous, ...(draft.nodeIds ?? all)])];
 });
-const prefixEntries = computed(() => expandedSnapshot.value ?? splitBirdPrefixEntries(draft.source));
+const irrFailure = ref(false);
+watch(editorError, message => { if (!message) irrFailure.value = false; }, { flush: "sync" });
+const candidateSnapshot = computed(() => {
+  const resource = definePreview.value?.resource;
+  return isIrrDefine.value && resource && "entries" in resource ? resource.entries : null;
+});
+const prefixEntries = computed(() => candidateSnapshot.value ?? expandedSnapshot.value ?? splitBirdPrefixEntries(draft.source));
 const duplicatePrefixCount = computed(() => prefixEntries.value.length - new Set(prefixEntries.value.map(entry => entry.replace(/\s+/g, ""))).size);
 const matchingPrefixes = computed(() => prefixEntries.value.filter(entry => entry.toLowerCase().includes(prefixSearch.value.toLowerCase())));
 async function revealFeedback(): Promise<void> {
@@ -91,13 +121,75 @@ function adoptRemote() {
   if (!resource) return;
   open(collection.value, resource);
 }
-function openReference(item: PolicyResourceEditorContext["references"][number]) {
-  if (item.kind === "sessions" || item.kind === "ospf") return;
-  close(); if (dialog.value?.open) return;
-  window.dispatchEvent(new CustomEvent("birdbox:resource-tab-select", { detail: { target: item.kind } }));
-  window.dispatchEvent(new CustomEvent("birdbox:resource-edit", { detail: { kind: item.kind, id: item.id } }));
+const inspecting = shallowRef<Reference>();
+const child = shallowRef<NestedPolicy>();
+const parked = ref(false);
+const origin = computed(() => initialResource.value?.label || initialResource.value?.name || draft.label || draft.name);
+let position = { top: 0, list: 0, index: 0 };
+
+function openReference(item: Reference) {
+  inspecting.value = item;
+}
+
+// Leave the upstream draft and its review alive. Only one set of form IDs
+// may be mounted at once when following a chain of policy resources.
+function park() {
+  const content = dialog.value?.querySelector(".policy-editor-content");
+  const list = content?.querySelector(".define-references ul");
+  position = {
+    top: content?.scrollTop ?? 0, list: list?.scrollTop ?? 0,
+    index: Array.from(list?.querySelectorAll("button") ?? []).findIndex(button => button === document.activeElement),
+  };
+  dialog.value?.close();
+  parked.value = true;
+}
+
+async function resume() {
+  child.value = undefined;
+  parked.value = false;
+  await nextTick();
+  if (!dialog.value) return;
+  dialog.value.showModal();
+  const content = dialog.value.querySelector(".policy-editor-content");
+  const details = content?.querySelector<HTMLDetailsElement>(".define-references");
+  if (details) details.open = true;
+  const list = details?.querySelector("ul");
+  list?.querySelectorAll("button")[position.index]?.focus({ preventScroll: true });
+  if (list) list.scrollTop = position.list;
+  if (content) content.scrollTop = position.top;
+  await refreshAfterEdit();
+}
+
+async function refreshAfterEdit() {
+  if (!dialog.value?.open || pending.value || !contextReady.value || conflict.value) return;
+  if (review.inventoryRevision.value === dashboard.value?.inventoryRevision) return;
+  await review.loadContext(dirty.value);
+}
+
+watch(() => dashboard.value?.inventoryRevision, () => {
+  if (!inspecting.value) void refreshAfterEdit();
+});
+
+async function editReference(location?: UseLocation) {
+  const reference = inspecting.value;
+  if (!reference || pending.value || previewPending.value) return;
+  inspecting.value = undefined;
+  await nextTick();
+  const { kind, id } = reference;
+  if (kind === "sessions" || kind === "ospf") {
+    park();
+    emit("follow", { reference, origin: origin.value, location, resume });
+  } else if (kind === "functions" || kind === "filters" || kind === "defines") {
+    const resource = dashboard.value?.inventory[kind].find(item => item.id === id);
+    if (!resource) return;
+    park();
+    child.value = { kind, resource, origin: origin.value };
+  } else {
+    window.dispatchEvent(new CustomEvent("birdbox:resource-edit", { detail: { kind, id } }));
+  }
 }
 async function inspectDefine(refreshSnapshot = false): Promise<void> {
+  failed.value = null;
   if (!contextReady.value || conflict.value || !form.value) return;
   scopeError.value = draft.nodeIds !== null && draft.nodeIds.length === 0;
   if (scopeError.value || !affectedNodeIds.value.length) {
@@ -105,6 +197,7 @@ async function inspectDefine(refreshSnapshot = false): Promise<void> {
     return;
   }
   if (!validateForm(form.value)) return;
+  irr.reset();
   const result = await review.inspect(refreshSnapshot);
   if (!result) return;
   await nextTick();
@@ -149,6 +242,12 @@ const kindLabel = computed(() => collection.value === "functions" ? "Function" :
 const icon = computed(() => collection.value === "functions" ? "policy" : collection.value === "filters" ? "filter" : "layers");
 const isCidrDefine = computed(() => collection.value === "defines" && draft.type !== "expression");
 const isIrrDefine = computed(() => isCidrDefine.value && draft.entrySourceKind === "irr-as-set");
+const savedSnapshot = computed(() => {
+  const resource = initialResource.value;
+  if (!resource || !("entries" in resource) || resource.entrySource.kind !== "irr-as-set") return "";
+  const at = resource.sync?.lastSuccessAt;
+  return `仍使用上次成功快照 · ${resource.entries.length} 条前缀 · ${at ? new Date(at).toLocaleString() : "成功时间未知"}`;
+});
 const sourceLabel = computed(() => collection.value !== "defines" ? "源码" : draft.type === "cidr4" ? "IPv4 CIDR 条目" : draft.type === "cidr6" ? "IPv6 CIDR 条目" : "值 / 表达式");
 const sourcePlaceholder = computed(() => collection.value === "functions"
   ? "function allow_route()\n{\n  return true;\n}"
@@ -176,6 +275,7 @@ const fieldMappings = [
 ] as const;
 
 function showFieldError(reason: unknown) {
+  irrFailure.value = reason instanceof ApiError && reason.code === "IRR_LOOKUP_FAILED";
   if (form.value) presentFormError(form.value, reason, fieldMappings);
 }
 
@@ -222,7 +322,12 @@ function changeEntrySource(event: Event): void {
 
 function open(nextCollection: PolicyCollection, resource: PolicyResource | null): void {
   if (pending.value) return;
-  const signal = review.begin(nextCollection, resource);
+  const defaults = props.inline && !resource ? {
+    nodeIds: [props.inline.nodeId],
+    type: props.inline.family === "ipv4" ? "cidr4" as const : "cidr6" as const,
+  } : undefined;
+  const signal = review.begin(nextCollection, resource, defaults);
+  failed.value = null;
   irr.reset();
   sourceDrafts.clear();
   pickerKey.value++;
@@ -255,6 +360,7 @@ function dismiss() {
   review.end();
   irr.reset();
   dialog.value?.close();
+  emit("dismiss");
 }
 
 function updateCursor(): void {
@@ -328,17 +434,21 @@ async function save(): Promise<void> {
   if (pending.value || previewPending.value || !review.ready()) return;
   const candidate = definePreview.value;
   if (!candidate?.valid) return inspectDefine();
+  if (review.removalBlocked.value) return;
   if (!form.value || !validateForm(form.value)) return;
   if (!window.confirm(`确认将此 ${kindLabel.value} 变更应用到 ${candidate.configs.length} 个节点？`)) return;
   await submit("apply");
 }
 
 async function resolvePreview(): Promise<void> {
-  if (!form.value || !validateForm(form.value) || pending.value) return;
+  if (!form.value || !validateForm(form.value) || pending.value || previewPending.value) return;
+  review.invalidate();
+  editorError.value = "";
   try {
     const count = await irr.expand();
     if (count !== undefined) dispatchToast(`测试展开成功，共 ${count} 条前缀`, "success");
   } catch (cause) {
+    editorError.value = cause instanceof Error ? cause.message : "IRR 展开失败";
     showFieldError(cause);
   }
 }
@@ -357,15 +467,16 @@ async function remove(): Promise<void> {
     return;
   }
   const impact = `将影响已保存范围的 ${describeSavedScope(nodes.value, resource.nodeIds)}。未保存修改会被放弃。`;
+  if (review.otherAdditions.value.length && !window.confirm("删除此资源也会清除他人新增的前缀，确认移除？\n" + review.otherAdditions.value.join("\n"))) return;
   if (!window.confirm(`删除 ${kindLabel.value} ${resource.name}？${impact}`)) return;
   await submit("remove");
 }
 
 function beforeUnload(event: BeforeUnloadEvent) {
-  if (dialog.value?.open && (dirty.value || pending.value)) { event.preventDefault(); event.returnValue = ""; }
+  if ((dialog.value?.open || parked.value) && (dirty.value || pending.value)) { event.preventDefault(); event.returnValue = ""; }
 }
 function canSwitch(): boolean {
-  return !pending.value && !(dialog.value?.open && dirty.value && !window.confirm(`放弃尚未保存的 ${kindLabel.value} 修改并切换资源？`));
+  return !!dialog.value && !props.nested && !pending.value && !(dialog.value?.open && dirty.value && !window.confirm(`放弃尚未保存的 ${kindLabel.value} 修改并切换资源？`));
 }
 function handleCreate(event: CustomEvent<{ kind: string }>): void {
   if (!["defines", "functions", "filters"].includes(event.detail.kind) || !canSwitch()) return;
@@ -382,6 +493,14 @@ function handleEdit(event: CustomEvent<{ kind: string; id: string }>): void {
 
 onMounted(() => {
   window.addEventListener("beforeunload", beforeUnload);
+  if (props.nested) {
+    open(props.nested.kind, props.nested.resource);
+    return;
+  }
+  if (props.inline) {
+    open("defines", null);
+    return;
+  }
   window.addEventListener("birdbox:resource-create", handleCreate);
   window.addEventListener("birdbox:resource-edit", handleEdit);
 });
@@ -393,22 +512,28 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <dialog id="policyResourceDialog" ref="dialog" class="editor-dialog form-dialog policy-editor-dialog define-editor-dialog" aria-labelledby="policyResourceDialogTitle" @cancel.prevent="close">
+  <dialog v-if="!parked && !hiddenBySession" id="policyResourceDialog" ref="dialog" class="editor-dialog form-dialog policy-editor-dialog define-editor-dialog" aria-labelledby="policyResourceDialogTitle" @cancel.prevent="close">
     <form id="policyResourceForm" ref="form" novalidate :aria-busy="pending" @submit.prevent="save">
       <FormHeader title-id="policyResourceDialogTitle" :icon="icon" :title="(editing ? '编辑 ' : '添加 ') + kindLabel" :busy="pending" @close="close">
         <span class="define-heading-status">{{ !editing ? '新建草稿' : dirty ? '未保存修改' : '已保存配置' }} · 影响 {{ affectedNodeIds.length }} 个节点 · {{ references.length }} 个引用资源</span>
       </FormHeader>
       <div class="form-body policy-editor-content">
+        <DeploymentFailure v-if="failed" :report="failed" :allow-preview="!pending && !conflict && !previewPending"
+          @preview="inspectDefine()" />
         <fieldset class="dialog-grid policy-editor-fields" :disabled="pending">
           <div id="policyResourceLabelField" class="field"><label for="policyResourceLabel">显示名称 / 备注</label><input id="policyResourceLabel" v-model.trim="draft.label" maxlength="80" required :placeholder="collection === 'defines' ? '例如 客户网段' : '例如 上游导入优先级'" @input="syncName"></div>
           <div class="field"><label for="policyResourceName">BIRD 名称（自动，可编辑）</label><input id="policyResourceName" v-model.trim="draft.name" pattern="[A-Za-z_][A-Za-z0-9_]*" required @input="nameEdited = true"></div>
-          <MultiNodeScopeField id="policyResourceNodeScope" v-model="draft.nodeIds" :nodes="nodes" :invalid="scopeError" @change="scopeError = false" />
+          <p v-if="inline" class="protocol-notice full-width">
+            仅在 {{ nodeNames.get(inline.nodeId) ?? inline.nodeId }} 新建 {{ inline.family === 'ipv4' ? 'IPv4' : 'IPv6' }} CIDR Define。
+            会话草稿已保留，添加后请手动选择并重新预检。
+          </p>
+          <MultiNodeScopeField v-else id="policyResourceNodeScope" v-model="draft.nodeIds" :nodes="nodes" :invalid="scopeError" @change="scopeError = false" />
           <div v-if="collection === 'defines'" class="define-source-selectors full-width">
-            <div id="policyResourceTypeField" class="field" :class="{ 'full-width': !isCidrDefine }"><label for="policyResourceType">Define 类型</label><select id="policyResourceType" :value="draft.type" @change="changeType"><option value="cidr4">IPv4 CIDR 列表</option><option value="cidr6">IPv6 CIDR 列表</option><option value="expression">表达式</option></select></div>
+            <div v-if="!inline" id="policyResourceTypeField" class="field" :class="{ 'full-width': !isCidrDefine }"><label for="policyResourceType">Define 类型</label><select id="policyResourceType" :value="draft.type" @change="changeType"><option value="cidr4">IPv4 CIDR 列表</option><option value="cidr6">IPv6 CIDR 列表</option><option value="expression">表达式</option></select></div>
             <div v-if="isCidrDefine" class="field"><label for="policyResourceEntrySource">条目来源</label><select id="policyResourceEntrySource" :value="draft.entrySourceKind" @change="changeEntrySource"><option value="manual">手工填写</option><option value="irr-as-set">AS-SET 自动展开</option></select></div>
           </div>
           <p v-if="collection === 'defines'" class="protocol-help full-width define-type-hint">
-            {{ draft.type === 'expression' ? '表达式可填写整数、布尔值和集合等 BIRD 常量。' : '带 +、- 或长度范围的条目可用于匹配，无法直接生成 Static 路由。' }}切换类型会保留已有输入。
+            {{ draft.type === 'expression' ? '表达式可填写整数、布尔值和集合等 BIRD 常量。' : '带 +、- 或长度范围的条目可用于匹配，无法直接生成 Static 路由。' }}<template v-if="!inline">切换类型会保留已有输入。</template>
           </p>
           <template v-if="isIrrDefine">
             <div class="field"><label for="policyResourceAsSet">AS-SET</label><input id="policyResourceAsSet" v-model.trim="draft.asSet" required placeholder="AS219332:AS-PMMAN"></div>
@@ -419,7 +544,7 @@ onBeforeUnmount(() => {
             <label class="toggle-row full-width" for="policyResourceMoreSpecific"><span><strong>允许匹配更具体前缀</strong></span><input id="policyResourceMoreSpecific" v-model="draft.allowMoreSpecific" type="checkbox"><i aria-hidden="true"></i></label>
             <p class="protocol-help full-width">测试展开仅查看当前输入的结果。立即同步使用已保存来源，先预检增删，再确认应用。普通保存会复用已保存快照。</p>
             <div class="irr-actions full-width">
-              <button class="secondary-button" type="button" :disabled="pending || resolving" @click="resolvePreview">
+              <button class="secondary-button" type="button" :disabled="pending || resolving || previewPending" @click="resolvePreview">
                 {{ resolving ? "正在展开" : "测试展开" }}
               </button>
               <button v-if="editing" class="secondary-button" type="button"
@@ -427,8 +552,11 @@ onBeforeUnmount(() => {
                 :title="dirty ? '请先预检并应用当前修改，再同步已保存配置' : '同步已保存的来源'" @click="syncNow">
                 立即同步并应用
               </button>
-              <span>{{ prefixEntries.length ? prefixEntries.length + ' 条前缀' : '尚无快照' }}</span>
+              <span v-if="candidateSnapshot">预检候选 · {{ candidateSnapshot.length }} 条前缀</span>
+              <span v-else-if="expandedSnapshot">测试结果 · {{ expandedSnapshot.length }} 条前缀</span>
+              <span v-else>{{ prefixEntries.length ? '已保存 · ' + prefixEntries.length + ' 条前缀' : '尚无快照' }}</span>
             </div>
+            <p v-if="savedSnapshot && (irrFailure || draft.sync?.status === 'error')" class="protocol-notice full-width" role="status">{{ savedSnapshot }}</p>
             <div v-if="draft.sync" class="irr-sync-status full-width" :class="draft.sync.status">
               <strong>{{ draft.sync.status === 'error' ? '最近同步失败，节点继续使用旧快照' : '动态快照状态' }}</strong>
               <span v-if="draft.sync.lastSuccessAt">最近成功时间 {{ new Date(draft.sync.lastSuccessAt).toLocaleString() }}</span>
@@ -470,20 +598,23 @@ onBeforeUnmount(() => {
               <div class="code-input-status"><span>BIRD</span><span id="policySourcePosition">Ln {{ line }}, Col {{ column }}</span></div>
             </div>
             <div v-if="isIrrDefine" class="define-snapshot">
-              <strong>{{ expandedSnapshot ? '测试展开结果 · 尚未应用，以服务端预检为准' : prefixEntries.length ? '已保存前缀快照' : '尚未生成快照' }}</strong>
+              <strong v-if="candidateSnapshot">预检候选快照 · 尚未应用</strong>
+              <strong v-else-if="expandedSnapshot">测试展开结果 · 尚未应用，以服务端预检为准</strong>
+              <strong v-else>{{ prefixEntries.length ? '已保存前缀快照' : '尚未生成快照' }}</strong>
               <input v-model="prefixSearch" type="search" placeholder="搜索快照前缀" aria-label="搜索快照前缀">
               <p class="protocol-help">匹配 {{ matchingPrefixes.length }} 条，最多展示前 200 条。完整快照可导出。</p>
-              <pre tabindex="0">{{ matchingPrefixes.slice(0, 200).join('\n') || (prefixEntries.length ? '没有匹配的前缀，请调整搜索条件' : '尚无快照，点击测试展开查看当前来源') }}</pre>
+              <pre tabindex="0">{{ matchingPrefixes.slice(0, 200).join('\n') || (prefixEntries.length ? '没有匹配的前缀，请调整搜索条件'
+                : candidateSnapshot || expandedSnapshot ? '本次查询没有返回前缀' : '尚无快照，点击测试展开查看当前来源') }}</pre>
             </div>
             <PolicyReferencePicker v-if="!isCidrDefine" :key="pickerKey" :inventory="dashboard?.inventory"
               :collection="collection" :editing-id="editingId" :node-ids="draft.nodeIds" :node-names="nodeNames"
               @insert="insertReference" />
           </div>
-          <label class="toggle-row full-width" for="policyResourceEnabled"><span><strong>启用资源</strong></span><input id="policyResourceEnabled" v-model="draft.enabled" type="checkbox"><i aria-hidden="true"></i></label>
+          <label v-if="!inline" class="toggle-row full-width" for="policyResourceEnabled"><span><strong>启用资源</strong></span><input id="policyResourceEnabled" v-model="draft.enabled" type="checkbox"><i aria-hidden="true"></i></label>
         </fieldset>
         <PolicyReviewPanels :review="review" :draft="draft" :pending="pending" :kind-label="kindLabel"
           :references="references" :affected-node-ids="affectedNodeIds" :node-names="nodeNames"
-          @reference="openReference" @adopt="adoptRemote" />
+          @reference="openReference" @adopt="adoptRemote" @recheck="inspectDefine()" />
       </div>
       <div class="dialog-actions form-footer define-actions">
         <button v-if="editing" id="deletePolicyResourceButton" class="text-danger-button" type="button"
@@ -494,18 +625,22 @@ onBeforeUnmount(() => {
         </button>
         <span v-else class="protocol-save-hint" role="status">
           {{ pending ? '正在预检并应用，请稍候' : previewPending ? '正在预检，可继续修改或取消' : contextPending ? '正在读取版本'
-            : definePreview?.valid ? '当前草稿预检通过' : '先预检查看变更，再确认应用' }}
+            : review.removalBlocked.value ? '请先核对即将移除的他人新增项' : definePreview?.valid ? '当前草稿预检通过' : '先预检查看变更，再确认应用' }}
         </span>
-        <button class="secondary-button" type="button" data-close="policyResourceDialog" :disabled="pending" @click="close">取消</button>
+        <button class="secondary-button" type="button" data-close="policyResourceDialog" :disabled="pending" @click="close">{{ nested ? '返回 ' + nested.origin + ' 的引用' : '取消' }}</button>
         <button v-if="definePreview?.valid" type="button" class="secondary-button"
           :disabled="pending || previewPending || !contextReady || conflict" @click="inspectDefine()">重新预检</button>
         <button id="savePolicyResourceButton" class="primary-button" type="submit"
-          :disabled="pending || previewPending || !contextReady || conflict">
+          :disabled="pending || previewPending || !contextReady || conflict || review.removalBlocked.value">
           {{ pending ? '正在应用…' : previewPending ? '预检中…' : definePreview?.valid ? '确认应用' : '预检并查看变更' }}
         </button>
       </div>
     </form>
   </dialog>
+  <ResourceInspection v-if="inspecting" :target="inspecting" :origin="origin" :revision="review.inventoryRevision.value"
+    @back="inspecting = undefined" @edit="editReference" />
+  <PolicyResourceDialog v-if="child" :nested="child" :hidden-by-session="hiddenBySession"
+    @follow="emit('follow', $event)" @dismiss="resume" />
 </template>
 
 <style scoped>

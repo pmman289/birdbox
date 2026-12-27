@@ -310,3 +310,11 @@
   .session-section .protocol-action-bar { padding-bottom: max(10px, env(safe-area-inset-bottom)); }
   .session-section .protocol-action-state { font-size: 12px; }
 }
+
+.policy-order-warning {
+  display: grid; justify-items: start; gap: 8px; padding: 10px;
+  color: var(--red); border-left: 3px solid currentColor;
+  background: color-mix(in srgb, var(--red) 7%, transparent);
+  font-size: 12px; line-height: 1.6; overflow-wrap: anywhere;
+}
+.function-step .step-name .field-error { color: var(--red); }

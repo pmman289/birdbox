@@ -53,7 +53,8 @@ test("登录、五个工作区和运行详情在当前屏宽内可访问", async
   await capture("ebgp-overview");
   await health.click();
   const menu = page.getByRole("region", { name: "节点状态详情" });
-  await expect(menu.locator(".state-nodes button")).toHaveCount(3);
+  await expect(menu.locator(".state-nodes button:not(.state-issue)")).toHaveCount(3);
+  await expect(menu.getByRole("button", { name: "demo_ebgp_1 查看 eBGP 会话" })).toBeVisible();
   await capture("node-health", menu, false);
   await health.press("Escape");
   const graph = page.getByRole("dialog", { name: "Peer 拓扑" });

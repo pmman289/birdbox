@@ -66,6 +66,7 @@ onBeforeUnmount(() => window.removeEventListener("birdbox:system-runtime-open", 
       </section>
       <div class="protocol-runtime-section-title">
         <h3>{{ kind === 'directs' ? '该协议学习的直连路由' : 'Kernel 导入 / 导出路由' }}</h3>
+        <p v-if="dashboard?.simulated && kind === 'kernels'" class="protocol-notice">模拟路由仅用于核对表与前缀，未执行自定义过滤器或写入 Linux 路由表。</p>
         <p class="protocol-help">{{ kind === 'directs' ? '这里只显示该 Direct 产生的 BIRD 路由。向 Linux 或其它协议发布由相应的导出策略控制。' : '导出查询显示 BIRD 当前可导出给 Kernel 的路由。确认内核实际安装结果还需检查节点 Linux 路由表。' }}</p>
       </div>
       <p v-if="!nodes.length" role="status">当前作用域没有可查询的节点。</p>

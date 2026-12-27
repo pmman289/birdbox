@@ -41,3 +41,19 @@ test("unavailable counters stay distinct from zero and a dual-stack peer never r
   peer.session.enabled = false;
   assert.equal(protocolPresentation({ runtime: { reachable: true } }, peer).className, "disabled");
 });
+
+test("quick jump indexes assigned Static prefixes once per list and omits range patterns and raw source", () => {
+  const staticRoute = { id: "origin", label: "Origin", name: "demo_static4", nodeId: "edge", defineId: "shared",
+    raw: "private-static-raw", routes: [{ prefix: "192.0.2.0/24" }] };
+  const items = jumpItems({
+    nodes: [{ id: "edge", name: "Router", routerId: "192.0.2.1" }], peers: [], sessions: [],
+    defines: [{ id: "shared", type: "cidr4", label: "Local", name: "LOCAL", entries: ["198.51.100.0/24", "203.0.113.0/24+"] }],
+    staticProtocols: [staticRoute, { ...staticRoute, id: "other", name: "other_static4", routes: undefined }],
+    functions: [{ id: "fn", name: "fn_name", label: "Policy", source: "private-fn-raw" }],
+  });
+  for (const term of ["demo_static4", "192.0.2.0/24"]) {
+    assert.deepEqual(findDestinations(items, term).map(item => item.target), [{ kind: "resource", id: "statics", resourceId: "origin" }]);
+  }
+  assert.equal(findDestinations(items, "198.51.100.0/24").length, 2);
+  for (const term of ["203.0.113.0/24", "private-static-raw", "private-fn-raw"]) assert.deepEqual(findDestinations(items, term), []);
+});

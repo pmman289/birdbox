@@ -82,7 +82,7 @@
   content: ""; width: 7px; height: 7px; flex: none; border-radius: 50%; background: var(--neutral);
 }
 .resource-breakdown :is(.online, .enabled)::before, .resource-state:is(.enabled, .online)::before { background: var(--positive-dot); }
-.resource-breakdown .offline::before, .resource-state.offline::before { background: var(--red); }
+.resource-breakdown :is(.offline, .abnormal)::before, .resource-state.offline::before { background: var(--red); }
 .resource-breakdown .ipv4::before { background: var(--accent); }
 .resource-breakdown .ipv6::before { background: var(--ink-soft); }
 
@@ -138,13 +138,18 @@
   color: var(--red); font-size: 13px; overflow-wrap: anywhere; margin-bottom: 12px;
 }
 .resource-error button { flex-shrink: 0; margin-left: auto; }
-.resource-selection-toolbar {
+.resource-list-filters .resource-filter-toggle { display: none; }
+.resource-select-controls, .resource-selection-toolbar {
   display: flex; align-items: center; gap: 6px 10px; flex-wrap: wrap; padding: 9px var(--list-gutter);
   border-top: 1px solid var(--line); font-size: 12px; color: var(--ink-soft);
   transition: background-color var(--motion-base);
 }
 .resource-selection-toolbar.has-selection { background: var(--accent-soft); }
-.resource-page-selection, .resource-node-select { display: inline-flex; align-items: center; gap: 10px; cursor: pointer; }
+.resource-select-controls { padding-block: 5px; }
+.resource-select-controls .resource-select-action { margin-left: auto; }
+.resource-node-select { cursor: default; }
+.resource-page-selection, .resource-node-select { display: inline-flex; align-items: center; gap: 10px; }
+.resource-page-selection { cursor: pointer; }
 .resource-page-selection input, .resource-node-select input {
   flex: none; width: 17px; height: 17px; min-height: 17px; margin: 0; padding: 0;
   accent-color: var(--accent); box-shadow: none; cursor: pointer;
@@ -270,7 +275,7 @@
   .resource-section h3 { font-size: 19px; }
 }
 @container directory (max-width: 700px) {
-  .resource-directory { display: grid; grid-template-columns: minmax(0, 1fr) 46px; gap: 7px; align-items: start; margin-bottom: 14px; }
+  .resource-directory { display: grid; grid-template-columns: minmax(0, 1fr) 46px; gap: 7px; align-items: start; margin-bottom: 10px; }
   .resource-header { grid-area: 1 / 2; padding: 0; }
   .resource-header h2 { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
   .type-switch { height: 48px; width: 100%; border-radius: var(--radius); background: var(--surface); border: 1px solid var(--line); }
@@ -282,7 +287,8 @@
   .resource-section h3 { font-size: 17px; gap: 6px; }
   .resource-breakdown { grid-area: 2 / 1 / auto / -1; padding: 0; margin-left: -7px; }
   .resource-breakdown::before { display: none; }
-  .resource-breakdown button { padding: 5px 7px; }
+  .resource-breakdown button { padding: 5px 6px; }
+  .resource-breakdown { flex-wrap: wrap; gap: 2px; }
   .resource-heading-actions { grid-column: 2; gap: 6px; }
   .resource-heading-actions button { font-size: 12px; min-height: 36px; padding: 6px 10px; }
   .resource-heading-actions .secondary-button { height: 36px; width: 36px; padding: 0; }
@@ -339,12 +345,25 @@
   .resource-sort-field:nth-child(5) + .resource-filter-reset { grid-area: 1 / 4; }
 }
 @container results (max-width: 550px) {
-  .resource-list-filters { grid-template-columns: repeat(2, minmax(0, 1fr)); padding-block: 12px; gap: 7px; }
+  .resource-list-filters { grid-template-columns: repeat(2, minmax(0, 1fr)); padding-block: 10px; gap: 7px; }
+  .resource-list-filters .resource-filter-toggle {
+    display: inline-flex; grid-column: 2; grid-row: 1; width: fit-content; min-height: 38px;
+    justify-self: end; padding-inline: 10px; font-size: 13px;
+  }
+  .resource-list-filters:not(.expanded) > :is(label:not(.resource-search-field), .resource-filter-reset) { display: none; }
+  .resource-list-filters > .resource-search-field { grid-column: 1 / -1; grid-row: 1; margin-right: 98px; }
   .resource-list-filters .filter-label { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
-  .resource-list-filters:has(.resource-sort-field:nth-child(odd)) { grid-template-columns: repeat(4, minmax(0, 1fr)); }
-  .resource-list-filters:has(.resource-sort-field:nth-child(odd)) > label { grid-column: span 2; }
-  .resource-list-filters:has(.resource-sort-field:nth-child(odd)) > .resource-search-field { grid-column: 1 / 4; }
-  .resource-sort-field:nth-child(odd) + .resource-filter-reset { grid-area: 1 / 4; padding: 0 3px; }
+  .resource-list-filters .resource-filter-reset { padding-inline: 4px; }
+  .resource-select-controls { gap: 2px 6px; font-size: 11px; padding-block: 3px; }
+  .resource-select-controls .resource-select-action { font-size: inherit; }
+  #managementNodeRows tr[data-resource-id] { gap: 5px 6px; padding-block: 10px; }
+  #managementNodeRows tr[data-resource-id] td:first-child { min-height: 38px; }
+  #managementNodeRows tr[data-resource-id] td:last-child { top: 10px; }
+  #managementNodeRows td:nth-child(5) { top: 14px; }
+  #managementNodeRows td:has(.resource-bird-warning) { top: 7px; }
+  #managementNodeRows tr[data-resource-id] td:not(:last-child)::before { margin-bottom: 0; }
+  #managementNodeRows tr[data-resource-id] td:first-child small { margin-top: 0; }
+  #managementNodeRows td small, #managementNodeRows td code { overflow-wrap: anywhere; }
   .resource-selection-toolbar { gap: 4px 8px; padding-block: 8px; }
   .resource-select-action { padding-inline: 2px; }
   .resource-selection-toolbar .selection-count { flex: 1 1 auto; }
@@ -357,3 +376,9 @@
 @keyframes resource-appear { from { opacity: .38; transform: translateY(4px); } }
 @keyframes resource-loading { from { transform: translateX(-110%); } to { transform: translateX(320%); } }
 @keyframes resource-highlight { from { box-shadow: var(--focus-ring); } }
+
+.resource-view-name {
+  display: block; padding: 0; color: inherit; background: none; border: 0; text-align: left;
+  max-width: 100%; overflow-wrap: anywhere; font: inherit; cursor: pointer;
+}
+.resource-view-name:is(:hover, :focus-visible) strong { color: var(--accent-dark); text-decoration: underline; }

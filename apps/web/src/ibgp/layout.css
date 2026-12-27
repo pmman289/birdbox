@@ -132,3 +132,16 @@
   .ibgp-layout:not(.compare-endpoints) .ibgp-pair-jump { display: flex; width: 100%; }
   .ibgp-layout:not(.compare-endpoints) .ibgp-pair-jump button { flex: 1; white-space: normal; }
 }
+
+.pair-return { display: flex; gap: 8px; justify-content: space-between; align-items: center; z-index: 3;
+  background: var(--surface); padding: 6px 0; border-bottom: 1px solid var(--line); font-size: 13px; }
+.pair-return strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.pair-return button { flex-shrink: 0; min-height: 34px; }
+.ibgp-side-editor :is(input, textarea, button, select) { scroll-margin-block: 80px 24svh; }
+@media (max-width: 1099px) {
+  .pair-return { position: sticky; top: 0; }
+  .ibgp-side-editor :is(input, select, textarea):focus { scroll-margin-bottom: 35svh; }
+}
+@media (min-width: 1100px) {
+  .ibgp-layout:not(.compare-endpoints) .pair-return { position: sticky; top: -8px; }
+}

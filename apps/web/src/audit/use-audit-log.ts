@@ -3,10 +3,12 @@ import type { AuditPage } from "@birdbox/contracts/audit";
 import { api } from "../shared/api-client";
 import { auditPath, readPage, type AuditFilters } from "./audit-model";
 
-const empty: AuditFilters = { actor: "", outcome: "", search: "" };
+export const emptyAuditFilters: AuditFilters = {
+  actor: "", outcome: "", search: "", stage: "", objectId: "", nodeId: "", from: "", until: "",
+};
 
 export function useAuditLog(active: () => boolean) {
-  const filters = reactive<AuditFilters>({ ...empty });
+  const filters = reactive<AuditFilters>({ ...emptyAuditFilters });
   const history = shallowRef<string[]>([]);
   const page = shallowRef<AuditPage>();
   const pending = ref(false);
@@ -44,7 +46,7 @@ export function useAuditLog(active: () => boolean) {
 
   function search(): void { void fetchPage([]); }
   function reset(): void {
-    Object.assign(filters, empty);
+    Object.assign(filters, emptyAuditFilters);
     search();
   }
   function previous() {

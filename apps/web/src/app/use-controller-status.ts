@@ -160,7 +160,11 @@ export function useControllerStatus(
     if (snapshot.healthScope === "selected") {
       return { status: "", text: healthLoading.value ? "正在检查其他节点" : "仅当前节点" };
     }
-    return { status: data.status, text: `${data.onlineNodes}/${data.totalNodes} 节点在线 · ${data.normalSessions}/${data.activeSessions} 会话正常` };
+    const nodeSummary = `${data.onlineNodes}/${data.totalNodes} 节点在线`;
+    if (data.onlineNodes < data.totalNodes && (!data.nodeStatuses?.length || data.nodeStatuses.some(node => node.status === "error" && node.activeSessions))) {
+      return { status: data.status, text: nodeSummary + " · 部分会话未获取" };
+    }
+    return { status: data.status, text: `${nodeSummary} · ${data.normalSessions}/${data.activeSessions} 会话正常` };
   });
   function retry(): void {
     if (controllerError.value || recovery.value !== "idle") void check();

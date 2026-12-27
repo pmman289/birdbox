@@ -14,7 +14,7 @@ export interface MutationService {
   testNode(body: Record<string, unknown>, signal?: AbortSignal): Promise<MutationResult>;
   createNode(body: Record<string, unknown>): Promise<MutationResult>;
   updateNode(nodeId: string, body: Record<string, unknown>): Promise<MutationResult>;
-  deleteNode(nodeId: string, force: boolean, body?: Record<string, unknown>): Promise<MutationResult>;
+  deleteNode(nodeId: string, force: boolean, body?: Record<string, unknown>, requestId?: string): Promise<MutationResult>;
   createPeer(nodeId: string, body: Record<string, unknown>): Promise<MutationResult>;
   updatePeer(peerId: string, body: Record<string, unknown>): Promise<MutationResult>;
   deletePeer(peerId: string, body?: Record<string, unknown>): Promise<MutationResult>;

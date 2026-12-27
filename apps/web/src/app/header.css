@@ -170,3 +170,9 @@ html[data-theme="dark"] .app-header { background: #14192e; }
   .workspace-tab { flex-direction: row; }
   .workspace-tab .ui-icon { display: none; }
 }
+
+.state-nodes .state-issue {
+  padding: 7px 10px 10px 30px; color: var(--accent); font-size: 12px; justify-content: space-between;
+  min-height: 36px; border: 0; line-height: 1.45;
+}
+.state-issue span { color: var(--ink-soft); min-width: 0; max-width: 55%; }

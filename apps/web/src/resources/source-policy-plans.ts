@@ -65,6 +65,7 @@ export function verifiedRuleChanges(changes: SourcePolicyRuleChange[], id: strin
   const result = new Map<string, SourcePolicyRuleChange>();
   for (const item of changes) {
     if (!item || item.resourceId !== id || !expected.has(item.nodeId) || result.has(item.nodeId)
+      || (item.retainedCount !== undefined && (!Number.isSafeInteger(item.retainedCount) || item.retainedCount < 0))
       || item.management !== expected.get(item.nodeId) || !validRules(item.addRules) || !validRules(item.removeRules)) return null;
     result.set(item.nodeId, item);
   }

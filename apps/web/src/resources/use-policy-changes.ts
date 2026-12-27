@@ -45,7 +45,7 @@ export function usePolicyChanges({ review, onError, onSuccess, write }: ChangeOp
       if (!id) return;
       payload = { inventoryRevision };
     } else {
-      if (!candidate?.valid || candidate.inventoryRevision !== inventoryRevision) return;
+      if (!candidate?.valid || candidate.inventoryRevision !== inventoryRevision || review.removalBlocked.value) return;
       payload = { ...resource, mode: "apply", previewId: candidate.previewId, candidateHash: candidate.candidateHash, inventoryRevision };
     }
     const path = "/api/" + review.collection.value + (id ? "/" + encodeURIComponent(id) : "");

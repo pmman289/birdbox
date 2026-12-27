@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import ConfigDiff from "../shared/ConfigDiff.vue";
 import FormHeader from "../shared/FormHeader.vue";
 import { useTableCatalog } from "./table-catalog";
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from "vue";
@@ -79,10 +80,16 @@ const compatibleDefines = computed<CidrDefine[]>(() => (inventory.value?.defines
 const selectedDefine = computed(() => compatibleDefines.value.find((resource) => resource.id === draft.defineId) ?? null);
 const linked = useStaticDefineRoutes(() => selectedDefine.value);
 const {
-  entries: routeEntries, large: largeDefine, query: prefixSearch, page: prefixPage,
+  entries: routeEntries, matchingOnly, large: largeDefine, query: prefixSearch, page: prefixPage,
   pages: prefixPages, matching: matchingPrefixes, rows: generatedRoutes, overrides, action,
 } = linked;
 const actionCount = computed(() => Object.keys(overrides.value.routeActions).length);
+const defaultForwarding = computed(() => {
+  const value = action.value;
+  if (!value) return "blackhole（丢弃）";
+  const type = typeof value === "string" ? value : value.type;
+  return type === "blackhole" ? "blackhole（丢弃）" : type;
+});
 const filterCount = computed(() => Object.keys(overrides.value.routeFilters).length);
 const overrideLimit = computed(() => actionCount.value > MAX_STATIC_OVERRIDES || filterCount.value > MAX_STATIC_OVERRIDES);
 const routeTotal = computed(() => routeEntries.value.length + (draft.routes?.length ?? 0));
@@ -330,6 +337,14 @@ onBeforeUnmount(() => {
         <section class="protocol-section" aria-labelledby="staticRoutesTitle">
           <div class="protocol-section-title"><span>3</span><div><h3 id="staticRoutesTitle">配置路由</h3><p>直接添加或关联 Define，所有条目在此统一编辑。</p></div></div>
           <div class="field protocol-source-field"><label for="staticDefineId">关联 CIDR Define（可选）</label><select id="staticDefineId" v-model="draft.defineId"><option :value="null">不关联，仅直接添加路由</option><option v-for="resource in compatibleDefines" :key="resource.id" :value="resource.id">{{ resource.label }} · {{ resource.name }} · {{ resourceScopeShortLabel(resource, draft.nodeId) }}</option></select><p class="protocol-help">关联后自动生成网段，可与手动路由一起编辑。网段随 Define 更新，转发设置可逐条覆盖；不再需要的条目可单独停用。</p></div>
+          <div v-if="selectedDefine" class="static-define-coverage">
+            <p role="status">精确 {{ routeEntries.length }} 条 · 仅匹配 {{ matchingOnly.length }} 条 · 默认转发 {{ defaultForwarding }}</p>
+            <details v-if="matchingOnly.length">
+              <summary>查看未生成路由的 {{ matchingOnly.length }} 条规则</summary>
+              <p>带 +、− 或长度范围的条目仅参与过滤匹配，不生成 Static 路由。</p>
+              <pre tabindex="0">{{ matchingOnly.join('\n') }}</pre>
+            </details>
+          </div>
           <div v-if="largeDefine" class="static-define-pages">
             <div class="static-prefix-controls">
               <input v-model.trim="prefixSearch" type="search" aria-label="搜索关联的 CIDR" placeholder="按前缀搜索" @keydown.enter.prevent>
@@ -357,7 +372,7 @@ onBeforeUnmount(() => {
         <div class="field full-width"><label for="staticRaw">自定义 Static 指令</label><textarea id="staticRaw" v-model="draft.raw" class="compact-code-editor" spellcheck="false" placeholder="route 192.0.2.0/24 via 198.51.100.1;"></textarea></div>
         </details>
       <p v-if="previewError" role="alert" class="protocol-notice">{{ previewError }}</p>
-      <section v-if="serverPreview" id="staticServerPreview" class="protocol-preview"><h3>{{ serverPreview.valid ? '预检通过' : '预检未通过' }}</h3><p>受影响节点：{{ nodes.find(node => node.id === draft.nodeId)?.name }}。{{ draft.enabled ? '' : '当前为停用配置；已额外检查启用后的合法性。' }}</p><article v-for="item in serverPreview.configs" :key="item.nodeId"><pre>{{ item.validation.stdout }}{{ item.validation.stderr }}</pre><details open><summary>配置变更</summary><pre>{{ item.diff }}</pre></details><details><summary>服务端生成的完整配置</summary><pre>{{ item.config }}</pre></details></article></section>
+      <section v-if="serverPreview" id="staticServerPreview" class="protocol-preview"><h3>{{ serverPreview.valid ? '预检通过' : '预检未通过' }}</h3><p>受影响节点：{{ nodes.find(node => node.id === draft.nodeId)?.name }}。{{ draft.enabled ? '' : '当前为停用配置；已额外检查启用后的合法性。' }}</p><article v-for="item in serverPreview.configs" :key="item.nodeId"><pre>{{ item.validation.stdout }}{{ item.validation.stderr }}</pre><details open><summary>配置变更<span v-if="item.added != null && item.removed != null"> · +{{ item.added }} / −{{ item.removed }} 行</span></summary><ConfigDiff :config="item.config" :diff="item.diff || '该节点配置未变化'" /></details><details><summary>服务端生成的完整配置</summary><pre>{{ item.config }}</pre></details></article></section>
       </fieldset></div>
       <div class="dialog-actions form-footer protocol-editor-actions"><button v-if="editing" id="deleteStaticButton" class="text-danger-button" type="button" :disabled="pending || !!conflict" @click="remove">删除 Static</button><span class="protocol-save-hint">{{ pending ? '正在下发配置，请稍候' : serverPreview?.valid ? '预检通过 · 等待确认应用' : signature !== savedSignature ? '有未保存修改 · 请先预检' : editing ? '已保存 · 修改后需重新预检' : '新建资源 · 请先预检' }}</span><button class="secondary-button" type="button" data-close="staticDialog" :disabled="pending" @click.stop="close">取消</button><button v-if="serverPreview" class="secondary-button" type="button" :disabled="pending || previewPending || !!conflict || overrideLimit" @click="inspect">{{ previewPending ? "预检中…" : "重新预检" }}</button><button id="saveStaticButton" class="primary-button" type="button" @click="save" :disabled="pending || previewPending || !!conflict || overrideLimit">{{ pending ? "正在应用…" : previewPending ? "预检中…" : serverPreview?.valid ? "保存并应用" : "预检并查看变更" }}</button></div>
     </form>
@@ -367,6 +382,10 @@ onBeforeUnmount(() => {
 <style scoped>
 .static-define-pages { display: grid; gap: 6px; margin-block: 12px; font-size: 12px; color: var(--muted); }
 .static-define-pages p { margin: 0; }
+.static-define-coverage { margin-block: 10px; padding: 10px 12px; border-radius: 8px; background: var(--surface-soft); font-size: 12px; overflow-wrap: anywhere; }
+.static-define-coverage p { margin: 0; line-height: 1.7; }
+.static-define-coverage summary { cursor: pointer; padding-block: 6px; color: var(--accent); }
+.static-define-coverage pre { max-height: 140px; overflow: auto; }
 .static-prefix-controls { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
 .static-prefix-controls input { flex: 1 1 160px; min-width: 0; }
 .static-fields { display: grid; gap: 16px; border: 0; min-width: 0; margin: 0; padding: 0; }

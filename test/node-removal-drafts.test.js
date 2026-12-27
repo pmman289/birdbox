@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { NodeOnboardingService } from "../src/node-onboarding-service.js";
+import { retirementText } from "../packages/contracts/src/retirements.js";
 import { normalizeOspfDomain, toOspfDomainModel } from "../src/ospf.js";
 import { setupResourceApi } from "./helpers/resource-api.js";
 
@@ -33,6 +34,17 @@ async function setup(t) {
   return { ...h, service, revision };
 }
 
+test("OpenWrt Agent handoff includes the appliance checks and never records installation paths", async t => {
+  const h = await setup(t);
+  const prepared = await h.store.retirements.prepare({
+    id: "router_a", transport: "agent", deploymentMode: "include", mainConfigPath: "/etc/bird.conf",
+  }, false, "22222222-1111-4444-8888-000000000000");
+  const text = retirementText(prepared.value[0]);
+  assert.match(text, /OpenWrt/);
+  assert.match(text, /birdbox-agent/);
+  assert.doesNotMatch(text, /authorized_keys|\/etc\/bird.conf/);
+});
+
 for (const force of [false, true]) {
   test(`${force ? "forced" : "normal"} node removal trims both OSPF draft shapes in the inventory transaction`, async t => {
     const h = await setup(t);
@@ -47,6 +59,16 @@ for (const force of [false, true]) {
     assert.deepEqual(state.nodes.map(node => node.id), ["two"]);
     assert.equal(h.calls.length === 0, force);
     const commit = write.mock.calls.find(call => call.arguments[0] === "inventory");
+    assert.ok(commit.arguments.slice(3).some(change => change.key === "inventory_retirements"));
+    const [retired] = await h.store.retirements.list();
+    assert.equal(retired.nodeId, "one");
+    assert.equal(retired.managedConfig, force ? "manual" : "cleared");
+    assert.equal(retired.checkedAt, null);
+    assert.doesNotMatch(JSON.stringify(retired), /password|token|configPath|peer-old|198\.51/i);
+    await assert.rejects(h.store.retirements.confirm(retired.requestId, "two"), { code: "RETIREMENT_NOT_FOUND" });
+    const confirmed = await h.store.retirements.confirm(retired.requestId, "one");
+    assert.ok(confirmed.checkedAt);
+    assert.deepEqual(await h.store.retirements.confirm(retired.requestId, "one"), confirmed);
     assert.ok(commit.arguments.slice(3).some(change => change.key === draftsKey && change.expectedRevision === before.revision));
     assert.equal(after.revision, before.revision + 1);
     assert.deepEqual(after.value.other, before.value.other);
@@ -80,6 +102,7 @@ for (const existing of [false, true]) {
       await h.store.saveOspfDraft({ ...shared, name: "Concurrent" }, h.revision);
     });
     await assert.rejects(h.service.decommission("one", false), { code: "STATE_CONFLICT" });
+    assert.deepEqual(await h.store.retirements.list(), []);
     assert.equal((await h.store.read()).nodes.length, 2);
     assert.equal((await h.store.readOspfDraft(shared.id)).domain.name, "Concurrent");
     assert.equal((await h.deploymentService.readJournal()).active, null);

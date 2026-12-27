@@ -1,5 +1,5 @@
 import { isReviewRequest, REVIEW_REQUEST_HEADER } from "../../../../packages/contracts/src/review-request.js";
-import { AUDIT_OUTCOME_HEADER } from "../../../../packages/contracts/src/audit.js";
+import { AUDIT_OUTCOME_HEADER, PREVIEW_TRIGGER_HEADER } from "../../../../packages/contracts/src/audit.js";
 import { dispatchAuthRequired } from "./events";
 import { hasWriteReceipt, rotatesCredential } from "./write-receipts";
 import type { MutationWaitPresentation } from "./interaction-state";
@@ -171,6 +171,9 @@ export async function api<Response>(path: string, options: ApiRequestOptions = {
   const timeoutId = window.setTimeout(() => controller.abort(), timeoutMs ?? timeoutByKind[kind]);
   try {
     const requestHeaders = new Headers(headers);
+    if (kind === "preview" && pathname.endsWith("/preview") && !requestHeaders.has(PREVIEW_TRIGGER_HEADER)) {
+      requestHeaders.set(PREVIEW_TRIGGER_HEADER, "manual");
+    }
     const reviewId = isReviewRequest(method, pathname)
       ? Array.from(crypto.getRandomValues(new Uint8Array(16)), byte => byte.toString(16).padStart(2, "0")).join("")
       : null;

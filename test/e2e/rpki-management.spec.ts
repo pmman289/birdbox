@@ -74,3 +74,20 @@ test('RPKI editor and runtime remain usable at 375/390/430px with sticky actions
   await inspect(page);const size=await page.locator('#rpkiDialog').evaluate(el=>({overflow:el.scrollWidth-el.clientWidth,outerScroll:el.scrollTop,head:el.querySelector('header')!.getBoundingClientRect().top,foot:el.querySelector('footer')!.getBoundingClientRect().bottom,content:el.querySelector('.rpki-editor-content')!.clientHeight}));expect(size.overflow).toBe(0);expect(size.outerScroll).toBe(0);expect(size.head).toBeGreaterThanOrEqual(0);expect(size.foot).toBeLessThanOrEqual(844);expect(size.content).toBeGreaterThan(300);await expect(page.getByRole('button',{name:'确认应用',exact:true})).toBeInViewport();await page.locator('#rpkiRemote').fill(`192.0.2.${width===375?2:width===390?3:4}`);
  }
 });
+
+test("RTR alert persists alongside existing records until the connection and channels recover", async ({ page }) => {
+  await fixture(page);
+  await page.getByRole("button", { name: "查看 RPKI demo_rtr 运行态", exact: true }).click();
+  const dialog = page.locator("#rpkiRuntimeDialog");
+  await expect(dialog.locator(".protocol-runtime-card h3").first()).toContainText("RTR 连接异常");
+  await expect(dialog.locator(".protocol-runtime-section-title")).toContainText("可能保留旧记录");
+  await expect(dialog).toContainText("最后同步成功时间未知");
+  await expect(dialog).toContainText("203.0.113.0/24");
+  await page.route("**/api/rpki/*/runtime", route => route.fulfill({ json: { resourceId: "rpki_demo", nodes: [{
+    nodeId: "local", lastCheckedAt: new Date().toISOString(), protocols: [{ name: "demo_rtr", state: "up", rtrState: "Established",
+      channels: [{ family: "ipv4", table: "DEMO_ROA4", state: "UP", imported: 7 }], raw: "OK", error: null }],
+  }] } }));
+  await dialog.getByRole("button", { name: "刷新协议状态" }).click();
+  await expect(dialog.locator(".rtr-warning")).toHaveCount(0);
+  await expect(dialog).toContainText("Established");
+});

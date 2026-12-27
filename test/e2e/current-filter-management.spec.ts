@@ -203,7 +203,7 @@ test("缺少授权凭据的 eBGP 预检即使返回成功也不能进入确认",
     await route.abort();
   });
   await authenticate(page);
-  const apply = page.getByRole("button", { name: "应用会话变更" });
+  const apply = page.getByRole("button", { name: /^(应用会话变更|重新下发会话)$/ });
   await expect(apply).toBeEnabled();
   await apply.click();
   await expect(page.locator(".session-form-error")).toContainText("完整预检结果");

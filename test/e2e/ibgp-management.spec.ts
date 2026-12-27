@@ -18,7 +18,7 @@ async function fixture(page: Page, disconnectedMember = false, chain = false) {
   }
   const writes: any[] = [], previews: any[] = [], errors: string[] = [];
   let previousReview: Record<string, unknown> | undefined;
-  let incompleteReceipt = false;
+  let incompleteReceipt = false, sameConfig = false;
   page.on('pageerror', e => errors.push(e.message));
   await page.route('**/api/ibgp-domains**', async r => {
     const method = r.request().method(), url = r.request().url();
@@ -52,7 +52,7 @@ async function fixture(page: Page, disconnectedMember = false, chain = false) {
       }));
       const before: IbgpMember[] = b.id === saved?.id ? saved.members : [];
       const previousSessions: BgpSession[] = b.id === saved?.id ? sessions : [];
-      const affectedNodeIds = [...new Set([...previousSessions, ...normalized].map(session => session.nodeId))];
+      const affectedNodeIds = sameConfig ? [] : [...new Set([...previousSessions, ...normalized].map(session => session.nodeId))];
       const unchangedNodeIds = [...new Set([...before, ...domain.members].map(m => m.nodeId))]
         .filter(id => !affectedNodeIds.includes(id));
       const validation = { ok: true, stdout: '', stderr: '' };
@@ -90,6 +90,7 @@ async function fixture(page: Page, disconnectedMember = false, chain = false) {
   await page.locator('#authPassword').fill('playwright-admin-password'); if (await page.locator('#authTitle').textContent() === '设置管理密码') await page.locator('#authConfirmation').fill('playwright-admin-password');
   await page.locator('#authSubmitButton').click(); await expect(page.locator('#appMain')).toBeVisible(); await page.locator('#ibgpWorkspaceTab').click(); await expect(page.locator('#ibgpName')).toHaveValue('Core');
   return { writes, previews, errors,
+    sameConfig() { sameConfig = true; },
     replay() { failure = 'REPLAY'; },
     truncateReceipt() { incompleteReceipt = true; },
     onboardNode() {
@@ -112,10 +113,10 @@ const protocol = (page: Page, side = 0) => page.locator('.ibgp-side-editor').nth
 async function review(page: Page) {
   const button = page.getByRole('button', { name: /^保存域/ }).last(); await expect(button).toBeEnabled(); await button.click();
   await expect(page.getByRole('dialog', { name: '保存前预检', exact: true })).toBeVisible();
-  await expect(page.getByRole('button', { name: /^确认应用/ })).toBeEnabled();
+  await expect(page.getByRole('button', { name: /^(确认应用|重新下发|仅保存域信息)/ })).toBeEnabled();
 }
 async function apply(page: Page) {
-  await page.getByRole('button', { name: /^确认应用/ }).click();
+  await page.getByRole('button', { name: /^(确认应用|重新下发|仅保存域信息)/ }).click();
   await expect(page.getByRole('dialog', { name: '保存前预检', exact: true })).not.toBeVisible();
 }
 test('iBGP reviewed apply preserves independent endpoints and empty-domain create/remove flow', async ({ page }) => {
@@ -141,7 +142,7 @@ test('iBGP reviewed diff and dual-end editors fit 375/390/430px', async ({ page 
   const h = await fixture(page); await review(page);
  await expect(page.getByRole('button', { name: '移除连接', exact: true })).toBeVisible();
  await expect(page.locator('.ibgp-connection-selection-flow')).toHaveCount(0);
-  for (const width of [375, 390, 430]) { await page.setViewportSize({ width, height: 844 }); expect(await page.evaluate(() => document.documentElement.scrollWidth > document.documentElement.clientWidth)).toBe(false); await expect(page.getByRole('button', { name: /^确认应用/ })).toBeVisible(); }
+  for (const width of [375, 390, 430]) { await page.setViewportSize({ width, height: 844 }); expect(await page.evaluate(() => document.documentElement.scrollWidth > document.documentElement.clientWidth)).toBe(false); await expect(page.getByRole('button', { name: /^重新下发/ })).toBeVisible(); }
   expect(h.errors).toEqual([]);
 });
 
@@ -331,7 +332,7 @@ test("iBGP 真实预检允许空域，只使用两个端点明确填写的 IGP �
     const data = await response.json();
     expect(response.status(), data.error).toBe(200);
     expect(data.valid).toBe(true);
-    await expect(page.getByRole("button", { name: /^确认应用/ })).toBeEnabled();
+    await expect(page.getByRole("button", { name: data.affectedNodeIds.length ? /^确认应用/ : /^仅保存域信息/ })).toBeEnabled();
     await page.getByRole("dialog", { name: "保存前预检" }).getByRole("button", { name: "取消", exact: true }).click();
     return data;
   }
@@ -595,4 +596,67 @@ test('iBGP 冲突按已保存成员核对，忽略新增候选节点', async ({ 
   expect(h.previews.at(-1).members).toHaveLength(2);
   expect(h.writes).toHaveLength(0);
   expect(h.errors).toEqual([]);
+});
+
+test("iBGP 同屏对照端口与导出策略，定位两端、返回和还原原值均不误报", async ({ page }, info) => {
+  const h = await fixture(page);
+  await page.setViewportSize({ width: 390, height: 844 });
+  const summary = page.locator(".ibgp-pair-workspace .pair-compare");
+  const controls = page.getByRole("button", { name: /^保存域/ }).last();
+  await protocol(page).fill("draft_then_restore");
+  await expect(controls).toHaveAccessibleName(/有未保存修改/);
+  await protocol(page).fill("core_0");
+  await expect(controls).toHaveAccessibleName("保存域");
+  const ports = summary.getByRole("button", { name: /本地端口/ });
+  await ports.nth(1).click();
+  const bPort = page.locator(".ibgp-side-editor").nth(1).locator('input[id$="-port"]').first();
+  await expect(bPort).toBeFocused();
+  await bPort.fill("2179");
+  await page.setViewportSize({ width: 390, height: 376 });
+  await expect(bPort).toBeFocused();
+  await expect(bPort).toBeInViewport({ ratio: 1 });
+  await expect.poll(() => bPort.evaluate(field => {
+    const box = field.getBoundingClientRect();
+    const heading = document.querySelector(".pair-return")!.getBoundingClientRect();
+    return box.top > heading.bottom && box.bottom < innerHeight - 40;
+  })).toBe(true);
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.getByRole("button", { name: "返回双端摘要" }).click();
+  await expect(ports.nth(1)).toBeFocused();
+  const exports = summary.getByRole("button", { name: /IPv4 导出/ });
+  await exports.nth(0).click();
+  const aExport = page.locator('.ibgp-side-editor').first().locator('[data-family=ipv4] [data-direction=export] select[id$="-formAction"]');
+  await expect(aExport).toBeFocused();
+  await aExport.selectOption("all");
+  await page.getByRole("button", { name: "返回双端摘要" }).click();
+  await summary.getByRole("button", { name: "仅看不同" }).click();
+  await expect(summary).toContainText("2179");
+  await expect(summary).toContainText("发布全部");
+  await expect(summary).toContainText("禁止发布");
+  await expect(summary).not.toContainText("RR Client");
+  await expect(ports.first()).toBeInViewport({ ratio: 1 });
+  await expect(exports.nth(1)).toBeInViewport({ ratio: 1 });
+  await summary.screenshot({ path: info.outputPath("pair-compare.png"), animations: "disabled" });
+  await review(page);
+  const reviewed = page.locator(".ibgp-review-dialog .pair-compare");
+  await expect(reviewed).toContainText("2179");
+  await expect(reviewed).toContainText("RR Client");
+  await expect(reviewed).toContainText("发布全部");
+  expect(h.writes).toHaveLength(0);
+  expect(h.errors).toEqual([]);
+});
+
+test("iBGP 未修改表单与零节点范围时不重复保存，改名后仅保存域信息", async ({ page }) => {
+  const h = await fixture(page);
+  h.sameConfig();
+  const modal = page.getByRole("dialog", { name: "保存前预检" });
+  await page.getByRole("button", { name: /^保存域/ }).last().click();
+  await expect(modal.getByRole("button", { name: "无变更" })).toBeDisabled();
+  await modal.getByRole("button", { name: "取消", exact: true }).click();
+  expect(h.writes).toHaveLength(0);
+  await page.locator("#ibgpName").fill("Updated Core");
+  await review(page);
+  await expect(modal.getByRole("button", { name: "仅保存域信息" })).toBeEnabled();
+  await expect(modal).toContainText("不会向节点下发");
+  expect(h.writes).toHaveLength(0);
 });

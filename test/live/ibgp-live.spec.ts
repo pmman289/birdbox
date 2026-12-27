@@ -41,19 +41,23 @@ test("iBGP real HTTP topology → independent endpoints → readonly preview →
 
   const preview = page.getByRole("dialog", { name: "保存前预检", exact: true });
   const save = page.getByRole("button", { name: /^保存域/ }).last();
-  const reviewAndApply = async () => {
+  const reviewAndApply = async (action: "确认应用 · 2 个节点" | "仅保存域信息") => {
     const before = await read();
     await expect(save).toBeEnabled();
     await save.click();
     await expect(preview).toBeVisible();
-    const confirm = preview.getByRole("button", { name: /^确认应用/ });
+    const confirm = preview.getByRole("button", { name: action, exact: true });
     await expect(confirm).toBeEnabled();
+    if (action === "仅保存域信息") {
+      await expect(preview).toContainText("不会向节点下发");
+      await expect(preview).toContainText("受影响节点 0");
+    }
     expect((await read()).inventory).toEqual(before.inventory);
     await confirm.click();
     await expect(preview).not.toBeVisible();
     await expect(save).toBeVisible();
   };
-  await reviewAndApply();
+  await reviewAndApply("确认应用 · 2 个节点");
   const stored = await read();
   const domain = stored.domains.find(item => item.name === name);
   if (!domain) throw new Error("iBGP 域未保存");
@@ -64,13 +68,13 @@ test("iBGP real HTTP topology → independent endpoints → readonly preview →
   ]);
   await expect(left.getByLabel("协议名称")).toHaveValue(leftName);
   await page.locator("label.compact-toggle").filter({ hasText: "启用当前连接" }).click();
-  await reviewAndApply();
+  await reviewAndApply("确认应用 · 2 个节点");
   expect(sessions(await read()).map(item => item.enabled)).toEqual([false, false]);
 
   await page.getByRole("button", { name: "移除连接", exact: true }).click();
   await page.getByRole("button", { name: "从域移除 Core Router A" }).click();
   await expect(page.getByRole("button", { name: "恢复成员 Core Router A" })).toBeVisible();
-  await reviewAndApply();
+  await reviewAndApply("仅保存域信息");
   const isolated = await read();
   expect(isolated.inventory.ibgpDomains.find(item => item.id === domain.id)?.members.map(member => member.nodeId)).toEqual(["core_b"]);
   expect(sessions(isolated)).toEqual([]);

@@ -4,6 +4,7 @@ import type {
   AddressFamily,
   BgpChannel,
   BgpOptions,
+  BgpSession,
   ChannelPolicy,
   Inventory,
   Peer,
@@ -187,11 +188,20 @@ export function channelRequiresExtendedNextHop(peer: Peer, family: AddressFamily
   return peer.address.includes(":") && family === "ipv4";
 }
 
-export function toSessionMutationRequest(draft: SessionDraft, peer: Peer): SessionMutationRequest {
+export function toSessionMutationRequest(draft: SessionDraft, peer: Peer, saved?: BgpSession | null): SessionMutationRequest {
   if (draft.localAsn === null || !Number.isSafeInteger(draft.localAsn)) throw new Error("本地 ASN 不能为空");
   if (draft.localPort === null || !Number.isSafeInteger(draft.localPort)) throw new Error("本地端口不能为空");
   const payload = cloneReactive(draft) as SessionMutationRequest;
   for (const family of ["ipv4", "ipv6"] as const) {
+    // The editor always exposes a movable form step. Preserve the original
+    // short form on submit when no function was added and the action is intact.
+    for (const key of ["importPolicy", "exportPolicy"] as const) {
+      const previous = saved?.channels[family][key], policy = payload.channels[family][key];
+      if (previous?.mode === "form" && policy.mode === "combined" && policy.steps.length === 1 &&
+          policy.steps[0]?.type === "form" && policy.formAction === previous.formAction) {
+        payload.channels[family][key] = cloneReactive(previous);
+      }
+    }
     if (payload.channels[family].enabled && channelRequiresExtendedNextHop(peer, family)) {
       payload.channels[family].extendedNextHop = true;
     }

@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import ConfigDiff from "../shared/ConfigDiff.vue";
 import FormHeader from "../shared/FormHeader.vue";
 import { useTableCatalog } from "./table-catalog";
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from "vue";
@@ -40,6 +41,12 @@ function rememberScope(resource?: PipeProtocol | null) {
 const body = (): Omit<PipeProtocol, "id"> => ({ ...(JSON.parse(JSON.stringify(draft)) as Omit<PipeProtocol, "id">), nodeIds: scopeAll.value ? null : [...draft.nodeIds ?? []] });
 const signature = computed(() => JSON.stringify([draft, scopeAll.value]));
 let savedSignature = "", generation = 0, controller: AbortController | null = null;
+const sameConfig = (item: PipePreviewResponse["configs"][number]) => item.added === 0 && item.removed === 0
+  || !item.diff || item.diff === "无配置变化";
+const inventoryOnly = computed(() => preview.value?.valid && preview.value.configs.every(sameConfig));
+const unchanged = computed(() => inventoryOnly.value && (preview.value?.resourceChanged === false ||
+  (preview.value?.resourceChanged == null && !!editingId.value && signature.value === savedSignature)));
+const saveLabel = computed(() => unchanged.value ? "无待保存变更" : inventoryOnly.value ? "仅保存 Pipe 信息" : "保存并应用");
 function invalidate() { generation++; controller?.abort(); controller = null; previewPending.value = false; preview.value = null; }
 watch(scopeAll, value => { if (!value && draft.nodeIds === null) draft.nodeIds = []; });
 watch(signature, invalidate, { flush: "sync" });
@@ -102,7 +109,8 @@ async function mutate(remove = false) {
   try { if (!remove) validate(); } catch (e) { error.value = (e as Error).message; return; }
   if (remove && !window.confirm(`删除此 Pipe 并应用到已保存范围内的 ${savedIds.value.length} 个节点？最后一个管理引用删除后，相关表声明也会移除。`)) return;
   const reviewed = preview.value;
-  if (!remove && !reviewed?.valid) return;
+  if (!remove && (!reviewed?.valid || unchanged.value)) return;
+  const onlyInfo = inventoryOnly.value;
   const payload = remove || !reviewed
     ? { inventoryRevision: revision.value }
     : { ...reviewed.resource, mode: "apply", previewId: reviewed.previewId, candidateHash: reviewed.candidateHash, inventoryRevision: reviewed.inventoryRevision };
@@ -114,7 +122,7 @@ async function mutate(remove = false) {
       method: remove ? "DELETE" : editingId.value ? "PUT" : "POST", body: JSON.stringify(payload),
     });
     savedSignature = signature.value; clearTables(); dialog.value?.close();
-    dispatchToast(remove ? "Pipe 已删除并应用" : "Pipe 已保存并应用", "success");
+    dispatchToast(remove ? "Pipe 已删除并应用" : onlyInfo ? "Pipe 信息已保存，节点无需更新" : "Pipe 已保存并应用", "success");
     try { await loadDashboard(dashboard.value?.node?.id ?? null, dashboard.value?.selectedPeer?.id ?? null); }
     catch { dispatchToast("操作已成功，请刷新资源列表", "error"); }
   } catch (e) {
@@ -161,15 +169,15 @@ const summary = (p: ChannelPolicy) => p.mode === "custom" ? "自定义 Filter" :
         </fieldset>
         <p v-if="error" role="alert" class="protocol-notice protocol-error">{{ error }}</p>
         <section v-if="preview" id="pipePreview" class="protocol-preview" aria-live="polite">
-          <h3>{{ preview.valid ? '预检通过 · 请核对变更后保存' : '预检未通过 · 请修正后重试' }}</h3>
+          <h3>{{ !preview.valid ? '预检未通过 · 请修正后重试' : unchanged ? '预检通过 · 表单和配置均未变化' : inventoryOnly ? '预检通过 · 仅保存 Pipe 信息，节点无需更新' : '预检通过 · 请核对变更后保存' }}</h3>
           <article v-for="item in preview.configs" :key="item.nodeId">
             <h4>
               {{ nodes.find(node => node.id === item.nodeId)?.name ?? item.nodeId }} ·
-              {{ !targetIds.includes(item.nodeId) ? '移除原配置' : savedIds.includes(item.nodeId) ? '更新' : '新增' }} ·
+              {{ sameConfig(item) ? '不更新' : !targetIds.includes(item.nodeId) ? '移除原配置' : savedIds.includes(item.nodeId) ? '更新' : '新增' }} ·
               {{ item.validation.ok ? '通过' : '失败' }}
             </h4>
             <p v-if="!item.validation.ok" role="alert" class="protocol-error">{{ item.validation.stderr || item.validation.stdout }}</p>
-            <details open><summary>配置差异</summary><pre>{{ item.diff || '该节点配置未变化' }}</pre></details>
+            <details open><summary>配置差异<span v-if="item.added != null && item.removed != null"> · +{{ item.added }} / −{{ item.removed }} 行</span></summary><ConfigDiff :config="item.config" :diff="item.diff || '该节点配置未变化'" /></details>
             <details><summary>完整候选配置</summary><pre>{{ item.config }}</pre></details>
             <details v-if="item.validation.stdout || item.validation.stderr">
               <summary>预检输出</summary><pre>{{ item.validation.stdout }}{{ item.validation.stderr }}</pre>
@@ -180,13 +188,13 @@ const summary = (p: ChannelPolicy) => p.mode === "custom" ? "自定义 Filter" :
       <footer class="dialog-actions form-footer pipe-actions protocol-editor-actions">
         <button v-if="editingId" type="button" class="text-danger-button" :disabled="pending || !!conflict" @click="mutate(true)">删除 Pipe</button>
         <span class="protocol-save-hint">
-          {{ pending ? '正在下发配置，请稍候' : `影响 ${impact.length} 个节点 · ${preview?.valid ? '请核对配置差异' : '请先预检'}` }}
+          {{ pending ? '正在保存，请稍候' : inventoryOnly ? '无需下发或重载 BIRD' : `影响 ${impact.length} 个节点 · ${preview?.valid ? '请核对配置差异' : '请先预检'}` }}
         </span>
         <button type="button" class="secondary-button" :disabled="pending" @click="close">取消</button>
         <button type="submit" :class="preview?.valid ? 'secondary-button' : 'primary-button'"
           :disabled="pending || previewPending || !!conflict">{{ previewPending ? '预检中…' : preview?.valid ? '重新预检' : '预检配置' }}</button>
-        <button type="button" class="primary-button" :disabled="!preview?.valid || pending || previewPending || !!conflict"
-          @click="mutate()">{{ pending ? '正在应用…' : '保存并应用' }}</button>
+        <button type="button" class="primary-button" :disabled="unchanged || !preview?.valid || pending || previewPending || !!conflict"
+          @click="mutate()">{{ pending ? '正在保存…' : saveLabel }}</button>
       </footer>
     </form>
   </dialog>

@@ -10,6 +10,7 @@ import { importInventoryFile, importSeedInventory } from "./legacy-inventory.js"
 import { logger } from "./logger.js";
 import { replaceAndConfirm, sameStoredValue } from "./state-confirmation.js";
 import { SourcePolicyTasks } from "./source-policy-tasks.js";
+import { RetirementHistory } from "./retirement-history.js";
 
 const INVENTORY_STATE_KEY = "inventory";
 const NORMALIZATION_RETRIES = 3;
@@ -54,6 +55,7 @@ type Layouts = Record<string, Layout>;
 
 export class InventoryStore {
   readonly sourcePolicyTasks: SourcePolicyTasks;
+  readonly retirements: RetirementHistory;
   private readonly database: StateDatabase;
   private readonly stateKey: string;
   private readonly inventoryPath: string;
@@ -64,6 +66,7 @@ export class InventoryStore {
 
   constructor({ database, dataDir, nodesPath, legacySessionPath, stateKey = INVENTORY_STATE_KEY }: InventoryStoreOptions) {
     this.sourcePolicyTasks = new SourcePolicyTasks(database, stateKey);
+    this.retirements = new RetirementHistory(database, stateKey);
     this.database = database;
     this.stateKey = stateKey;
     this.inventoryPath = path.join(dataDir, "inventory.json");

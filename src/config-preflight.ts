@@ -165,7 +165,7 @@ export function createConfigPreflight({ store, deploymentService }: PreflightCon
 }
 
 export function resourcePreview({ nodeId, config, changes, validation, checked }: ConfigPreview) {
-  return { nodeId, config, diff: changes.unified, validation, checked };
+  return { nodeId, config, diff: changes.unified, added: changes.added, removed: changes.removed, validation, checked };
 }
 
 /** A missing, duplicated or out-of-scope response cannot approve a change. */

@@ -40,10 +40,12 @@ export function summarizeNodeHealth(
   const protocols = new Map(runtime?.protocols.map(protocol => [protocol.name, protocol]));
   let activeSessions = 0;
   let normalSessions = 0;
+  const abnormalSessionIds: string[] = [];
   for (const session of sessions) {
     if (session.enabled === false) continue;
     activeSessions++;
     if (online && sessionEstablished(session, protocols.get(session.protocolName))) normalSessions++;
+    else if (online) abnormalSessionIds.push(session.id);
   }
   return {
     nodeId: node.id,
@@ -53,7 +55,7 @@ export function summarizeNodeHealth(
     bird2: runtime?.bird2 === true,
     version: runtime?.version ?? null,
     error: runtime?.error ?? (online ? null : "节点不可达或 BIRD 未运行"),
-    activeSessions, normalSessions,
+    activeSessions, normalSessions, ...(online ? { abnormalSessionIds } : {}),
   };
 }
 

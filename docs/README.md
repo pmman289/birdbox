@@ -25,6 +25,7 @@
 | 找到模块、状态所有者和故障恢复入口 | [开发架构](architecture.md) · [开发规范和验证步骤](development.md) |
 | 理解配置生成、节点通信及任务投递 | [从库存生成 BIRD 配置](bird-domain.md) · [Agent 通信与故障恢复](agent-protocol.md) |
 | 复核启动速度、配置生成和分页性能 | [性能对比说明](performance.md) |
+| 按两轮评测复查控制台与实际操作场景 | [体验和场景回归表](ux-regression.md) |
 | 设计回归、故障注入和现场演练 | [全流程测试计划](full-flow-test-plan.md) · [OSPF 用例](ospf-test-plan.md) · [Kernel 导出策略测试](kernel-export-policy-test-plan.md) |
 
 目录内带日期的评审、重设计文档及 `*-verification.md` 记录对应版本的测试条件和观察结果。判断某个构建能否上线时，请对照该提交的实际验证记录，逐项核实仍需真实 MySQL、BIRD、容器或设备参与的检查。

@@ -84,3 +84,44 @@ test("a path ending on hop 16 is complete, a longer path never requests hop 17",
     else assert.match(path.error, /超过 16 跳/);
   }
 });
+
+test("an empty successful lookup is distinct from a transport failure, and special actions end the path", async () => {
+  const { routeOutcome, routeSource, routeAddress, diagnosisTarget } = await import("../apps/web/src/shared/route-evidence.ts");
+  const empty = await query(async id => ({ ...response(id), reachable: false, status: "no_match", routes: [], table: "master6" }));
+  assert.match(empty.notice, /master6 没有匹配路由/);
+  assert.equal(empty.error, "");
+  const failed = await query(async () => { throw Error("offline"); });
+  assert.equal(failed.retryable, true);
+  const malformed = await query(async id => ({ ...response(id), status: "unparsed", error: "未能解析", routes: [] }));
+  assert.match(malformed.error, /未能解析/);
+  assert.ok(!malformed.retryable);
+  assert.deepEqual(malformed.steps, []);
+  for (const [kind, text] of [["blackhole", /命中丢弃路由/], ["prohibit", /禁止访问/], ["unreachable", /不可达路由/]]) {
+    const lookup = await query(async id => ({
+      ...response(id), routes: [{ ...response(id).routes[0], summary: kind + " [east_origin 12:00] * (200)" }],
+    }));
+    assert.equal(lookup.steps.length, 1);
+    assert.match(routeOutcome(lookup.steps[0].route), text);
+    assert.equal(routeSource(lookup.steps[0].route), "east_origin");
+  }
+  assert.equal(routeAddress("192.0.2.256"), null);
+  assert.equal(routeAddress("2001:db8:::1"), null);
+  assert.equal(routeAddress("fe80::1%eth1").family, "ipv6");
+  assert.equal(diagnosisTarget("192.0.2.0/33"), null);
+  assert.equal(diagnosisTarget("2001:0db8::/32").prefix, "2001:db8::/32");
+});
+
+test("prefix diagnosis compares network bits and BIRD length ranges in the entered family", async () => {
+  const { diagnosisTarget, prefixMembership } = await import("../packages/contracts/src/prefix-lookup.ts");
+  assert.deepEqual(diagnosisTarget("192.0.2.77/24"), { family: "ipv4", address: "192.0.2.0", prefix: "192.0.2.0/24" });
+  assert.equal(diagnosisTarget("2001:0db8:abcd:ffff::1/53").prefix, "2001:db8:abcd:f800::/53");
+  assert.equal(diagnosisTarget("fe80::1%eth0/64"), null);
+  for (const [prefix, rule, status] of [
+    ["192.0.2.0/24", "192.0.2.0/24", "match"], ["192.0.2.0/25", "192.0.2.0/24", "miss"],
+    ["192.0.2.128/25", "192.0.2.0/24{25,28}", "match"], ["192.0.2.240/29", "192.0.2.0/24{25,28}", "miss"],
+    ["192.0.2.0/24", "192.0.2.0/24{25,28}", "miss"], ["0.0.0.0/0", "192.0.2.0/24-", "match"],
+    ["192.0.3.0/24", "192.0.2.0/24+", "miss"], ["2001:db8::/32", "2001:0db8::/32", "match"],
+    ["2001:db8:10::/48", "2001:db8::/32+", "match"], ["2001:db8:10::/48", "2001:db8::/32-", "miss"],
+    ["2001:db8::1/128", "::/0+", "match"], ["192.0.2.0/24", "invalid", "unknown"],
+  ]) assert.equal(prefixMembership(prefix, [rule]).status, status, prefix + " " + rule);
+});

@@ -83,3 +83,37 @@ test("creates a plain mutation payload from deeply reactive policy arrays", () =
   ]);
   assert.doesNotThrow(() => structuredClone(payload));
 });
+
+test("port-only edits keep legacy short policies and do not warn about exports", async () => {
+  const { sessionChanges } = await import("../apps/web/src/sessions/session-changes.ts");
+  const value = inventory();
+  const peer = { ...value.peers[0], address: "192.0.2.3" };
+  const dashboard = { inventory: value, node: value.nodes[0], selectedPeer: peer };
+  const session = { ...createSessionDraft(dashboard), localAsn: 64512, id: "existing" };
+  session.channels.ipv4.importPolicy = { ...session.channels.ipv4.importPolicy, mode: "form", steps: [] };
+  peer.session = session;
+  const draft = createSessionDraft(dashboard);
+  draft.localPort = 2179;
+  const next = toSessionMutationRequest(draft, peer, session);
+  assert.equal(next.channels.ipv4.importPolicy.mode, "form");
+  const changes = sessionChanges(session, next, value);
+  assert.deepEqual(changes.rows, [{ field: "本地端口", previous: "179", next: "2179" }]);
+  assert.deepEqual(changes.broader, []);
+  assert.deepEqual(changes.checkScope, []);
+  next.channels.ipv6.exportPolicy.formAction = "cidr";
+  next.channels.ipv6.exportDefineId = "branch6";
+  assert.deepEqual(sessionChanges(session, next, value).checkScope, ["IPv6"]);
+  next.channels.ipv6.exportPolicy.formAction = "all";
+  next.channels.ipv6.exportDefineId = null;
+  assert.deepEqual(sessionChanges(session, next, value).broader, ["IPv6"]);
+  const restricted = structuredClone(next);
+  restricted.channels.ipv6.exportPolicy = {
+    ...next.channels.ipv6.exportPolicy, mode: "combined",
+    steps: [{ type: "function", functionId: "deny_invalid", action: "reject" }, { type: "form" }],
+  };
+  const removed = sessionChanges(restricted, next, value);
+  assert.deepEqual(removed.broader, ["IPv6"]);
+  assert.match(removed.rows[0].previous, /1. deny_invalid \/ 拒绝，2. 发布全部/);
+  next.enabled = false;
+  assert.deepEqual(sessionChanges(session, next, value).broader, []);
+});

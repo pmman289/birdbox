@@ -1,11 +1,12 @@
 <script setup lang="ts">
-import { nextTick, onBeforeUnmount, onMounted, ref } from "vue";
+import { computed, nextTick, onBeforeUnmount, onMounted, ref } from "vue";
+import { refreshOtherNodeHealth, useDashboardStore } from "../dashboard/dashboard-store";
 import type { NodeHealthSummary } from "@birdbox/contracts/api";
 import ThemeToggle from "../shared/ThemeToggle.vue";
 import UiIcon from "../shared/UiIcon.vue";
 import { workspaces, type Workspace } from "./navigation";
 
-defineProps<{
+const props = defineProps<{
   theme: "light" | "dark";
   active: Workspace;
   loading: boolean;
@@ -18,6 +19,7 @@ const emit = defineEmits<{
   select: [workspace: Workspace];
   jump: [];
   node: [id: string];
+  inspect: [nodeId: string, sessionId?: string];
   refresh: [];
   settings: [];
   logout: [];
@@ -25,6 +27,18 @@ const emit = defineEmits<{
 const tabs = ref<HTMLElement>();
 const state = ref<HTMLElement>();
 const expanded = ref(false);
+const { dashboard, healthLoading, inventoryChanged } = useDashboardStore();
+const issues = computed(() => {
+  const sessions = new Map(dashboard.value?.inventory.sessions.map(session => [session.id, session]));
+  return new Map(props.nodes?.map(node => {
+    const ids = Array.isArray(node.abnormalSessionIds) ? [...new Set(node.abnormalSessionIds)] : [];
+    const failed = ids.flatMap(id => {
+      const session = sessions.get(id);
+      return session && session.nodeId === node.nodeId && session.enabled ? [session] : [];
+    });
+    return [node.nodeId, failed.length === node.activeSessions - node.normalSessions ? failed : []];
+  }));
+});
 const version = __BIRDBOX_VERSION__;
 const statusButton = ref<HTMLButtonElement>();
 const shortcut = /Mac|iPhone|iPad/.test(navigator.platform) ? "⌘ K" : "Ctrl K";
@@ -66,7 +80,8 @@ function closeStatus() {
 
 function healthDetail(node: NodeHealthSummary) {
   if (node.status === "error") return node.error || (!node.reachable ? "节点不可达" : "BIRD 未运行");
-  if (node.status === "warning") return `在线 · ${node.activeSessions - node.normalSessions} 个会话异常`;
+  if (node.status === "warning") return Number.isInteger(node.activeSessions - node.normalSessions) && node.activeSessions > node.normalSessions
+    ? `在线 · ${node.activeSessions - node.normalSessions} 个会话异常` : "会话状态待核对";
   return node.version ? "在线 · " + node.version : "在线";
 }
 
@@ -122,13 +137,28 @@ onBeforeUnmount(() => {
             <p v-if="warning" class="state-warning">{{ warning }}</p>
             <p v-if="nodes?.length" class="state-scope">统计包含 eBGP 和 iBGP。选择节点可查看 eBGP 会话。</p>
             <div v-if="nodes?.length" class="state-nodes">
-              <button v-for="entry in nodes" :key="entry.nodeId" type="button" :class="entry.status"
+              <template v-for="entry in nodes" :key="entry.nodeId">
+              <button type="button" :class="entry.status"
                 :disabled="loading" @click="closeStatus(); emit('node', entry.nodeId)">
                 <i aria-hidden="true"></i>
                 <span>{{ entry.name }}<small>{{ healthDetail(entry) }}</small></span>
-                <span v-if="entry.activeSessions" class="state-ratio">{{ entry.normalSessions }}/{{ entry.activeSessions }} 会话</span>
+                <span v-if="entry.activeSessions && Number.isInteger(entry.normalSessions) && entry.status !== 'error'" class="state-ratio">{{ entry.normalSessions }}/{{ entry.activeSessions }} 会话</span>
+                <span v-else-if="entry.status === 'error' || !Number.isInteger(entry.normalSessions)" class="state-ratio">会话未获取</span>
                 <UiIcon name="next" :size="15" />
               </button>
+              <button v-for="session in issues.get(entry.nodeId)" :key="session.id" type="button"
+                class="state-issue" @click="closeStatus(); emit('inspect', entry.nodeId, session.id)">
+                <span>{{ session.protocolName }}</span>
+                {{ session.managedBy || session.sessionType === "ibgp" ? "查看 iBGP 双端" : "查看 eBGP 会话" }}
+              </button>
+              <button v-if="entry.status === 'warning' && !issues.get(entry.nodeId)?.length" class="state-issue"
+                type="button" @click="closeStatus(); emit('inspect', entry.nodeId)">展开异常分布 · {{ entry.name }}</button>
+              </template>
+            </div>
+            <div v-else-if="dashboard?.inventory.nodes.length" class="state-summary-only">
+              <p>逐节点状态未获取，请刷新核对。</p>
+              <button class="secondary-button" type="button" :disabled="loading || healthLoading || inventoryChanged"
+                @click="refreshOtherNodeHealth(true)">{{ healthLoading ? '正在读取节点状态…' : '展开异常分布' }}</button>
             </div>
           </div>
         </div>

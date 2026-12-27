@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef } from "vue";
 import { useDashboardStore } from "../dashboard/dashboard-store";
+import { diagnosisTarget } from "../shared/route-evidence";
 import UiIcon from "../shared/UiIcon.vue";
 import { findDestinations, jumpItems, type Destination, type JumpItem } from "./navigation";
 
@@ -12,6 +13,7 @@ const query = ref("");
 const selected = ref(0);
 const items = shallowRef<JumpItem[]>([]);
 const matches = computed(() => findDestinations(items.value, query.value));
+const address = computed(() => diagnosisTarget(query.value));
 const visible = computed(() => matches.value.slice(0, 60));
 
 async function open() {
@@ -26,8 +28,14 @@ async function open() {
 
 function navigate(item?: JumpItem) {
   if (!item) return;
+  const target = item.target;
+  go(target.kind === "resource" && target.resourceId && target.id === "statics" && address.value
+    ? { ...target, keyword: query.value.trim() } : target);
+}
+
+function go(target: Destination) {
   dialog.value?.close();
-  emit("navigate", item.target);
+  emit("navigate", target);
 }
 
 function highlight(index: number) {
@@ -67,7 +75,7 @@ defineExpose({ open });
     @click.self="dialog?.close()" @close="items = []">
     <div class="jump-search">
       <UiIcon name="search" :size="21" />
-      <input ref="input" v-model="query" autocomplete="off" autofocus placeholder="搜索工作区、资源类型、节点或 Peer"
+      <input ref="input" v-model="query" autocomplete="off" autofocus placeholder="搜索工作区、资源名称、前缀、节点或 Peer"
         role="combobox" aria-label="搜索跳转目标" aria-autocomplete="list" aria-controls="jumpResults"
         :aria-expanded="true" :aria-activedescendant="visible.length ? 'jump-' + selected : undefined"
         @input="highlight(0)" @keydown="handleKey">
@@ -82,7 +90,14 @@ defineExpose({ open });
         <UiIcon name="enter" :size="16" />
       </div>
     </div>
-    <div v-if="!visible.length" class="jump-empty" role="status">没有匹配项，试试节点名、IP 地址或 ASN。</div>
+    <div v-if="!visible.length" class="jump-empty" role="status">没有匹配项，试试资源名称、前缀或 ASN。</div>
+    <div v-if="query.trim() && (!visible.length || address)" class="jump-actions">
+      <button class="secondary-button" type="button" @click="go({ kind: 'resource', id: 'statics', keyword: query.trim() })">
+        在 Static 中搜索原词
+      </button>
+      <button v-if="dashboard?.node && address" class="secondary-button" type="button"
+        @click="go({ kind: 'route', address: address.address })">查询目标 IP · {{ address.address }}</button>
+    </div>
     <div class="jump-hints">
       <span v-if="matches.length > visible.length">仅显示前 {{ visible.length }} 项，请缩小搜索范围</span>
       <span v-else>快速跳转</span>
@@ -92,7 +107,9 @@ defineExpose({ open });
 </template>
 
 <style scoped>
-.quick-jump { width: min(570px, calc(100vw - 24px)); margin: min(14svh, 140px) auto auto; overflow: hidden; }
+.jump-actions { display: flex; flex-wrap: wrap; gap: 8px; padding: 10px 14px; }
+.jump-actions button { white-space: normal; overflow-wrap: anywhere; }
+.quick-jump { width: min(570px, calc(100vw - 24px)); margin: min(14svh, 140px) auto auto; max-height: 82dvh; overflow: auto; }
 .jump-search, .jump-hints, .jump-results [role="option"] { display: flex; align-items: center; gap: 12px; }
 .jump-search { color: var(--muted); padding: 10px 14px 10px 20px; border-bottom: 1px solid var(--line); }
 .jump-search input { flex: 1; font-size: 16px; border: 0; box-shadow: none; padding: 0; }

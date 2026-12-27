@@ -1,3 +1,4 @@
+import { checkSessionSteps } from "./policy-order.js";
 import type { BgpSession, IbgpDomain, Inventory } from "../packages/contracts/src/inventory.js";
 import { validateInventory } from "./bird-inventory.js";
 import { normalizeSession } from "./bird-session.js";
@@ -135,5 +136,6 @@ export function ibgpCandidate(
   const inventory = validateInventory(candidate);
   const scope = uniqueNodeIds(previous?.members.map((member) => member.nodeId) ?? [], domain.members.map((member) => member.nodeId));
   const sessions = inventory.sessions.filter(item => item.managedBy?.domainId === domain.id);
+  sessions.forEach(checkSessionSteps);
   return { domain, sessions, inventory, scope };
 }
