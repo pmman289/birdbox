@@ -31,6 +31,8 @@ Vue 可以依赖共享契约和浏览器端模块。领域规范化、配置生�
 
 [AppRoot.vue](../apps/web/src/app/AppRoot.vue) 管理认证边界和主题。登录后才加载 [ConsoleShell.vue](../apps/web/src/app/ConsoleShell.vue)，由它协调导航、快速跳转、状态刷新、变更等待和退出。`public/index.html` 引用样式、主题初始化和 Vite 生成的稳定入口。`public/migrated/app-root.js` 指向带内容摘要的模块，其他工作区按需载入。静态文件版本和压缩响应由 `http/static-files.ts` 与 `http/static-encoding.ts` 管理。
 
+登录前只加载全局样式 `public/styles.css` 和入口样式 `migrated/console.css`。公共控件、会话编辑器和共享画布样式随控制台加载。其余工作区将各自的样式和脚本一起载入。带内容摘要的 JS 和 CSS 资源可以长期缓存。[工作区加载器](../apps/web/src/app/workspace-loaders.ts) 合并同一视图的并发请求，记录未加载成功的样式表。点击「重试」会重新请求缺失的样式并等待成功，其他工作区可以继续使用。
+
 | 工作区 | 状态与行为 |
 | --- | --- |
 | eBGP 管理 | `dashboard/` 保存当前节点、Peer 和运行快照。首屏可只查选中节点，其余健康状态随后补齐。`sessions/` 单独保存会话草稿和编辑基线。切换对象前核对未保存编辑 |
@@ -38,6 +40,8 @@ Vue 可以依赖共享契约和浏览器端模块。领域规范化、配置生�
 | OSPF 管理 | `ospf/` 以同一域响应中的库存、域和版本为基线，分开处理本地编辑、服务端草稿与生效配置。Area 参数属于节点。邻居与协议按启用版本汇总，逐跳路径只沿已生效拓扑查询 |
 | 资源管理 | `resources/` 覆盖节点、Peer、Define、Function、Filter、Static、Direct、Kernel、Pipe、RPKI 和源地址出口映射。编辑器用同一版本的 `scopeNodes` 核对范围，删除依据已保存对象。源规则手工任务有独立入口 |
 | 操作审计 | `audit/` 通过 `GET /api/audit/page` 查询有界分页，可按条件缩小记录范围。旧客户端仍可使用 `GET /api/audit/events` |
+
+[主题初始化](../apps/web/src/theme-init.ts) 在首屏渲染前读取当前浏览器的偏好。主题与减少动态效果的设置会在同源标签页间同步。系统要求减少动态效果时，界面关闭动效和平滑滚动，保留文字、图标与状态标记。
 
 `topology/` 管理视口、连接选择、键盘和触控。位置独立合并，拖动节点不会改变配置预检的内容。隐藏或卸载工作区时停止无关轮询，读请求通过取消信号和当前选择校验防止旧结果覆盖新结果。`shared/events.ts` 中的事件用于传递打开编辑器、切换目标或展示提示等意图。退出登录时销毁控制台并使旧会话中的请求失效。
 
