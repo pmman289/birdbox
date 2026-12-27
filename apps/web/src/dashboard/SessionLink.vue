@@ -37,7 +37,9 @@ defineProps<{ peer: DashboardPeer; node: ManagedNode; established: boolean }>();
   text-align: center; padding-block: 4px 22px; color: var(--network-ink);
 }
 .endpoint { min-width: 0; width: calc(2 * var(--terminal)); display: flex; flex-direction: column; align-items: center; gap: 3px; overflow-wrap: anywhere; }
-.network-device { width: var(--device); margin-bottom: 6px; }
+.network-device { width: var(--device); margin-bottom: 6px; animation: arrive var(--motion-slow) var(--ease) both; }
+.remote .network-device { animation-delay: 75ms; }
+@keyframes arrive { from { opacity: 0; transform: translateY(7px) scale(.88); } }
 .endpoint small {
   display: flex; flex-wrap: wrap; justify-content: center; align-items: baseline;
   gap: 0 7px; color: var(--network-muted); font-size: 12px;
@@ -60,7 +62,12 @@ defineProps<{ peer: DashboardPeer; node: ManagedNode; established: boolean }>();
 }
 .inbound { transform: scaleX(-1); }
 .established .link-art { color: var(--network-wire); }
-.established .signal-track { opacity: 1; background: #53d5b87a; }
+.established .signal-track {
+  opacity: 1; background: #53d5b87a;
+  animation: establish 540ms 80ms var(--ease) backwards; transform-origin: left;
+}
+.established .inbound { transform-origin: center; }
+@keyframes establish { from { clip-path: inset(-6px 100% -6px -5px); } to { clip-path: inset(-6px -5px); } }
 .established .signal-track::before {
   content: ""; position: absolute; inset: 0 auto 0 0; width: 16%; border-radius: 2px;
   background: linear-gradient(90deg, transparent, #57ffce 76%, #e1fff6);

@@ -99,9 +99,13 @@ defineExpose({ open });
 .jump-search:focus-within { color: var(--accent); }
 .jump-search button { border: 0; }
 .jump-results { max-height: min(48dvh, 414px); padding: 8px; overflow-y: auto; overscroll-behavior: contain; scroll-padding: 8px; }
-.jump-results [role="option"] { padding: 10px 14px; cursor: pointer; color: var(--ink-soft); border-radius: 9px; }
+.jump-results [role="option"] {
+  padding: 10px 14px; cursor: pointer; color: var(--ink-soft); border-radius: 9px;
+  transition: background-color var(--motion-fast), color var(--motion-fast);
+}
 .jump-results [role="option"][aria-selected="true"] { background: var(--accent-soft); color: var(--accent-dark); }
-.jump-results [role="option"][aria-selected="false"] > :last-child { visibility: hidden; }
+.jump-results [role="option"] > :last-child { transition: opacity var(--motion-fast), transform var(--motion-base) var(--ease); }
+.jump-results [role="option"][aria-selected="false"] > :last-child { opacity: 0; transform: translateX(6px); }
 .jump-results span { flex: 1; display: flex; align-items: center; gap: 12px; justify-content: space-between; overflow-wrap: anywhere; }
 .jump-results small { color: var(--muted); font-size: 12px; }
 .jump-hints { color: var(--muted); font-size: 12px; padding: 12px 20px; background: var(--surface-soft); justify-content: space-between; border-top: 1px solid var(--line); }

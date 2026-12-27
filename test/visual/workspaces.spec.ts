@@ -9,7 +9,7 @@ test("登录、五个工作区和运行详情在当前屏宽内可访问", async
     if (response.status() >= 400) errors.push(response.status() + " " + new URL(response.url()).pathname);
   });
   const captures = new Map<string, Buffer>();
-  async function capture(name: string, target?: Locator) {
+  async function capture(name: string, target?: Locator, manual = true) {
     await page.evaluate(async () => {
       await document.fonts.ready;
       await new Promise<void>(done => requestAnimationFrame(() => requestAnimationFrame(() => done())));
@@ -29,7 +29,8 @@ test("登录、五个工作区和运行详情在当前屏宽内可访问", async
       await page.evaluate(() => window.scrollTo({ top: 0, behavior: "instant" }));
     }
     const options = { path: info.outputPath(name + ".png"), animations: "disabled" as const, caret: "hide" as const };
-    captures.set(name, await (target ?? page).screenshot(options));
+    const image = await (target ?? page).screenshot(options);
+    if (manual) captures.set(name, image);
   }
   await page.goto("/");
   await expect(page.locator("#authTitle")).toHaveText("登录 Birdbox");
@@ -50,17 +51,32 @@ test("登录、五个工作区和运行详情在当前屏宽内可访问", async
     await expect(page.locator(selector)).toBeVisible();
   }
   await capture("ebgp-overview");
+  await health.click();
+  const menu = page.getByRole("region", { name: "节点状态详情" });
+  await expect(menu.locator(".state-nodes button")).toHaveCount(3);
+  await capture("node-health", menu, false);
+  await health.press("Escape");
   const graph = page.getByRole("dialog", { name: "Peer 拓扑" });
   await page.getByRole("button", { name: "Peer 拓扑", exact: true }).click();
   await expect(graph.locator(".map-peer")).toHaveCount(2);
   await capture("ebgp-topology", graph);
+  await expect(graph.locator(".map-peer").last()).toBeInViewport();
   await graph.getByRole("button", { name: "关闭 Peer 拓扑" }).click();
+  if ((page.viewportSize()?.width ?? 0) > 1080) {
+    await capture("ebgp-editor", page.locator(".session-workspace-grid"));
+  }
   if ((page.viewportSize()?.width ?? 0) < 800) {
     await page.locator(".peer-pick").first().click();
     await expect(page.locator(".ebgp-peer-detail-panel")).toBeVisible();
     await capture("ebgp-detail");
     await page.getByRole("button", { name: "返回 Peer 列表" }).click();
   }
+  await page.locator("#accountButton").click();
+  const settings = page.getByRole("dialog", { name: "账户设置" });
+  await expect(settings.locator(".account-session-title").first()).toBeVisible();
+  await expect(settings.locator(".appearance-pref")).toBeInViewport();
+  await capture("account", settings, false);
+  await settings.getByRole("button", { name: "返回控制台" }).click();
 
   await page.locator("#resourceWorkspaceTab").click();
   await expect(page.locator("#resource-nodes tbody tr")).toHaveCount(3);

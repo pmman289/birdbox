@@ -92,7 +92,8 @@ defineExpose({ open, close });
             <path :d="`M0 50 C46 50 54 ${(i + .5) * 100 / shown.length} 100 ${(i + .5) * 100 / shown.length}`" />
           </g>
         </svg>
-        <div v-for="({ peer, presentation, state }, i) in shown" :key="peer.id" class="map-entry" :class="state">
+        <div v-for="({ peer, presentation, state }, i) in shown" :key="peer.id" class="map-entry" :class="state"
+          :style="{ '--index': i }">
           <button class="map-peer" type="button" :class="{ highlighted: peer.id === active }"
             :aria-current="peer.id === selectedId ? 'true' : undefined" :disabled="loading"
             @pointerenter="highlight = peer.id" @pointerleave="highlight = ''" @focus="highlight = peer.id" @blur="highlight = ''"
@@ -162,6 +163,11 @@ h2 svg, .map-search:focus-within svg { color: var(--accent); }
 .map-viewport:not(.stale) .map-wires .highlighted.established path { stroke-dasharray: 10 5; animation: trace-edge 1.3s linear infinite; }
 @keyframes trace-edge { to { stroke-dashoffset: -30; } }
 .map-entry { min-width: 0; grid-column: 3; padding-block: 6px; }
+.map-peer:not(:focus) { transition: border-color var(--motion-fast), box-shadow var(--motion-base), background-color var(--motion-base); }
+.map-hub svg { animation: show-router var(--motion-slow) var(--ease); }
+.map-entry { animation: map-item 300ms calc(var(--index) * 32ms) var(--ease) backwards; }
+@keyframes show-router { from { opacity: 0; transform: scale(.78); } }
+@keyframes map-item { from { opacity: 0; transform: translateX(-8px); } }
 .map-peer {
   display: flex; align-items: center; gap: 12px; width: 100%; min-height: 70px;
   background: #17393e; color: inherit; text-align: left; padding: 12px 16px; border-radius: 10px;

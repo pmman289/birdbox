@@ -10,6 +10,7 @@ import type {
 
 import { dispatchAuthRequired, dispatchToast } from "../shared/events";
 import { api } from "../shared/api-client";
+import UiIcon from "../shared/UiIcon.vue";
 
 const props = defineProps<{ confirmLogout: () => boolean }>();
 const sessions = ref<AuthSession[]>([]);
@@ -26,6 +27,15 @@ const countLabel = computed(() => {
 
 const unavailable = computed(() => loading.value || pendingAction.value !== null || Boolean(errorMessage.value));
 const canRevokeOthers = computed(() => !unavailable.value && sessions.value.some((session) => !session.current));
+
+// Keep the reported user agent available verbatim, including unknown clients.
+function clientSummary(agent: string) {
+  const browser = /Edg(?:e|A|iOS)?\//.test(agent) ? "Edge" : /Firefox\/|FxiOS\//.test(agent) ? "Firefox"
+    : /Chrome\/|CriOS\//.test(agent) ? "Chrome" : /Version\/.+Safari\//.test(agent) ? "Safari" : "";
+  const system = /Android/.test(agent) ? "Android" : /iPhone|iPad/.test(agent) ? "iOS"
+    : /Windows/.test(agent) ? "Windows" : /Macintosh/.test(agent) ? "macOS" : /Linux/.test(agent) ? "Linux" : "";
+  return [browser, system].filter(Boolean).join(" · ") || "客户端详情";
+}
 
 function formatTime(timestamp: number): string {
   const value = new Date(timestamp);
@@ -167,7 +177,11 @@ onBeforeUnmount(() => {
               <strong>{{ session.address || "来源地址未知" }}</strong>
               <span v-if="session.current" class="account-session-current">当前会话</span>
             </div>
-            <span class="account-session-client">{{ session.userAgent || "客户端信息未知" }}</span>
+            <details v-if="session.userAgent" class="account-session-client">
+              <summary>{{ clientSummary(session.userAgent) }} <UiIcon name="down" :size="14" /></summary>
+              <code>{{ session.userAgent }}</code>
+            </details>
+            <span v-else class="account-session-client">客户端信息未知</span>
             <span class="account-session-time">登录 {{ formatTime(session.createdAt) }} · 到期 {{ formatTime(session.expiresAt) }}</span>
           </div>
           <button
@@ -184,3 +198,18 @@ onBeforeUnmount(() => {
     </div>
   </section>
 </template>
+
+<style scoped>
+.account-session-client summary {
+  cursor: pointer; display: inline-flex; align-items: center; gap: 7px;
+  color: var(--accent); list-style: none; min-height: 26px;
+}
+.account-session-client summary::-webkit-details-marker { display: none; }
+.account-session-client .ui-icon { transition: transform var(--motion-base) var(--ease); }
+.account-session-client[open] .ui-icon { transform: rotate(-180deg); }
+.account-session-client code {
+  display: block; font: 12px/1.6 var(--font-mono); color: var(--ink-soft); padding: 8px 11px;
+  margin-block: 4px 8px; border-radius: var(--control-radius); background: var(--surface-soft);
+  animation: panel-in var(--motion-base) var(--ease);
+}
+</style>

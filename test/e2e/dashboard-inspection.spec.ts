@@ -155,3 +155,67 @@ test("较多远端分页后可定位当前项，键盘焦点与检索同步", as
   await expect(rows.first()).toBeInViewport();
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
 });
+
+test("Peer 拓扑按需显示，键盘可跨页，取消放弃草稿后保留筛选与所选会话", async ({ page, isMobile }) => {
+  if (isMobile) await page.setViewportSize({ width: 320, height: 690 });
+  await populated(page, 24);
+  const trigger = page.getByRole("button", { name: "Peer 拓扑", exact: true });
+  const graph = page.getByRole("dialog", { name: "Peer 拓扑" });
+  await expect(page.locator(".map-peer")).toHaveCount(0);
+  await page.locator("#session-localAddress").fill("192.0.2.17");
+  await trigger.click();
+  const cards = graph.locator(".map-peer");
+  await expect(cards).toHaveCount(6);
+  await expect(graph.locator('[aria-current="true"]')).toBeInViewport();
+  const previous = await cards.first().textContent();
+  await cards.last().press("ArrowDown");
+  await expect(cards.first()).toBeFocused();
+  await expect(cards.first()).not.toHaveText(previous!);
+  await cards.first().press("ArrowUp");
+  await expect(cards.last()).toBeFocused();
+  await expect(cards.first()).toHaveText(previous!);
+  const search = graph.getByRole("searchbox");
+  await search.fill("AS64507 192.0.2.9");
+  await expect(cards).toHaveCount(1);
+  await expect(cards).toContainText("远端 7");
+  let prompted = false;
+  page.once("dialog", async confirm => { prompted = true; await confirm.dismiss(); });
+  await cards.click();
+  expect(prompted).toBe(true);
+  await expect(graph).toBeVisible();
+  await expect(search).toHaveValue("AS64507 192.0.2.9");
+  await graph.getByRole("button", { name: "只看待关注" }).click();
+  await expect(graph).toContainText("没有匹配的 Peer");
+  await graph.getByRole("button", { name: "清除筛选" }).click();
+  await search.fill("e2e_peer");
+  await expect(cards).toHaveCount(1);
+  await cards.click();
+  await expect(graph).toBeHidden();
+  await expect(page.locator(".map-peer")).toHaveCount(0);
+  await expect(page.locator("#session-localAddress")).toHaveValue("192.0.2.17");
+  if (isMobile) await expect(page.locator(".ebgp-peer-detail-panel")).toBeInViewport();
+});
+
+test("失去当前节点的运行态时暂停已建立连线，拓扑和详情都标明上次状态", async ({ page, isMobile }) => {
+  await populated(page, 2);
+  if (isMobile) await page.locator(".peer-pick").first().click();
+  const link = page.locator(".session-link");
+  const animation = () => link.locator(".outbound").evaluate(node => getComputedStyle(node, "::before").animationName);
+  await expect(link).toHaveClass(/established/);
+  await expect.poll(animation).not.toBe("none");
+  let blocked = true;
+  await page.route("**/api/nodes/*/runtime", route => blocked
+    ? route.fulfill({ status: 503, json: { error: "运行态暂时不可用" } }) : route.fallback());
+  await page.getByRole("button", { name: "Peer 拓扑", exact: true }).click();
+  const graph = page.getByRole("dialog", { name: "Peer 拓扑" });
+  await expect(graph.locator(".map-warning")).toContainText("节点状态待刷新");
+  await expect(graph.locator(".map-wires .established path")).toHaveCSS("animation-name", "none");
+  await expect(link).not.toHaveClass(/established/);
+  await expect(page.locator(".ebgp-detail-head")).toContainText("上次状态 · Established");
+  expect(await animation()).toBe("none");
+  blocked = false;
+  await expect(graph.locator(".map-warning")).toHaveCount(0, { timeout: 16_000 });
+  await expect(link).toHaveClass(/established/);
+  await page.keyboard.press("Escape");
+  await expect.poll(animation).not.toBe("none");
+});
