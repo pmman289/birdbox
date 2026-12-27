@@ -3,6 +3,7 @@ import { computed, nextTick, ref, watch } from "vue";
 import type { ManagedNode } from "@birdbox/contracts/inventory";
 import UiIcon from "../shared/UiIcon.vue";
 import NetworkDevice from "./NetworkDevice.vue";
+import AddressText from "./AddressText.vue";
 import { peerMatches, type PeerEntry } from "./peer-directory";
 
 const props = defineProps<{
@@ -100,7 +101,7 @@ defineExpose({ open, close });
             :aria-current="peer.id === selectedId ? 'true' : undefined" :disabled="loading"
             @pointerenter="highlight = peer.id" @pointerleave="highlight = ''" @focus="highlight = peer.id" @blur="highlight = ''"
             @keydown="move($event, i)" @click="emit('select', peer.id)">
-            <span><strong>{{ peer.name }}</strong><code>{{ peer.address }} · AS{{ peer.asn }}</code></span>
+            <span><strong>{{ peer.name }}</strong><code><AddressText :address="peer.address" /> · AS{{ peer.asn }}</code></span>
             <span class="peer-map-status">{{ presentation.label }}</span>
             <UiIcon name="next" :size="16" />
           </button>

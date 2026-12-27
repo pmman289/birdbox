@@ -2,6 +2,7 @@
 import type { ManagedNode } from "@birdbox/contracts/inventory";
 import type { DashboardPeer } from "@birdbox/contracts/api";
 import NetworkDevice from "./NetworkDevice.vue";
+import AddressText from "./AddressText.vue";
 
 defineProps<{ peer: DashboardPeer; node: ManagedNode; established: boolean }>();
 </script>
@@ -18,12 +19,12 @@ defineProps<{ peer: DashboardPeer; node: ManagedNode; established: boolean }>();
       <NetworkDevice kind="node" />
       <small>本地节点 <span>{{ peer.session?.localAsn ? "AS" + peer.session.localAsn : "ASN 未设置" }}</span></small>
       <strong>{{ node.name }}</strong>
-      <code>{{ peer.session ? peer.session.localAddress || "自动选择" : "尚未配置" }}</code>
+      <code><AddressText :address="peer.session ? peer.session.localAddress || '自动选择' : '尚未配置'" /></code>
     </div>
     <div class="endpoint remote">
       <NetworkDevice kind="peer" />
       <small>远端 Peer <span>AS{{ peer.asn }}</span></small>
-      <strong>{{ peer.address }}</strong>
+      <strong><AddressText :address="peer.address" /></strong>
       <code>TCP {{ peer.port }}</code>
     </div>
   </div>
@@ -36,7 +37,7 @@ defineProps<{ peer: DashboardPeer; node: ManagedNode; established: boolean }>();
   display: flex; justify-content: space-between; position: relative;
   text-align: center; padding-block: 4px 22px; color: var(--network-ink);
 }
-.endpoint { min-width: 0; width: calc(2 * var(--terminal)); display: flex; flex-direction: column; align-items: center; gap: 3px; overflow-wrap: anywhere; }
+.endpoint { min-width: 0; width: calc(2 * var(--terminal)); display: flex; flex-direction: column; align-items: center; gap: 3px; padding-inline: 8px; overflow-wrap: anywhere; }
 .network-device { width: var(--device); margin-bottom: 6px; animation: arrive var(--motion-slow) var(--ease) both; }
 .remote .network-device { animation-delay: 75ms; }
 @keyframes arrive { from { opacity: 0; transform: translateY(7px) scale(.88); } }

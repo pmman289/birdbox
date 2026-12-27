@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import type { DashboardPeer } from "@birdbox/contracts/api";
 import UiIcon from "../shared/UiIcon.vue";
+import AddressText from "./AddressText.vue";
 import { enabledFamilies, familyLabel, routeCount, type ProtocolPresentation } from "./presentation";
 
 defineProps<{
@@ -21,7 +22,7 @@ defineEmits<{ select: []; edit: []; details: []; routes: []; move: [step: number
         <strong><UiIcon name="globe" :size="17" />{{ peer.name }}</strong>
         <span class="status-pill" :class="presentation.className">{{ presentation.label }}</span>
       </span>
-      <span class="ebgp-peer-row-meta"><code>{{ peer.address }}</code><span>AS{{ peer.asn }}</span></span>
+      <span class="ebgp-peer-row-meta"><code><AddressText :address="peer.address" /></code><span>AS{{ peer.asn }}</span></span>
       <span class="ebgp-peer-row-routes">
         <span v-for="family in enabledFamilies(peer)" :key="family">
           {{ familyLabel(family) }}
