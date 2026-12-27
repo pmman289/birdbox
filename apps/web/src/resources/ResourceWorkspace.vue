@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import "./editors.css";
 import { scrollBehavior } from "../shared/motion";
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
 

@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import "./layout.css";
 import OspfCreateLinkDialog from "./OspfCreateLinkDialog.vue";
 import { appendOspfLink, type LinkDraft } from "./link-draft";
 import { scrollBehavior } from "../shared/motion";

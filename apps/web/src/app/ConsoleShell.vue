@@ -1,4 +1,10 @@
 <script setup lang="ts">
+import "./workspace.css";
+import "../sessions/editor.css";
+import "../dashboard/runtime.css";
+import "./dialogs.css";
+import "../shared/protocols.css";
+import "../topology/domain.css";
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, shallowRef } from "vue";
 import type { AuthStatusResponse } from "@birdbox/contracts/auth";
 import AccountDialog from "./AccountDialog.vue";

@@ -96,7 +96,7 @@ const visibleFilters = computed(() =>
         <div class="ibgp-side-title"><span class="ibgp-side-label">{{ side === "left" ? "端点 A" : "端点 B" }}</span><h3>{{ nodeName }}</h3></div>
         <span>连接到 {{ peer.name }} · {{ peer.address || "待设置 IGP 地址" }}</span>
       </div>
-      <span class="status-pill unconfigured">iBGP</span>
+      <span class="ibgp-protocol">iBGP</span>
     </div>
 
     <div class="ibgp-form-grid">

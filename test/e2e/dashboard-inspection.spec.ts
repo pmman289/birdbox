@@ -19,6 +19,7 @@ test.afterEach(async ({ page }) => {
 async function populated(page: Page, count = 1) {
   let identity: RouteDetailsResponse["session"];
   const requests: string[] = [];
+  const channels = { ipv4: { state: "UP", table: "master4", imported: 21, exported: 3, preferred: 21 } };
   await page.route("**/api/dashboard**", async route => {
     const upstream = await route.fetch();
     const data: DashboardResponse = await upstream.json();
@@ -27,7 +28,7 @@ async function populated(page: Page, count = 1) {
     identity = { id, protocolName };
     const protocol = {
       name: protocolName, configured: true, disabled: false, state: "Established", established: true,
-      neighbor: peer.address, neighborAs: peer.asn, imported: 21, exported: 3,
+      neighbor: peer.address, neighborAs: peer.asn, imported: 21, exported: 3, channels,
     };
     peer.protocol = protocol;
     data.selectedPeer = peer;
@@ -51,7 +52,7 @@ async function populated(page: Page, count = 1) {
     const data = await upstream.json();
     data.runtime.protocols = [{
       ...identity, name: identity.protocolName, configured: true, disabled: false,
-      state: "Established", established: true, imported: 21, exported: 3,
+      state: "Established", established: true, imported: 21, exported: 3, channels,
     }];
     await route.fulfill({ response: upstream, json: data });
   });
@@ -209,6 +210,8 @@ test("失去当前节点的运行态时暂停已建立连线，拓扑和详情�
   const animation = () => link.locator(".outbound").evaluate(node => getComputedStyle(node, "::before").animationName);
   await expect(link).toHaveClass(/established/);
   await expect.poll(animation).not.toBe("none");
+  const channel = page.locator(".channel-state").first();
+  await expect(channel).toHaveClass(/\bup\b/);
   let blocked = true;
   await page.route("**/api/nodes/*/runtime", route => blocked
     ? route.fulfill({ status: 503, json: { error: "运行态暂时不可用" } }) : route.fallback());
@@ -218,10 +221,13 @@ test("失去当前节点的运行态时暂停已建立连线，拓扑和详情�
   await expect(graph.locator(".map-wires .established path")).toHaveCSS("animation-name", "none");
   await expect(link).not.toHaveClass(/established/);
   await expect(page.locator(".ebgp-detail-head")).toContainText("上次状态 · Established");
+  await expect(channel).toHaveText("UP");
+  await expect(channel).not.toHaveClass(/\bup\b/);
   expect(await animation()).toBe("none");
   blocked = false;
   await expect(graph.locator(".map-warning")).toHaveCount(0, { timeout: 16_000 });
   await expect(link).toHaveClass(/established/);
+  await expect(channel).toHaveClass(/\bup\b/);
   await page.keyboard.press("Escape");
   await expect.poll(animation).not.toBe("none");
 });

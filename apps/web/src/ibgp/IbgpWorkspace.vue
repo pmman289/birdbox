@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import "./layout.css";
 import IbgpReviewDialog from "./IbgpReviewDialog.vue";
 import { useIbgpReview } from "./use-ibgp-review";
 import { useIbgpDomainList } from "./use-ibgp-domain-list";

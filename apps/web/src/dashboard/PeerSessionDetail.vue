@@ -21,6 +21,7 @@ function channelState(family: AddressFamily) {
   if (!props.peer.session?.channels[family]?.enabled) return "未启用";
   if (status.value.className === "disabled") return status.value.label;
   if (!dashboard.value?.runtime.reachable) return "不可达";
+  if (dashboard.value.runtime.bird2 === false) return "不可用";
   if (props.peer.protocol?.configured === false) return "未加载";
   return props.peer.protocol?.channels?.[family]?.state || "等待运行";
 }
@@ -55,7 +56,7 @@ function count(family: AddressFamily, direction: "imported" | "exported") {
       <tbody>
         <tr v-for="family in families" :key="family">
           <th scope="row"><span :class="family">{{ familyLabel(family) }}</span></th>
-          <td><span class="channel-state" :class="{ up: channelState(family).toLowerCase() === 'up' }">{{ channelState(family) }}</span></td>
+          <td><span class="channel-state" :class="{ up: !stale && channelState(family).toLowerCase() === 'up' }">{{ channelState(family) }}</span></td>
           <td v-for="key in directions" :key="key">
             <span :key="count(family, key)" class="channel-count">{{ count(family, key) }}</span>
           </td>

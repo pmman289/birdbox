@@ -71,3 +71,34 @@ test("登录与链路动效正常播放，工作区样式加载失败后可重�
   await expect(page.locator("#authTitle")).toBeVisible();
   expect(errors).toEqual([]);
 });
+
+test("登录后控制台样式下载失败可原地恢复，无需再次登录", async ({ page }) => {
+  const errors: string[] = [];
+  page.on("pageerror", error => errors.push(error.message));
+  const css = /\/chunks\/ConsoleShell-[\w-]+\.css$/;
+  let attempts = 0;
+  let logins = 0;
+  page.on("request", request => {
+    if (new URL(request.url()).pathname === "/api/auth/login") logins++;
+  });
+  await page.route(css, route => ++attempts === 1 ? route.abort("failed") : route.continue());
+  await page.goto("/");
+  await page.locator("#authPassword").fill("demo-admin-password");
+  expect(attempts).toBe(0);
+  await page.locator("#authSubmitButton").click();
+
+  const alert = page.getByRole("alert").filter({ hasText: "无法加载控制台" });
+  await expect(alert).toBeVisible();
+  await expect(alert).toHaveCSS("display", "flex");
+  await expect(page.locator("#appMain")).toHaveCount(0);
+  const retry = alert.getByRole("button", { name: "重试" });
+  await expect(retry).toBeInViewport();
+  await retry.click();
+  await expect(page.locator(".peer-pick").first()).toBeVisible();
+  await expect(page.locator(".session-workspace-grid")).toHaveCSS("display", "grid");
+  expect(attempts).toBe(2);
+  expect(logins).toBe(1);
+  await page.locator("#logoutButton").click();
+  await expect(page.locator("#authSubmitButton")).toBeInViewport();
+  expect(errors).toEqual([]);
+});

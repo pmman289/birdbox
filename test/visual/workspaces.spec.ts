@@ -102,6 +102,14 @@ test("登录、五个工作区和运行详情在当前屏宽内可访问", async
   await page.locator("#ibgpWorkspaceTab").click();
   await expect(page.locator(".ibgp-canvas .ibgp-node").first()).toBeVisible();
   await expect(page.locator("#ibgpName")).not.toHaveValue("");
+  // A wide screen can still have a narrow inspector next to the topology.
+  const grid = page.locator(".ibgp-form-grid").first();
+  await expect(grid).toBeVisible();
+  const { width, columns } = await grid.evaluate(element => ({
+    width: element.getBoundingClientRect().width,
+    columns: getComputedStyle(element).gridTemplateColumns.split(" ").length,
+  }));
+  if (width <= 484) expect(columns, "窄栏内的 iBGP 连接字段应单列排列").toBe(1);
   await capture("ibgp-domain");
 
   await page.locator("#ospfWorkspaceTab").click();
