@@ -74,7 +74,9 @@ node --import tsx --import ./test/helpers/isolated.js --test --test-concurrency=
 | --- | --- |
 | `npm run test:e2e` | `test/e2e` 在 Desktop Chrome 和 Pixel 7 参数下跑 Chromium。含模拟响应和内存控制器。测试节点适配器可把候选配置交给真实 `bird -p`，不重载宿主守护进程 |
 | `npm run test:demo` | `test/live` 中由 `playwright.demo.config.ts` 选择的流程。每例独立控制器和临时库存，使用模拟设备。外部站点和需要现场 Agent 的 `static.spec.ts` 不在此组 |
-| `npm run test:visual` | `test/visual` 在八组窗口与主题组合检查布局并保留截图，包含窄屏、横屏和平板。另验证动效播放、减弱动态效果、首次登录及切换工作区时样式加载失败后的恢复。输出到 `output/playwright/screens` |
+| `npm run test:visual` | `test/visual` 在八组窗口与主题组合检查布局并保留截图，包含窄屏、横屏和平板。用完整 IPv6 地址和十位数路由计数检查表格中的截断与换行。另验证动效播放、减弱动态效果、首次登录及切换工作区时样式加载失败后的恢复。输出到 `output/playwright/screens` |
+
+视觉测试默认使用 Chromium。安装相应的 Playwright 浏览器后，可分别执行 `BIRDBOX_VISUAL_BROWSER=firefox npm run test:visual` 和 `BIRDBOX_VISUAL_BROWSER=webkit npm run test:visual`。结果保存在 `output/playwright/screens-firefox` 和 `output/playwright/screens-webkit`。Firefox 使用相同窗口尺寸和触摸事件，关闭其不支持的 `isMobile` 选项。
 
 更新用户手册截图时使用下列两个命令。第二步会替换 `docs/images` 中的手册图片，提交前逐张检查标签、主题、裁切和敏感内容。
 
