@@ -12,7 +12,7 @@ const MIME_TYPES: Record<string, string> = {
   ".svg": "image/svg+xml",
 };
 // Vite reserves this directory for content-addressed, immutable chunks.
-const HASHED_CHUNK = /^migrated\/chunks\/[\w-]+-[\w-]{12}\.js$/;
+const HASHED_CHUNK = /^migrated\/chunks\/[\w-]+-[\w-]{12}\.(?:js|css)$/;
 const COMPRESSIBLE = /\.(?:css|m?js)$/;
 const VERSIONED_FILE = /\/((?:[\w-]+\/)*[\w-]+\.(?:css|m?js))\?v=__BIRDBOX_VERSION__/g;
 

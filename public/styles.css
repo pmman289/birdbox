@@ -994,7 +994,10 @@ dialog.ospf-path-dialog { width: min(980px, calc(100vw - 32px)); }
 /* Theme changes originate at the toolbar. The native snapshot never moves live controls. */
 ::view-transition-old(root), ::view-transition-new(root) { animation: none; mix-blend-mode: normal; }
 ::view-transition-new(root) { animation: reveal-theme var(--motion-slow) var(--ease); }
-@keyframes reveal-theme { from { clip-path: circle(0 at 93% 28px); } to { clip-path: circle(150vmax at 93% 28px); } }
+@keyframes reveal-theme {
+  from { clip-path: circle(0 at var(--theme-origin, 93% 28px)); }
+  to { clip-path: circle(150vmax at var(--theme-origin, 93% 28px)); }
+}
 
 html[data-motion="reduce"], html[data-motion="reduce"] *,
 html[data-motion="reduce"] *::before, html[data-motion="reduce"] *::after, html[data-motion="reduce"] dialog::backdrop {

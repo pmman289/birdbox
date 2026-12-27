@@ -1341,3 +1341,4 @@ onBeforeUnmount(() => {
 </template>
 
 <style src="./workspace.css"></style>
+<style src="./forms.css"></style>

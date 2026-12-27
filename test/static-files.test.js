@@ -129,10 +129,14 @@ test("only fingerprinted build chunks bypass revalidation when imported without 
   const { app, file } = await staticSite(t);
   const chunks = path.join(path.dirname(file), "chunks");
   await mkdir(chunks);
-  for (const name of ["audit-DWqQ2h2_x-zX.js", "audit.js", "audit-testing.js"]) {
-    await writeFile(path.join(chunks, name), "export {};");
-    const result = await app.inject("/migrated/chunks/" + name);
-    assert.equal(result.statusCode, 200);
-    assert.equal(result.headers["cache-control"], name.endsWith("zX.js") ? "public, max-age=31536000, immutable" : "no-cache");
+  for (const extension of ["js", "css"]) {
+    for (const base of ["audit-DWqQ2h2_x-zX", "audit", "audit-testing"]) {
+      const name = base + "." + extension;
+      await writeFile(path.join(chunks, name), extension === "css" ? "body {}" : "export {};");
+      const result = await app.inject("/migrated/chunks/" + name);
+      assert.equal(result.statusCode, 200);
+      const immutable = base === "audit-DWqQ2h2_x-zX";
+      assert.equal(result.headers["cache-control"], immutable ? "public, max-age=31536000, immutable" : "no-cache");
+    }
   }
 });

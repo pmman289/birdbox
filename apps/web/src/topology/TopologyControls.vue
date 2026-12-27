@@ -50,5 +50,3 @@ function manageNodes() {
     </div>
   </div>
 </template>
-
-<style src="./topology.css"></style>

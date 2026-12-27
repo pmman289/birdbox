@@ -47,7 +47,17 @@ function focusSelectedTab() {
   if (!document.querySelector("dialog[open]")) tabs.value?.querySelector<HTMLButtonElement>('[aria-selected="true"]')?.focus();
 }
 
-defineExpose({ focusSelectedTab });
+function restoreTabFocus() {
+  if (tabs.value?.contains(document.activeElement)) focusSelectedTab();
+}
+
+function selectTab(workspace: Workspace) {
+  emit("select", workspace);
+  // A pointer click also moves focus, even if leaving a draft is cancelled.
+  void nextTick(restoreTabFocus);
+}
+
+defineExpose({ focusSelectedTab, restoreTabFocus });
 
 function closeStatus() {
   expanded.value = false;
@@ -86,7 +96,7 @@ onBeforeUnmount(() => {
         <button v-for="(item, index) in workspaces" :id="item.id + 'Tab'" :key="item.id" type="button"
           class="workspace-tab" :class="{ active: active === item.id }" role="tab"
           :aria-selected="active === item.id" :aria-controls="item.id" :data-workspace="item.id"
-          :tabindex="active === item.id ? 0 : -1" @click="emit('select', item.id)" @keydown="moveTab($event, index)">
+          :tabindex="active === item.id ? 0 : -1" @click="selectTab(item.id)" @keydown="moveTab($event, index)">
           <UiIcon :name="item.icon" :size="18" /><span>{{ item.label }}</span>
         </button>
       </nav>

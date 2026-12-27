@@ -169,6 +169,10 @@ test("首次用方向键进入 OSPF，取消和接受后焦点都落在所选工
   const warning = page.locator("#ospfWarningDialog");
   await warning.getByRole("button", { name: "返回" }).click();
   await expect(ibgp).toBeFocused();
+  await page.locator("#ospfWorkspaceTab").click();
+  await expect(warning).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(ibgp).toBeFocused();
   await page.keyboard.press("ArrowRight");
   await warning.getByRole("button", { name: "我已了解风险，继续" }).click();
   await expect(page.locator("#ospfWorkspaceTab")).toBeFocused();
@@ -234,4 +238,37 @@ test("自动预检保留运行态的观测时间和进行中的请求", async ({
   await page.locator("#eventLogTab").click();
   await expect(page.locator("#eventLog")).toContainText("草稿已预检");
   await expect(page.locator("#session-localAddress")).toHaveValue("192.0.2.71");
+});
+
+test("禁用站点存储时首屏跟随系统，主题过渡从按钮位置展开", async ({ page }) => {
+  await page.emulateMedia({ colorScheme: "dark", reducedMotion: "no-preference" });
+  await page.addInitScript(() => {
+    Object.defineProperty(window, "localStorage", {
+      get() { throw new DOMException("Storage unavailable", "SecurityError"); },
+    });
+  });
+  const release = Promise.withResolvers<void>();
+  await page.route("**/migrated/app-root.js*", async route => {
+    await release.promise;
+    await route.continue();
+  });
+  const html = page.locator("html");
+  try {
+    await page.goto("/", { waitUntil: "commit" });
+    await expect(page.locator("#appApp")).toBeEmpty();
+    await expect(html).toHaveAttribute("data-theme", "dark");
+    await expect(html).toHaveCSS("color-scheme", "dark");
+  } finally {
+    release.resolve();
+  }
+  const theme = page.locator("#authView [data-theme-toggle]");
+  await theme.click();
+  await expect(html).toHaveAttribute("data-theme", "light");
+  expect(await theme.evaluate(element => {
+    const bounds = element.getBoundingClientRect();
+    const [x, y] = document.documentElement.style.getPropertyValue("--theme-origin").split(" ").map(parseFloat);
+    return Math.abs(x! - bounds.left - bounds.width / 2) < 1 && Math.abs(y! - bounds.top - bounds.height / 2) < 1;
+  })).toBe(true);
+  await theme.press("Enter");
+  await expect(html).toHaveAttribute("data-theme", "dark");
 });

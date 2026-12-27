@@ -9,6 +9,7 @@ import ToastRegion from "./ToastRegion.vue";
 import type { Destination, Workspace } from "./navigation";
 import { useControllerStatus } from "./use-controller-status";
 import { useMutations } from "./use-mutations";
+import { loadAudit, loadIbgp, loadOspf, loadResources } from "./workspace-loaders";
 
 import DashboardOverview from "../dashboard/DashboardOverview.vue";
 import DashboardRuntime from "../dashboard/DashboardRuntime.vue";
@@ -25,10 +26,6 @@ import type { DashboardSelectionEventDetail, ResourceWorkspaceTarget, ToastEvent
 
 defineProps<{ theme: "light" | "dark" }>();
 const emit = defineEmits<{ toggleTheme: []; leave: [status?: AuthStatusResponse] }>();
-const loadResources = () => import("../resources/ResourceWorkspace.vue");
-const loadIbgp = () => import("../ibgp/IbgpWorkspace.vue");
-const loadOspf = () => import("../ospf/OspfWorkspace.vue");
-const loadAudit = () => import("../audit/AuditWorkspace.vue");
 const ibgp = ref<{ confirmLeave: (logout?: boolean) => boolean }>();
 const ospf = ref<{ confirmLogout: () => boolean }>();
 const header = ref<InstanceType<typeof ConsoleHeader>>();
@@ -220,7 +217,7 @@ onBeforeUnmount(() => {
     </div>
   </dialog>
 
-  <dialog id="ospfWarningDialog" ref="ospfWarning" class="editor-dialog ospf-warning-dialog"
+  <dialog id="ospfWarningDialog" ref="ospfWarning" class="editor-dialog ospf-warning-dialog" @close="header?.restoreTabFocus()"
     aria-labelledby="ospfWarningTitle" aria-describedby="ospfWarningDetail">
     <div class="dialog-head">
       <span class="dialog-icon warning"><UiIcon name="warning" :size="22" /></span>
@@ -233,3 +230,9 @@ onBeforeUnmount(() => {
     </div>
   </dialog>
 </template>
+
+<!-- Shared by the two topology editors. Load once so simultaneous first
+     visits cannot race a pending or failed import of the shared sheet. -->
+<style src="../topology/topology.css"></style>
+<style src="../shared/forms.css"></style>
+<style src="../sessions/forms.css"></style>

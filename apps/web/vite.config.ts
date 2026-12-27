@@ -31,7 +31,7 @@ export default defineConfig({
   build: {
     outDir: local("../../public/migrated"),
     emptyOutDir: true,
-    cssCodeSplit: false,
+    cssCodeSplit: true,
     rollupOptions: {
       input: {
         console: local("./src/app/main.ts"),
@@ -40,7 +40,10 @@ export default defineConfig({
       output: {
         entryFileNames: chunk => chunk.name === "theme-init" ? "theme-init.js" : "chunks/[name]-[hash:12].js",
         chunkFileNames: "chunks/[name]-[hash:12].js",
-        assetFileNames: asset => asset.names.some(name => name.endsWith(".css")) ? "console.css" : "[name]-[hash][extname]",
+        // The login page links the versioned entry sheet. Workspace styles
+        // are fetched with their async modules before Vue mounts the view.
+        assetFileNames: asset => asset.names.includes("console.css")
+          ? "console.css" : "chunks/[name]-[hash:12][extname]",
         manualChunks: id => id.includes("/node_modules/pinyin-pro/") ? "pinyin" : undefined,
       },
     },

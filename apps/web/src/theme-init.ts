@@ -1,13 +1,15 @@
 (() => {
+  const root = document.documentElement;
+  let stored: string | null = null;
   try {
-    document.documentElement.dataset.motion = localStorage.getItem("birdbox-reduce-motion") === "reduce" ? "reduce" : "system";
-    const stored = localStorage.getItem("birdbox-theme");
-    const theme = stored === "dark" || stored === "light"
-      ? stored
-      : (window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light");
-    document.documentElement.dataset.theme = theme;
-    document.documentElement.style.colorScheme = theme;
+    root.dataset.motion = localStorage.getItem("birdbox-reduce-motion") === "reduce" ? "reduce" : "system";
+    stored = localStorage.getItem("birdbox-theme");
   } catch {
-    // CSS color-scheme remains the fallback when storage or matchMedia is unavailable.
+    // Storage may be blocked. Apply the system theme before the first paint.
+    root.dataset.motion = "system";
   }
+  const systemDark = window.matchMedia?.("(prefers-color-scheme: dark)").matches;
+  const theme = stored === "dark" || stored === "light" ? stored : systemDark ? "dark" : "light";
+  root.dataset.theme = theme;
+  root.style.colorScheme = theme;
 })();
