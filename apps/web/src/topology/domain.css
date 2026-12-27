@@ -1,0 +1,37 @@
+#ibgpTitle, #ospfTitle { font-size: 25px; margin: 0; line-height: 1.3; letter-spacing: -.025em; }
+.section-note { margin: 6px 0 0; color: var(--muted); font-size: 13px; }
+.domain-empty {
+  display: grid; justify-items: center; align-content: center; min-height: 350px; padding: 28px;
+  text-align: center; background: var(--surface); border-radius: var(--radius);
+  border: 1px solid var(--line); box-shadow: var(--shadow-soft);
+}
+.domain-empty h3 { font-size: 19px; margin: 22px 0 6px; }
+.domain-empty p { font-size: 13px; line-height: 1.85; color: var(--muted); margin: 0 0 20px; }
+.domain-illustration { display: flex; align-items: center; color: var(--accent); }
+.domain-illustration svg { box-sizing: content-box; background: var(--accent-soft); border-radius: 17px; padding: 13px; }
+.domain-illustration i { border-top: 2px dashed var(--accent-border); width: 36px; }
+.domain-illustration svg:nth-child(3) {
+  color: var(--accent-foreground); background: var(--accent-action); box-shadow: var(--shadow-soft);
+}
+
+@media (max-width: 700px) {
+  #ibgpTitle, #ospfTitle { font-size: 22px; }
+  .domain-empty { padding-inline: 14px; }
+}
+
+.ibgp-canvas-panel, .ibgp-choices, .ibgp-pair-workspace, .ospf-topology-panel, .ospf-inspector {
+  min-width: 0; padding: 18px; background: var(--surface); border: 1px solid var(--line);
+  border-radius: var(--radius); box-shadow: var(--shadow-soft);
+}
+.ospf-inspector { padding: 0; }
+
+.panel-head, .subsection-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.panel-head h3, .subsection-head h3 { margin: 0; font-size: 15px; }
+.panel-head small, .subsection-head span { color: var(--muted); font-size: 11px; }
+.compact-button { min-height: 30px; padding: 0 10px; }
+.subsection-head { margin-bottom: 12px; }
+.check-row { display: flex; align-items: center; gap: 12px; min-height: 38px; }
+.check-row label, .toggle-line { display: flex; align-items: center; gap: 6px; color: var(--ink-soft); font-size: 12px; }
+
+.preview-valid { color: var(--positive); }
+.preview-invalid, .ibgp-preview-error { color: var(--red); }

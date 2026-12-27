@@ -16,10 +16,11 @@ import { configureAgentBroker } from "../../src/node-executor.js";
 import { configBundleForNode, emptyConfigForNode, findNode } from "../../src/inventory-domain.js";
 import { validateInventory } from "../../src/bird.js";
 import { DashboardService } from "../../src/dashboard-service.js";
+import { installTelemetry } from "../../src/http/telemetry.js";
 import { dashboardRoutes } from "../../src/http/dashboard-routes.js";
 const node = id => ({ id, name: id, transport: "agent", routerId: id === "one" ? "192.0.2.1" : "192.0.2.2", deploymentMode: "include", mainConfigPath: "/etc/bird/bird.conf", generatedConfigPath: "/var/lib/birdbox/generated.conf", socketPath: "/run/bird.ctl" });
 import { fail } from "../../src/errors.js";
-export async function setupResourceApi(t, { database = new MemoryDatabase(), inventory, protocolTimeoutMs, revokeAgent, nodeOnboarding = {} } = {}) {
+export async function setupResourceApi(t, { database = new MemoryDatabase(), inventory, protocolTimeoutMs, revokeAgent, telemetry = false, nodeOnboarding = {} } = {}) {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), "birdbox-protocol-api-"));
   t.after(() => fs.rm(root, { recursive: true, force: true }));
   await database.createState("inventory", inventory ?? validateInventory({ nodes: [node("one"), node("two")] }));
@@ -46,12 +47,16 @@ export async function setupResourceApi(t, { database = new MemoryDatabase(), inv
   const sessions = new SessionApplicationService(serviceOptions);
   const service = createResourceApplicationService({ ...serviceOptions, sessions });
   const app = Fastify();
+  if (telemetry) installTelemetry(app, { database, agentBroker: {} });
   app.setErrorHandler((error, _request, reply) => reply.code(error.status ?? 500).send({ error: error.message, code: error.code, deployment: error.deployment }));
   const options = { authStore: { isAuthenticated: async token => token === "test" }, secureCookieSetting: false };
   const dashboard = new DashboardService({ revisionOf: state => store.revisionOf(state), getEvents: () => [] });
   await app.register(dashboardRoutes, { ...options, ping: () => database.ping(), isDeploymentLocked: () => false, loadDashboard: async (nodeId, peerId) => dashboard.load(await store.read(), nodeId, peerId) });
   await app.register(mutationRoutes, { ...options, service, agentBroker: {} });
-  await app.register(sessionRuntimeRoutes, { ...options, store, protocolTimeoutMs, withNodeOperationLock: withRuntimeLock });
+  await app.register(sessionRuntimeRoutes, {
+    ...options, store, protocolTimeoutMs, withNodeOperationLock: withRuntimeLock,
+    addEvent: serviceOptions.addEvent, getEvents: serviceOptions.getEvents,
+  });
   t.after(() => app.close());
   const request = (method, url, payload) => app.inject({ method, url, payload, headers: { cookie: "birdbox_session=test" } });
   // Cookie name follows the shared authentication contract.

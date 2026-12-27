@@ -148,6 +148,11 @@ export function resourceReferencesSymbol(
   for (const resource of [...state.defines, ...state.functions, ...state.filters]) {
     if (resource.id !== excludedId && overlaps(resource) && birdSourceReferencesSymbol(policySource(resource), symbol)) return true;
   }
+  for (const extension of state.birdExtensions ?? []) {
+    if (overlaps(extension) && birdSourceReferencesSymbol(
+      [extension.preamble, extension.bfdBody, extension.epilogue].join("\n"), symbol,
+    )) return true;
+  }
   for (const use of protocolPolicyUses(state)) {
     if (use.symbols.has(symbol) && overlaps(use.scope)) return true;
   }
@@ -157,6 +162,7 @@ export function resourceReferencesSymbol(
 function nodeRenderInputs(state: Inventory, node: ManagedNode): NodeRenderInputs {
   return {
     node,
+    extension: state.birdExtensions?.find(item => item.nodeId === node.id),
     peers: nodePeers(state, node.id),
     sessions: nodeSessions(state, node.id),
     functions: nodePolicyResources(state, "functions", node.id),

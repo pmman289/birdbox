@@ -884,7 +884,9 @@ for (const committed of [false, true]) {
     }
     const restarted = new AgentBroker({ database });
     await restarted.initialize();
-    assert.deepEqual(writes, [["inventory", "agent_credentials"]]);
+    assert.deepEqual(writes, [["inventory", "agent_credentials", "inventory_bird_history", "inventory_bird_history_0"]]);
+    assert.equal((await store.birdHistory.list()).length, Number(committed));
+    if (committed) assert.ok(!JSON.stringify(await database.readState("inventory_bird_history_0")).includes(token));
     assert.equal((await store.read()).nodes.some(item => item.id === node.id), committed);
     assert.equal(restarted.hasCredential(node.id), committed);
     if (token) assert.ok(restarted.authenticate(node.id, token));

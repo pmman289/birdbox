@@ -40,7 +40,7 @@ async function control(): Promise<void> {
   if (!node || !selected || unavailable.value) return;
   const enabled = manuallyDisabled.value;
   const verb = enabled ? "启动" : "停止";
-  if (!window.confirm(`${verb} ${node.name} 上的 BGP 会话 ${selected.protocolName}？本次操作仅改变运行状态。`)) return;
+  if (!window.confirm(`临时${verb} ${node.name} 上的 BGP 会话 ${selected.protocolName}？仅改变当前协议运行状态，保留已保存配置和其它会话。`)) return;
   pending.value = true;
   try {
     const result = await api<SessionControlResponse>(`/api/sessions/${encodeURIComponent(selected.id)}/control`, {

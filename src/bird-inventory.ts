@@ -1,3 +1,4 @@
+import { normalizeBirdExtension, hasBirdExtension } from "./bird-extension.js";
 import { inventoryLayout } from "./topology-layout.js";
 import { validateNodeResources } from "./bird-node-validation.js";
 import { normalizePipeProtocol } from "./bird-pipe.js";
@@ -86,6 +87,14 @@ export function validateInventory(inputValue: unknown, options: InventoryValidat
   }
 
   const nodeMap = new Map(nodes.map((item) => [item.id, item]));
+  const birdExtensions = list(input, "birdExtensions").map(normalizeBirdExtension);
+  const extensionNodes = new Set<string>();
+  for (const extension of birdExtensions) {
+    assertValidation(nodeMap.has(extension.nodeId), "原生 BIRD 配置引用了不存在的节点");
+    assertValidation(!extensionNodes.has(extension.nodeId), "同一节点不能重复声明原生 BIRD 配置");
+    assertValidation(hasBirdExtension(extension), "空的原生配置应移除");
+    extensionNodes.add(extension.nodeId);
+  }
   // Direct/Kernel are explicit resources. Legacy node-level protocol options
   // remain readable for compatibility, but must not implicitly create resources
   // during inventory migration or config rendering.
@@ -211,6 +220,7 @@ export function validateInventory(inputValue: unknown, options: InventoryValidat
   }
   const inventory: Inventory = {
     version: 31,
+    ...(birdExtensions.length && { birdExtensions }),
     nodes,
     peers,
     defines,

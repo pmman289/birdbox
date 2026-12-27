@@ -1,4 +1,5 @@
 import type { ChannelPolicy, PolicyDefine, PolicyFilter } from "@birdbox/contracts/inventory";
+import { blockedPolicySteps } from "../../../../packages/contracts/src/policy-order.js";
 
 export const MAX_FUNCTION_STEPS = 16;
 
@@ -25,6 +26,7 @@ export function policySummary(
     }
     return "Filter · " + (filters.find(f => f.id === policy.filterId)?.name ?? (policy.filterId ? "引用不可用" : "尚未选择"));
   }
+  if (blockedPolicySteps(policy)) return "步骤顺序有误 · 部分 Function 不会执行";
   const count = policy.steps.filter(step => step.type === "function").length;
   const action = policy.formAction === "none" ? (direction === "import" ? "禁止接收" : "禁止发布")
     : policy.formAction === "cidr" ? "指定前缀 · " + (defines.find(d => d.id === defineId)?.name ?? (defineId ? "引用不可用" : "尚未选择"))

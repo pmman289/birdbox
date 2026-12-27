@@ -1,6 +1,10 @@
 <script setup lang="ts">
+import { loadPolicyEditor } from "../app/workspace-loaders";
 import FormHeader from "../shared/FormHeader.vue";
-import { scrollBehavior } from "../shared/motion";
+import ConfigDiff from "../shared/ConfigDiff.vue";
+import SessionChangeList from "./SessionChangeList.vue";
+import { sessionChanges } from "./session-changes";
+import { indexPolicyReferences } from "@birdbox/contracts/define-references";
 import UiIcon from "../shared/UiIcon.vue";
 import { computed, onBeforeUnmount, ref, shallowRef, watch } from "vue";
 
@@ -21,11 +25,12 @@ import type { BgpSession } from "@birdbox/contracts/inventory";
 import { editorSessionSnapshot } from "../dashboard/session-control-state";
 import {
   adoptDashboardSnapshot, loadDashboard, readDashboardSnapshot,
-  refreshDashboardRuntime, setDashboardSnapshot, useDashboardStore,
+  refreshDashboardRuntime, setDashboardSnapshot, updateDashboardEvents, useDashboardStore,
 } from "../dashboard/dashboard-store";
 import NullableNumberInput from "../shared/NullableNumberInput.vue";
 import OptionalTextInput from "../shared/OptionalTextInput.vue";
 import ProtocolWorkflow from "../shared/ProtocolWorkflow.vue";
+import { useEditorNavigation } from "./use-editor-navigation";
 import { api, ApiError } from "../shared/api-client";
 import { matchingSession, text } from "../shared/receipt-shapes";
 import { needsReconciliation, readCommittedState } from "../shared/reconcile-write";
@@ -35,7 +40,7 @@ import AddressFamilyTabs from "./AddressFamilyTabs.vue";
 import { insertFunction } from "./channel-policy";
 import ChannelEditor from "./ChannelEditor.vue";
 import PolicyActionDialog from "./PolicyActionDialog.vue";
-import { firstInvalidControl, revealSessionField, sessionControl } from "./session-fields";
+import { firstInvalidControl, policyControl, revealSessionField, sessionControl } from "./session-fields";
 import { fieldForMessage, firstSessionProblem } from "./session-validation";
 import { credentialSafeSummary, SECRET_PLACEHOLDER } from "@birdbox/contracts/credential-fields";
 import { useSessionStore } from "./session-store";
@@ -75,6 +80,14 @@ const previewController = ref<AbortController | null>(null);
 const applyDialog = ref<HTMLDialogElement | null>(null);
 const policyActionDialog = ref<InstanceType<typeof PolicyActionDialog> | null>(null);
 const policyActionContext = ref<{ family: AddressFamily; direction: "import" | "export" } | null>(null);
+const addingDefine = shallowRef<{
+  view: Awaited<ReturnType<typeof loadPolicyEditor>>["default"];
+  target: { family: AddressFamily; nodeId: string };
+}>();
+function focusPolicy(family?: AddressFamily, direction = "export") {
+  if (form.value) return revealSessionField(policyControl(form.value, family, direction), activeFamily);
+}
+defineExpose({ addingDefine, focusPolicy });
 const errorMessage = ref("");
 const errorField = ref<string | null>(null);
 const inventoryRevision = ref<number | null>(null);
@@ -92,6 +105,8 @@ let previewTask: Promise<boolean> | null = null;
 const node = computed(() => dashboard.value?.node ?? null);
 const peer = computed(() => savedSource.value?.peer ?? null);
 const existingSession = computed(() => savedSource.value?.session ?? null);
+const reapply = computed(() => !!existingSession.value && !dirty.value);
+const checkingReceipt = ref(false);
 const unavailable = computed(() => !node.value || !peer.value || !draft.value);
 const unavailableTitle = computed(() => !node.value ? "尚未选择受管节点" : "请选择或创建 eBGP 远端");
 const pairLocal = computed(() => draft.value
@@ -102,16 +117,15 @@ const hasConflict = computed(() => !!contextKey.value && (stateConflict.value ||
 const currentPreview = computed(() => !hasConflict.value && !contextPending.value && inventoryRevision.value !== null
   && reviewedPreview.value?.inventoryRevision === inventoryRevision.value && lastPreviewSignature.value === currentPayloadSignature()
   ? reviewedPreview.value : null);
+const changeList = computed(() => currentPreview.value && dashboard.value
+  ? sessionChanges(existingSession.value, currentPreview.value.session, dashboard.value.inventory) : null);
+const textChanged = computed(() => !!currentPreview.value?.diff && currentPreview.value.diff !== "无配置变化");
 const workflowSteps = computed(() => [
   { id: "basics", title: "基础连接", detail: "确认地址与 ASN" },
   { id: "channels", title: "路由策略", detail: families.filter(family => draft.value?.channels[family].enabled).map(family => family === "ipv4" ? "IPv4" : "IPv6").join(" / ") || "尚未启用通道" },
   { id: "review", title: "预检与应用", detail: currentPreview.value ? "当前草稿已通过预检" : "检查变更后确认应用" },
 ]);
-function focusWorkflowStep(id: string): void {
-  const target = form.value?.querySelector<HTMLElement>(`[data-workflow-section="${id}"]`);
-  target?.scrollIntoView({ behavior: scrollBehavior(), block: "start" });
-  target?.focus({ preventScroll: true });
-}
+const { currentSection, focusWorkflowStep } = useEditorNavigation(form);
 function comparisonSummary(value: BgpSession | typeof draft.value) {
   if (!value) return "会话尚未配置";
   const { protocolName, enabled, localAddress, localAsn, localPort, channels, bgp } = value;
@@ -225,11 +239,11 @@ function updateDashboardPreview(
   sessionConfig?: string,
 ): void {
   if (!dashboard.value || (!config && !events && sessionConfig === undefined)) return;
-  const selectedConfig = sessionConfig || (config ? extractBgpProtocolConfig(config, protocolName) : null);
+  const selectedConfig = sessionConfig ?? (config ? extractBgpProtocolConfig(config, protocolName) : null);
   if (config || sessionConfig !== undefined) setPreviewConfig(selectedConfig, contextKey.value);
   // A preview belongs to the draft; dashboard.config remains the saved config
   // so invalidating the draft cannot expose an older preview as active config.
-  if (events) setDashboardSnapshot({ ...dashboard.value, events });
+  if (events) updateDashboardEvents(events);
 }
 
 function currentPayloadSignature(): string | null {
@@ -313,6 +327,7 @@ async function performPreview(silent = false): Promise<boolean> {
   try {
     const result = await api<SessionPreviewResponse>("/api/sessions/preview", {
       method: "POST",
+      headers: { "x-birdbox-preview-trigger": silent ? "auto" : "manual" },
       body: JSON.stringify({ ...payload, inventoryRevision: revision }),
       signal: controller.signal,
       mutationWait: false,
@@ -334,7 +349,6 @@ async function performPreview(silent = false): Promise<boolean> {
     lastPreviewSignature.value = signature;
     reviewedPreview.value = result;
     lastPreviewFailureSignature.value = null;
-    if (!silent) dispatchToast("配置预检通过", "success");
     return true;
   } catch (error) {
     if (controller.signal.aborted || hasConflict.value || revision !== inventoryRevision.value) return false;
@@ -434,9 +448,10 @@ async function applySession(): Promise<void> {
       || (error instanceof ApiError && error.status === 401)) return;
     reviewedPreview.value = null;
     if (error instanceof ApiError && (error.unknownOutcome || error.committed)) {
-      dispatchToast(error.message);
+      checkingReceipt.value = true;
       if (await reconcileAppliedSession(reviewed, nodeId, peerId)) {
-        dispatchToast(error.committed ? error.message : "会话变更已生效，已核对保存的配置", error.committed ? "" : "success");
+        const result = "会话变更已生效，已核对保存的配置 · 修订号 " + inventoryRevision.value;
+        dispatchToast(error.committed ? result + "。" + error.message : result, error.committed ? "" : "success");
       } else if (!lifetime.signal.aborted && nodeId === node.value?.id && peerId === peer.value?.id) {
         stateConflict.value = true;
         await presentError(error.committed ? error.message : "暂时无法确认会话变更结果，请加载最新版本并对比", false);
@@ -453,6 +468,7 @@ async function applySession(): Promise<void> {
     }
     if (nodeId === node.value?.id && peerId === peer.value?.id) await presentError(reason);
   } finally {
+    checkingReceipt.value = false;
     applyPending.value = false;
   }
 }
@@ -466,7 +482,19 @@ async function removeSession(): Promise<void> {
   const peerId = peer.value.id;
   const current = () => !lifetime.signal.aborted && node.value?.id === nodeId && peer.value?.id === peerId;
   const note = dirty.value ? "未应用的会话修改也将被丢弃。" : "";
-  if (!window.confirm(`从 ${node.value.name} 移除会话 ${protocolName}？${note}`)) return;
+  const inventory = dashboard.value!.inventory;
+  const references = indexPolicyReferences(inventory);
+  const policies = (["defines", "functions", "filters"] as const).flatMap(kind => inventory[kind]
+    .filter(item => references(item, kind).some(ref => ref.kind === "sessions" && ref.id === id))
+    .map(item => item.name));
+  const others = inventory.sessions.filter(item => item.nodeId === nodeId && item.id !== id);
+  const message = [
+    `从 ${node.value.name} 移除会话 ${protocolName}？只删除当前会话配置。`,
+    `保留 Peer ${peer.value.name}，以及同节点的其他 ${others.length} 条会话和其他协议。`,
+    policies.length ? `保留共享策略资源 ${policies.join("、")}。` : "保留共享策略资源。",
+    note,
+  ].filter(Boolean).join("\n");
+  if (!window.confirm(message)) return;
   applyPending.value = true;
   previewController.value?.abort();
   clearError();
@@ -486,7 +514,7 @@ async function removeSession(): Promise<void> {
         await presentError(error instanceof Error ? error.message : "移除会话失败");
         return;
       }
-      dispatchToast("正在核对会话移除结果");
+      checkingReceipt.value = true;
       const saved = await readCommittedState(revision, lifetime.signal,
         signal => readEditorContext(nodeId, peerId, undefined, signal),
         result => current() ? result.session === null : null);
@@ -508,7 +536,7 @@ async function removeSession(): Promise<void> {
       ...dashboard.value, config: "", inventoryRevision: confirmed ? committedRevision : dashboard.value.inventoryRevision,
     }, peerId, null));
     resetDraft();
-    dispatchToast(warning || "会话已移除", warning ? "" : "success");
+    dispatchToast(warning || (checkingReceipt.value ? "会话已移除，已核对修订号 " + committedRevision : "会话已移除"), warning ? "" : "success");
     try {
       await loadDashboard(nodeId, peerId);
       if (current()) await loadEditorContext();
@@ -518,6 +546,7 @@ async function removeSession(): Promise<void> {
       dispatchToast("会话已移除，读取最新配置失败。" + reason, "error");
     }
   } finally {
+    checkingReceipt.value = false;
     applyPending.value = false;
   }
 }
@@ -529,6 +558,58 @@ function openPolicyAction(family: AddressFamily, direction: "import" | "export")
 
 function openPeerResources(): void {
   window.dispatchEvent(new CustomEvent("birdbox:workspace-resource-open", { detail: { target: "peers" } }));
+}
+
+async function createDefine(family: AddressFamily) {
+  const key = contextKey.value;
+  const nodeId = peer.value?.nodeId;
+  if (!key || !nodeId || addingDefine.value || applyPending.value) return;
+  try {
+    const view = (await loadPolicyEditor()).default;
+    if (!lifetime.signal.aborted && props.active && key === contextKey.value && !addingDefine.value
+      && !applyPending.value && !document.querySelector("dialog[open]")) {
+      addingDefine.value = { view, target: { nodeId, family } };
+    }
+  } catch {
+    dispatchToast("无法加载 Define 编辑器，请重试。会话草稿已保留。", "error");
+  }
+}
+
+async function defineCreated(id: string, revision: number | null) {
+  const inline = addingDefine.value, original = savedSource.value;
+  const previous = inventoryRevision.value, key = contextKey.value, generation = loadGeneration.value;
+  if (!inline || !original || !key) return;
+  const { nodeId, family } = inline.target;
+  const request = ++contextGeneration;
+  contextPending.value = true;
+  inventoryRevision.value = null;
+  previewController.value?.abort();
+  reviewedPreview.value = null;
+  lastPreviewSignature.value = lastPreviewFailureSignature.value = null;
+  setPreviewConfig(null);
+  try {
+    // Only our own contiguous write can advance the baseline of an unsaved
+    // session. Independent edits always go through the comparison dialog.
+    const snapshot = await readDashboardSnapshot(nodeId, original.peer.id, lifetime.signal);
+    if (request !== contextGeneration || key !== contextKey.value) return;
+    const latest = sessionSource(snapshot);
+    const added = snapshot.cidrDefines[family].find(item => item.id === id);
+    if (previous === null || revision !== previous + 1 || !added || !latest
+      || latest.inventoryRevision !== revision || !sameSession(original, latest) || hasConflict.value
+      || !adoptDashboardSnapshot(snapshot, generation)) throw new Error();
+    rebaseDraft();
+    clearError();
+    inventoryRevision.value = revision;
+    dispatchToast(`已添加 ${added.name}。请手动选择 Define 并重新预检会话。`, "success");
+    const select = form.value && sessionControl(form.value, "exportDefineId", family);
+    select?.focus({ preventScroll: true });
+  } catch {
+    if (request !== contextGeneration) return;
+    stateConflict.value = true;
+    dispatchToast("Define 已提交。请加载最新版本并对比，原会话草稿已保留。", "error");
+  } finally {
+    if (request === contextGeneration) contextPending.value = false;
+  }
 }
 
 function insertPolicyFunction(resource: PolicyFunction, revision: number | null): void {
@@ -653,10 +734,10 @@ onBeforeUnmount(() => {
     <div v-if="unavailable" class="empty-state"><strong>{{ unavailableTitle }}</strong><button class="secondary-button" type="button" @click="openPeerResources">前往资源管理</button></div>
 
     <form v-else-if="draft && peer" ref="form" novalidate :aria-busy="applyPending" :inert="applyPending" @submit.prevent="preview(false)">
-      <ProtocolWorkflow label="eBGP 配置步骤" :steps="workflowSteps" @select="focusWorkflowStep" />
+      <ProtocolWorkflow label="eBGP 配置步骤" :steps="workflowSteps" :current="currentSection" @select="focusWorkflowStep" />
       <section class="protocol-config-section" data-workflow-section="basics" tabindex="-1" aria-label="eBGP 基础连接">
         <div class="protocol-section-title connection-heading">
-          <span>1</span>
+          <UiIcon name="transfer" :size="18" />
           <h3>基础连接</h3>
           <label class="compact-toggle session-enabled-row" title="关闭后不生成该会话的 BGP 配置">
             <span>启用会话</span>
@@ -664,7 +745,11 @@ onBeforeUnmount(() => {
           </label>
         </div>
         <p v-if="!draft.enabled" class="protocol-help">当前会话已停用，应用后不会生成此会话的 BGP 配置。</p>
-        <div class="pair-summary"><div><span>本机</span><strong :title="pairLocal">{{ pairLocal }}</strong></div><i aria-hidden="true"></i><div><span>远端</span><strong :title="pairRemote">{{ pairRemote }}</strong></div></div>
+        <div class="pair-summary">
+          <div><span>本机</span><strong :title="pairLocal">{{ pairLocal }}</strong></div>
+          <UiIcon name="forward" :size="18" />
+          <div><span>远端</span><strong :title="pairRemote">{{ pairRemote }}</strong></div>
+        </div>
         <div class="session-connection-fields">
           <div class="field session-connection-field" data-field="protocolName" :class="{ 'field-invalid': errorField === 'protocolName' }"><label for="protocolName">BIRD 协议名称（自动，可编辑）</label><input id="protocolName" v-model.trim="draft.protocolName" required pattern="[A-Za-z_][A-Za-z0-9_]*" maxlength="64" autocomplete="off" :aria-invalid="errorField === 'protocolName'"></div>
           <div class="field session-connection-field" data-field="localAddress" :class="{ 'field-invalid': errorField === 'localAddress' }"><label for="session-localAddress">本地地址（可选）</label><OptionalTextInput id="session-localAddress" v-model="draft.localAddress" placeholder="自动选择" autocomplete="off" :aria-invalid="errorField === 'localAddress'" /></div>
@@ -674,7 +759,7 @@ onBeforeUnmount(() => {
       </section>
 
       <div class="channel-editors protocol-config-section" data-field="channels" data-workflow-section="channels" tabindex="-1" :class="{ 'field-invalid': errorField === 'channels' }">
-        <div class="protocol-section-title"><span>2</span><div><h3>地址族与路由策略</h3><p>IPv4 / IPv6 独立配置。导入是从远端接收，导出是向远端发布。</p></div></div>
+        <div class="protocol-section-title"><UiIcon name="routes" :size="18" /><div><h3>地址族与路由策略</h3><p>IPv4 / IPv6 独立配置。导入是从远端接收，导出是向远端发布。</p></div></div>
         <AddressFamilyTabs v-model="activeFamily" id-prefix="ebgp" label="BGP Address Family" :channels="draft.channels" />
         <ChannelEditor
           v-for="family in families"
@@ -688,23 +773,27 @@ onBeforeUnmount(() => {
           :defines="visibleDefines(family)"
           id-prefix="ebgp"
           :active="activeFamily === family"
-          compact-policies
+          compact-policies create-define
+          @create-define="createDefine(family)"
           @open-policy-action="openPolicyAction(family, $event)"
         />
       </div>
 
       <div class="protocol-config-section" data-field="connectionMode"><BgpOptionsEditor v-model="draft.bgp" /></div>
       <section class="protocol-config-section" data-workflow-section="review" tabindex="-1" aria-label="eBGP 变更确认">
-      <div class="protocol-section-title"><span>3</span><div><h3>预检与应用</h3><p>影响节点：{{ node?.name }}。预检只检查配置，确认应用后才会部署。</p></div></div>
+      <div class="protocol-section-title"><UiIcon name="shield" :size="18" /><div><h3>预检与应用</h3><p>影响节点：{{ node?.name }}。预检只检查配置，确认应用后才会部署。</p></div></div>
       <p class="auth-error session-form-error" role="alert" :hidden="!errorMessage">{{ errorMessage }}</p>
-      <p v-if="currentPreview" class="protocol-help" role="status">预检通过 · {{ dirty || !existingSession ? '尚未应用' : '与已保存配置一致' }}</p>
-      <details v-if="currentPreview" class="session-change-summary"><summary>查看待应用配置差异</summary><pre>{{ currentPreview.diff || '配置无变化' }}</pre></details>
+      <p v-if="currentPreview" class="protocol-help" role="status">配置预检通过 · {{ reapply ? '表单未改' : '尚未应用' }} · {{ textChanged ? '生成文本有变化' : '生成文本无变化' }}</p>
+      <SessionChangeList v-if="changeList" :change="changeList" :reapply="reapply" :text-changed="textChanged" />
+      <details v-if="currentPreview" class="session-change-summary"><summary>查看待应用配置差异</summary><ConfigDiff :config="currentPreview.config" :diff="currentPreview.diff || '配置无变化'" /></details>
       </section>
       <div class="protocol-action-bar" role="region" aria-label="eBGP 配置操作">
-        <span class="protocol-action-state">{{ dirty ? '有待应用修改' : existingSession ? '与已保存配置一致' : '新建会话' }} · {{ currentPreview ? '预检通过' : '应用前将预检' }}</span>
+        <span v-if="checkingReceipt" class="protocol-action-state" role="status">正在核对会话结果…</span>
+        <span v-else-if="errorMessage" class="protocol-action-state" role="status">请检查表单或预检结果</span>
+        <span v-else class="protocol-action-state" role="status">{{ dirty ? '有待应用修改' : existingSession ? '表单未改' : '新建会话' }} · {{ currentPreview ? '预检通过' : '应用前将预检' }}</span>
         <div class="form-actions">
           <button class="secondary-button" type="submit" :disabled="previewPending || applyPending || contextPending || hasConflict || inventoryRevision === null">{{ previewPending ? "正在预检" : "预检配置" }}</button>
-          <button class="primary-button" type="button" :disabled="previewPending || applyPending || contextPending || hasConflict || inventoryRevision === null" @click="openApplyDialog">应用会话变更</button>
+          <button :class="reapply ? 'secondary-button' : 'primary-button'" type="button" :disabled="previewPending || applyPending || contextPending || hasConflict || inventoryRevision === null" @click="openApplyDialog">{{ reapply ? '重新下发会话' : '应用会话变更' }}</button>
         </div>
       </div>
       <div class="form-actions protocol-maintenance-actions"><button class="secondary-button" type="button" :disabled="applyPending || contextPending || hasConflict" @click="reloadSavedSession">重新加载已保存配置</button></div>
@@ -715,7 +804,7 @@ onBeforeUnmount(() => {
   <dialog ref="applyDialog" class="editor-dialog form-dialog session-apply-dialog" aria-labelledby="applyDialogTitle" @cancel.prevent="closeApplyDialog">
     <form method="dialog" @submit.prevent="applySession">
       <FormHeader title-id="applyDialogTitle" title="应用节点会话配置" icon="transfer" :busy="applyPending" @close="closeApplyDialog">
-        eBGP · 仅应用当前已预检草稿
+        eBGP · {{ reapply ? "重新下发已保存会话" : "仅应用当前已预检草稿" }}
       </FormHeader>
       <div class="form-body">
         <div class="session-target">
@@ -723,12 +812,16 @@ onBeforeUnmount(() => {
           <code>{{ currentPreview?.session.protocolName }}</code>
         </div>
         <div class="dialog-route"><span>{{ pairLocal }}</span><i></i><span>{{ peer?.name ?? "远端" }} · {{ pairRemote }}</span></div>
-        <p class="dialog-note">将合并此节点的全部已启用会话，重新预检后更新该节点。</p>
-        <details v-if="currentPreview" class="session-apply-diff"><summary>查看配置差异</summary><pre>{{ currentPreview.diff || '配置无变化' }}</pre></details>
+        <p class="dialog-note">本地端口 {{ currentPreview?.session.localPort }} · 仅更新 {{ node?.name }}，将合并该节点全部已启用会话。</p>
+        <SessionChangeList v-if="changeList" :change="changeList" :reapply="reapply" :text-changed="textChanged" />
+        <p v-if="currentPreview && !currentPreview.session.enabled" class="protocol-notice">持久停用 · 此协议将从节点配置中移除，会话参数、Peer 和共享策略均保留，可重新启用。</p>
+        <details v-if="currentPreview" class="session-apply-diff"><summary>查看配置差异</summary><ConfigDiff :config="currentPreview.config" :diff="currentPreview.diff || '配置无变化'" /></details>
       </div>
-      <div class="dialog-actions form-footer"><button class="secondary-button" type="button" @click="closeApplyDialog">取消</button><button class="primary-button" type="submit" :disabled="!currentPreview || applyPending">确认应用</button></div>
+      <div class="dialog-actions form-footer"><button class="secondary-button" type="button" @click="closeApplyDialog">取消</button><button class="primary-button" type="submit" :disabled="!currentPreview || applyPending">{{ reapply ? '确认重新下发' : '确认应用' }}</button></div>
     </form>
   </dialog>
+  <component v-if="addingDefine" :is="addingDefine.view" :inline="addingDefine.target"
+    @created="defineCreated" @dismiss="addingDefine = undefined" />
   <PolicyActionDialog ref="policyActionDialog" :local-asn="draft?.localAsn ?? null" :inventory-revision="inventoryRevision" :conflict="hasConflict"
     @conflict="stateConflict = true" @saved="insertPolicyFunction" />
 </template>

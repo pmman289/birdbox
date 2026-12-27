@@ -22,6 +22,8 @@
 !agent/
 !agent/go.mod
 !agent/*.go
+!agent/testdata/
+!agent/testdata/bird_operations.json
 !public/
 !public/index.html
 !public/birdbox.svg

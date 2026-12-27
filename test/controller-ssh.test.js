@@ -65,6 +65,8 @@ test("a missing private key, colliding paths and linked files fail before touchi
   await assert.rejects(alias.initialize(), /不同路径/);
   const unrelated = path.join(root, "file");
   await fs.writeFile(unrelated, "unrelated", { mode: 0o640 });
+  // Make the sentinel independent of the release environment’s umask.
+  await fs.chmod(unrelated, 0o640);
   await fs.symlink(unrelated, options.identityFile + ".pub");
   await assert.rejects(identity.initialize(), /符号链接/);
   await fs.unlink(options.identityFile + ".pub");

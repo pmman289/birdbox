@@ -18,7 +18,8 @@ test("Static projects normalized IPv4 and IPv6 exact prefixes and preserves the 
   assert.deepEqual(["192.0.2.0/24", "2001:db8::/48", "192.0.2.0/24+", "::/0-", "192.0.2.0/24{24,28}"].filter(isStaticPrefix),
     ["192.0.2.0/24", "2001:db8::/48"]);
   const { selected, routes } = fixture(t, 256);
-  selected.value.entries.push("192.0.2.0/24+");
+  selected.value.entries.push("192.0.2.0/24+", "::/0-", "192.0.2.0/24{24,28}");
+  assert.deepEqual(routes.matchingOnly.value, ["192.0.2.0/24+", "::/0-", "192.0.2.0/24{24,28}"]);
   assert.equal(routes.rows.value.length, 256);
   assert.equal(Object.keys(routes.overrides.value.routeActions).length, 256);
   assert.equal(Object.keys(routes.overrides.value.routeFilters).length, 256);

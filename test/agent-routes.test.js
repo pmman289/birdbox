@@ -135,21 +135,31 @@ test("HTTP batch upgrades use the registered package and skip a replacement whil
     assert.equal(response.statusCode, 200);
     return response.json();
   }
-  for (const nodeId of ["first", "replacement", "current"]) {
+  for (const nodeId of ["first", "replacement", "current", "legacy"]) {
     auth.set(nodeId, await broker.issueToken(nodeId));
     await call(nodeId, "register", {
-      protocolVersion: 1, agentVersion: nodeId === "current" ? "new" : "old", architecture: "mips64el",
+      protocolVersion: 1, agentVersion: nodeId === "current" ? "new" : nodeId === "legacy" ? "" : "old", architecture: "mips64el",
     });
   }
   const url = "/api/agent/upgrades/batch";
+  for (const payload of [
+    { expectedTarget: "superseded", nodes: [{ nodeId: "first" }] },
+    { expectedTarget: "new", nodes: [{ nodeId: "first", expectedVersion: "changed" }] },
+    { expectedTarget: "new", nodes: [{ nodeId: "current", expectedVersion: "new" }] },
+    { expectedTarget: "new", nodes: [{ nodeId: "legacy", expectedVersion: "unknown" }] },
+  ]) {
+    const rejected = await app.inject({ method: "POST", url, payload });
+    assert.equal(rejected.statusCode, 409, rejected.body);
+    assert.equal(broker.pendingTasks("first").length, 0);
+  }
   const submitted = await app.inject({
     method: "POST", url, payload: { nodes: [
       { nodeId: "first", params: { url: "https://ignored.example", targetPath: "/not-used" } },
-      { nodeId: "replacement" }, { nodeId: "current" }, { nodeId: "offline" }, { nodeId: "first" },
+      { nodeId: "replacement" }, { nodeId: "current" }, { nodeId: "offline" }, { nodeId: "first" }, { nodeId: "legacy" },
     ] },
   });
   assert.equal(submitted.statusCode, 202, submitted.body);
-  assert.deepEqual(submitted.json().job.items.map(row => row.nodeId), ["first", "replacement", "current", "offline"]);
+  assert.deepEqual(submitted.json().job.items.map(row => row.nodeId), ["first", "replacement", "current", "offline", "legacy"]);
   assert.equal(broker.pendingTasks("first").length, 1);
   const { task } = await call("first", "tasks/poll");
   assert.equal(task.method, "agent.self_upgrade");
@@ -170,11 +180,14 @@ test("HTTP batch upgrades use the registered package and skip a replacement whil
   const { job } = status.json();
   assert.equal(job.id, submitted.json().job.id);
   assert.equal(job.status, "completed");
-  assert.deepEqual(job.items.map(item => item.status), ["success", "skipped", "skipped", "skipped"]);
+  assert.deepEqual(job.items.map(item => item.status), ["success", "skipped", "skipped", "skipped", "skipped"]);
+  assert.match(job.items[4].error, /运行版本未知/);
+  assert.equal(broker.pendingTasks("legacy").length, 0);
   assert.equal(job.items[0].result.stdout.length, 4096);
   assert.deepEqual(job.items[0].result.result, { version: "new" });
   assert.match(job.items[1].error, /重新注册/);
   assert.match(job.items[2].error, /最新版本/);
   assert.match(job.items[3].error, /未连接/);
+  assert.deepEqual(job.items.slice(1).map(row => row.skipKind), ["registration_changed", "current", "offline", "version_unknown"]);
   assert.equal(broker.stats().pending, 0);
 });

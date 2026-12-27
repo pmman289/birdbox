@@ -44,6 +44,8 @@ npm run build
 ### Vue 与 HTTP
 
 - 以 `AppRoot.vue` 为唯一应用入口，工作区由 `ConsoleShell.vue` 协调。跨模块事件在 `shared/events.ts` 声明。保留懒加载场景，验证登录前后、首次打开、离开再返回和注销时的清理。
+- 将工作区专用样式放在对应模块。共用的表单和画布样式由控制台加载。首次打开、交替切换和样式加载重试后，检查表单在实际容器宽度下的列数。修改加载逻辑后，连同 Vite 构建产物一起验证。
+- CSS 动效使用主题变量，滚动和视图过渡通过 `shared/motion.ts` 读取偏好。减弱动态效果时仍要能读出状态与操作结果。拖拽期间保持节点位置和点击范围一致。
 - 采用统一的 `shared/api-client.ts`。默认读取时限为 20 秒，只读预检 120 秒，普通写入 60 秒，部署 30 分 10 秒。选择变化或组件卸载后取消无关读取，迟到响应还须核对当前请求、选择和草稿。
 - 表单草稿与库存分离。预检绑定当前输入和版本，校验对象、节点范围、差异、验证结果与确认凭据。编辑发生变化后旧预检失效。模拟 `POST /api/…/preview` 成功响应时，用 `test/e2e/review-fixtures.ts` 的 `reviewHeaders(route)` 回传请求关联标识。
 - 收到成功状态码后继续检查回执中的实体、版本和部署报告。`STATE_CONFLICT` 保留草稿并对比最新配置。`COMMIT_OUTCOME_UNKNOWN` 或丢回执时先只读核对。`DEPLOYMENT_CLEANUP_PENDING` 表示库存已提交，等待服务端恢复收尾。禁止自动重发可能已经执行的写请求。
@@ -72,7 +74,11 @@ node --import tsx --import ./test/helpers/isolated.js --test --test-concurrency=
 | --- | --- |
 | `npm run test:e2e` | `test/e2e` 在 Desktop Chrome 和 Pixel 7 参数下跑 Chromium。含模拟响应和内存控制器。测试节点适配器可把候选配置交给真实 `bird -p`，不重载宿主守护进程 |
 | `npm run test:demo` | `test/live` 中由 `playwright.demo.config.ts` 选择的流程。每例独立控制器和临时库存，使用模拟设备。外部站点和需要现场 Agent 的 `static.spec.ts` 不在此组 |
-| `npm run test:visual` | `test/visual` 在八组窗口与主题组合检查布局并保留截图，包含窄屏、横屏和平板。输出到 `output/playwright/screens` |
+| `npm run test:visual` | `test/visual` 在八组窗口与主题组合检查布局并保留截图，包含窄屏、横屏和平板。用完整 IPv6 地址和十位数路由计数检查表格中的截断与换行。另验证动效播放、减弱动态效果、首次登录及切换工作区时样式加载失败后的恢复。输出到 `output/playwright/screens` |
+
+[BIRD 运维](bird-operations.md)的演示用例由临时控制器和模拟节点提供，覆盖导出排查、协议处置、定时重载、停机修复、过期重新预检、发布和历史恢复。模拟导出使用静态候选和表单策略，无法代替实际 BGP 收敛或自定义过滤器验证。前端构建后可用 `npm run test:demo -- --grep 'BIRD 运维'` 单独运行。修改操作目录时，请同步更新 TypeScript、Go 和[两端共享的命令样本](../agent/testdata/bird_operations.json)。
+
+视觉测试默认使用 Chromium。安装相应的 Playwright 浏览器后，可分别执行 `BIRDBOX_VISUAL_BROWSER=firefox npm run test:visual` 和 `BIRDBOX_VISUAL_BROWSER=webkit npm run test:visual`。结果保存在 `output/playwright/screens-firefox` 和 `output/playwright/screens-webkit`。Firefox 使用相同窗口尺寸和触摸事件，关闭其不支持的 `isMobile` 选项。
 
 更新用户手册截图时使用下列两个命令。第二步会替换 `docs/images` 中的手册图片，提交前逐张检查标签、主题、裁切和敏感内容。
 

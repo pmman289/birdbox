@@ -1,6 +1,6 @@
 import { computed, shallowReactive, watch, type Ref } from "vue";
 
-import type { NodeRuntime } from "@birdbox/contracts/api";
+import type { DashboardRuntimeResponse, NodeRuntime } from "@birdbox/contracts/api";
 import type { BgpSession, IbgpAdjacency, IbgpDomain } from "@birdbox/contracts/inventory";
 import { api } from "../shared/api-client";
 import { useWorkspaceRuntime } from "../shared/use-workspace-runtime";
@@ -8,6 +8,7 @@ import { useWorkspaceRuntime } from "../shared/use-workspace-runtime";
 interface EndpointState {
   pending: boolean;
   runtime?: NodeRuntime;
+  revision?: number | null;
   error?: string;
 }
 
@@ -49,6 +50,7 @@ export function appliedSession(
 export function useIbgpRuntime(
   active: () => boolean,
   selected: Readonly<Ref<IbgpAdjacency | null>>,
+  revision: Readonly<Ref<number | null | undefined>>,
 ) {
   const endpoints = shallowReactive(new Map<string, EndpointState>());
   const pending = computed(() => [...endpoints.values()].some(state => state.pending));
@@ -60,12 +62,12 @@ export function useIbgpRuntime(
     const current = () => !signal.aborted && selected.value === pair && active();
     endpoints.set(nodeId, { ...endpoints.get(nodeId), pending: true });
     try {
-      const { runtime } = await api<{ runtime: NodeRuntime }>(`/api/nodes/${encodeURIComponent(nodeId)}/runtime`, { signal });
+      const { runtime, inventoryRevision } = await api<DashboardRuntimeResponse>(`/api/nodes/${encodeURIComponent(nodeId)}/runtime`, { signal });
       if (!current()) return;
       if (runtime?.nodeId !== nodeId || !Array.isArray(runtime.protocols)) throw new Error("运行状态与所选节点不匹配");
       if (!runtime.reachable || runtime.error) throw new Error(runtime.error || "节点不可达");
       if (runtime.bird2 === false) throw new Error("节点 BIRD 2 不可用");
-      endpoints.set(nodeId, { runtime, pending: false });
+      endpoints.set(nodeId, { runtime, pending: false, revision: inventoryRevision });
     } catch (error) {
       if (current()) endpoints.set(nodeId, { error: error instanceof Error ? error.message : "读取失败", pending: false });
     }
@@ -78,7 +80,11 @@ export function useIbgpRuntime(
   }, () => selected.value);
 
   function status(session: BgpSession | null) {
-    return endpointStatus(session, !!selected.value?.enabled, session ? endpoints.get(session.nodeId) : undefined);
+    const state = session ? endpoints.get(session.nodeId) : undefined;
+    if (state?.revision != null && revision.value != null && revision.value !== state.revision) {
+      return { label: "库存版本不符", tone: "status-warning" };
+    }
+    return endpointStatus(session, !!selected.value?.enabled, state);
   }
 
   return { refresh, status, failures, pending };

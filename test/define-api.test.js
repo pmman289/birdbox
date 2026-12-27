@@ -203,7 +203,7 @@ test('IRR metadata/disable reuses saved snapshot offline; preview and apply free
  const stale = created.payload.resource;
  const current = (await h.store.read()).defines[0]; assert.deepEqual(current.entries, stale.entries); assert.deepEqual(current.sync, stale.sync);
  assert.equal(h.registry.calls.length, 1);
- await assert.rejects(() => h.service.previewDefine({ id, entrySource: { ...source, asSet: 'AS-OTHER' } }), /IRR offline/);
+ await assert.rejects(() => h.service.previewDefine({ id, entrySource: { ...source, asSet: 'AS-OTHER' } }), { status: 502, code: 'IRR_LOOKUP_FAILED' });
  assert.equal(h.registry.calls.length, 2);
  assert.deepEqual((await h.store.read()).defines[0].entries, stale.entries);
 });

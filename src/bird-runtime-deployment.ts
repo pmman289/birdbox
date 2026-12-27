@@ -3,8 +3,9 @@ import type { ManagedNode } from "../packages/contracts/src/inventory.js";
 import { ACTIVE_BIRD_INCLUDE_AWK, activeDeviceCheckCommand, includeChecks, validateManagedPaths } from "./bird-include.js";
 import {
   APPLY_NOT_STARTED, birdFileTransaction, legacyIncludeGuard, legacyInstanceMismatch,
-  markDeploymentStaged, pruneStagedVersions, versionName,
+  markDeploymentStaged, pruneStagedVersions, stableBirdCommand, versionName,
 } from "./bird-file-transaction.js";
+import { stoppedBirdCommand } from "./bird-service-command.js";
 import { deploymentIdentity, stageGuard, type DeploymentIdentity } from "./bird-deployment-lock.js";
 import { activeConfigPath, assertValidation, normalizeNode } from "./bird-normalize-common.js";
 import { configBundle, configResourcePath, type NodeConfigBundle } from "./config-bundle.js";
@@ -87,10 +88,11 @@ export async function checkIncludeNodeAccess(nodeInput: unknown, signal?: AbortS
 }
 
 /** Stage a content-addressed version without touching the active path. */
-function stageVersion(active: string, name: string, resource: boolean): string[] {
+function stageVersion(active: string, content: string, resource: boolean): string[] {
   const versions = path.posix.join(path.posix.dirname(active), "versions");
   const prefix = resource ? path.posix.basename(active, ".conf") : path.posix.basename(active);
-  const version = path.posix.join(versions, name);
+  const name = versionName(path.posix.basename(active), content, resource);
+  const alternate = versionName(path.posix.basename(active), content, resource, true);
   return [
     `test ! -L '${versions}' || { echo '版本目录不能是符号链接' >&2; exit 1; }`,
     `mkdir -p '${versions}'`,
@@ -104,43 +106,52 @@ function stageVersion(active: string, name: string, resource: boolean): string[]
     'chgrp "$bird_group" "$tmp"',
     'chmod 0640 "$tmp"',
     // Reusing a digest must never replace the inode behind a live symlink.
-    `version='${version}'
-test ! -L "$version" || { echo '候选版本不能是符号链接' >&2; exit 1; }
-if [ -e "$version" ]; then
-  test -f "$version" || exit 1
+    `same_version() {
   if command -v cmp >/dev/null 2>&1; then
-    cmp -s "$tmp" "$version" || { echo '不可变配置版本内容已变化' >&2; exit 1; }
+    cmp -s "$tmp" "$version"
   elif command -v sha256sum >/dev/null 2>&1; then
-    expected=$(sha256sum < "$tmp")
-    actual=$(sha256sum < "$version")
-    test "$expected" = "$actual" || { echo '不可变配置版本内容已变化' >&2; exit 1; }
+    expected=$(sha256sum < "$tmp") || return 1
+    actual=$(sha256sum < "$version") || return 1
+    test "$expected" = "$actual"
   else
     echo '缺少 cmp 或 sha256sum，无法校验现有配置版本' >&2
-    exit 1
+    return 1
   fi
-else
-  ln "$tmp" "$version"
-fi
+}
+chosen=
+for name in '${name}' '${alternate}'; do
+  version='${versions}/'"$name"
+  test ! -L "$version" || continue
+  if [ -e "$version" ]; then
+    test -f "$version" && same_version || continue
+  else
+    ln "$tmp" "$version"
+  fi
+  chosen=$name
+  break
+done
+test -n "$chosen" || { echo '不可变配置版本内容已变化' >&2; exit 1; }
 rm -f "$tmp"`,
     `test ! -d '${active}.candidate' || exit 1`,
-    `ln -sfn 'versions/${name}' '${active}.candidate'`,
+    `ln -sfn "versions/$chosen" '${active}.candidate'`,
     "trap 'release_bird_lock' 0",
   ];
 }
 
-async function stageResourceFiles(node: ManagedNode, bundle: NodeConfigBundle, directory: string, tags?: DeploymentIdentity, signal?: AbortSignal): Promise<NodeCommandResult> {
+async function stageResourceFiles(node: ManagedNode, bundle: NodeConfigBundle, directory: string, offline: boolean, tags?: DeploymentIdentity, signal?: AbortSignal): Promise<NodeCommandResult> {
   const resources = path.posix.join(directory, "resources");
   for (const [index, resource] of bundle.resources.entries()) {
     signal?.throwIfAborted();
     const active = path.posix.join(resources, resource.relativePath);
-    const name = versionName(resource.relativePath, resource.content, true);
     const result = await executeNodeCommand(node, [
       "set -eu", "umask 0077",
       ...(node.deploymentMode === "legacy" && index === 0 ? [legacyDirectory(directory)] : []),
       stageGuard(activeConfigPath(node), tags),
+      ...(offline && !index ? [stoppedBirdCommand(node)] : tags && !index ? [stableBirdCommand(node)] : []),
       ...(node.deploymentMode === "legacy" ? [legacyIncludeGuard(activeConfigPath(node))] : []),
       REMOTE_FILE_GID_HELPER,
-      node.deploymentMode === "include"
+      offline ? "bird_group=$(id -g bird) || exit 1"
+        : node.deploymentMode === "include"
         ? `test -S '${node.socketPath}' && bird_group=$(file_gid '${node.socketPath}') || exit 1`
         : `if [ "$(id -u)" -eq 0 ]; then if [ -S '${node.socketPath}' ]; then bird_group=$(file_gid '${node.socketPath}'); else bird_group=$(id -g bird); fi; else bird_group=$(id -g); fi`,
       `case "$bird_group" in ''|*[!0-9]*) exit 1 ;; esac`,
@@ -148,7 +159,7 @@ async function stageResourceFiles(node: ManagedNode, bundle: NodeConfigBundle, d
       `mkdir -p '${resources}'`,
       `chgrp "$bird_group" '${resources}'`,
       `chmod 0750 '${resources}'`,
-      ...stageVersion(active, name, true),
+      ...stageVersion(active, resource.content, true),
     ].join("\n"), { timeout: 15_000, input: resource.content, signal });
     signal?.throwIfAborted();
     if (!result.ok) return transactionResult(result);
@@ -179,6 +190,18 @@ function checkStagedFiles(node: ManagedNode, active: string, bundle: NodeConfigB
 interface DeploymentTaskOptions {
   signal?: AbortSignal;
   deploymentId?: string;
+  offlineRepair?: boolean;
+}
+
+function deploymentInput(nodeInput: unknown, bundleInput: string | NodeConfigBundle, options: DeploymentTaskOptions, switching = false) {
+  const node = deploymentNode(nodeInput);
+  const bundle = configBundle(bundleInput);
+  if (options.offlineRepair) {
+    assertValidation(node.deploymentMode === "include" && !bundle.removedResources?.length && !!bundle.main,
+      "离线修复仅支持单个 Include 实例的当前受管文件");
+    assertValidation(!switching || !!options.deploymentId, "离线修复切换或恢复时必须提供部署 ID");
+  }
+  return { node, bundle };
 }
 
 function executeBirdConfigTask(
@@ -194,7 +217,8 @@ function executeBirdConfigTask(
     ok: false, stdout: "", code: method === "bird.apply" ? "APPLY_NOT_STARTED" : "AGENT_INCLUDE_REQUIRED",
     stderr: "旧 Agent 整文件模式无法确认运行实例已加载配置。请核对旧实例，按节点运维文档迁移到 Include",
   });
-  return executeNodeRpc(node, method, {
+  return executeNodeRpc(node, options.offlineRepair ? "bird.repair" : method, {
+    ...(options.offlineRepair && { phase: method.slice(5) }),
     deploymentMode: node.deploymentMode,
     mainConfigPath: node.mainConfigPath,
     generatedConfigPath: node.generatedConfigPath,
@@ -218,8 +242,7 @@ function deviceCheck(node: ManagedNode, signal?: AbortSignal) {
 
 export async function stageAndValidate(nodeInput: unknown, bundleInput: string | NodeConfigBundle, options: DeploymentTaskOptions = {}): Promise<NodeCommandResult> {
   options.signal?.throwIfAborted();
-  const node = deploymentNode(nodeInput);
-  const bundle = configBundle(bundleInput);
+  const { node, bundle } = deploymentInput(nodeInput, bundleInput, options);
   if (node.transport === "agent") return executeBirdConfigTask(node, "bird.stage", bundle, options);
   const blocked = rejectMismatchedInstance(node, "stage");
   if (blocked) return blocked;
@@ -231,20 +254,21 @@ export async function stageAndValidate(nodeInput: unknown, bundleInput: string |
     if (!check.ok) return check;
   }
   const tags = options.deploymentId ? deploymentIdentity(node, bundle, options.deploymentId) : undefined;
-  const staged = await stageResourceFiles(node, bundle, directory, tags, options.signal);
+  const staged = await stageResourceFiles(node, bundle, directory, !!options.offlineRepair, tags, options.signal);
   if (!staged.ok) return staged;
   const command = [
     "set -eu", "umask 0077",
     ...(!include ? [legacyDirectory(directory)] : []),
     stageGuard(active, tags),
+    ...(options.offlineRepair ? [stoppedBirdCommand(node)] : tags ? [stableBirdCommand(node)] : []),
     ...(!include ? [legacyIncludeGuard(active)] : []),
     ...(include ? [
-      `test -S '${node.socketPath}'`,
+      ...(!options.offlineRepair ? [`test -S '${node.socketPath}'`] : []),
       `test -w '${directory}'`,
       REMOTE_FILE_GID_HELPER,
-      `bird_group=$(file_gid '${node.socketPath}')`,
+      options.offlineRepair ? "bird_group=$(id -g bird)" : `bird_group=$(file_gid '${node.socketPath}')`,
       'test -n "$bird_group" && test "$bird_group" != 0 || exit 1',
-      ...stageVersion(active, versionName(path.posix.basename(active), bundle.main), false),
+      ...stageVersion(active, bundle.main, false),
     ] : [
       `test ! -d '${active}.candidate' || exit 1`,
       `tmp=$(mktemp '${active}.XXXXXX')`,
@@ -265,12 +289,11 @@ export async function stageAndValidate(nodeInput: unknown, bundleInput: string |
 }
 
 export async function applyStagedConfig(nodeInput: unknown, bundleInput: string | NodeConfigBundle = "", options: DeploymentTaskOptions = {}): Promise<NodeCommandResult> {
-  const node = deploymentNode(nodeInput);
-  const bundle = configBundle(bundleInput);
+  const { node, bundle } = deploymentInput(nodeInput, bundleInput, options, true);
   if (node.transport === "agent") return executeBirdConfigTask(node, "bird.apply", bundle, options);
   const blocked = rejectMismatchedInstance(node, "apply");
   if (blocked) return blocked;
-  const command = birdFileTransaction(node, bundle, "apply", options.deploymentId);
+  const command = birdFileTransaction(node, bundle, "apply", options.deploymentId, options.offlineRepair);
   const result = transactionResult(await executeNodeCommand(node, command, { timeout: 20_000 }));
   if (!result.ok && result.code !== "BIRD_TRANSACTION_BUSY" && result.stderr.split("\n").at(-1) === APPLY_NOT_STARTED) {
     return { ...result, code: "APPLY_NOT_STARTED", stderr: result.stderr.slice(0, -APPLY_NOT_STARTED.length).trim() };
@@ -279,12 +302,11 @@ export async function applyStagedConfig(nodeInput: unknown, bundleInput: string 
 }
 
 export async function rollbackNode(nodeInput: unknown, bundleInput: string | NodeConfigBundle = "", options: DeploymentTaskOptions = {}): Promise<NodeCommandResult> {
-  const node = deploymentNode(nodeInput);
-  const bundle = configBundle(bundleInput);
+  const { node, bundle } = deploymentInput(nodeInput, bundleInput, options, true);
   if (node.transport === "agent") return executeBirdConfigTask(node, "bird.rollback", bundle, options);
   const blocked = rejectMismatchedInstance(node, "rollback");
   if (blocked) return blocked;
-  const command = birdFileTransaction(node, bundle, "rollback", options.deploymentId);
+  const command = birdFileTransaction(node, bundle, "rollback", options.deploymentId, options.offlineRepair);
   const result = transactionResult(await executeNodeCommand(node, command, { timeout: 20_000 }));
   return result.ok && result.stdout === APPLY_NOT_STARTED ? { ...result, stdout: "", code: "APPLY_NOT_STARTED" } : result;
 }

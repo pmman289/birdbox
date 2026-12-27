@@ -14,6 +14,7 @@ import type { AgentBroker } from "../agent-broker.js";
 import { MemoryDatabase, type StateDatabase } from "../database.js";
 import { agentRoutes } from "./agent-routes.js";
 import { auditRoutes } from "./audit-routes.js";
+import { RetirementHistory } from "../retirement-history.js";
 import { dashboardRoutes } from "./dashboard-routes.js";
 import { mutationRoutes } from "./mutation-routes.js";
 import { sessionRuntimeRoutes } from "./session-runtime-routes.js";
@@ -87,7 +88,10 @@ export async function createHttpApplication(options: HttpApplicationOptions) {
     secureCookieSetting: options.secureCookieSetting,
   });
   await app.register(agentRoutes, { broker: options.agentBroker, binaryPath: options.agentBinaryPath });
-  await app.register(auditRoutes, { authStore: options.authStore, secureCookieSetting: options.secureCookieSetting, database: auditDatabase });
+  await app.register(auditRoutes, {
+    authStore: options.authStore, secureCookieSetting: options.secureCookieSetting,
+    database: auditDatabase, retirements: options.store?.retirements ?? new RetirementHistory(auditDatabase, "inventory"),
+  });
   await app.register(dashboardRoutes, {
     authStore: options.authStore,
     secureCookieSetting: options.secureCookieSetting,

@@ -1,5 +1,9 @@
 import { BlockList } from "node:net";
+import { DemoBird } from "./demo-bird.js";
+import { diagnosisTarget, prefixMembership } from "../packages/contracts/src/prefix-lookup.js";
 import type {
+  AddressFamily,
+  BgpSession,
   Inventory,
   StaticProtocol,
   StaticRouteAction,
@@ -134,10 +138,12 @@ function runtime(inventory: Inventory) {
         ["ipv4", "ipv6"] as const
       )
         .filter((f) => bgp.channels[f].enabled)
-        .map(
-          (f) =>
-            `  Channel ${f}\n    State: ${established ? "UP" : "DOWN"}\n    Table: ${f === "ipv4" ? "master4" : "master6"}\n    Routes: ${established ? 1 : 0} imported, 0 exported`,
-        )
+        .map(f => {
+          const table = bgp.channels[f].table ?? (f === "ipv4" ? "master4" : "master6");
+          const exports = established ? exportRoutes(bgp, f) : "";
+          const count = exports === null ? "" : `\n    Routes: ${established ? 1 : 0} imported, ${routeCount(exports)} exported`;
+          return `  Channel ${f}\n    State: ${established ? "UP" : "DOWN"}\n    Table: ${table}${count}`;
+        })
         .join("\n")}`;
     }
     const rpki = inventory.rpki.find(
@@ -160,8 +166,10 @@ function runtime(inventory: Inventory) {
     if (item?.enabled)
       return `1002-${name} Static ${staticTable(item)} up 12:00\n1006-  Channel ${item.family}\n    Table: ${staticTable(item)}\n    Routes: ${routeCount(staticRoutes(nodeId, { table: staticTable(item), protocolName: name }))} imported, 0 exported`;
     const pipe = inventory.pipeProtocols.find((p) => p.name === name && (!p.nodeIds || p.nodeIds.includes(nodeId)));
-    if (pipe?.enabled)
-      return `1002-${name} Pipe --- up 12:00\n1006-  Channel main\n    Table: ${pipe.table.name}\n    Peer table: ${pipe.peerTable.name}\n    Routes: 0 imported, ${routeCount(staticRoutes(nodeId, { table: pipe.table.name }))} exported`;
+    if (pipe?.enabled) {
+      const count = (table: string) => routeCount(staticRoutes(nodeId, { table, localOnly: true }));
+      return `1002-${name} Pipe --- up 12:00\n1006-  Channel main\n    Table: ${pipe.table.name}\n    Peer table: ${pipe.peerTable.name}\n    Routes: ${pipe.importPolicy.formAction === "none" ? 0 : count(pipe.peerTable.name)} imported, ${pipe.exportPolicy.formAction === "none" ? 0 : count(pipe.table.name)} exported`;
+    }
     const direct = inventory.directProtocols.find((p) => p.enabled && p.nodeId === nodeId && p.name === name);
     if (direct)
       return `1002-${name} Direct --- up 12:00\n1006-  Channel ipv4\n    Table: master4\n    Routes: 2 imported, 0 exported\n1006-  Channel ipv6\n    Table: master6\n    Routes: 1 imported, 0 exported`;
@@ -175,7 +183,8 @@ function runtime(inventory: Inventory) {
       const family =
         kernel.ipv4 && kernel.ipv6 ? (name === kernel.name + "6" ? "ipv6" : "ipv4") : kernel.ipv6 ? "ipv6" : "ipv4";
       const table = kernel.tables?.[family]?.name ?? (family === "ipv6" ? "master6" : "master4");
-      return `1002-${name} Kernel ${table} up 12:00\n1006-  Channel ${family}\n    Table: ${table}\n    Routes: 0 imported, 3 exported`;
+      const count = routeCount(systemRoutes(nodeId, { table, protocolName: name, direction: "export" }) ?? "");
+      return `1002-${name} Kernel ${table} up 12:00\n1006-  Channel ${family}\n    Table: ${table}\n    Routes: 0 imported, ${count} exported`;
     }
     const source = sourceGroups(nodeId).find((item) =>
       [item.names.staticProtocol, item.names.kernelProtocol, item.names.pipe].includes(name),
@@ -212,15 +221,58 @@ function runtime(inventory: Inventory) {
         (p.ipv4 && p.ipv6 ? [p.name + "4", p.name + "6"].includes(name) : p.name === name),
     );
     if (!direct && !kernel) return null;
-    const family6 = kernel ? kernel.tables?.ipv6?.name === params.table : params.table === "master6",
-      prefixes = family6 ? ["2001:db8:10::/64"] : ["10.10.0.0/24", "192.0.2.0/24"];
-    if (kernel && params.direction === "import") return "";
+    if (kernel) {
+      if (params.direction === "import") return "";
+      const family = kernel.ipv6 && (!kernel.ipv4 || name === kernel.name + "6") ? "ipv6" : "ipv4";
+      const entry = kernel.exportPolicies?.[family];
+      if (entry?.mode !== "krt_prefsrc" && (entry?.policy ?? kernel.exportPolicy).formAction === "none") return "";
+      // Use one table snapshot for both counters and detail. The demo
+      // doesn't execute arbitrary BIRD filters.
+      return staticRoutes(nodeId, { table: params.table, target: params.target });
+    }
+    const prefixes = params.table === "master6" ? ["2001:db8:10::/64"] : ["10.10.0.0/24", "192.0.2.0/24"];
     return prefixes
       .filter((prefix) => matchesTarget(prefix, params.target))
-      .map((prefix) => `${prefix} dev eth1 [${direct ? name : "demo_static4"} 12:00:00] * (240)\n    Type: device univ`)
+      .map((prefix) => `${prefix} dev eth1 [${name} 12:00:00] * (240)\n    Type: device univ`)
       .join("\n");
   }
-  function staticRoutes(nodeId: string, params: Record<string, unknown>): string {
+  // Show only the demo's static candidates. A saved prefix list alone
+  // does not originate a route, and arbitrary BIRD code is never executed.
+  function exportRoutes(session: BgpSession, family: AddressFamily, target?: unknown, view = "export"): string | null {
+    const channel = session.channels[family];
+    const policy = channel.exportPolicy;
+    if (!channel.enabled || (session.nodeId === "core_b" && !session.managedBy)) return "";
+    const table = channel.table ?? (family === "ipv4" ? "master4" : "master6");
+    // In the demo the candidate set consists of local static prefixes.
+    // There is no asynchronous convergence or separate export history.
+    if (view === "preexport") return staticRoutes(session.nodeId, { table, target });
+    if (policy.mode === "custom" || policy.steps.some(step => step.type === "function")) return null;
+    const denied = view === "noexport";
+    if (policy.formAction === "none") return denied ? staticRoutes(session.nodeId, { table, target }) : "";
+    const define = inventory.defines.find(d => d.id === channel.exportDefineId);
+    if (policy.formAction === "cidr" && (!define?.enabled || define.type === "expression")) return null;
+    const rules = policy.formAction === "cidr" && define && define.type !== "expression" ? define.entries : null;
+    // Static and export often share the same Define. Avoid re-reading the
+    // entire list for every generated route when it contains many exact CIDRs.
+    const exact = new Set<string>(), ranges: string[] = [];
+    for (const rule of rules ?? []) {
+      if (/[+}-]$/.test(rule)) ranges.push(rule);
+      else {
+        const prefix = diagnosisTarget(rule)?.prefix;
+        if (!prefix) return null;
+        exact.add(prefix);
+      }
+    }
+    const seen = new Set<string>();
+    return staticRoutes(session.nodeId, { table, target }, prefix => {
+      if (seen.has(prefix)) return false;
+      seen.add(prefix);
+      const accepted = !rules || exact.has(prefix) || exact.has(diagnosisTarget(prefix)?.prefix ?? "")
+        || (ranges.length > 0 && prefixMembership(prefix, ranges).status === "match");
+      return denied ? !accepted : accepted;
+    });
+  }
+  function staticRoutes(nodeId: string, params: Record<string, unknown>, allow?: (prefix: string) => boolean): string {
     const table = String(params.table ?? "master4");
     const protocol = params.protocolName;
     const sources = inventory.staticProtocols.filter(
@@ -229,13 +281,12 @@ function runtime(inventory: Inventory) {
         s.enabled &&
         (!protocol || s.name === protocol) &&
         (staticTable(s) === table ||
-          inventory.pipeProtocols.some(
+          !params.localOnly && inventory.pipeProtocols.some(
             (p) =>
               p.enabled &&
               (!p.nodeIds || p.nodeIds.includes(nodeId)) &&
-              p.table.name === staticTable(s) &&
-              p.peerTable.name === table &&
-              p.exportPolicy.formAction !== "none",
+              ((p.table.name === staticTable(s) && p.peerTable.name === table && p.exportPolicy.formAction !== "none") ||
+               (p.peerTable.name === staticTable(s) && p.table.name === table && p.importPolicy.formAction !== "none")),
           )),
     );
     const blocks = sources.flatMap((s) => {
@@ -255,7 +306,7 @@ function runtime(inventory: Inventory) {
       const entries = [...generated, ...(s.routes ?? [])];
       return entries
         .filter((r) => r.enabled && !r.nextHops.some((h) => h.bfd))
-        .filter((r) => matchesTarget(r.prefix, params.target))
+        .filter((r) => matchesTarget(r.prefix, params.target) && (!allow || allow(r.prefix)))
         .map((r) => {
           const kind = r.type === "via" || r.type === "recursive" ? "unicast" : r.type;
           const hops = r.nextHops
@@ -272,13 +323,11 @@ function runtime(inventory: Inventory) {
     });
     return `Table ${table}:\n${blocks.join("\n")}`;
   }
-  return { ospfRuntime, protocolDetails, sourceGroups, sourceKernelRoutes, matchesTarget, systemRoutes, staticRoutes };
+  return { ospfRuntime, protocolDetails, sourceGroups, sourceKernelRoutes, matchesTarget, systemRoutes, staticRoutes, exportRoutes };
 }
 
 export class DemoAgentBroker extends AgentBroker {
-  readonly #nodes: Set<string>;
-  readonly #active = new Map<string, string>();
-  readonly #rollback = new Map<string, string>();
+  readonly #nodes: Map<string, DemoBird>;
   readonly #systemRules = new Map<string, unknown[]>();
 
   constructor(
@@ -287,7 +336,7 @@ export class DemoAgentBroker extends AgentBroker {
     seed: Inventory,
   ) {
     super(options);
-    this.#nodes = new Set(seed.nodes.map((node) => node.id));
+    this.#nodes = new Map(seed.nodes.map(node => [node.id, new DemoBird(seed, node)]));
   }
 
   override dispatch: AgentBroker["dispatch"] = async (nodeId, method, params = {}, _timeout, options) => {
@@ -301,21 +350,39 @@ export class DemoAgentBroker extends AgentBroker {
       matchesTarget,
       systemRoutes,
       staticRoutes,
+      exportRoutes,
     } = runtime(inventory);
     const result = (stdout: string, ok = true, stderr = "") => ({ taskId: "demo", nodeId, ok, stdout, stderr });
-    if (!this.#nodes.has(nodeId) || !inventory.nodes.some((node) => node.id === nodeId))
-      return result("", false, "Demo 只支持预置的模拟节点");
+    const simulated = this.#nodes.get(nodeId);
+    const router = inventory.nodes.find(node => node.id === nodeId);
+    if (!simulated || !router) return result("", false, "Demo 只支持预置的模拟节点");
+    if (method === "bird.repair") {
+      if (simulated.running) return result("", false, "离线修复需要先确认绑定的 BIRD 服务已停止");
+      if (params.phase === "apply") simulated.apply(params);
+      else if (params.phase === "rollback") simulated.rollback();
+      else if (params.phase !== "stage") return result("", false, "无效阶段");
+      return { ...result("Demo · 离线修复（模拟）"), result: { rollbackPrepared: params.deploymentId } };
+    }
+    if (method === "bird.compare") return result(simulated.compare(params));
+    if (method === "bird.query" || method === "bird.control") return simulated.run(router, params, {
+      details: name => protocolDetails(nodeId, name), interfaces: nodeInterfaces(nodeId),
+      routes: input => this.dispatch(nodeId, "bird.routes", input, _timeout, options),
+    });
+    if (!simulated.running && ["bird.inspect", "bird.protocol", "bird.routes", "bird.ospf"].includes(method))
+      return result("", false, "模拟 BIRD 服务已停止");
     if (method === "system.interfaces") return result(nodeInterfaces(nodeId).join("\n"));
     if (method === "bird.inspect")
       return result(
         `BIRD version 2.19.2\n---BIRDBOX---\n${inventory.sessions
           .filter((s) => s.nodeId === nodeId && s.enabled)
-          .map((s) => protocolDetails(nodeId, s.protocolName))
+          .map((s) => simulated.protocol(s.protocolName, protocolDetails(nodeId, s.protocolName)))
           .join("\n")}\n---BIRDBOX-STATUS---\nversion=0\nprotocols=0`,
       );
     if (method === "bird.ospf") return result(ospfRuntime(nodeId, params));
-    if (method === "bird.protocol")
-      return result(protocolDetails(nodeId, String(params.protocolName ?? ""), params.ospfState === true));
+    if (method === "bird.protocol") {
+      const name = String(params.protocolName ?? "");
+      return result(simulated.protocol(name, protocolDetails(nodeId, name, params.ospfState === true)));
+    }
     if (method === "network.ip_rules.inspect") {
       const node = inventory.nodes.find((n) => n.id === nodeId)!;
       const rules = (this.#systemRules.get(nodeId) ??
@@ -356,9 +423,13 @@ export class DemoAgentBroker extends AgentBroker {
       );
       if (bgp) {
         const peer = inventory.peers.find((p) => p.id === bgp.peerId)!;
-        const v6 = params.table === "master6";
+        const v6 = params.table === (bgp.channels.ipv6.table ?? "master6");
+        if (["export", "exported", "preexport", "noexport"].includes(String(params.direction))) {
+          const output = exportRoutes(bgp, v6 ? "ipv6" : "ipv4", params.target, String(params.direction));
+          return output === null ? result("", false, "模拟环境不执行 Function 或自定义 Filter，导出结果未知。") : result(output);
+        }
         return result(
-          nodeId === "core_b" || params.direction === "export"
+          (nodeId === "core_b" && !bgp.managedBy) || !matchesTarget(v6 ? "2001:db8:10::/48" : "198.51.100.0/24", params.target)
             ? ""
             : `${v6 ? "2001:db8:10::/48" : "198.51.100.0/24"} unicast [${bgp.protocolName} 12:00] * (100) [AS${peer.asn}i]\n    via ${v6 ? "fe80::99" : peer.address} on eth1\n    Type: BGP univ\n    BGP.origin: IGP\n    BGP.as_path: ${peer.asn}`,
         );
@@ -380,6 +451,8 @@ export class DemoAgentBroker extends AgentBroker {
         return result(routes(nodeId, params.table === "master6", String(params.protocolName)));
       return result(systemRoutes(nodeId, params) ?? staticRoutes(nodeId, params));
     }
+    if (simulated.pending && ((method === "bird.stage" && params.deploymentId) || method === "bird.apply"))
+      return result("", false, "BIRD 正在等待重载确认，请先确认或撤销运行配置");
     if (method === "bird.stage") return result("Demo: 配置结构预检通过（模拟 BIRD 语法检查）");
     if (method === "network.ip_rules") {
       if (!Array.isArray(params.rules) || !Array.isArray(params.removeRules))
@@ -388,13 +461,12 @@ export class DemoAgentBroker extends AgentBroker {
       return result("Demo: 已模拟同步系统规则，未执行系统命令");
     }
     if (method === "bird.apply") {
-      this.#rollback.set(nodeId, this.#active.get(nodeId) ?? "");
       await new Promise((resolve) => setTimeout(resolve, 300));
-      this.#active.set(nodeId, String(params.config ?? ""));
+      simulated.apply(params);
       return result("Demo: 已应用到内存中的模拟节点");
     }
     if (method === "bird.rollback") {
-      this.#active.set(nodeId, this.#rollback.get(nodeId) ?? "");
+      simulated.rollback();
       return result("Demo: 模拟回滚成功");
     }
     if (method === "bird.access" || method === "bird.protocol_state") return result("Demo: ready");

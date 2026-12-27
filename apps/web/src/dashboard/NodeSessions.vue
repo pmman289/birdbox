@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, ref, watch } from "vue";
+import { locateBird } from "../shared/events";
 import UiIcon from "../shared/UiIcon.vue";
 import { useDashboardStore } from "./dashboard-store";
 import { enabledFamilies, familyLabel, protocolPresentation, routeCount, routesAvailable } from "./presentation";
@@ -38,8 +39,10 @@ watch(last, value => { if (page.value > value) turn(value); });
 </script>
 
 <template>
-  <div class="section-heading compact">
+  <div class="section-heading compact session-tools">
     <h2 id="inspectTitle"><UiIcon name="activity" :size="20" />节点会话</h2>
+    <button v-if="dashboard?.node" class="secondary-button compact-command" type="button"
+      @click="locateBird(dashboard.node.id, dashboard.selectedPeer?.session?.protocolName)"><UiIcon name="activity" :size="16" />BIRD 运维</button>
     <button class="secondary-button compact-command" type="button" :disabled="!dashboard?.node"
       title="从当前节点的 BIRD 路由表查询目标 IP 的下一跳路径"
       @click="$emit('path')"><UiIcon name="routes" :size="16" />查询路径</button>
@@ -65,8 +68,9 @@ watch(last, value => { if (page.value > value) turn(value); });
           :class="{ inspected: peer.id === dashboard?.selection.peerId }">
           <td><strong>{{ peer.name }}</strong><code>{{ peer.address }}</code></td>
           <td>
-            <button v-if="peer.session" class="table-state-button" type="button" :aria-label="`查看 ${peer.name} 的协议状态详情`"
+            <button v-if="peer.session" class="table-state-button" type="button"
               @click="open(peer.id, 'protocol-details')">
+              <span class="visually-hidden">查看 {{ peer.name }} 的协议状态详情，</span>
               <span class="table-state" :class="status.className">{{ status.label }}</span>
             </button>
             <span v-else class="table-state">未配置</span>
@@ -74,8 +78,9 @@ watch(last, value => { if (page.value > value) turn(value); });
           </td>
           <td>
             <button v-if="peer.session" class="route-summary-button" type="button"
-              :disabled="!routesAvailable(peer, dashboard)" :aria-label="`查看 ${peer.name} 的路由明细`"
+              :disabled="!routesAvailable(peer, dashboard)"
               @click="open(peer.id, 'routes')">
+              <span class="visually-hidden">查看 {{ peer.name }} 的路由明细，导入 / 导出</span>
               <span class="route-summary-copy">
                 <span v-for="family in families" :key="family">
                   <b>{{ familyLabel(family) }}</b>

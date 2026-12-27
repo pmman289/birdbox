@@ -121,3 +121,26 @@ test("audit metadata round-trips with old messages, null detail and no arbitrary
   assert.equal(object.result, undefined);
   assert.equal(scalar.detail, "legacy scalar");
 });
+
+test("audit search matches localized preview names on old rows and enforces half-open time and exact IDs", async () => {
+  const db = new MemoryDatabase();
+  const path = "/api/sessions/preview";
+  for (let i = 0; i < 4; i++) {
+    await db.appendAuditEvent(event(i, { path, occurredAt: new Date(1700000000000 + i * 1000).toISOString(),
+      ...(i ? { nodeIds: [i === 3 ? "r10" : "r1"], stage: "manual_preview", objectId: "upstream",
+        protocolName: i === 3 ? "invalid name should not persist" : "demo_ebgp_0" } : {}) }));
+  }
+  const read = async filters => (await db.listAuditPage({ limit: 25, ...filters })).events.map(item => item.id);
+  for (const search of ["预检 eBGP 会话", "eBGP预检", "sessions/preview"]) {
+    assert.deepEqual(await read({ search }), ["4", "3", "2", "1"]);
+  }
+  assert.deepEqual(await read({ nodeId: "r1" }), ["3", "2"]);
+  assert.deepEqual(await read({ search: "DEMO_EBGP_0" }), ["3", "2"]);
+  assert.deepEqual(await read({ search: "upstream" }), ["4", "3", "2"]);
+  assert.equal((await db.listAuditPage({ nodeId: "r10", limit: 1 })).events[0].protocolName, undefined);
+  assert.deepEqual(await read({ from: "2023-11-14T22:13:21.000Z", until: "2023-11-14T22:13:22.000Z" }), ["2"]);
+  for (const query of [{ nodeId: "%" }, { stage: "oops" }, { objectId: ["r"] }, { from: "bad" },
+    { from: "2025-02-31T00:00:00.000Z" }, { from: "2025-01-01T00:00:00.000Z", until: "2025-01-01T00:00:00.000Z" }]) {
+    await assert.rejects(db.listAuditPage({ ...query, limit: 5 }), { status: 400 });
+  }
+});

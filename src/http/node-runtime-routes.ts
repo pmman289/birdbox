@@ -114,6 +114,8 @@ export const nodeRuntimeRoutes: FastifyPluginAsync<NodeRuntimeOptions> = async (
     if (!target) fail(400, "目标 IP 地址不能为空");
     const result = await inspectRoutePath(node, target, readSignal(reply));
     const payload: RoutePathResponse = {
+      status: result.status,
+      checkedAt: new Date().toISOString(),
       node: { id: node.id, name: node.name },
       target: result.target,
       family: result.family,

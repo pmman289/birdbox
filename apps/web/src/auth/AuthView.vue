@@ -7,6 +7,7 @@ import { api, ApiError } from "../shared/api-client";
 import ThemeToggle from "../shared/ThemeToggle.vue";
 import UiIcon from "../shared/UiIcon.vue";
 import FlightMap from "./FlightMap.vue";
+import { clearLocation } from "../app/saved-location";
 import { readAuthStatus } from "./auth-status";
 
 defineProps<{ theme: "light" | "dark" }>();
@@ -50,6 +51,7 @@ function readCapsLock(event: KeyboardEvent): void {
 }
 
 function showAuthentication(status: Pick<AuthStatusResponse, "configured" | "setupTokenRequired">): void {
+  clearLocation();
   ++version;
   pending.value = false;
   connectionError.value = "";
@@ -168,7 +170,7 @@ onBeforeUnmount(() => {
     <img :src="'/birdbox.svg'" alt="" width="44" height="44">
     <span>正在连接 Birdbox…</span>
   </div>
-  <section v-else id="authView" class="auth-view" aria-labelledby="authTitle" :hidden="!visible">
+  <section v-else id="authView" class="auth-view" :class="{ 'auth-setup': setupMode }" aria-labelledby="authTitle" :hidden="!visible">
     <header class="auth-top">
       <div class="brand-block">
         <img :src="'/birdbox.svg'" alt="" width="38" height="38">
@@ -178,7 +180,7 @@ onBeforeUnmount(() => {
       <ThemeToggle :theme="theme" @toggle="emit('toggleTheme')" />
     </header>
     <div class="auth-artwork" aria-hidden="true">
-      <FlightMap />
+      <FlightMap v-if="visible" />
     </div>
     <div class="auth-content">
       <div v-if="connectionError" class="auth-panel">

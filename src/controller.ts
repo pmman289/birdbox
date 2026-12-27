@@ -28,6 +28,7 @@ import { createDeploymentRecoveryRunner } from "./deployment-recovery.js";
 /** The production entry point uses the real transports. Embedded instances
  * may supply isolated adapters without mutating process-wide modules. */
 export interface ControllerAdapters {
+  simulated?: boolean;
   runNodeProcess?: typeof nodeProcess.run;
   runSshKeygen?: (args: readonly string[]) => Promise<string>;
   bindHttp?: (app: Awaited<ReturnType<typeof createHttpApplication>>) => Promise<string>;
@@ -190,7 +191,11 @@ async function initializeController(options: ControllerOptions): Promise<Running
     stopping: () => coordinator.stopping,
     production: settings.production,
     recoveryState: () => coordinator.recoveryState,
-    loadDashboard: async (nodeId, peerId, read) => dashboardService.load(await store.read(), nodeId, peerId, read),
+    loadDashboard: async (nodeId, peerId, read) => {
+      const dashboard = await dashboardService.load(await store.read(), nodeId, peerId, read);
+      if (options.adapters?.simulated) dashboard.simulated = true;
+      return dashboard;
+    },
     loadNodeHealth: async (exclude, signal) => dashboardService.health(await store.read(), exclude, signal),
     withNodeOperationLock: coordinator.withRuntimeLock,
     mutationService,

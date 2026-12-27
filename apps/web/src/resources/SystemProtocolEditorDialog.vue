@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import ConfigDiff from "../shared/ConfigDiff.vue";
 import FormHeader from "../shared/FormHeader.vue";
 import { useTableCatalog } from "./table-catalog";
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from "vue";
@@ -48,6 +49,27 @@ const filters = computed(() => dashboard.value?.inventory.filters.filter(f => f.
 const enabledKernelFamilies = computed<AddressFamily[]>(() => [...(draft.ipv4 ? ["ipv4" as const] : []), ...(draft.ipv6 ? ["ipv6" as const] : [])]);
 const visibleKernelNodes = computed(() => nodes.value.filter(n => `${n.name} ${n.id} ${n.routerId}`.toLocaleLowerCase().includes(kernelNodeSearch.value.trim().toLocaleLowerCase())));
 const interfaces = computed(() => [...new Set(draft.interfaceText.split(",").map(name => name.trim()).filter(Boolean))]);
+const interfaceScope = ref<"selected" | "all">("selected");
+const detectedInterfaces = ref<string[]>([]);
+const savedRules = computed(() => initialResource.value && "interfaces" in initialResource.value ? initialResource.value.interfaces : []);
+const keepOnDisable = computed(() => !draft.enabled && !interfaces.value.length && savedRules.value.length > 0 &&
+  savedRules.value[0] !== "*" && initialResource.value && "nodeId" in initialResource.value &&
+  initialResource.value.nodeId === draft.nodeId);
+const submittedRules = computed(() => {
+  if (interfaceScope.value === "all") return savedRules.value[0] === "*" ? savedRules.value : [];
+  return keepOnDisable.value ? savedRules.value : interfaces.value;
+});
+const interfaceProblem = computed(() => {
+  if (kind.value !== "directs" || interfaceScope.value === "all") return "";
+  if (interfaces.value.includes("*") && JSON.stringify(interfaces.value) !== JSON.stringify(savedRules.value)) return "通配符 * 会匹配全部接口，请明确切换到「全部接口」。";
+  return submittedRules.value.length ? "" : "请选择接口或填写规则。要停止学习，请关闭「启用资源」。";
+});
+const scopeSummary = computed(() => {
+  const rules = submittedRules.value;
+  const summary = interfaceScope.value === "all" ? "全部接口（含未来新增接口）" :
+    rules.length ? "指定 " + rules.length + " 条规则 · " + rules.join("、") : "指定接口 · 待选择";
+  return draft.enabled ? summary : "停止学习 · 保留" + summary;
+});
 function finishInterfaces() { draft.interfaceText = interfaces.value.join(", "); }
 const filteredInterfaces = computed(() => interfaceOptions.value.filter(i => i.toLocaleLowerCase().includes(interfaceSearch.value.trim().toLocaleLowerCase())));
 const policySummary = (p: ChannelPolicy) => p.mode === "custom" ? "自定义 Filter" : p.mode === "combined" ? "Function 组合" : p.formAction === "all" ? "允许全部" : "禁止全部";
@@ -65,7 +87,7 @@ function draftPolicy(value: ChannelPolicy | undefined, direction: "import" | "ex
   };
 }
 function body() {
-  return kind.value === "directs" ? { label: draft.label, name: draft.name, nodeId: draft.nodeId, interfaces: [...interfaces.value], ipv4: draft.ipv4, ipv6: draft.ipv6, enabled: draft.enabled, checkLink: draft.checkLink }
+  return kind.value === "directs" ? { label: draft.label, name: draft.name, nodeId: draft.nodeId, interfaceScope: interfaceScope.value, interfaces: [...submittedRules.value], ipv4: draft.ipv4, ipv6: draft.ipv6, enabled: draft.enabled, checkLink: draft.checkLink }
     : { label: draft.label, name: draft.name, nodeIds: draft.kernelGlobal ? null : [...draft.nodeIds], ipv4: draft.ipv4, ipv6: draft.ipv6, importPolicy: clone(draft.importPolicies.ipv4), importPolicies: clone(draft.importPolicies), tables: clone(draft.tables), exportPolicy: clone(draft.exportPolicies.ipv4.policy), exportPolicies: clone(draft.exportPolicies), table: draft.table, scanTime: draft.scanTime, persist: draft.persist, enabled: draft.enabled, learn: draft.learn, gracefulRestart: draft.gracefulRestart, metric: draft.metric, mergePaths: draft.mergePaths };
 }
 const signature = computed(() => JSON.stringify(body()));
@@ -78,7 +100,8 @@ function reset(resource: DirectProtocol | KernelProtocol | null) {
   Object.assign(draft, { label: resource?.label ?? "", name: resource?.name ?? (dashboard.value ? uniqueBirdName(dashboard.value.inventory, kind.value === "directs" ? "direct" : "kernel", "routes") : `birdbox_${title.value.toLowerCase()}`), ipv4: resource?.ipv4 ?? true, ipv6: resource?.ipv6 ?? true, enabled: resource?.enabled ?? true });
   if (kind.value === "directs") {
     const item = resource as DirectProtocol | null;
-    Object.assign(draft, { nodeId: item?.nodeId ?? selectedNodeId, interfaceText: (item?.interfaces ?? []).join(", "), checkLink: item?.checkLink ?? false });
+    interfaceScope.value = item && (!item.interfaces.length || item.interfaces[0] === "*") ? "all" : "selected";
+    Object.assign(draft, { nodeId: item?.nodeId ?? selectedNodeId, interfaceText: (item?.interfaces ?? []).filter(rule => rule !== "*" || interfaceScope.value === "selected").join(", "), checkLink: item?.checkLink ?? false });
   } else {
     const item = resource as KernelProtocol | null;
     const fallbackExport = draftPolicy(item?.exportPolicy, "export");
@@ -120,14 +143,14 @@ async function open(nextKind: SystemProtocolKind, resource: DirectProtocol | Ker
 }
 async function loadInterfaces(nodeId: string) {
   stopInterfaces(); const request = interfaceRequestId; interfaceController = new AbortController(); const signal = interfaceController.signal;
-  interfaceOptions.value = [...interfaces.value]; interfaceError.value = "";
+  detectedInterfaces.value = []; interfaceOptions.value = [...interfaces.value]; interfaceError.value = "";
   if (!nodeId) return;
   interfaceLoading.value = true;
-  try { const result = await api<{ interfaces: string[] }>(`/api/nodes/${encodeURIComponent(nodeId)}/interfaces`, { signal }); if (request === interfaceRequestId && draft.nodeId === nodeId) interfaceOptions.value = [...new Set([...result.interfaces, ...interfaces.value])].sort(); }
+  try { const result = await api<{ interfaces: string[] }>(`/api/nodes/${encodeURIComponent(nodeId)}/interfaces`, { signal }); if (request === interfaceRequestId && draft.nodeId === nodeId) { detectedInterfaces.value = result.interfaces; interfaceOptions.value = [...new Set([...result.interfaces, ...interfaces.value])].sort(); } }
   catch (e) { if (request === interfaceRequestId && !signal.aborted) interfaceError.value = `${(e as Error).message}；可手动填写接口或匹配规则。`; }
   finally { if (request === interfaceRequestId) interfaceLoading.value = false; }
 }
-function selectDirectNode() { draft.interfaceText = ""; void loadInterfaces(draft.nodeId); }
+function selectDirectNode() { draft.interfaceText = ""; interfaceScope.value = "selected"; void loadInterfaces(draft.nodeId); }
 function toggleInterface(name: string) {
   const selected = interfaces.value;
   draft.interfaceText = (selected.includes(name) ? selected.filter(item => item !== name) : [...selected, name]).join(", ");
@@ -150,9 +173,11 @@ function quickEditKernelPolicy(family: AddressFamily, direction: "import" | "exp
     details?.querySelector<HTMLTextAreaElement>(`[data-policy-editor="kernel-${family}-${direction}"]`)?.focus();
   });
 }
+function focusPatterns() { dialog.value?.querySelector<HTMLInputElement>("#directPatterns")?.focus(); }
 function validate() {
   if (kind.value === "directs") finishInterfaces();
   if (!form.value?.reportValidity()) return false;
+  if (interfaceProblem.value) { focusPatterns(); return false; }
   if (!targetIds.value.length) { error.value = "请至少选择一个下发节点"; return false; }
   if (!draft.ipv4 && !draft.ipv6) { error.value = "至少启用一个地址族"; return false; }
   return true;
@@ -183,7 +208,8 @@ async function inspect() {
 async function save() {
   if (pending.value || previewPending.value || contextLoading.value || conflict.value || revision.value === null) return;
   if (!preview.value?.valid) { await inspect(); return; }
-  if (!window.confirm(`确认应用 ${title.value} 到 ${preview.value.configs.length} 个受影响节点？`)) return;
+  const detail = kind.value === "directs" ? "\n" + nameForNode(draft.nodeId) + " · " + scopeSummary.value : "";
+  if (!window.confirm(`确认应用 ${title.value} 到 ${preview.value.configs.length} 个受影响节点？${detail}`)) return;
   const p = preview.value;
   pending.value = true; error.value = "";
   try {
@@ -257,10 +283,23 @@ onBeforeUnmount(() => { contextGeneration++; invalidate(); stopInterfaces(); win
             <div class="field full-width"><span class="field-label">地址族</span><div class="address-family-options" role="group" :aria-label="`${title} 地址族`"><label><input v-model="draft.ipv4" type="checkbox"><span>IPv4</span></label><label><input v-model="draft.ipv6" type="checkbox"><span>IPv6</span></label></div></div></div>
             <label class="toggle-row" for="systemProtocolEnabled"><span><strong>启用资源</strong><small>{{ draft.enabled ? '确认应用后加载协议' : '保留配置，确认应用后停用协议' }}</small></span><input id="systemProtocolEnabled" v-model="draft.enabled" type="checkbox"><i aria-hidden="true"></i></label>
           </section>
-          <section v-if="kind === 'directs'" class="protocol-section"><div class="protocol-section-title"><span>2</span><div><h3>学习接口</h3><p>{{ interfaces.length ? `仅学习 ${interfaces.length} 条接口规则匹配的直连网段` : '当前学习全部接口的直连网段，也可以限定接口。' }}</p></div></div>
+          <section v-if="kind === 'directs'" class="protocol-section"><div class="protocol-section-title"><span>2</span><div><h3>学习接口</h3><p>{{ scopeSummary }}</p></div></div>
+            <div class="segmented-control direct-scope" role="radiogroup" aria-label="学习范围">
+              <label><input v-model="interfaceScope" type="radio" name="directScope" value="selected"><span>指定接口</span></label>
+              <label><input v-model="interfaceScope" type="radio" name="directScope" value="all"><span>全部接口</span></label>
+            </div>
             <div class="field-label-row system-interface-actions"><span>{{ interfaceLoading ? '正在发现节点接口…' : '节点接口目录' }}</span><button v-if="interfaceLoading" type="button" class="secondary-button compact-command" @click="stopInterfaces">取消发现</button><button v-else type="button" class="secondary-button compact-command" :disabled="!draft.nodeId" @click="loadInterfaces(draft.nodeId)">刷新接口</button></div>
+            <div v-if="interfaceScope === 'all'" class="protocol-notice" role="status">
+              <strong>{{ savedRules.length && savedRules[0] !== '*' ? '范围将扩大至全部接口' : '匹配全部接口' }}，包括未来新增接口。</strong>
+              <p>当前发现 {{ detectedInterfaces.length }} 个接口{{ detectedInterfaces.length ? ' · ' + detectedInterfaces.join('、') : ' · 接口目录为空或暂不可用' }}</p>
+              <small v-if="interfaces.length">切回指定接口可恢复 {{ interfaces.join('、') }}</small>
+            </div>
+            <template v-else>
             <div class="interface-picker"><div class="interface-picker-toolbar"><input v-model="interfaceSearch" type="search" placeholder="搜索节点接口" aria-label="搜索节点接口"><span>{{ interfaces.length }} 个已选择</span></div><div v-if="filteredInterfaces.length" class="interface-option-list"><label v-for="item in filteredInterfaces" :key="item" class="interface-option"><input type="checkbox" :checked="interfaces.includes(item)" @change="toggleInterface(item)"><span><strong>{{ item }}</strong><small>{{ interfaceOptions.includes(item) ? '节点接口或已保存规则' : '手动规则' }}</small></span></label></div><p v-else class="interface-empty">{{ interfaceLoading ? '正在读取节点接口…' : '未发现接口，可继续手动填写规则。' }}</p></div>
-            <label class="protocol-form-field protocol-source-field">手动接口或匹配规则<input v-model="draft.interfaceText" placeholder="例如 eth0, vlan*；留空匹配全部" aria-label="手动填写接口或匹配规则" @blur="finishInterfaces"></label><p v-if="interfaceError" class="field-error" role="status">{{ interfaceError }}</p><p class="protocol-help">逗号分隔多个规则，支持通配符。清空选择会匹配全部接口。</p>
+            <label class="protocol-form-field protocol-source-field">手动接口或匹配规则<input id="directPatterns" v-model="draft.interfaceText" :aria-invalid="!!interfaceProblem" aria-describedby="directPatternHelp" placeholder="例如 eth0, vlan*" aria-label="手动填写接口或匹配规则" @blur="finishInterfaces"></label>
+            <p id="directPatternHelp" :class="interfaceProblem ? 'field-error' : 'protocol-help'" role="status">{{ interfaceProblem || (keepOnDisable ? '停用后保留原有接口规则。' : '逗号分隔多个规则，支持通配符。') }}</p>
+            </template>
+            <p v-if="interfaceError" class="field-error" role="status">{{ interfaceError }}</p>
             <details class="protocol-inline-disclosure"><summary>高级接口设置</summary><label class="protocol-checkbox"><input v-model="draft.checkLink" type="checkbox">检查链路状态（check link）</label><p class="protocol-help">仅在接口链路可用时学习直连网段。</p></details>
           </section>
           <template v-else>
@@ -280,16 +319,30 @@ onBeforeUnmount(() => { contextGeneration++; invalidate(); stopInterfaces(); win
             <details class="protocol-disclosure"><summary>高级内核设置<span class="protocol-policy-summary">Linux 表 {{ draft.table ?? 'main' }} · 扫描 {{ draft.scanTime ?? '默认' }} 秒</span></summary><div class="dialog-grid"><label class="protocol-form-field">Linux 路由表<NullableNumberInput v-model="draft.table" min="1" max="4294967295" placeholder="留空使用 main" /></label><label class="protocol-form-field">扫描周期（秒）<NullableNumberInput v-model="draft.scanTime" min="1" max="86400" /></label><label class="protocol-form-field">默认 Metric<NullableNumberInput v-model="draft.metric" min="0" max="4294967295" placeholder="使用 BIRD 默认值" /></label><label class="protocol-form-field">ECMP 路径上限<NullableNumberInput v-model="draft.mergePaths" min="1" max="64" placeholder="留空关闭合并" /></label></div><label class="protocol-checkbox"><input v-model="draft.persist" type="checkbox">退出 BIRD 时保留内核路由（persist）</label><label class="protocol-checkbox"><input v-model="draft.learn" type="checkbox">学习其它程序安装的路由（learn）</label><label class="protocol-checkbox"><input v-model="draft.gracefulRestart" type="checkbox">平滑重启（graceful restart）</label><p class="protocol-help">Linux 路由表是系统 FIB，不是上方的 BIRD 表名；两侧表一一对应，每个地址族分别同步。</p></details>
           </template>
         </fieldset>
-        <section v-if="preview" id="systemProtocolPreview" class="protocol-preview" aria-label="服务端预检结果"><h3>{{ preview.valid ? '预检通过，可以确认应用' : '预检未通过，请修正后重试' }}</h3><p>受影响节点 {{ preview.configs.length }} 个。这里只检查候选配置，不修改库存或活动配置。</p><article v-for="item in preview.configs" :key="item.nodeId"><h4>{{ nameForNode(item.nodeId) }} · {{ item.validation.ok ? '通过' : '失败' }}</h4><p v-if="!item.validation.ok" class="protocol-error">{{ item.validation.stderr || item.validation.stdout }}</p><details open><summary>配置差异</summary><pre>{{ item.diff }}</pre></details><details><summary>完整服务端配置</summary><pre>{{ item.config }}</pre></details></article></section>
+        <section v-if="preview" id="systemProtocolPreview" class="protocol-preview" aria-label="服务端预检结果"><h3>{{ preview.valid ? '预检通过，可以确认应用' : '预检未通过，请修正后重试' }}</h3><p>受影响节点 {{ preview.configs.length }} 个。这里只检查候选配置，不修改库存或活动配置。</p><p v-if="kind === 'directs'">{{ scopeSummary }}</p><article v-for="item in preview.configs" :key="item.nodeId"><h4>{{ nameForNode(item.nodeId) }} · {{ item.validation.ok ? '通过' : '失败' }}</h4><p v-if="!item.validation.ok" class="protocol-error">{{ item.validation.stderr || item.validation.stdout }}</p><details open><summary>配置差异<span v-if="item.added != null && item.removed != null"> · +{{ item.added }} / −{{ item.removed }} 行</span></summary><ConfigDiff :config="item.config" :diff="item.diff || '该节点配置未变化'" /></details><details><summary>完整服务端配置</summary><pre>{{ item.config }}</pre></details></article></section>
       </div>
-      <footer class="dialog-actions form-footer protocol-editor-actions"><button v-if="editing" class="text-danger-button" type="button" :disabled="pending || contextLoading || conflict || revision === null" @click="remove">删除资源</button><span class="protocol-save-hint">{{ pending ? '正在预检并应用，请等待结果' : preview?.valid ? '确认后才下发远端配置' : '先查看差异，再确认应用' }}</span><button class="secondary-button" type="button" :disabled="pending" @click="close">取消</button><button v-if="preview?.valid" class="secondary-button" type="button" :disabled="pending || previewPending" @click="inspect">重新预检</button><button class="primary-button" type="submit" :disabled="pending || previewPending || contextLoading || conflict || revision === null">{{ pending ? '正在应用' : previewPending ? '正在预检…' : preview?.valid ? '确认应用' : '预检并查看变更' }}</button></footer>
+      <footer class="dialog-actions form-footer protocol-editor-actions">
+        <button v-if="editing" class="text-danger-button" type="button"
+          :disabled="pending || contextLoading || conflict || revision === null" @click="remove">删除资源</button>
+        <button v-if="interfaceProblem" type="button" class="protocol-save-hint direct-scope-error"
+          @click="focusPatterns">请指定接口或明确选用全部</button>
+        <span v-else class="protocol-save-hint">{{ pending ? '正在预检并应用，请等待结果' : preview?.valid ? '确认后才下发远端配置' : '先查看差异，再确认应用' }}</span>
+        <button class="secondary-button" type="button" :disabled="pending" @click="close">取消</button>
+        <button v-if="preview?.valid" class="secondary-button" type="button" :disabled="pending || previewPending" @click="inspect">重新预检</button>
+        <button class="primary-button" type="submit"
+          :disabled="!!interfaceProblem || pending || previewPending || contextLoading || conflict || revision === null">
+          {{ pending ? '正在应用' : previewPending ? '正在预检…' : preview?.valid ? '确认应用' : '预检并查看变更' }}
+        </button>
+      </footer>
     </form>
   </dialog>
 </template>
 <style scoped>
+.protocol-editor-actions .direct-scope-error { background: transparent; border: none; padding: 0; color: var(--red); cursor: pointer; text-decoration: underline; }
 .system-protocol-content { display: grid; align-content: start; gap: 16px; }
 .system-protocol-fields { display: grid; gap: 16px; min-width: 0; margin: 0; padding: 0; border: 0; }
 .toggle-row input:focus-visible + i { outline: 2px solid var(--accent); outline-offset: 3px; }
+.direct-scope { margin-top: 12px; }
 .system-interface-actions { margin: 16px 0 10px; }
 .system-policy { margin-top: 14px; }
 .system-kernel-table { margin-top: 16px; padding-bottom: 10px; border-bottom: 1px solid var(--line); }

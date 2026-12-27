@@ -125,6 +125,7 @@ test("iBGP 工作区提供拓扑连接、双端配置和保存前预检", async 
     "iBGP 管理",
     "OSPF 管理",
     "资源管理",
+    "BIRD 运维",
     "操作审计",
   ]);
   await page.locator("#ibgpWorkspaceTab").click();

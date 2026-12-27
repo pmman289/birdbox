@@ -50,6 +50,20 @@ export const mutationRoutes: FastifyPluginAsync<MutationRoutesOptions> = async (
     registerReviewedResources(admin, service);
     await admin.register(upgradeRoutes, options);
 
+    admin.get<NodeTarget & { Querystring: { revision?: string } }>("/api/nodes/:nodeId/bird/config", (req, reply) =>
+      respond(reply, service.getBirdConfig(validId(req.params.nodeId), req.query.revision)));
+    admin.post<NodeTarget>("/api/nodes/:nodeId/bird/config/preview", sessionLimits, (req, reply) =>
+      respond(reply, service.previewBirdConfig(validId(req.params.nodeId), jsonBody(req), readSignal(reply))));
+    admin.post<NodeTarget>("/api/nodes/:nodeId/bird/config", sessionLimits, (req, reply) =>
+      respond(reply, service.applyBirdConfig(validId(req.params.nodeId), jsonBody(req))));
+    admin.get("/api/bird/history", (_req, reply) => respond(reply, service.getBirdHistory()));
+    admin.post("/api/bird/history/label", (req, reply) =>
+      respond(reply, service.labelBirdHistory(jsonBody(req))));
+    admin.post("/api/bird/history/restore/preview", (req, reply) =>
+      respond(reply, service.previewBirdConfig(null, jsonBody(req), readSignal(reply))));
+    admin.post("/api/bird/history/restore", (req, reply) =>
+      respond(reply, service.applyBirdConfig(null, jsonBody(req))));
+
     admin.post("/api/nodes/setup-script", (req, reply) => respond(reply, service.createNodeSetupScript(jsonBody(req))));
     admin.post<NodeTarget>("/api/nodes/:nodeId/reinstall-script", (req, reply) =>
       respond(reply, service.createNodeReinstallScript(validId(req.params.nodeId), jsonBody(req))),
@@ -68,7 +82,7 @@ export const mutationRoutes: FastifyPluginAsync<MutationRoutesOptions> = async (
     admin.delete<NodeTarget & { Querystring: { force?: string } }>("/api/nodes/:nodeId", (req, reply) => {
       const force = req.query.force ?? "false";
       if (force !== "true" && force !== "false") fail(400, "force 必须为 true 或 false");
-      return respond(reply, service.deleteNode(validId(req.params.nodeId), force === "true", jsonBody(req)));
+      return respond(reply, service.deleteNode(validId(req.params.nodeId), force === "true", jsonBody(req), req.id));
     });
     admin.post<NodeTarget>("/api/nodes/:nodeId/peers", (req, reply) =>
       respond(reply, service.createPeer(validId(req.params.nodeId), jsonBody(req))),

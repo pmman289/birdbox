@@ -439,7 +439,9 @@ test("new Agent saves only the last verified configuration and requires a new te
   const save = page.locator("#saveNodeButton");
   await generate.click();
   await expect(page.locator("#nodeSetupCommand")).toContainText('fi && sh -n "$file" && sh "$file"');
+  await expect(page.getByLabel("Agent 接入进度")).toContainText("尚未纳管");
   await check.click();
+  await expect(page.getByLabel("Agent 接入进度")).toContainText("待保存纳管");
   await expect(page.locator("#nodeOnboardingPanel")).toContainText("BIRD version 2.17.5");
   await expect(save).toBeEnabled();
   await generate.click();
@@ -604,6 +606,8 @@ test("已有会话的 Peer 要核对节点、协议和两组参数后才下发�
   await edit.click();
   const editor = page.locator("#peerDialog");
   const confirm = page.locator("#peerApplyDialog");
+  await expect(editor.locator("#deletePeerButton")).toBeDisabled();
+  await expect(editor.locator("#peerDeleteBlock")).toContainText(session.protocolName);
   const save = editor.locator("#savePeerButton");
   await editor.locator("#peerEditorAddress").fill("192.0.2.201");
   await editor.locator("#peerEditorAsn").fill("64589");
@@ -758,4 +762,30 @@ test("资源懒加载后十一种编辑器都能打开，关闭不提交，暗�
   }
   expect(writes).toHaveLength(0);
   expect(errors).toHaveLength(0);
+});
+
+test("Peer 删除受阻时能核对会话，取消离开会保留 Peer 修改且不会写入", async ({ page }) => {
+  const writes: string[] = [];
+  page.on("request", request => {
+    if (["DELETE", "PUT"].includes(request.method()) && /\/api\/(?:peers|sessions)\//.test(request.url())) {
+      writes.push(request.url());
+    }
+  });
+  await authenticate(page);
+  await page.locator("#resourceWorkspaceTab").click();
+  await page.locator("#resourcePeersTab").click();
+  await page.getByRole("button", { name: /编辑 Peer Documentation Peer/ }).click();
+  const editor = page.locator("#peerDialog");
+  const open = editor.getByRole("button", { name: /查看会话 e2e_peer/ });
+  await expect(editor.locator("#deletePeerButton")).toBeDisabled();
+  await editor.locator("#peerEditorName").fill("Peer 草稿");
+  page.once("dialog", dialog => dialog.dismiss());
+  await open.click();
+  await expect(editor.locator("#peerEditorName")).toHaveValue("Peer 草稿");
+  page.once("dialog", dialog => dialog.accept());
+  await open.click();
+  await expect(editor).not.toBeVisible();
+  await expect(page.locator("#sessionWorkspace")).toBeVisible();
+  await expect(page.locator("#protocolName")).toHaveValue("e2e_peer");
+  expect(writes).toEqual([]);
 });

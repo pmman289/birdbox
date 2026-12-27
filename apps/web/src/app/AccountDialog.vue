@@ -1,5 +1,6 @@
 <script setup lang="ts">
-import { nextTick, ref } from "vue";
+import { ref } from "vue";
+import { motionPreference, setReducedMotion } from "../shared/motion";
 import AccountSessions from "../account-sessions/AccountSessions.vue";
 import FormHeader from "../shared/FormHeader.vue";
 import { api, ApiError } from "../shared/api-client";
@@ -13,6 +14,7 @@ const newPassword = ref("");
 const newPasswordConfirmation = ref("");
 const passwordError = ref("");
 const passwordPending = ref(false);
+const body = ref<HTMLElement>();
 
 function clearPasswordForm(): void {
   currentPassword.value = "";
@@ -24,8 +26,8 @@ function clearPasswordForm(): void {
 function openAccountSettings(): void {
   clearPasswordForm();
   accountDialog.value?.showModal();
+  if (body.value) body.value.scrollTop = 0;
   window.dispatchEvent(new CustomEvent("birdbox:account-sessions-open"));
-  void nextTick(() => document.querySelector<HTMLInputElement>("#currentPassword")?.focus());
 }
 
 function closeAccountSettings(): void {
@@ -73,9 +75,15 @@ defineExpose({ open: openAccountSettings });
   <dialog id="passwordDialog" ref="accountDialog" class="editor-dialog form-dialog account-settings-dialog" aria-labelledby="passwordDialogTitle" @cancel.prevent="closeAccountSettings">
     <form id="passwordForm" ref="passwordForm" :aria-busy="passwordPending" @submit.prevent="changePassword">
       <FormHeader title-id="passwordDialogTitle" title="账户设置" icon="user" :busy="passwordPending" close-label="返回控制台" @close="closeAccountSettings">
-        管理登录会话与访问密码
+        管理显示偏好、登录会话与访问密码
       </FormHeader>
-      <div class="form-body">
+      <div ref="body" class="form-body">
+        <label class="appearance-pref toggle-row">
+          <span><strong>减少动态效果</strong><small>仅限此浏览器，关闭时跟随系统。</small></span>
+          <input id="reduceMotion" type="checkbox" role="switch" :checked="motionPreference"
+            @change="setReducedMotion(($event.target as HTMLInputElement).checked)">
+          <i aria-hidden="true"></i>
+        </label>
         <div id="accountSessionsApp"><AccountSessions :confirm-logout="confirmLogout" /></div>
         <section class="password-settings-section" aria-labelledby="changePasswordTitle">
           <h3 id="changePasswordTitle">修改管理密码</h3>
@@ -91,3 +99,11 @@ defineExpose({ open: openAccountSettings });
     </form>
   </dialog>
 </template>
+
+
+<style scoped>
+.appearance-pref { margin: 0 0 20px; padding: 14px 16px; gap: 12px; border-radius: 10px; }
+.appearance-pref strong, .appearance-pref small { display: block; }
+.appearance-pref strong { font-size: 14px; }
+.appearance-pref small { font-size: 12px; margin-top: 3px; color: var(--muted); font-weight: 400; }
+</style>

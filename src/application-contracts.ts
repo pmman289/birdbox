@@ -6,6 +6,11 @@ export interface MutationResult {
 }
 
 export interface MutationService {
+  getBirdConfig(nodeId: string, revision?: string): Promise<MutationResult>;
+  getBirdHistory(): Promise<MutationResult>;
+  labelBirdHistory(body: Record<string, unknown>): Promise<MutationResult>;
+  previewBirdConfig(nodeId: string | null, body: Record<string, unknown>, signal?: AbortSignal): Promise<MutationResult>;
+  applyBirdConfig(nodeId: string | null, body: Record<string, unknown>): Promise<MutationResult>;
   createNodeSetupScript(body: Record<string, unknown>): Promise<MutationResult>;
   createNodeReinstallScript(nodeId: string, body?: Record<string, unknown>): Promise<MutationResult>;
   getNodeSetupScript(deliveryToken: string): Promise<string>;
@@ -14,7 +19,7 @@ export interface MutationService {
   testNode(body: Record<string, unknown>, signal?: AbortSignal): Promise<MutationResult>;
   createNode(body: Record<string, unknown>): Promise<MutationResult>;
   updateNode(nodeId: string, body: Record<string, unknown>): Promise<MutationResult>;
-  deleteNode(nodeId: string, force: boolean, body?: Record<string, unknown>): Promise<MutationResult>;
+  deleteNode(nodeId: string, force: boolean, body?: Record<string, unknown>, requestId?: string): Promise<MutationResult>;
   createPeer(nodeId: string, body: Record<string, unknown>): Promise<MutationResult>;
   updatePeer(peerId: string, body: Record<string, unknown>): Promise<MutationResult>;
   deletePeer(peerId: string, body?: Record<string, unknown>): Promise<MutationResult>;

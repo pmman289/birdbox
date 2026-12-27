@@ -1,19 +1,42 @@
-import type { AuditAction, AuditEntry, AuditPage, AuditResult } from "@birdbox/contracts/audit";
+import type { IconName } from "../shared/UiIcon.vue";
+import type { AuditEntry, AuditPage, AuditResult, AuditStage } from "@birdbox/contracts/audit";
 import { auditSemantics, parseAuditPageQuery } from "../../../../packages/contracts/src/audit.js";
+
+export { operationLabel } from "../../../../packages/contracts/src/audit-operations.js";
 
 export type AuditFilters = {
   search: string;
   actor: AuditEntry["actor"] | "";
   outcome: AuditEntry["outcome"] | "";
+  nodeId?: string;
+  objectId?: string;
+  stage?: AuditStage | "";
+  from?: string;
+  until?: string;
 };
-export const actorNames = { admin: "管理员", anonymous: "未认证", system: "系统" } as const;
+export const stageNames: Record<AuditStage, string> = {
+  auto_preview: "自动预检", manual_preview: "手动预检", preview: "其他预检", commit: "提交",
+};
 
-const actionLabels: Record<AuditAction, string> = {
-  setup_script: "生成节点准备脚本", rotate_credential: "轮换 Agent 凭据并生成脚本",
-  save_ospf_draft: "保存 OSPF 草稿", apply_ospf: "应用 OSPF 配置",
-  source_policy_plan: "预览源地址出口计划", force_delete_node: "强制删除节点", resync_node: "重新同步节点",
-  enable_session: "启动 BGP 会话", disable_session: "停止 BGP 会话",
-};
+/** Only fold adjacent, identical previews on this page. Keep the full event
+ * order for the inspector, issue count, copy action and pagination. */
+export function previewRuns(entries: AuditEntry[]) {
+  const runs: Array<{ start: number; count: number }> = [];
+  let last = "";
+  for (const [index, entry] of entries.entries()) {
+    const key = entry.previewGroup && entry.stage && entry.stage !== "commit" ? JSON.stringify([
+      entry.previewGroup, entry.stage, entry.path, entry.actor, entry.remoteAddress, entry.userAgent,
+      entry.method, entry.action, entry.objectId, entry.protocolName, entry.nodeIds, entry.outcome, entry.result, entry.status,
+      new Date(entry.occurredAt).toDateString(),
+    ]) : "";
+    const prior = runs.at(-1);
+    if (prior && key && key === last) { prior.count++; runs.push(prior); }
+    else runs.push({ start: index, count: 1 });
+    last = key;
+  }
+  return runs;
+}
+export const actorNames = { admin: "管理员", anonymous: "未认证", system: "系统" } as const;
 
 interface Presentation {
   label: string;
@@ -28,60 +51,42 @@ const results: Record<AuditResult | AuditEntry["outcome"], Presentation> = {
   commit_unknown: { label: "提交结果未知", tone: "warning", guidance: "控制器未能确认提交结果。请先核对最新配置、凭据或登录状态，避免重复提交。" },
   rolled_back: { label: "失败已回滚", tone: "error", guidance: "本次变更失败，控制器已完成回滚。请核对节点状态后重新预检。" },
   rollback_pending: { label: "回滚未完成", tone: "warning", guidance: "部分节点仍需恢复。请先检查恢复进度和节点状态。" },
-  accepted: { label: "已受理", tone: "accepted", guidance: "控制器已接收升级任务。请在批量升级进度中查看各节点结果。" },
+  bird_accepted: { label: "BIRD 已受理", tone: "accepted", guidance: "请在 BIRD 运维中检查服务、协议与路由状态。" },
+  bird_unverified: { label: "待核实", tone: "warning", guidance: "操作已提交，节点结果尚未核实。请先检查运行状态，避免重复执行。" },
+  accepted: { label: "已受理", tone: "accepted", guidance: "控制器已接收升级任务。请在节点详情或批量升级进度中核对实际运行版本。" },
 };
 
 export function resultPresentation(event: Pick<AuditEntry, "result" | "outcome">): Presentation {
   return results[event.result ?? event.outcome];
 }
 
-const operations = new Map([
-  ["/api/auth/setup", "初始化管理账户"], ["/api/auth/login", "登录"], ["/api/auth/logout", "退出登录"],
-  ["/api/auth/password", "更新管理密码"], ["/api/auth/sessions", "注销其他会话"],
-  ["/api/agent/upgrades/batch", "批量升级 Agent"], ["/api/sessions/apply", "应用 eBGP 会话"],
-  ["/api/nodes/test", "检测节点"], ["/api/nodes/setup-script", "生成节点准备脚本"],
-  ["/api/defines/irr/resolve", "展开 IRR AS-SET"],
-]);
-const resources = new Map([
-  ["nodes", "节点"], ["peers", "Peer"], ["sessions", "eBGP 会话"], ["ibgp-domains", "iBGP 域"],
-  ["ospf", "OSPF 域"], ["defines", "Define"], ["functions", "Function"], ["filters", "Filter"],
-  ["statics", "Static"], ["directs", "Direct"], ["kernels", "Kernel"], ["pipes", "Pipe"],
-  ["source-policies", "源地址策略"], ["rpki", "RPKI"],
-]);
-
-export function operationLabel({ method, path, action: intent }: Pick<AuditEntry, "method" | "path" | "action">): string {
-  if (intent) return actionLabels[intent];
-  const action = operations.get(path);
-  if (action) return action;
-  if (method === "POST" && /^\/api\/source-policy-tasks\/[^/]+\/confirm$/.test(path)) return "确认已手工处理源地址规则";
-  if (path.startsWith("/api/auth/sessions/")) return "注销登录会话";
-  if (/^\/api\/agent\/nodes\/[^/]+\/upgrade$/.test(path)) return "升级 Agent";
-  if (/^\/api\/nodes\/[^/]+\/peers$/.test(path)) return "添加 Peer";
-  const [, , kind, , suffix] = path.split("/");
-  const label = resources.get(kind ?? "");
-  if (!label) return "接口请求";
-  if (method === "DELETE") return "删除 " + label;
-  if (method === "PUT") return "更新 " + label;
-  if (method === "PATCH" && path.endsWith("/layout")) return "调整 " + label + " 布局";
-  if (method === "POST") {
-    if (path.endsWith("/preview")) return "预检 " + label;
-    if (suffix === "move") return "调整 " + label + " 顺序";
-    if (suffix === "sync") return "同步 IRR";
-    if (suffix === "control") return "启停会话";
-    if (suffix === "reinstall-script") return "生成重装脚本";
-    if (suffix === "agent-upgrade-script") return "生成升级脚本";
-    if (suffix === "promote-agent") return "切换到 Agent";
-    if (path === "/api/" + kind) return "创建 " + label;
+export function operationIcon({ path }: Pick<AuditEntry, "path">): IconName {
+  switch (path.split("/")[2]) {
+    case "auth": return "lock";
+    case "agent": return "arrowUp";
+    case "nodes": return "server";
+    case "ospf": return "topology";
+    case "ibgp-domains": return "network";
+    case "peers":
+    case "sessions": return "globe";
+    case "rpki": return "shield";
+    default: return "policy";
   }
-  return label + " 操作";
 }
 
 export function auditPath(filters: AuditFilters, before?: string): string {
+  function instant(value?: string) {
+    if (!value) return;
+    if (!Number.isFinite(Date.parse(value))) throw new Error("请输入完整时间");
+    return new Date(value).toISOString();
+  }
   const query = parseAuditPageQuery({
     before, actor: filters.actor || undefined, outcome: filters.outcome || undefined,
+    stage: filters.stage || undefined, objectId: filters.objectId?.trim() || undefined, nodeId: filters.nodeId?.trim() || undefined,
+    from: instant(filters.from), until: instant(filters.until),
     search: filters.search, limit: 25,
   });
-  if (!query) throw new Error("筛选条件无效，请检查输入");
+  if (!query) throw new Error("请检查节点和对象 ID，并确认起始时间早于结束时间");
   const params = new URLSearchParams();
   for (const [key, value] of Object.entries(query)) params.set(key, String(value));
   return "/api/audit/page?" + params;
@@ -93,6 +98,9 @@ function validEntry(value: unknown): value is AuditEntry {
   const semantics = auditSemantics(row);
   return typeof row.id === "string" && Boolean(parseAuditPageQuery({ before: row.id }))
     && row.action === semantics.action && row.result === semantics.result
+    && row.stage === semantics.stage && row.objectId === semantics.objectId && row.previewGroup === semantics.previewGroup
+    && row.protocolName === semantics.protocolName
+    && (row.nodeIds === undefined || (!!semantics.nodeIds && row.nodeIds.length === semantics.nodeIds.length))
     && typeof row.actor === "string" && Object.hasOwn(actorNames, row.actor)
     && typeof row.occurredAt === "string" && Number.isFinite(Date.parse(row.occurredAt))
     && typeof row.requestId === "string" && typeof row.path === "string" && typeof row.method === "string"

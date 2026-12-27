@@ -124,3 +124,45 @@ test('OSPF real HTTP topology, independent endpoints, draft reload, reviewed app
   await page.request.post('/api/auth/logout');
  }
 });
+
+test("双栈示例的 Cost 变更按节点分段展示，恢复原值无需下发", async ({ page }, info) => {
+  test.skip(!info.config.metadata.isolatedDemo, "仅在临时双栈样例中检查固定的节点和开销");
+  await page.goto("/");
+  await page.locator("#authPassword").fill("demo-admin-password");
+  await page.locator("#authSubmitButton").click();
+  await page.locator("#ospfWorkspaceTab").click();
+  if (await page.locator("#ospfWarningDialog").isVisible()) {
+    await page.getByRole("button", { name: "我已了解风险，继续" }).click();
+  }
+  const inventory = async () => (await (await page.request.get("/api/ospf")).json()).inventoryRevision;
+  const before = await inventory();
+  await page.getByRole("button", { name: /编辑 core_b 到 edge_c 的 OSPF/ }).click();
+  const cost = page.locator(".ospf-link-editor input[type=number]").first();
+  await expect(cost).toHaveValue("25");
+  const check = page.getByRole("button", { name: "预检配置", exact: true });
+  const preview = page.getByRole("dialog", { name: "OSPF 配置预览" });
+  await cost.fill("35");
+  await check.click();
+  await expect(preview).toContainText("检查 3 台 · 更新 2 台");
+  await expect(preview.getByRole("button", { name: /^Core Router A/ })).toContainText("不更新");
+  await expect(preview.getByRole("button", { name: /^Core Router B/ })).toContainText("+2 / −2");
+  await expect(preview.getByRole("button", { name: /^Edge Router C/ })).toContainText("+1 / −1");
+  await expect(preview.locator(".preview-source")).toContainText("cost 25");
+  await expect(preview.locator(".configuration-diff .addition")).toHaveCount(2);
+  await preview.screenshot({ path: info.outputPath("ospf-cost-review.png"), animations: "disabled" });
+  const expand = preview.getByRole("button", { name: /展开 .* 行未变配置/ }).first();
+  await expand.click();
+  await expect(preview.locator(".configuration-diff .unchanged")).toBeVisible();
+  await preview.getByRole("button", { name: "查看应用计划" }).click();
+  const plan = page.locator(".ospf-apply-dialog");
+  await expect(plan.locator(".ospf-apply-row")).toHaveCount(2);
+  await expect(plan).not.toContainText("Core Router A");
+  await plan.getByRole("button", { name: "取消" }).click();
+  await cost.fill("25");
+  await check.click();
+  await expect(preview).toContainText("检查 3 台 · 更新 0 台");
+  await expect(preview.getByRole("button", { name: "查看应用计划" })).toHaveCount(0);
+  await preview.getByRole("button", { name: "完成" }).click();
+  expect(await inventory()).toBe(before);
+  await page.request.post("/api/auth/logout");
+});

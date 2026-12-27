@@ -5,8 +5,8 @@ import AuthView from "../auth/AuthView.vue";
 import { invalidateApiSession } from "../shared/api-client";
 import { useTheme } from "./use-theme";
 import DeferredView from "./DeferredView.vue";
+import { loadConsole } from "./workspace-loaders";
 
-const loadConsole = () => import("./ConsoleShell.vue");
 const { theme, toggleTheme } = useTheme();
 const authenticated = ref(false);
 

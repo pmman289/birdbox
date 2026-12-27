@@ -134,6 +134,7 @@ for (const { kind, tab, add, dialog } of editors) test(kind + " checks a lost cr
   if (kind === "source-policies") await createMapping(page);
   else {
     await open(page, tab, add);
+    if (kind === "directs") await page.getByText("全部接口", { exact: true }).click();
     if (kind === "rpki") {
       await page.locator("#rpkiLabel").fill("Office");
       await page.locator("#rpkiRemote").fill("192.0.2.1");
@@ -319,6 +320,7 @@ test("an invalid comparison cannot release a lost Direct create, an absent recor
   const compare = dialog.getByRole("button", { name: "加载最新版本并对比" });
   page.on("dialog", d => d.accept());
   await page.locator("#systemProtocolLabel").fill("Retained");
+  await page.getByText("全部接口", { exact: true }).click();
   await inspect.click();
   await apply.click();
   await compare.click();

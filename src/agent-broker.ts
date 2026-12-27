@@ -214,6 +214,7 @@ export class AgentBroker {
   pendingTasks(nodeId?: string) { return this.#tasks.pendingTasks(nodeId); }
 
   batchUpgradeStatus() { return this.#upgrades.batch; }
+  previousBatchUpgrades() { return this.#upgrades.previous; }
   singleUpgradeStatus() { return this.#upgrades.single; }
   upgradeWarning() { return this.#upgrades.history.warning; }
   upgradeCheckpoint() { return this.#upgrades.history.checkpoint(); }

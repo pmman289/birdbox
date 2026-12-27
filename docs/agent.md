@@ -51,13 +51,19 @@ Include 应以独占行引用生成文件的实际绝对路径。保持主文件
 
 | 范围 | 方法和调度 |
 | --- | --- |
-| 只读 | `system.info`、`system.interfaces`、`bird.inspect`、`bird.access`、`bird.protocol`、`bird.routes`、`bird.ospf` 和 `network.ip_rules.inspect`。可与另一项工作并行 |
+| 只读 | `system.info`、`system.interfaces`、`bird.inspect`、`bird.access`、`bird.protocol`、`bird.routes`、`bird.ospf`、`bird.query`、`bird.compare` 和 `network.ip_rules.inspect`。可与另一项工作并行 |
 | 预检与暂存 | `bird.validate`、`bird.stage`。占用变更槽位，预检不会切换生效配置 |
-| 应用与恢复 | `bird.apply`、`bird.rollback`、`bird.protocol_state`、`network.ip_rules.transaction`、`network.ip_rules` 和 `agent.self_upgrade`。同节点串行执行 |
+| 应用与恢复 | `bird.apply`、`bird.rollback`、`bird.protocol_state`、`bird.control`、`bird.repair`、`network.ip_rules.transaction`、`network.ip_rules` 和 `agent.self_upgrade`。同节点串行执行 |
 
 控制器对每个节点最多保留 32 个未结束任务，其中后台查询最多 8 个。变更任务优先，已投递的查询不会被替换。Agent 保持一个长轮询，最多并行处理两个任务。读取、校验和暂存每 3 秒经心跳检查是否取消。应用、回滚、规则变更和升级采用 15 秒心跳，浏览器关闭后仍会继续执行至完成或截止。
 
 收到 SIGTERM 或 SIGINT 后停止取新任务，取消读取与下载，已开始的配置切换、回滚和两种规则写入最多保留 8 秒，原截止时间仍生效。主控与目标机需保持时钟同步。确认、重投及兼容语义详见[Agent 协议](agent-protocol.md)。
+
+## BIRD 系统服务绑定
+
+「BIRD 运维」使用 `bird.query`、`bird.control`、`bird.compare`、`bird.repair`。首次启用时先升级 Agent 并确认重新注册。标准路径使用系统的 BIRD 服务。自定义实例必须在本机绑定 `BIRDBOX_BIRD_SERVICE`，同时保留安装时设置的主配置、生成文件和 Socket 路径限制。常用环境文件是 `/etc/birdbox/agent.env`，也可能为 `/etc/birdbox-agent.env`。文件含凭据，不要回传。旧版 procd 启动脚本还需确认是否传递该变量。
+
+重装会更新环境文件。重装或迁移后，请按[接入方式和权限](bird-operations.md#接入方式和权限)核对服务管理器、服务名、运行 Router ID 及开机启动状态。未核实时避免停止服务。
 
 ## 系统规则和快照
 
@@ -79,12 +85,14 @@ GET /api/agent/releases/latest/checksum?arch=<arch>
 1. 控制器确定架构、下载地址、SHA-256、目标路径和服务名。Agent 在安装目录内暂存文件，发布包上限 128 MiB。下载与替换受任务截止时间约束。
 2. 校验完整摘要后，用最多 10 秒探测程序。已有程序通过硬链接备份为相邻的 `birdbox-agent.prev`，再原子替换。目录需要支持硬链接和目录同步。发生替换或同步错误时，先检查磁盘和实际运行版本。
 3. **文件替换和运行版本分开核对。** 单节点 `POST /api/agent/nodes/:nodeId/upgrade` 返回 202 和 `stage: "replaced"` 时，仅确认程序文件已替换。Agent 收到控制器确认后才请求重启。`systemctl`、备用的 `service` 和最小化 OpenWrt 上缺少 `service` 时使用的 `/etc/init.d/birdbox-agent restart` 共用 30 秒上限。
-4. 控制器等待最多 90 秒。只有原安装实例在替换后重新注册且实际版本匹配目标版本时，才计为成功。心跳、旧注册和更换凭据后的其他实例都无法确认本次升级。重新注册的版本不符时显示失败和实际版本。超时或身份改变时显示待核实，先核对服务日志、程序路径和实际运行版本，再决定是否重试。
+4. 控制器等待最多 90 秒。只有原安装实例在替换后重新注册且实际版本匹配目标版本时，才计为成功。心跳、旧注册和更换凭据后的其他实例都无法确认本次升级。重新注册的版本不符时显示失败和实际版本。批量派发时会跳过未报告运行版本的节点。替换后重新注册仍缺少版本、超时或身份改变时显示待核实，先核对服务日志、程序路径和实际运行版本，再决定是否重试。
 5. 批量升级每批最多选择 100 个 Agent，跨页选择合计计数。控制器依次处理，跳过离线、已运行目标版本或排队期间重新注册的节点。升级超时、重新注册版本不符或回执待核实时，暂停后续下发，剩余节点标为跳过。关闭窗口后后台任务继续。重新选择同一组节点可查看最近批次。连接中断、提交冲突或进度查询暂停时，点「刷新状态」核对节点版本，避免把旧批次当成本次结果。
 
-`GET /api/agent/status` 的 `upgrade` 返回最近一次单节点升级，`GET /api/agent/upgrades/batch` 的 `job` 返回最近一批。`verifying` 表示文件已替换，等待核验。批次 `completed` 只表示流程已结束，请分别查看每个节点的 `success`、`failed`、`unconfirmed` 和 `skipped`。页面暂停自动查询后仍可手动刷新。
+批次完成后，「全部」把失败和待核实节点置顶，保留原批次序号。重新注册时的版本和批次目标用于解释当时的结果。「核对运行版本」只读取当前注册信息，历史记录保持不变。若主控已切换到另一版本，页面会另列当前主控目标。再次升级前请确认目标版本和节点数量。**列表筛选只影响显示。** 可点「继续未启动的 N 台」或「选择仍未达标节点」，在升级名单中逐台勾选、核对当前版本和目标版本，再点「确认升级 N 台」。已恢复到目标版本的设备、离线设备和版本未知的设备不会自动加入该名单。确认前控制台会重读版本，读数变化时请按最新名单重新选择。「再次批量升级」需要另行确认原选的全部节点。
 
-控制器在 `birdbox_state` 的 `agent_upgrade_status` 行保存最近一次单节点升级和最近一批的核验摘要。重启后，已收到文件替换回执且未超时的节点继续等待新注册。没有回执的在途下载标为待核实，尚未启动的节点跳过，控制器不会自动重发下载。记录无法读取、格式不兼容或写入失败时，控制器暂停新升级。保留记录，检查存储和节点现场，修复后再重启并核对。
+`GET /api/agent/status` 的 `upgrade` 返回最近一次单节点升级，`GET /api/agent/upgrades/batch` 的 `job` 返回最近一批，`history` 返回此前最多五个已结束批次的摘要。`verifying` 表示文件已替换，等待核验。批次 `completed` 只表示流程已结束，请分别查看每个节点的 `success`、`failed`、`unconfirmed` 和 `skipped`。页面暂停自动查询后仍可手动刷新。
+
+控制器在 `birdbox_state` 的 `agent_upgrade_status` 行保存最近一次单节点升级、最近一批和此前最多五个已结束批次的核验摘要。重启后，已收到文件替换回执且未超时的节点继续等待新注册。没有回执的在途下载标为待核实，尚未启动的节点跳过，控制器不会自动重发下载。记录无法读取、格式不兼容或写入失败时，控制器暂停新升级。保留记录，检查存储和节点现场，修复后再重启并核对。
 
 ## 任务回传与故障诊断
 

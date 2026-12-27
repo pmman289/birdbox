@@ -7,11 +7,18 @@ export function useTopologyViewport(
   breakpoint = 700,
 ) {
   const scale = ref(1);
+  const overview = computed(() => scale.value < 0.65);
   const minimum = ref(MIN_TOPOLOGY_SCALE);
   const pan = ref({ x: 0, y: 0 });
   const compact = ref(false);
   const projected = computed(() => points(compact.value));
   const position = (id: string) => projected.value.get(id) ?? { x: 0, y: 0 };
+  // Keep the grid attached to the panned map. Using screen-space spacing
+  // avoids a dense moiré pattern when fitting a large network.
+  const gridStyle = computed(() => ({
+    "--map-x": (pan.value.x % 100) + "px",
+    "--map-y": (pan.value.y % 100) + "px",
+  }));
   const worldStyle = computed(() => ({
     width: TOPOLOGY_WIDTH + "px", height: TOPOLOGY_HEIGHT + "px",
     // Preserve connector hit areas at common zoom levels. At extreme fit
@@ -83,16 +90,17 @@ export function useTopologyViewport(
     event.preventDefault();
   }
 
-  function revealFocusedNode(event: FocusEvent): void {
+  function revealFocusedTarget(event: FocusEvent): void {
     const element = event.target;
     const surface = canvas.value;
-    if (!surface || !(element instanceof HTMLElement) || !element.matches("[data-topology-node]:focus-visible")) return;
-    const id = element.dataset.topologyNode;
-    if (!id) return;
+    if (!surface || !(element instanceof HTMLElement) || !element.matches(":is([data-topology-node], [data-topology-link]):focus-visible")) return;
     const card = element.getBoundingClientRect();
     const bounds = surface.getBoundingClientRect();
-    if (scale.value < 0.65 || card.top < bounds.top || card.left < bounds.left ||
-      card.right > bounds.right || card.bottom > bounds.bottom - 52) focusPoint(position(id));
+    if (!overview.value && card.top >= bounds.top && card.left >= bounds.left
+      && card.right <= bounds.right && card.bottom <= bounds.bottom - 52) return;
+    const id = element.dataset.topologyNode;
+    const point = id ? position(id) : pointAt(card.left + card.width / 2, card.top + card.height / 2);
+    if (point) focusPoint(point);
   }
 
   function wheel(event: WheelEvent): void {
@@ -134,8 +142,8 @@ export function useTopologyViewport(
   }
 
   const viewportEvents = {
-    wheel, keydown, focusin: revealFocusedNode, pointerdown: startPan, pointermove: movePan, pointerup: stopPan,
+    wheel, keydown, focusin: revealFocusedTarget, pointerdown: startPan, pointermove: movePan, pointerup: stopPan,
     pointercancel: stopPan, lostpointercapture: stopPan,
   };
-  return { scale, minimum, position, center, zoom, compact, viewportEvents, pointAt, worldStyle, focusPoint };
+  return { scale, overview, minimum, position, center, zoom, compact, viewportEvents, pointAt, worldStyle, gridStyle, focusPoint };
 }

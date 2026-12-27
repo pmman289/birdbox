@@ -2,7 +2,7 @@
 
 Birdbox 是面向 **BIRD 2** 的多节点路由控制台。网络管理员可以在一个地方查看会话和路由，编辑 eBGP、iBGP、OSPF 和共享策略，核对每台节点的配置差异，再决定是否下发。
 
-**当前源码为 `0.39.0-alpha.1`。** 内置 MySQL 改用共享 Unix Socket。从旧版升级必须同步更新 Compose 文件和数据库容器挂载，不能只拉取新控制器镜像。 要使用这个工作树，请按下文构建本地镜像。Compose 基础文件的 `pmman/birdbox:latest` 独立于当前源码。已有数据的环境先看[升级与回退](#升级与回退)。
+**当前源码为 `0.40.0-alpha.1`。** 内置 MySQL 改用共享 Unix Socket。从尚未使用共享 Socket 的旧版升级时，必须同步更新 Compose 文件和数据库容器挂载。要使用这个工作树，请按下文构建本地镜像。Compose 基础文件的 `pmman/birdbox:latest` 独立于当前源码。已有数据的环境先看[升级与回退](#升级与回退)。
 
 ![eBGP 工作区中的节点、Peer、会话配置和实时详情](docs/images/ebgp-overview.png)
 
@@ -12,7 +12,10 @@ Birdbox 是面向 **BIRD 2** 的多节点路由控制台。网络管理员可以
 | iBGP 管理 | 编辑成员、邻接、反射器和双端差异，核对每端实际会话 |
 | OSPF 管理 | 配置 v2/v3、区域、接口和虚链路，保存独立草稿，查看邻居、LSDB、路由及路径 |
 | 资源管理 | 管理受管节点、外部 Peer、Define、Function、Filter、Static、Direct、Kernel、Pipe、RPKI 和源地址出口映射 |
+| [BIRD 运维](docs/bird-operations.md) | 巡检所有运行协议，排查前缀，核验 ROA 和 ASPA，检查与重载服务，发布原生配置并按版本恢复 |
 | 操作审计 | 用请求编号、操作人或结果追踪管理变更，区分预检失败、回滚和提交待清理 |
+
+使用「BIRD 运维」前，请先核对[接入方式和权限](docs/bird-operations.md#接入方式和权限)。Agent 节点须升级到具备新运维能力的版本。准备停服前确认管理通道独立于被维护的路由。
 
 [用户操作手册](docs/user-guide.md) · [协议工作流](docs/protocol-workflows.md) · [部署手册](docs/docker-deployment.md) · [开发规范](docs/development.md) · [全部文档](docs/README.md)
 
@@ -36,7 +39,7 @@ Birdbox 是面向 **BIRD 2** 的多节点路由控制台。网络管理员可以
 
    ```dotenv
    COMPOSE_FILE=docker-compose.yml:compose.build.yml
-   BIRDBOX_LOCAL_TAG=0.39.0-alpha.1-local1
+   BIRDBOX_LOCAL_TAG=0.40.0-alpha.1-local1
    BIRDBOX_BIND_ADDRESS=127.0.0.1
    BIRDBOX_PORT=3000
    ```

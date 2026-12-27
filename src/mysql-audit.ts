@@ -1,5 +1,6 @@
 import type { ResultSetHeader, RowDataPacket } from "mysql2/promise";
 import { auditSemantics, type AuditEntry, type AuditPage, type AuditPageQuery } from "../packages/contracts/src/audit.js";
+import { auditSearchLiteral, operationLabel } from "../packages/contracts/src/audit-operations.js";
 import { logger } from "./logger.js";
 import type { MySqlExecutor } from "./mysql-session.js";
 import { AUDIT_RETENTION, auditLimit, auditPage, checkedAuditQuery, type AuditEventRecord } from "./state-contract.js";
@@ -46,7 +47,9 @@ export async function appendAuditEvent(connection: MySqlExecutor, event: AuditEv
     [
       new Date(event.occurredAt), event.requestId, event.actor, event.method, event.path, event.status,
       event.outcome, event.remoteAddress, event.userAgent,
-      event.detail === null && !meta.action && !meta.result ? null : JSON.stringify({ message: event.detail, ...meta }),
+      event.detail === null && !Object.keys(meta).length ? null : JSON.stringify({
+        message: event.detail, ...meta, ...(meta.stage ? { operation: operationLabel({ ...event, action: meta.action }) } : {}),
+      }),
     ],
   );
   // Base the sweep on the durable sequence so restarts don't reset retention.
@@ -70,7 +73,7 @@ export async function appendAuditEvent(connection: MySqlExecutor, event: AuditEv
 
 async function readEntries(connection: MySqlExecutor, query: AuditPageQuery): Promise<AuditEntry[]> {
   const filters: string[] = [];
-  const parameters: string[] = [];
+  const parameters: Array<string | Date> = [];
   if (query.before) {
     // Comparing BIGINT and a string directly can coerce both to a double.
     filters.push("id < CAST(? AS UNSIGNED)");
@@ -84,9 +87,28 @@ async function readEntries(connection: MySqlExecutor, query: AuditPageQuery): Pr
     filters.push("actor = ?");
     parameters.push(query.actor);
   }
+  if (query.nodeId) {
+    filters.push("JSON_CONTAINS(detail, JSON_QUOTE(?), '$.nodeIds') = 1");
+    parameters.push(query.nodeId);
+  }
+  for (const key of ["objectId", "stage"] as const) {
+    if (!query[key]) continue;
+    filters.push(`BINARY JSON_UNQUOTE(JSON_EXTRACT(detail, '$.${key}')) = BINARY ?`);
+    parameters.push(query[key]);
+  }
+  if (query.from) {
+    filters.push("occurred_at >= ?");
+    parameters.push(new Date(query.from));
+  }
+  if (query.until) {
+    filters.push("occurred_at < ?");
+    parameters.push(new Date(query.until));
+  }
   if (query.search) {
-    const literal = `%${query.search.toLowerCase().replace(/[!%_]/g, "!$&")}%`;
-    filters.push("(LOWER(path) COLLATE utf8mb4_bin LIKE ? ESCAPE '!' OR LOWER(request_id) COLLATE utf8mb4_bin LIKE ? ESCAPE '!')");
+    const literal = `%${auditSearchLiteral(query.search).replace(/[!%_]/g, "!$&")}%`;
+    filters.push(`(LOWER(CONCAT_WS(CHAR(10 USING utf8mb4), path, JSON_UNQUOTE(JSON_EXTRACT(detail, '$.operation')),
+      JSON_UNQUOTE(JSON_EXTRACT(detail, '$.protocolName')), JSON_UNQUOTE(JSON_EXTRACT(detail, '$.objectId'))))
+      COLLATE utf8mb4_bin LIKE ? ESCAPE '!' OR LOWER(request_id) COLLATE utf8mb4_bin LIKE ? ESCAPE '!')`);
     parameters.push(literal, literal);
   }
   const where = filters.length ? "WHERE " + filters.join(" AND ") : "";

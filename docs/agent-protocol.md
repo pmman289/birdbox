@@ -41,24 +41,35 @@ Agent 的 POST 请求使用 UTF-8 JSON 对象和 `Authorization: Bearer <token>`
 
 | 类型 | 方法 | 调度和取消 |
 | --- | --- | --- |
-| 只读 | `system.info`、`system.interfaces`、`network.ip_rules.inspect`、`bird.inspect`、`bird.access`、`bird.protocol`、`bird.routes`、`bird.ospf` | 可与另一任务重叠。每 3 秒携任务 ID 查询是否取消 |
+| 只读 | `system.info`、`system.interfaces`、`network.ip_rules.inspect`、`bird.inspect`、`bird.access`、`bird.protocol`、`bird.routes`、`bird.ospf`、`bird.query`、`bird.compare` | 可与另一任务重叠。每 3 秒携任务 ID 查询是否取消 |
 | 校验与暂存 | `bird.validate`、`bird.stage` | 写候选文件，独占节点变更槽位。可通过心跳取消 |
-| 变更 | `bird.apply`、`bird.rollback`、`bird.protocol_state`、`network.ip_rules`、`network.ip_rules.transaction`、`agent.self_upgrade` | 同节点串行。每 15 秒普通心跳，浏览器断开后继续执行到完成或截止 |
+| 变更 | `bird.apply`、`bird.rollback`、`bird.protocol_state`、`bird.control`、`bird.repair`、`network.ip_rules`、`network.ip_rules.transaction`、`agent.self_upgrade` | 同节点串行。每 15 秒普通心跳，浏览器断开后继续执行到完成或截止 |
 | 兼容 | `legacy.exec` | 仅用于显式开启兼容模式的旧部署。生产控制器与节点都需开启，默认关闭 |
 
-`capabilities` 非空时，主控只投递其中声明且在允许列表中的方法。空列表或未提供列表按旧客户端处理。以下三项始终要求明确声明。
+`capabilities` 非空时，主控只投递其中声明且在允许列表中的方法。空列表或未提供列表按旧客户端处理。下列能力始终要求明确声明。
 
 | 注册能力 | 启用条件 |
 | --- | --- |
 | `task.delivery_ack` | 本次轮询还需发送 `deliveryAck: true` |
 | `task.large_payload` | 序列化后的参数超过 1,900,000 字节时必需 |
 | `network.ip_rules.transaction` | 使用部署 ID 与本机快照恢复规则时必需 |
+| `bird.query`、`bird.compare` | 按目录查询运行状态和日志，或比较受管文件。分别声明 |
+| `bird.control`、`bird.repair` | 执行固定的运行变更或停机文件事务。分别声明 |
 
 主控对单节点最多保留 32 个任务，其中后台读取最多 8 个。每个节点最多同时挂起两个空闲轮询。变更优先于尚未投递的读取。任务数量达到上限时，变更可让未投递的后台查询以 `TASK_PREEMPTED` 结束。任务入队时固定 JSON 参数快照。单项参数最多 16 MiB，节点待处理参数合计最多 64 MiB，单个控制器最多 256 MiB。
 
 Go 端限制轮询响应为 24 MiB，其他 RPC 响应为 64 KiB。上传前分别将标准输出和错误输出限制在 6 MiB 和 1 MiB 内。结果编码成 JSON 后仍超过 20 MiB 时，Agent 改报 `RESULT_TOO_LARGE`。控制器对结果请求体的上限也是 20 MiB。
 
 Go Agent 保持一个长轮询，最多同时处理两个任务。轮询线程执行变更，已开始的读任务可以并行完成。主控轮询等待 25 秒，Agent 轮询请求超时 40 秒，反向代理需为下载配置留出时间。当前实例 45 秒无活动即显示离线。主控任务默认超时 120 秒，可设为 250 毫秒至 10 分钟。`deadlineAt` 使用 UTC 绝对时间，排队、投递、执行和结果上传共用此期限。节点拒绝执行已过期或超过本机当前时间 11 分钟的任务，应保持双方时钟同步。
+
+## BIRD 运维方法
+
+四项方法均走现有 v1 任务通道，使用安装时绑定的路径。缺少注册能力时不使用 `legacy.exec` 代替。参数定义见[运行契约](../packages/contracts/src/bird-operations.ts)和[共享样本](../agent/testdata/bird_operations.json)。
+
+- `bird.query` 接收 `op`、`args` 和节点路径。Agent 自行校验并重建命令，按需从流中选择路由页。查询不接收浏览器提交的命令文本。输出上限为 2 MiB，用户可按前缀缩小范围。
+- `bird.compare` 接收 `expected` 列表，第一项 `main` 表示生成文件，后续仅允许受管资源相对名。返回文件状态和 Include 检查。`bind` 仅用于加载前核对，另回传主文件和受管文件的整体摘要，控制器不对页面公开该摘要。
+- `bird.control` 对指定的真实协议、进程或绑定服务执行单项操作。控制器核对预检信息和即时状态，Agent 持有文件锁时再次核对待加载文件与配置状态。不允许任意服务名、文件路径或通配启停。
+- `bird.repair` 的 `stage`、`apply`、`rollback` 用于已停止的 Include 实例。服务管理器和 Socket 必须同时满足停机条件。修复不重载、不启动服务、不删除资源文件，不变更 Linux 规则。执行阶段和部署标记保存在恢复记录中。
 
 ## 状态和升级回执
 
@@ -90,7 +101,7 @@ Go Agent 保持一个长轮询，最多同时处理两个任务。轮询线程�
 
 遇到短暂网络错误，Agent 保留注册状态，按 1、2、4、8、16、30 秒退避。成功轮询后重置。确认与结果上传各最多尝试三次，单次上限分别为 2.5 秒和 15 秒，始终受任务截止时间约束。限流和临时故障可通过 `Retry-After` 延后重试，最大延迟 30 秒。
 
-收到 `SIGTERM` 或 `SIGINT` 后停止取新任务，立即取消读取、校验、暂存和下载。仅 `bird.apply`、`bird.rollback`、`network.ip_rules` 和 `network.ip_rules.transaction` 有最多 8 秒收尾时间，原截止时间仍然有效。
+收到 `SIGTERM` 或 `SIGINT` 后停止取新任务，立即取消读取、校验、暂存和下载。仅 `bird.apply`、`bird.rollback`、`bird.control`、`bird.repair`、`network.ip_rules` 和 `network.ip_rules.transaction` 有最多 8 秒收尾时间，原截止时间仍然有效。
 
 部署暂存写入配置与资源清单的指纹。带部署 ID 的应用只接受匹配的暂存记录或本次已开始切换的记录。应用前保存每个活动路径的类型和恢复摘要。普通文件的恢复记录保留所有者、组和权限，系统生成的版本链接还校验目标文件内容。旧版没有指纹或摘要的恢复记录仍按原格式校验。预检不会覆盖经活动软链接手工编辑的版本。版本与资源子目录不能重定向到符号链接。
 

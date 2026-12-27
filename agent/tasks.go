@@ -12,7 +12,7 @@ import (
 
 func readOnlyTask(method string) bool {
 	switch method {
-	case "system.info", "system.interfaces", "network.ip_rules.inspect", "bird.inspect", "bird.protocol", "bird.routes", "bird.ospf", "bird.access":
+	case birdQueryMethod, birdCompareMethod, "system.info", "system.interfaces", "network.ip_rules.inspect", "bird.inspect", "bird.protocol", "bird.routes", "bird.ospf", "bird.access":
 		return true
 	default:
 		return false

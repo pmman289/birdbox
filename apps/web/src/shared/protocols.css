@@ -1,0 +1,168 @@
+/* Resource protocol editors share controls, section hierarchy, and action placement. */
+.protocol-editor .protocol-dialog-head {
+  display: flex; align-items: flex-start; gap: 12px; margin: 0; padding: 20px 24px;
+  border-bottom: 1px solid var(--line); background: var(--surface); flex-shrink: 0;
+}
+.protocol-dialog-head > div { min-width: 0; flex: 1; }
+.protocol-dialog-head h2 { margin: 0; font-size: 19px; line-height: 1.45; overflow-wrap: anywhere; }
+.protocol-dialog-head .eyebrow { margin: 0 0 3px; }
+.protocol-description { margin: 5px 0 0; color: var(--muted); font-size: 12px; line-height: 1.6; }
+.protocol-close { flex: 0 0 auto; white-space: nowrap; }
+.protocol-section { min-width: 0; padding: 20px; background: var(--surface); border: 1px solid var(--line); border-radius: 7px; }
+.protocol-section-title { display: flex; align-items: flex-start; gap: 10px; }
+.protocol-section-title > span:first-child {
+  width: 24px; height: 24px; flex: 0 0 auto; display: grid; place-items: center;
+  background: var(--accent-soft); color: var(--accent-dark); border-radius: 5px;
+  font: 650 12px ui-monospace, monospace;
+}
+.protocol-section-title > div { min-width: 0; flex: 1; }
+.protocol-section-title h3 { margin: 2px 0 0; font-size: 14px; line-height: 1.5; }
+.protocol-section-title p, .protocol-help {
+  margin: 4px 0 0; color: var(--muted); font-size: 12px; line-height: 1.6; overflow-wrap: anywhere;
+}
+.protocol-section .dialog-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); margin-top: 16px; align-items: start; }
+.protocol-editor .protocol-form-field {
+  display: grid; align-content: start; gap: 6px; min-width: 0; color: var(--ink-soft); font-size: 12px;
+  font-weight: 650;
+}
+.protocol-editor input:not([type=checkbox]):not([type=radio]), .protocol-editor select, .protocol-editor textarea {
+  box-sizing: border-box; min-width: 0; max-width: 100%;
+}
+.protocol-editor .protocol-checkbox {
+  display: flex; align-items: center; gap: 8px; min-width: 0; min-height: 36px; color: var(--ink);
+  font-size: 12px; cursor: pointer;
+}
+.protocol-checkbox input[type=checkbox] {
+  appearance: auto; flex: 0 0 16px; width: 16px; height: 16px; min-height: 16px; padding: 0; margin: 0;
+  box-shadow: none; accent-color: var(--accent);
+}
+.protocol-source-field { margin-top: 16px; }
+.protocol-count {
+  display: inline-flex; flex: 0 0 auto; align-items: center; padding: 3px 7px; border-radius: 4px;
+  color: var(--muted); background: var(--surface-soft); font-size: 11px; font-weight: 550;
+  white-space: nowrap;
+}
+.protocol-disclosure { min-width: 0; padding: 16px; border: 1px solid var(--line); border-radius: 6px; background: var(--surface); }
+.protocol-editor summary { cursor: pointer; font-size: 12px; line-height: 1.6; overflow-wrap: anywhere; }
+.protocol-disclosure > summary { font-weight: 650; color: var(--ink); }
+.protocol-policy-summary { display: inline; margin-left: 10px; color: var(--muted); font-size: 11px; font-weight: 500; }
+.kernel-policy-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: start; gap: 8px; min-width: 0; }
+.kernel-inline-filter-action { margin-top: 12px; padding: 5px 8px; white-space: nowrap; }
+.protocol-inline-disclosure { margin: 10px 0; }
+.protocol-save-hint { flex: 1; min-width: 100px; color: var(--muted); font-size: 11px; line-height: 1.5; }
+.protocol-preview {
+  min-width: 0; margin-top: 16px; padding: 18px; border: 1px solid var(--accent-border);
+  border-radius: 6px; background: var(--surface);
+}
+.protocol-preview h3 { margin: 0 0 8px; font-size: 14px; }
+.protocol-preview p { color: var(--muted); font-size: 12px; line-height: 1.6; }
+.protocol-preview pre { padding: 12px; background: var(--code); color: var(--code-text); border-radius: 5px; font-size: 11px; }
+.protocol-preview details { margin-top: 12px; }
+.protocol-notice {
+  margin: 0; padding: 12px; border: 1px solid var(--line-strong); border-radius: 5px; font-size: 12px;
+  line-height: 1.6; background: var(--surface); overflow-wrap: anywhere;
+}
+.protocol-error, .protocol-runtime [role=alert] { color: var(--red); }
+.protocol-editor .function-step { min-width: 0; flex-wrap: wrap; }
+.protocol-editor .function-step select { flex: 1 1 100px; }
+.protocol-editor .policy-block { min-width: 0; }
+@media (max-width: 600px) {
+  .protocol-editor .protocol-dialog-head { padding: 16px; gap: 10px; }
+  .protocol-dialog-head .dialog-icon { display: none; }
+  .protocol-dialog-head h2 { font-size: 17px; }
+  .protocol-description { font-size: 11px; }
+  .protocol-section { padding: 14px; }
+  .protocol-section .dialog-grid { grid-template-columns: minmax(0, 1fr); }
+  .protocol-section-title p { font-size: 11px; }
+  .protocol-disclosure { padding: 12px; }
+  .protocol-policy-summary { display: block; margin-left: 16px; }
+  .kernel-policy-row { grid-template-columns: minmax(0, 1fr); }
+  .kernel-inline-filter-action { display: block; justify-self: start; order: -1; margin: 0 0 0 12px; }
+  .protocol-editor .policy-scope-toolbar { flex-wrap: wrap; }
+}
+dialog.protocol-runtime {
+  width: min(920px, calc(100vw - 32px)); max-width: calc(100vw - 24px); max-height: 92dvh; padding: 0;
+  overflow: clip; box-sizing: border-box;
+}
+dialog.protocol-runtime[open] { display: flex; flex-direction: column; }
+.protocol-runtime-toolbar {
+  display: flex; flex-shrink: 0; flex-wrap: wrap; gap: 8px; padding: 12px 24px;
+  border-bottom: 1px solid var(--line); background: var(--surface-soft);
+}
+.protocol-runtime-card {
+  padding: 16px; border: 1px solid var(--line); border-radius: 6px; margin-bottom: 16px;
+  background: var(--surface-soft);
+}
+.protocol-runtime-section-title { margin-top: 24px; padding-top: 20px; border-top: 1px solid var(--line); }
+.protocol-runtime-section-title p { color: var(--muted); }
+.protocol-runtime-route { margin-top: 8px; padding: 12px; border: 1px solid var(--line); border-radius: 5px; }
+.protocol-runtime-route > summary {
+  list-style-position: outside; margin-left: 14px; color: var(--muted);
+  font: 11px/1.6 ui-monospace, monospace;
+}
+.protocol-runtime-route > summary strong { display: block; margin-bottom: 4px; color: var(--ink); font-size: 12px; }
+.protocol-runtime pre { padding: 12px; background: var(--code); color: var(--code-text); border-radius: 5px; }
+.protocol-route-query { padding: 12px; border: 1px solid var(--line); border-radius: 6px; background: var(--surface-soft); }
+@media (max-width: 600px) {
+  .protocol-runtime-toolbar { padding: 12px 16px; }
+  .protocol-runtime-card { padding: 12px; }
+}
+.protocol-editor .policy-scope-toolbar > input { width: auto; flex: 1 1 120px; }
+@media (max-width: 600px) {
+  .protocol-editor .policy-scope-toolbar > input { height: 36px; flex: 0 0 auto; }
+}
+.protocol-editor .policy-scope-toolbar > span { flex: 0 0 auto; }
+.protocol-editor .policy-scope-toolbar button { white-space: nowrap; }
+.protocol-editor input, .protocol-editor select, .protocol-editor textarea { font-weight: 400; }
+
+/* Guided protocol workspaces: connection, routing policy, then reviewed apply. */
+.protocol-workflow { min-width: 0; margin: 0 0 12px; }
+.protocol-workflow ol {
+  display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; margin: 0; padding: 0;
+  list-style: none;
+}
+.protocol-workflow li { min-width: 0; }
+.protocol-workflow button {
+  display: flex; align-items: center; gap: 8px; width: 100%; height: 100%; padding: 8px 10px;
+  text-align: left; color: var(--ink); background: var(--surface-soft); border: 1px solid var(--line);
+  border-radius: 8px; cursor: pointer;
+}
+.protocol-workflow button:hover, .protocol-workflow button:focus-visible { border-color: var(--accent); background: var(--surface); }
+.protocol-workflow button > span:nth-child(2) { min-width: 0; flex: 1; }
+.protocol-workflow strong { display: block; overflow-wrap: anywhere; }
+.protocol-workflow strong { font-size: 12px; }
+.protocol-step-number {
+  display: grid; flex: 0 0 23px; height: 23px; place-items: center; border: 0; border-radius: 50%;
+  color: var(--accent); font-size: 11px; font-weight: 700;
+}
+.protocol-config-section {
+  display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; min-width: 0;
+  padding: 18px 0; border-top: 1px solid var(--line); scroll-margin-top: 18px;
+}
+.protocol-config-section > .protocol-section-title, .protocol-config-section > p, .protocol-config-section > details, .protocol-config-section > [data-field], .protocol-config-section > .afi-tabs, .protocol-config-section > .afi-channel-panel, .protocol-config-section > .field:first-of-type {
+  grid-column: 1 / -1;
+}
+.protocol-section-title { display: flex; align-items: flex-start; gap: 9px; margin-bottom: 2px; }
+.protocol-section-title > span { color: var(--accent); font-size: 12px; font-weight: 700; }
+.protocol-section-title h3 { margin: 0; font-size: 14px; }
+.protocol-section-title p { margin: 5px 0 0; color: var(--muted); font-size: 12px; line-height: 1.6; }
+.protocol-context-strip {
+  display: flex; flex-wrap: wrap; gap: 8px 16px; align-items: center; padding: 12px 14px;
+  margin-bottom: 16px; border: 1px solid var(--line); border-radius: 8px; color: var(--muted);
+  background: var(--surface-soft); font-size: 12px; overflow-wrap: anywhere;
+}
+.protocol-context-strip strong { color: var(--ink); }
+.protocol-action-bar {
+  position: sticky; bottom: 0; z-index: 3; display: grid; gap: 8px; padding: 12px 16px;
+  border-top: 1px solid var(--line-strong); background: var(--surface); box-shadow: var(--shadow-soft);
+}
+.protocol-action-state { color: var(--muted); font-size: 11px; }
+.protocol-action-bar .form-actions { margin: 0; }
+.protocol-maintenance-actions { margin: 12px 0; }
+
+@media (max-width: 620px) {
+  .protocol-config-section { grid-template-columns: minmax(0, 1fr); }
+  .protocol-config-section > * { min-width: 0; grid-column: 1 !important; }
+  .protocol-action-bar .form-actions { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
+  .protocol-action-bar button { min-width: 0; padding-inline: 8px; font-size: 12px; }
+}

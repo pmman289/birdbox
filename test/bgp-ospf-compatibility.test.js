@@ -43,8 +43,8 @@ const accepted = p => ({ ...p.domain, mode: 'apply', inventoryRevision: p.invent
 test('JSON persistence keeps OSPF initialization idempotent and confirms commits after a lost response', async () => {
  class JsonDatabase extends MemoryDatabase {
   async createState(key, value) { return super.createState(key, JSON.parse(JSON.stringify(value))); }
-  async replaceState(key, revision, value) {
-   const result = await super.replaceState(key, revision, JSON.parse(JSON.stringify(value)));
+  async replaceState(key, revision, value, ...paired) {
+   const result = await super.replaceState(key, revision, JSON.parse(JSON.stringify(value)), ...JSON.parse(JSON.stringify(paired)));
    if (this.loseResponse) { this.loseResponse = false; throw new Error('commit response lost'); }
    return result;
   }
@@ -58,6 +58,7 @@ test('JSON persistence keeps OSPF initialization idempotent and confirms commits
  const committed = await store.replace(state, changed);
  assert.equal(committed.nodes[0].name, 'Explicit rename'); assert.equal(store.revisionOf(committed), persisted.revision + 1);
  assert.deepEqual(configs(committed), configs(state));
+ assert.deepEqual(await store.birdHistory.read(persisted.revision), state);
 });
 
 for (const version of [22, 23, 28, 30]) for (const enabled of [true, false]) {
@@ -175,4 +176,45 @@ test('MySQL preserves populated legacy BGP/OSPF inventories and generated config
   } finally { database.replaceState = replaceState; }
   assert.deepEqual(configs(await new InventoryStore(options).read()), configs(first));
  }
+});
+
+test('BIRD editor, comparison and version recovery keep both protocol credentials private and deploy the selected original', async t => {
+ const h = await setupResourceApi(t, { inventory: legacyInventory(31) });
+ const url = '/api/nodes/one/bird/config', history = '/api/bird/history';
+ const original = await h.store.read(), initial = h.store.revisionOf(original);
+ const fetchReview = async (method, path, input) => {
+  const response = await h.request(method, path, input);
+  assert.doesNotMatch(response.body, /isolated-(?:legacy|rotated)-key/);
+  assert.equal(response.statusCode, 200, response.body);
+  return response.json();
+ };
+ const current = await fetchReview('GET', url);
+ assert.match(current.config, /password "\*{8}"/);
+ const edit = { action: 'edit', inventoryRevision: initial, nodeId: 'one', extension: { ...current.extension, preamble: 'ipv4 table verify4;' } };
+ const review = await fetchReview('POST', url + '/preview', edit);
+ assert.equal(review.valid, true);
+ assert.match(review.configs[0].config, /password "\*{8}"/);
+ const updated = structuredClone(original);
+ updated.sessions.find(s => s.id === 'old_ebgp').bgp.password = 'isolated-rotated-key';
+ const saved = await h.store.replace(original, updated);
+ const inventoryRevision = h.store.revisionOf(saved);
+ const listed = await fetchReview('GET', history);
+ assert.deepEqual(listed.entries.map(e => e.revision), [initial]);
+ const old = await fetchReview('GET', url + '?revision=' + initial);
+ assert.match(old.config, /password "\*{8}"/);
+ assert.match(old.comparison.unified, /[+-].*password "\*{8}"/);
+ const restore = { action: 'restore', inventoryRevision, sourceRevision: initial };
+ const preview = await fetchReview('POST', history + '/restore/preview', restore);
+ assert.equal(preview.valid, true);
+ assert.deepEqual(preview.affectedNodeIds, ['one']);
+ assert.match(preview.configs[0].diff, /[+-].*password "\*{8}"/);
+ const { previewId, candidateHash } = preview;
+ const receipt = await fetchReview('POST', history + '/restore', { ...restore, previewId, candidateHash });
+ assert.equal(receipt.inventoryRevision, inventoryRevision + 1);
+ const password = state => state.sessions.find(s => s.id === 'old_ebgp').bgp.password;
+ assert.equal(password(await h.store.read()), 'isolated-legacy-key');
+ assert.equal(password(await h.store.birdHistory.read(inventoryRevision)), 'isolated-rotated-key');
+ assert.ok(h.calls.some(c => c.method === 'bird.stage' && JSON.stringify(c.params).includes('isolated-legacy-key')));
+ await fetchReview('GET', history);
+ await fetchReview('GET', url + '?revision=' + inventoryRevision);
 });

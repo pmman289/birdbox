@@ -37,12 +37,12 @@ export interface AgentTaskResult extends NodeCommandResponse {
 
 const READ_METHODS = new Set([
   "system.info", "system.interfaces", "network.ip_rules.inspect",
-  "bird.inspect", "bird.protocol", "bird.routes", "bird.ospf", "bird.access",
+  "bird.query", "bird.compare", "bird.inspect", "bird.protocol", "bird.routes", "bird.ospf", "bird.access",
 ]);
 
 export const AGENT_METHODS: ReadonlySet<string> = new Set([
   ...READ_METHODS, "network.ip_rules", RULE_TRANSACTION_METHOD, "bird.validate", "bird.stage", "bird.apply",
-  "bird.rollback", "bird.protocol_state", "legacy.exec", "agent.self_upgrade",
+  "bird.control", "bird.repair", "bird.rollback", "bird.protocol_state", "legacy.exec", "agent.self_upgrade",
 ]);
 
 export function isBackgroundMethod(method: string): boolean {
@@ -54,7 +54,8 @@ export function incompatibleTask(
   agent: { capabilities: string[]; agentVersion: string }, method: string, parameterBytes: number,
 ): string | null {
   // Before capabilities were added, a missing/empty list meant "unknown".
-  if ((agent.capabilities.length || method === RULE_TRANSACTION_METHOD) && !agent.capabilities.includes(method)) {
+  const explicit = method === RULE_TRANSACTION_METHOD || ["bird.query", "bird.control", "bird.compare", "bird.repair"].includes(method);
+  if ((agent.capabilities.length || explicit) && !agent.capabilities.includes(method)) {
     return `当前 Agent 版本（${agent.agentVersion}）不支持 ${method}，请先升级 Agent`;
   }
   if (parameterBytes > 1_900_000 && !agent.capabilities.includes("task.large_payload")) {

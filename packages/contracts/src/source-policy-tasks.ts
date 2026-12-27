@@ -7,6 +7,8 @@ export interface SourcePolicyRuleChange {
   nodeName: string;
   management: SourcePolicyManualPlan["management"];
   addRules: SourcePolicyRuleInstruction[];
+  /** Intersection of previous and desired managed rule keys. */
+  retainedCount?: number;
   removeRules: SourcePolicyRuleInstruction[];
 }
 

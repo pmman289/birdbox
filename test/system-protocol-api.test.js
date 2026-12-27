@@ -257,3 +257,18 @@ test("each editor lists scope nodes from its own inventory read without SSH or f
     assert.equal(context.resource, null, kind);
   }
 });
+
+test("Direct cannot silently promote an empty selection to every interface", async t => {
+  const h = await setupResourceApi(t);
+  const preview = (await h.request('POST', '/api/directs/preview', resource('directs'))).json();
+  const id = (await h.request('POST', '/api/directs', applyBody(preview))).json().resource.id;
+  for (const patch of [{ interfaces: [] }, { interfaces: ['*'], interfaceScope: 'selected' },
+    { interfaces: ['eth0', '*'], interfaceScope: 'selected' }, { interfaces: [], interfaceScope: 'selected' }]) {
+    const response = await h.request('POST', '/api/directs/preview', { id, ...patch });
+    assert.equal(response.statusCode, 400);
+    assert.match(response.json().error, /全部接口/);
+  }
+  const widened = (await h.request('POST', '/api/directs/preview', { id, interfaces: [], interfaceScope: 'all' })).json();
+  assert.match(widened.configs[0].config, /interface "\*"/);
+  assert.deepEqual((await h.store.read()).directProtocols[0].interfaces, ['eth0', 'vlan*']);
+});

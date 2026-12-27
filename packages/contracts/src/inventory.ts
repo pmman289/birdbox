@@ -644,8 +644,17 @@ export interface OspfDomain {
   areas?: OspfArea[];
 }
 
+/** Node-scoped native BIRD clauses. Absent on inventories with no native clauses. */
+export interface BirdExtension {
+  nodeId: string;
+  preamble: string;
+  epilogue: string;
+  bfdBody: string;
+}
+
 export interface Inventory {
   version: 31;
+  birdExtensions?: BirdExtension[];
   nodes: ManagedNode[];
   peers: Peer[];
   defines: PolicyDefine[];

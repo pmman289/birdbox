@@ -1,3 +1,4 @@
+import { checkOspfSteps } from "./policy-order.js";
 import { layoutPatch, normalizeLayout } from "./topology-layout.js";
 import type { OspfDomain } from "../packages/contracts/src/inventory.js";
 import type { MutationService } from "./application-contracts.js";
@@ -54,6 +55,7 @@ export function createOspfApplicationService(operations: DomainOperations): Oper
     const storedDraft = await store.readOspfDraft(id, body.draftSavedAt);
     const credentials = storedDraft && body.useActiveCredentials !== true ? storedDraft.domain : previous;
     const domain = materializeOspf({ ...body, id }, previous, credentials);
+    checkOspfSteps(domain);
     const candidate = structuredClone(current);
     const index = candidate.ospfDomains.findIndex((item) => item.id === id);
     if (index >= 0) candidate.ospfDomains[index] = domain;

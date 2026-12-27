@@ -1,7 +1,7 @@
 import type { AgentBatchUpgradeItem as Item, AgentBatchUpgradeJob as Job, AgentUpgradeResponse } from "../packages/contracts/src/api.js";
-import { MAX_BATCH_AGENTS, REGISTRATION_WAIT_MS } from "../packages/contracts/src/agent-upgrades.js";
+import { MAX_BATCH_AGENTS, MAX_PREVIOUS_BATCHES, REGISTRATION_WAIT_MS, knownAgentVersion } from "../packages/contracts/src/agent-upgrades.js";
 import { AGENT_ID, type AgentTaskResult } from "./agent-protocol.js";
-import { UpgradeHistoryStore, activeUpgrade } from "./agent-upgrade-history.js";
+import { UpgradeHistoryStore, activeUpgrade, batchSummary } from "./agent-upgrade-history.js";
 import type { StateDatabase } from "./database.js";
 import { fail } from "./errors.js";
 
@@ -9,6 +9,7 @@ export interface AgentBatchUpgradeInput {
   nodeId: string;
   params: Record<string, unknown>;
   skipReason?: string;
+  skipKind?: Item["skipKind"];
   isCurrent?: () => boolean;
 }
 
@@ -77,6 +78,7 @@ export class AgentUpgrades {
   readonly history: UpgradeHistoryStore;
   #single: Item | null = null;
   #batch: Job | null = null;
+  #previous: Job[] = [];
   #reserved = false;
   #closed = false;
   #queued?: string;
@@ -87,14 +89,18 @@ export class AgentUpgrades {
   }
 
   async initialize() {
-    const { single, batch } = await this.history.load();
+    const { single, batch, previous } = await this.history.load();
+    this.#previous = previous ?? [];
     this.#single = single;
     this.#batch = batch;
     const running = batch?.status === "running" ? batch : null;
     const item = running ? running.items.find(activeUpgrade) : activeUpgrade(single) ? single : null;
     if (!item) return;
     for (const other of running?.items ?? []) {
-      if (other.status === "pending") finish(other, "skipped", "控制器已重启，未自动重发升级任务");
+      if (other.status === "pending") {
+        other.skipKind = "not_started";
+        finish(other, "skipped", "控制器已重启，未自动重发升级任务");
+      }
     }
     // Credentials and download requests are never stored. Only the bounded
     // observation of an acknowledged replacement can continue after restart.
@@ -115,7 +121,8 @@ export class AgentUpgrades {
     await this.#save();
   }
 
-  #save() { return this.history.save(this.#single, this.#batch); }
+  #save() { return this.history.save(this.#single, this.#batch, this.#previous); }
+  get previous() { return structuredClone(this.#previous); }
   get single() { return structuredClone(this.#single); }
   get batch() { return structuredClone(this.#batch); }
   get busy() { return this.#reserved || activeUpgrade(this.#single) || this.#batch?.status === "running"; }
@@ -163,6 +170,7 @@ export class AgentUpgrades {
     }
     const targetVersion = target(version ?? inputs.find(input => input.params.version)?.params.version ?? "unknown");
     const createdAt = now();
+    if (this.#batch) this.#previous = [batchSummary(this.#batch), ...this.#previous].slice(0, MAX_PREVIOUS_BATCHES);
     this.#batch = {
       id: this.options.makeId("agent_batch_upgrade"), status: "running", targetVersion,
       createdAt, startedAt: createdAt, finishedAt: null, currentNodeId: null,
@@ -181,6 +189,8 @@ export class AgentUpgrades {
         ?? (!this.options.connected(item.nodeId) ? "Agent 当前未连接" : undefined)
         ?? (input.isCurrent && !input.isCurrent() ? "排队期间 Agent 已重新注册，请核对版本和架构后重新升级" : undefined);
       if (reason) {
+        item.skipKind = stop ? "not_started" : input.skipReason ? input.skipKind
+          : reason === "Agent 当前未连接" ? "offline" : "registration_changed";
         finish(item, "skipped", reason);
         continue;
       }
@@ -244,8 +254,9 @@ export class AgentUpgrades {
     const version = await wait.outcome;
     this.#waiting = undefined;
     if (this.#closed) return;
-    item.runningVersion = version;
-    if (version === item.targetVersion) finish(item, "success", null);
+    item.runningVersion = knownAgentVersion(version) ? version : null;
+    if (version !== null && !item.runningVersion) finish(item, "unconfirmed", "文件已替换，重新注册时运行版本未知，请核对 Agent 注册信息");
+    else if (version === item.targetVersion) finish(item, "success", null);
     else if (version) finish(item, "failed", `文件已替换，重新注册的版本为 ${version}，目标版本为 ${item.targetVersion}`);
     else finish(item, "unconfirmed", "文件已替换，未在期限内核实原实例的新注册，请检查运行版本和服务日志");
   }

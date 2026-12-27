@@ -160,23 +160,18 @@ export function useControllerStatus(
     if (snapshot.healthScope === "selected") {
       return { status: "", text: healthLoading.value ? "正在检查其他节点" : "仅当前节点" };
     }
-    return { status: data.status, text: `${data.onlineNodes}/${data.totalNodes} 节点在线 · ${data.normalSessions}/${data.activeSessions} 会话正常` };
-  });
-  const details = computed(() => {
-    const nodes = dashboard.value?.health.nodeStatuses?.map(node => {
-      if (node.status === "error") {
-        const reason = node.error || (!node.reachable ? "节点不可达" : "BIRD 未运行");
-        return `${node.name} · ${reason}`;
-      }
-      if (node.status === "warning") return `${node.name} · 在线，${node.activeSessions - node.normalSessions} 个会话异常`;
-      return node.name + " · 在线" + (node.version ? " · " + node.version : "");
-    }) ?? [];
-    if (warning.value) nodes.unshift(warning.value);
-    return nodes.length ? nodes : [dashboard.value ? "添加节点后，可在这里查看连接状态。" : "正在读取受管节点…"];
+    const nodeSummary = `${data.onlineNodes}/${data.totalNodes} 节点在线`;
+    if (data.onlineNodes < data.totalNodes && (!data.nodeStatuses?.length || data.nodeStatuses.some(node => node.status === "error" && node.activeSessions))) {
+      return { status: data.status, text: nodeSummary + " · 部分会话未获取" };
+    }
+    return { status: data.status, text: `${nodeSummary} · ${data.normalSessions}/${data.activeSessions} 会话正常` };
   });
   function retry(): void {
     if (controllerError.value || recovery.value !== "idle") void check();
     if (recovery.value === "idle") void refresh();
   }
-  return { dashboard, health, details, warning, loading, refresh, retry, dashboardError };
+  // A failure on another node does not invalidate the open node's own runtime.
+  const stale = computed(() => Boolean(dashboardError.value || controllerError.value || runtimeError.value
+    || inventoryChanged.value || selectionLost.value));
+  return { dashboard, health, warning, loading, refresh, retry, dashboardError, stale };
 }

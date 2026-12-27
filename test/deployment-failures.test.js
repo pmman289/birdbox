@@ -58,6 +58,8 @@ test("a throwing rollback cannot strand earlier nodes or mask the primary failur
     assert.equal(error.deployment.rollback.succeeded, false);
     const [one, two] = error.deployment.nodeResults;
     assert.equal(one.status, "rolled_back");
+    assert.equal(one.configRollback, "confirmed");
+    assert.equal(two.configRollback, "unknown");
     assert.equal(two.status, "unknown");
     assert.match(two.error, /rollback unavailable/);
     return true;
@@ -78,7 +80,16 @@ test("a throwing rollback cannot strand earlier nodes or mask the primary failur
 test("a refused switch cannot restore the previous deployment's backups", async t => {
   const { calls, failures, deploymentService } = await setupResourceApi(t);
   failures.set("two:bird.apply", { ok: false, code: "APPLY_NOT_STARTED", stdout: "", stderr: "stale candidate" });
-  await assert.rejects(deploymentService.mutateAndApply(change, ["one", "two"]), /stale candidate/);
+  await assert.rejects(deploymentService.mutateAndApply(change, ["one", "two"]), error => {
+    assert.match(error.message, /stale candidate/);
+    const [a, b] = error.deployment.nodeResults;
+    assert.equal(a.write, "confirmed");
+    assert.equal(a.configRollback, "confirmed");
+    assert.equal(b.preflight, "passed");
+    assert.equal(b.write, "not_started");
+    assert.equal(b.configRollback, undefined);
+    return true;
+  });
   assert.deepEqual(calls.filter(c => c.method === "bird.rollback").map(c => c.nodeId), ["one"]);
   assert.equal((await deploymentService.readJournal()).active, null);
 });

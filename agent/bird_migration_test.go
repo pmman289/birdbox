@@ -48,7 +48,7 @@ func TestFailedAgentStageKeepsSshDirectoryOwner(t *testing.T) {
 			t.Setenv("BIRDBOX_ALLOWED_GENERATED_CONFIG", generated)
 			t.Setenv("BIRDBOX_ALLOWED_SOCKET", socket)
 			params := map[string]any{"deploymentMode": "include", "mainConfigPath": main, "generatedConfigPath": generated, "socketPath": socket, "baseDirectory": base, "config": "invalid", "deploymentId": "migration"}
-			check := stageBirdTaskWith(context.Background(), params, result{}, func(context.Context, string, []string, time.Duration, int64, string) commandResult {
+			check := stageBirdTaskWith(context.Background(), params, result{}, stableFixtureBird, func(context.Context, string, []string, time.Duration, int64, string) commandResult {
 				return commandResult{ok: false, stderr: "syntax failure"}
 			})
 			if check.OK || check.Stderr != "syntax failure" {

@@ -1,0 +1,117 @@
+.ospf-topology-canvas {
+  --router-width: 178px;
+  --router-height: 80px;
+  --glyph-size: 31px;
+}
+.ospf-topology-node { transform: translate(-50%, -50%); }
+.ospf-node-status.enabled { color: var(--positive); }
+.ospf-node-status.error, .ospf-node-status.error ~ .router-note { color: var(--red); }
+.ospf-link-label rect {
+  stroke: var(--line-strong); fill: var(--surface);
+  transition: stroke var(--motion-base), fill var(--motion-base);
+}
+.ospf-link-label text { fill: var(--ink-soft); font: 550 12px var(--font-mono); }
+.ospf-link-label:is(.selected, .nearby) rect { stroke: var(--accent); fill: var(--accent-soft); }
+.ospf-link-label:is(.selected, .nearby) text { fill: var(--accent); }
+.ospf-link-targets {
+  position: absolute; z-index: 1; display: flex; height: 28px; transform: translate(-50%, -50%);
+}
+.ospf-link-targets .ospf-link-hit-button {
+  flex: 1 1 0; min-width: 0; border-radius: 7px; background: transparent; border: 0;
+  padding: 0; cursor: pointer;
+}
+.ospf-link-targets .ospf-link-hit-button:is(:focus-visible, :hover) {
+  outline: 2px solid var(--accent); background: color-mix(in srgb, var(--accent) 9%, transparent);
+}
+.ospf-topology-actions button, .ospf-inspector-nav button {
+  display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+}
+.ospf-inspector-head > div:first-child {
+  display: flex; align-items: center; flex-wrap: wrap; gap: 3px 10px; min-width: 0; overflow-wrap: anywhere;
+}
+.ospf-inspector-head h3:focus-visible { outline-offset: 2px; border-radius: 3px; }
+.ospf-inspector-head .ospf-object-name { order: 1; flex: 1 0 100%; margin: 0 0 3px; }
+.ospf-inspector-head :is(.ospf-draft-badge, .ospf-saved-badge)::before {
+  content: ""; width: 6px; height: 6px; border-radius: 50%; background: currentColor;
+}
+.ospf-inspector .ospf-inspector-nav {
+  position: relative; gap: 0; padding: 0; border-bottom: 1px solid var(--line); background: var(--surface);
+}
+.ospf-inspector-nav::after {
+  content: ""; position: absolute; width: 25%; height: 2px; bottom: -1px; left: 0;
+  transform: translateX(var(--tab, 0)); transition: transform var(--motion-base) var(--ease);
+  background: var(--accent); pointer-events: none;
+}
+.ospf-inspector-nav:has(:nth-child(2).active) { --tab: 100%; }
+.ospf-inspector-nav:has(:nth-child(3).active) { --tab: 200%; }
+.ospf-inspector-nav:has(:nth-child(4).active) { --tab: 300%; }
+.ospf-inspector .ospf-inspector-nav button {
+  padding: 12px 3px; border-radius: 0; border: none; font-size: 13px; font-weight: 550;
+}
+.ospf-inspector .ospf-inspector-nav button:is(:enabled:hover, .active) {
+  color: var(--accent); background: var(--accent-soft);
+}
+.ospf-inspector .ospf-inspector-body { background: var(--surface); padding: 0; scrollbar-width: thin; }
+@media (min-width: 761px) and (max-height: 540px) {
+  .ospf-workbench .ospf-inspector { overflow-y: auto; overscroll-behavior: contain; }
+  .ospf-inspector > *, .ospf-inspector .ospf-inspector-body { flex: none; }
+  .ospf-inspector .ospf-inspector-body { overflow: visible; }
+}
+.ospf-inspector .ospf-inspector-body > :is(.ospf-domain-inspector, .ospf-link-editor, .ospf-layout) {
+  border: 0; border-radius: 0; box-shadow: none;
+}
+.ospf-inspector .ospf-domain-health-strip { padding: 0; border: 0; background: transparent; font-size: 13px; }
+.ospf-inspector .ospf-inspector-runtime-summary { gap: 0; background: var(--surface-soft); padding: 8px 4px; }
+.ospf-inspector-runtime-summary .ospf-runtime-error {
+  grid-column: 1 / -1; margin: 0; overflow-wrap: anywhere; max-height: 100px; overflow-y: auto;
+}
+.ospf-inspector-runtime-summary .runtime-summary-card strong { font-size: 17px; color: var(--ink); }
+.ospf-inspector .ospf-inspector-runtime-summary .runtime-summary-card {
+  border: none; border-radius: 0; background: transparent; box-shadow: none;
+  color: var(--muted); font-size: 12px;
+}
+.ospf-inspector .ospf-inspector-runtime-summary .runtime-summary-card + .runtime-summary-card {
+  border-left: 1px solid var(--line);
+}
+.ospf-inspector .ospf-inspector-runtime-summary .runtime-summary-card:is(:hover, :focus-visible) {
+  color: var(--accent); background: var(--accent-soft);
+}
+@media (min-width: 761px) {
+  .ospf-workbench { grid-template-columns: minmax(0, 1fr) clamp(336px, 33%, 458px); }
+  .ospf-workbench .ospf-topology-canvas { height: clamp(394px, 100svh - 414px, 710px); }
+  .ospf-workbench .ospf-inspector { top: calc(var(--header-offset) + 16px); }
+}
+@container (max-width: 560px) {
+  .ospf-topology-actions > button:not(.add-ospf-link) .ui-icon { display: none; }
+}
+@media (max-width: 405px) {
+  .ospf-inspector-nav .ui-icon { display: none; }
+}
+@media (prefers-reduced-motion: no-preference) {
+  .ospf-inspector-body > :is(.ospf-domain-inspector, .ospf-link-editor, .ospf-layout),
+  .ospf-link-label.selected { animation: map-enter var(--motion-base) var(--ease); }
+  .ospf-link.selected { animation: ospf-link-focus .42s var(--ease); }
+}
+@keyframes ospf-link-focus {
+  from { stroke-width: 6; stroke-opacity: .45; }
+  to { stroke-width: 3; stroke-opacity: 1; }
+}
+
+.ospf-path-dialog h2 { display: flex; gap: 8px; align-items: center; }
+.ospf-path-dialog h2 .ui-icon { color: var(--accent); }
+.ospf-path-dialog .ospf-path-topology {
+  border-color: var(--line); background: var(--surface); border-radius: var(--radius);
+}
+.ospf-path-dialog .ospf-path-viewport-tools, .ospf-path-dialog .ospf-path-legend {
+  margin: 4px 8px; padding: 4px; border: 0; box-shadow: none; background: none; font-size: 12px;
+}
+.ospf-path-viewport-tools .icon-button { border: 0; }
+.ospf-path-dialog .ospf-path-viewport-tools span { font: 600 12px var(--font-mono); color: var(--ink); }
+.ospf-path-topology .ospf-path-viewport { border-width: 1px 0; border-radius: 0; }
+.ospf-path-world .ospf-path-node {
+  grid-template-columns: 30px minmax(0, 1fr); column-gap: 9px; align-items: center;
+  border: 1px solid var(--line-strong); border-radius: 10px; font-size: 13px;
+}
+.ospf-path-world .ospf-path-node small { grid-column: 2; font: 11px var(--font-mono); }
+.ospf-path-world .router-glyph { position: static; grid-row: 1 / span 2; height: auto; color: var(--accent); }
+.ospf-path-world .ospf-path-node.active { border-color: var(--accent); box-shadow: var(--shadow-soft); }

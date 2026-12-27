@@ -6,14 +6,35 @@ test.afterEach(async ({ page }) => {
  // the real controller's 64 active-session limit during the combined suite.
  await page.request.post('/api/auth/logout');
 });
-async function fixture(page: Page, irr = false) {
+async function fixture(page: Page, irr = false, linked = false) {
  const sync = { status: 'ready', lastAttemptAt: null, lastSuccessAt: null, nextRefreshAt: null, error: null, contentHash: 'fixture' };
  let resources: any[] = [{ id: 'define_demo', name: 'CUSTOMERS', label: '业务前缀', nodeIds: ['local'], enabled: true, type: 'cidr4', entries: ['203.0.113.0/24'], entrySource: irr ? { kind: 'irr-as-set', asSet: 'AS-EXAMPLE', server: 'rr.example', databases: [], refreshIntervalSeconds: 900, prefixLimit: 100, allowMoreSpecific: false } : { kind: 'manual' }, sync }];
  let revision = 1, fail = false, failApply = false, failPreflight = false, loseResponse = false;
  let references: any[] = [];
  const writes: any[] = [], writeMethods: string[] = [], errors: string[] = [];
  page.on('pageerror', error => errors.push(error.message));
- await page.route('**/api/dashboard**', async route => { const response = await route.fetch(); const data = await response.json(); data.inventory.defines = resources; await route.fulfill({ response, json: data }); });
+ await page.route('**/api/dashboard**', async route => { const response = await route.fetch(); const data = await response.json(); data.inventory.defines = resources;
+   if (linked) {
+     data.inventoryRevision = revision;
+     const fn = { id: "fn_link", name: "allow_customers", label: "客户过滤", enabled: true, nodeIds: ["local"],
+       source: "function allow_customers() { return net ~ CUSTOMERS; }" };
+     data.inventory.functions.push(fn);
+     const location = { nodeId: "local", family: "ipv4", direction: "export", via: [] };
+     const session = data.inventory.sessions[0];
+     session.channels.ipv4.exportDefineId = resources[0].id;
+     data.selectedPeer.session = session;
+     references = [
+       { kind: "functions", id: fn.id, label: fn.label, nodeIds: ["local"], via: [] },
+       { kind: "sessions", id: session.id, label: session.protocolName, nodeIds: ["local"], via: [], locations: [location] },
+     ];
+   }
+   await route.fulfill({ response, json: data }); });
+ if (linked) await page.route("**/api/functions/editor-context*", route => route.fulfill({ json: {
+   scopeNodes, inventoryRevision: revision, references: [], resource: {
+     id: "fn_link", name: "allow_customers", label: "客户过滤", enabled: true, nodeIds: ["local"],
+     source: "function allow_customers() { return net ~ CUSTOMERS; }",
+   },
+ } }));
  await page.route('**/api/defines/editor-context*', route => { const id = new URL(route.request().url()).searchParams.get('id'); return route.fulfill({ json: { scopeNodes, inventoryRevision: revision, resource: resources.find(r => r.id === id) ?? null, references } }); });
  await page.route('**/api/defines/preview', async route => {
   const b = route.request().postDataJSON();
@@ -49,7 +70,7 @@ async function fixture(page: Page, irr = false) {
  await page.goto('/'); await expect(page.locator('#authTitle')).toHaveText(/^(设置管理密码|登录 Birdbox)$/);
  await page.locator('#authPassword').fill('playwright-admin-password'); if (await page.locator('#authTitle').textContent() === '设置管理密码') await page.locator('#authConfirmation').fill('playwright-admin-password'); await page.locator('#authSubmitButton').click(); await expect(page.locator('#appMain')).toBeVisible();
  await page.locator('#resourceWorkspaceTab').click(); await page.locator('#resourceDefinesTab').click();
- return { writes, writeMethods, errors, loseResponse() { loseResponse = true; }, fail() { fail = true; }, failApply() { failApply = true; }, failPreflight() { failPreflight = true; }, setReferences(value: any[]) { references = value; }, removeElsewhere() { resources = []; revision++; } };
+ return { writes, writeMethods, errors, loseResponse() { loseResponse = true; }, fail() { fail = true; }, failApply() { failApply = true; }, failPreflight() { failPreflight = true; }, setReferences(value: any[]) { references = value; }, addElsewhere(prefix: string) { resources[0].entries.push(prefix); revision++; }, removeElsewhere() { resources = []; revision++; } };
 }
 async function edit(page: Page) { await page.getByRole('button', { name: '编辑 Define CUSTOMERS', exact: true }).click(); await expect(page.getByRole('button', { name: '预检并查看变更', exact: true })).toBeEnabled(); }
 test('Define type and source switches preserve separate drafts without mixing address families or expressions', async ({ page }) => {
@@ -133,7 +154,7 @@ test('Define CAS conflict retains draft, compares remote changes and explicitly 
  await expect(page.locator('.policy-review-panels > [role="alert"]')).toBeInViewport();
  await expect(page.locator('#policyResourceSource')).toHaveValue('203.0.114.0/24'); await expect(page.getByRole('button', { name: '加载最新版本并对比' })).toBeVisible();
  await page.getByRole('button', { name: '加载最新版本并对比' }).click(); await expect(page.locator('.define-comparison')).toContainText('服务端新备注');
- await page.getByRole('button', { name: '保留草稿并重新预检' }).click(); await page.getByRole('button', { name: '预检并查看变更', exact: true }).click();
+ await page.getByRole('button', { name: '保留草稿并重新预检' }).click();
  await expect(page.locator('#definePreview')).toContainText('预检通过'); await page.getByRole('button', { name: '确认应用', exact: true }).click();
  await expect(page.locator('#policyResourceDialog')).not.toBeVisible(); expect(h.writes.at(-1).inventoryRevision).toBe(2); expect(h.errors).toEqual([]);
 });
@@ -151,7 +172,7 @@ test('Keeping the opened configuration after a remote edit protects it as an uns
  page.once('dialog', d => d.dismiss());
  await page.locator('[data-close="policyResourceDialog"]').click();
  await expect(page.locator('#policyResourceDialog')).toBeVisible();
- await page.locator('#savePolicyResourceButton').click(); await expect(page.locator('#definePreview')).toContainText('预检通过');
+ await expect(page.locator('#definePreview')).toContainText('预检通过');
  page.once('dialog', d => d.accept());
  await page.getByRole('button', { name: '确认应用', exact: true }).click();
  await edit(page); await expect(page.locator('.define-heading-status')).toContainText('已保存配置');
@@ -171,7 +192,6 @@ test('Define removed elsewhere can recover local edits as a new resource after r
  await expect(page.locator('#policyResourceSource')).toHaveValue('192.0.2.0/24');
  page.once('dialog', d => d.dismiss()); await page.locator('[data-close="policyResourceDialog"]').click();
  await expect(page.locator('#policyResourceDialog')).toBeVisible();
- await page.getByRole('button', { name: '预检并查看变更', exact: true }).click();
  await expect(page.locator('#definePreview')).toContainText('预检通过');
  expect(h.writes).toHaveLength(0);
  page.once('dialog', d => d.accept()); await page.getByRole('button', { name: '确认应用', exact: true }).click();
@@ -195,8 +215,27 @@ test('IRR sync uses saved configuration and stays disabled while current source 
  const h = await fixture(page, true); await edit(page);
  const sync = page.getByRole('button', { name: '立即同步并应用', exact: true }); await expect(sync).toBeEnabled();
  await sync.click(); await expect(page.locator('#definePreview')).toContainText('预检通过'); expect(h.writes).toHaveLength(0);
+ await expect(page.locator('.define-snapshot')).toContainText("预检候选快照");
+ await expect(page.locator('.define-snapshot')).toContainText("198.51.100.0/24");
  await page.locator('#policyResourceAsSet').fill('AS-CHANGED'); await expect(sync).toBeDisabled();
+ await expect(page.locator('.define-snapshot')).toContainText("已保存前缀快照");
  await expect(page.getByLabel('搜索快照前缀')).toBeVisible(); await page.getByLabel('搜索快照前缀').fill('not-present'); await expect(page.locator('.define-snapshot')).toContainText('匹配 0 条'); expect(h.writes).toHaveLength(0);
+});
+test("IRR 查询失败保留已保存前缀和时间状态，恢复后显示候选", async ({ page }) => {
+  const h = await fixture(page, true);
+  await edit(page);
+  await page.route("**/api/defines/preview", route => route.fulfill({
+    status: 502, headers: reviewHeaders(route), json: { code: "IRR_LOOKUP_FAILED", error: "IRR 来源查询失败，未更新快照。" },
+  }), { times: 1 });
+  const sync = page.getByRole("button", { name: "立即同步并应用" });
+  await sync.click();
+  await expect(page.locator("#policyResourceDialog")).toContainText("仍使用上次成功快照 · 1 条前缀 · 成功时间未知");
+  await expect(page.locator(".define-snapshot")).toContainText("203.0.113.0/24");
+  await expect(page.locator("#definePreview")).toHaveCount(0);
+  await sync.click();
+  await expect(page.locator(".define-snapshot")).toContainText("预检候选快照");
+  await expect(page.locator("#policyResourceDialog")).not.toContainText("仍使用上次成功快照");
+  expect(h.writes).toHaveLength(0);
 });
 test('Define node preflight and apply failures show details, preserve edits and allow a complete retry', async ({ page }) => {
  const h = await fixture(page); page.on('dialog', d => d.accept()); await edit(page);
@@ -331,4 +370,73 @@ test("removing a Define ignores a global draft and names only its saved scope", 
   expect(message).toContain("E2E Router");
   expect(message).not.toContain("E2E Edge");
   await expect(page.locator("#policyResourceNodeScope input[value=all]")).toBeChecked();
+});
+
+test("CIDR conflict merges independent additions and requires an explicit check before removing a concurrent prefix", async ({ page }) => {
+  const h = await fixture(page);
+  await edit(page);
+  const source = page.locator("#policyResourceSource");
+  const save = page.locator("#savePolicyResourceButton");
+  const mine = "203.0.113.0/24\n192.0.2.0/25";
+  await source.fill(mine);
+  h.addElsewhere("198.51.100.0/25");
+  await save.click();
+  await page.getByRole("button", { name: "加载最新版本并对比" }).click();
+  await expect(page.locator(".prefix-comparison")).toContainText("保留草稿将删除 · 1");
+  await expect(page.getByRole("heading", { name: "版本对比 · 本地草稿仍保留" })).toBeFocused();
+  await expect(page.locator(".prefix-comparison")).toBeInViewport({ ratio: 0.8 });
+  await page.getByRole("button", { name: "合并不冲突的新增项" }).click();
+  await expect(save).toHaveText("确认应用");
+  await expect(source).toHaveValue("203.0.113.0/24\n198.51.100.0/25\n192.0.2.0/25");
+  await source.fill(mine);
+  await save.click();
+  await expect(page.locator("#definePreview")).toContainText("即将移除他人新增的 1 条前缀");
+  await expect(save).toBeDisabled();
+  await page.getByLabel("我已逐项核对并同意删除上述前缀").check();
+  await expect(save).toBeEnabled();
+  expect(h.writes).toHaveLength(0);
+});
+
+test("引用位置先只读，检查两项并取消下游编辑后保留原 Define 草稿和清单", async ({ page }) => {
+  const h = await fixture(page, false, true);
+  await edit(page);
+  const upstream = page.locator("#policyResourceDialog");
+  const refs = upstream.locator(".define-references");
+  await upstream.locator("#policyResourceLabel").fill("不能丢的本地草稿");
+  await upstream.locator("#deletePolicyResourceButton").click();
+  await expect(refs).toHaveAttribute("open", "");
+  await expect(upstream).toContainText("解除引用");
+  const first = refs.getByRole("button", { name: /客户过滤/ });
+  const second = refs.getByRole("button", { name: /e2e_peer/ });
+  const inspect = page.locator(".resource-inspection");
+  await first.click();
+  await expect(inspect).toContainText("只读");
+  await expect(inspect.locator("input, textarea")).toHaveCount(0);
+  await page.keyboard.press("Escape");
+  await expect(first).toBeFocused();
+  await second.click();
+  await expect(inspect).toContainText("IPv4 · 导出");
+  await expect(inspect).toContainText("E2E Router");
+  await inspect.locator("footer").getByRole("button", { name: /返回/ }).click();
+  await expect(second).toBeFocused();
+  await first.click();
+  await inspect.getByRole("button", { name: "进入编辑" }).click();
+  await expect(upstream).toHaveCount(1);
+  await expect(upstream.locator("#policyResourceName")).toHaveValue("allow_customers");
+  await upstream.locator("#policyResourceLabel").fill("仅改下游");
+  page.once("dialog", dialog => dialog.accept());
+  await upstream.locator('[data-close="policyResourceDialog"]').click();
+  await expect(upstream.locator("#policyResourceLabel")).toHaveValue("不能丢的本地草稿");
+  await expect(refs).toHaveAttribute("open", "");
+  await expect(first).toBeInViewport();
+  await second.click();
+  await inspect.getByRole("button", { name: "进入编辑" }).click();
+  await expect(page.locator("#sessionWorkspace")).toBeVisible();
+  await expect(page.locator("#ebgp-ipv4 .channel-policy-disclosure").nth(1)).toHaveAttribute("open", "");
+  await page.getByRole("button", { name: "返回 业务前缀 的引用" }).click();
+  await expect(upstream.locator("#policyResourceLabel")).toHaveValue("不能丢的本地草稿");
+  await expect(refs).toHaveAttribute("open", "");
+  await expect(second).toBeInViewport();
+  expect(h.writes).toEqual([]);
+  expect(h.errors).toEqual([]);
 });

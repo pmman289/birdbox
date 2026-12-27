@@ -1,6 +1,9 @@
 <script setup lang="ts">
 import type { ResourceEditKind } from "../shared/events";
 import UiIcon, { type IconName } from "../shared/UiIcon.vue";
+import { useDashboardStore } from "../dashboard/dashboard-store";
+
+const { dashboard } = useDashboardStore();
 
 const props = defineProps<{
   titleId: string;
@@ -27,7 +30,7 @@ function edit() {
   <header class="dialog-head protocol-dialog-head">
     <span class="dialog-icon"><UiIcon :name="icon" :size="21" /></span>
     <div>
-      <p class="eyebrow">{{ protocol }} 运行态</p>
+      <p class="eyebrow">{{ protocol }} 运行态{{ dashboard?.simulated ? ' · 模拟数据' : '' }}</p>
       <h2 :id="titleId">{{ name || resourceId }}</h2>
       <p class="protocol-description"><slot /></p>
     </div>

@@ -1,5 +1,5 @@
 import { SshTargets } from "./ssh-targets.js";
-import { randomBytes } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import { assertInventoryRevision } from "./preview-cache.js";
 import { assertPreviewRevision } from "./config-preflight.js";
@@ -294,6 +294,7 @@ export class NodeOnboardingService {
     nodeId: string,
     force = false,
     body: Record<string, unknown> = {},
+    requestId: string = randomUUID(),
   ): Promise<{ state: Inventory; node: ManagedNode; forced: boolean }> {
     const { store, deploymentService } = this.#options;
     return this.#options.withDeploymentLock(async () => {
@@ -306,7 +307,10 @@ export class NodeOnboardingService {
       const { state } = await onCommitted(
         () => deploymentService.applyPrepared(current, inventory, force ? [] : [nodeId], {
           applyFailureStatus: 500,
-          prepareState: () => store.prepareOspfDraftUpdates(current, domain => detachOspfMember(domain, node)),
+          prepareState: () => Promise.all([
+            store.prepareOspfDraftUpdates(current, domain => detachOspfMember(domain, node)),
+            store.retirements.prepare(node, force, requestId),
+          ]),
         }),
         () => {
           this.#deliveries.evict(nodeId);

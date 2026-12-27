@@ -7,12 +7,14 @@ for (const kind of ['directs', 'kernels'] as const) {
   page.on('pageerror', e => errors.push(e.message)); page.on('dialog', d => d.accept());
   await page.goto('/'); await page.locator('#authPassword').fill('demo-admin-password'); await page.locator('#authSubmitButton').click(); await expect(page.locator('#appMain')).toBeVisible();
   await page.locator('#resourceWorkspaceTab').click(); await page.locator(`#resource${title}sTab`).click(); await page.getByRole('button', { name: `+ 添加 ${title}`, exact: true }).click();
-  await expect(page.locator('#systemProtocolDialog .primary-button')).toBeEnabled(); await page.locator('#systemProtocolLabel').fill(`${title} 真实 HTTP 验收`); await page.locator('#systemProtocolName').fill(name);
+  if (kind === 'directs') await expect(page.locator('#systemProtocolDialog .primary-button')).toBeDisabled();
+  await page.locator('#systemProtocolLabel').fill(`${title} 真实 HTTP 验收`); await page.locator('#systemProtocolName').fill(name);
   if (kind === 'directs') await page.getByLabel('手动填写接口或匹配规则').fill('eth1');
   else {
    for (const family of ['ipv4', 'ipv6']) { await page.getByLabel(`${family} BIRD 表来源`, { exact: true }).selectOption('managed'); await page.locator(`#kernelBirdTable-${family}`).fill(`${name}_${family}`); }
    await page.getByText('高级内核设置', { exact: false }).click(); await page.getByLabel('Linux 路由表', { exact: true }).fill(info.project.name === 'desktop' ? '245' : '246');
   }
+  await expect(page.locator('#systemProtocolDialog .primary-button')).toBeEnabled();
   const before = (await (await page.request.get('/api/dashboard')).json()).inventory;
   await page.getByRole('button', { name: '预检并查看变更', exact: true }).click(); await expect(page.locator('#systemProtocolPreview')).toContainText('预检通过');
   expect((await (await page.request.get('/api/dashboard')).json()).inventory[collection]).toEqual(before[collection]);

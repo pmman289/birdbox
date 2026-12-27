@@ -264,6 +264,7 @@ test("MySQL HTTP deployment rolls back a node failure and confirms a lost commit
   assert.deepEqual(targets("bird.rollback"), ["two", "one"]);
   assert.deepEqual(await database.readState("inventory"), before);
   assert.equal((await h.deploymentService.readJournal()).active, null);
+  assert.deepEqual(await h.store.birdHistory.list(), []);
   assert.equal(lostResponse, false);
 
   h.failures.clear();
@@ -271,7 +272,12 @@ test("MySQL HTTP deployment rolls back a node failure and confirms a lost commit
   const applied = await save();
   assert.equal(applied.statusCode, 201, applied.body);
   assert.equal(lostResponse, true);
-  assert.deepEqual(reads, ["inventory", "deployment_journal"]);
+  assert.deepEqual(reads, ["inventory", "deployment_journal", "inventory_bird_history", "inventory_bird_history_0"]);
+  const snapshots = await h.store.birdHistory.list();
+  assert.equal(snapshots.length, 1);
+  assert.equal(snapshots[0].revision, before.revision);
+  assert.deepEqual(snapshots[0].sections, ["defines"]);
+  assert.deepEqual(await h.store.birdHistory.read(before.revision), before.value);
   assert.deepEqual(targets("bird.apply"), ["one", "two"]);
   assert.deepEqual(targets("bird.rollback"), []);
   const durable = await database.readState("inventory");
@@ -328,6 +334,21 @@ test("MySQL audit keyset pagination is literal and precise above Number.MAX_SAFE
       { ...committed, id: "9007199254740999" }, { ...rejected, id: "9007199254740998" },
     ]);
     assert.equal(failed.nextBefore, null);
+    const preview = {
+      ...rejected, method: "POST", path: "/api/sessions/preview", requestId: "matched",
+      stage: "manual_preview", objectId: "transit_1", protocolName: "demo_ebgp_0", nodeIds: ["r1"],
+    };
+    await appendAuditEvent(connection, preview);
+    await appendAuditEvent(connection, { ...preview, requestId: "other", nodeIds: ["r10"] });
+    await appendAuditEvent(connection, { ...preview, requestId: "later", occurredAt: "2026-12-25T00:00:01.000Z" });
+    const exact = { limit: 10, stage: "manual_preview", nodeId: "r1", objectId: "transit_1",
+      from: preview.occurredAt, until: "2026-12-25T00:00:01.000Z" };
+    for (const search of ["预检 eBGP 会话", "sessions/preview", "DEMO_EBGP_0", "transit_1"]) {
+      const page = await listAuditPage(connection, { ...exact, search });
+      assert.deepEqual(page.events.map(row => row.requestId), ["matched"]);
+      assert.equal(page.events[0].protocolName, "demo_ebgp_0");
+    }
+    assert.deepEqual((await listAuditPage(connection, { ...exact, objectId: "TRANSIT_1" })).events, []);
   } finally {
     connection.destroy(); // Releases only this session's temporary table.
   }

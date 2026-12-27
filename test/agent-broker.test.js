@@ -638,3 +638,27 @@ test("closing the broker releases idle polls and pending reads without accepting
   assert.equal(broker.stats().pending, 0);
   assert.equal(broker.stats().timeouts, 0);
 });
+
+test("missing version after replacement is unconfirmed and stops the batch before the next node", async () => {
+  const broker = new AgentBroker({ database: new MemoryDatabase() });
+  await broker.initialize();
+  const nodeId = "no_version";
+  const token = await broker.issueToken(nodeId);
+  await broker.register({ nodeId, token, agentVersion: "old", protocolVersion: 1, architecture: "amd64" });
+  const later = "not_started";
+  const secondToken = await broker.issueToken(later);
+  await broker.register({ nodeId: later, token: secondToken, agentVersion: "old", protocolVersion: 1, architecture: "amd64" });
+  broker.startBatchUpgrade([nodeId, later].map(id => ({ nodeId: id, params: { version: "new" } })));
+  const task = await broker.poll(nodeId, token, 1000);
+  assert.equal(task?.method, "agent.self_upgrade");
+  broker.result({ taskId: task.taskId, nodeId, ok: true, stdout: "", stderr: "" }, token);
+  await broker.register({ nodeId, token, protocolVersion: 1, architecture: "amd64" });
+  await new Promise(resolve => setImmediate(resolve));
+  const report = broker.batchUpgradeStatus();
+  assert.equal(report.status, "completed");
+  assert.equal(report.items[0].status, "unconfirmed");
+  assert.equal(report.items[0].runningVersion, null);
+  assert.match(report.items[0].error, /版本未知/);
+  assert.equal(report.items[1].skipKind, "not_started");
+  assert.equal(broker.pendingTasks(later).length, 0);
+});

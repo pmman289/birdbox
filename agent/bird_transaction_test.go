@@ -301,6 +301,7 @@ func TestIncludeApplyAndRollback(t *testing.T) {
 			}
 			var calls []string
 			commands := birdConfigCommands{
+				ready: stableFixtureBird,
 				check: func(_ context.Context, mode, file, ctl string) commandResult {
 					if mode != "include" || file != generated || ctl != socket {
 						t.Fatal("unexpected check target")

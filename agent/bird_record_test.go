@@ -59,7 +59,7 @@ func TestRepeatedApplyProtectsFirstBackupAndHonorsRemovalList(t *testing.T) {
 		t.Fatalf("stage: %+v", got)
 	}
 	calls := 0
-	commands := birdConfigCommands{check: func(context.Context, string, string, string) commandResult { return commandResult{ok: true} }, configure: func(context.Context, string, string) commandResult { calls++; return commandResult{ok: true} }}
+	commands := birdConfigCommands{ready: stableFixtureBird, check: func(context.Context, string, string, string) commandResult { return commandResult{ok: true} }, configure: func(context.Context, string, string) commandResult { calls++; return commandResult{ok: true} }}
 	apply := func(rollback bool) result { return commands.change(context.Background(), params, result{}, rollback) }
 	params["removedResources"] = []any{"define_unreviewed.conf"}
 	if got := apply(false); got.OK || got.Code != "APPLY_NOT_STARTED" {

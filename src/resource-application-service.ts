@@ -1,6 +1,7 @@
 import type { WithDeploymentLock } from "./deployment-coordinator.js";
 import { createResourceOperations } from "./resource-operations.js";
 import { resourceReceipt } from "./resource-change.js";
+import { createBirdConfigService } from "./bird-config-service.js";
 import { createIbgpApplicationService } from "./ibgp-application-service.js";
 import { createOspfApplicationService } from "./ospf-application-service.js";
 import { createSourcePolicyService } from "./source-policy-service.js";
@@ -48,6 +49,7 @@ export function createResourceApplicationService(
   const { store, makeId, event, events, mutateResources } = operations;
 
   return {
+    ...createBirdConfigService(operations),
     ...createIbgpApplicationService(operations),
     ...createOspfApplicationService(operations),
     ...createRouteProtocolService(operations),
@@ -92,8 +94,8 @@ export function createResourceApplicationService(
       return { status: 200, payload: { node, ...resourceReceipt(operations, state, deployment) } };
     },
 
-    async deleteNode(nodeId, force, body) {
-      const { state, node, forced } = await options.nodeOnboarding.decommission(nodeId, force, body);
+    async deleteNode(nodeId, force, body, requestId) {
+      const { state, node, forced } = await options.nodeOnboarding.decommission(nodeId, force, body, requestId);
       const cleanup = node.transport === "agent" ? "受管配置和 Agent 服务"
         : node.transport === "ssh" ? "受管配置和控制器公钥" : "本机受管配置";
       event(forced ? "warning" : "success", forced
@@ -105,6 +107,7 @@ export function createResourceApplicationService(
           inventory: state,
           inventoryRevision: store.revisionOf(state),
           cleanupRequired: forced,
+          retirementRequestId: requestId,
           deployment: { applied: !forced, nodeIds: [node.id], nodes: [{ id: node.id, name: node.name }], sessions: [] },
           events: events(),
         },

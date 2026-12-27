@@ -206,3 +206,90 @@ test("masked credentials cannot enter a new eBGP session through coerced arrays 
  assert.equal(h.calls.length, 0);
  assert.equal((await h.store.read()).sessions.length, 0);
 });
+
+test("dual-stack exports, temporary stop, persistent disable and peer removal preserve unrelated protocols", async t => {
+  const { readFile } = await import("node:fs/promises");
+  const { demoInventory } = await import("../scripts/demo-inventory.js");
+  const { validateInventory } = await import("../src/bird.js");
+  const { configBundleForNode } = await import("../src/inventory-domain.js");
+  const fixture = JSON.parse(await readFile(new URL("../scripts/fixtures/ospf-demo.json", import.meta.url)));
+  const base = demoInventory(fixture);
+  const inventory = validateInventory({
+    ...base,
+    defines: [...base.defines, {
+      id: "announce6", name: "LAB_ANNOUNCE6", nodeIds: ["core_a"], label: "IPv6 公告",
+      type: "cidr6", entries: ["2001:db8:55::/48", "2001:db8:77::/48+"], enabled: true,
+    }],
+    staticProtocols: [...base.staticProtocols, {
+      id: "east6", name: "east_origin6", nodeId: "core_a", label: "IPv6 起源", family: "ipv6",
+      defineId: "announce6", action: "blackhole", routes: [], enabled: true,
+    }],
+  });
+  const h = await setupResourceApi(t, { inventory });
+  const config = state => configBundleForNode(state, state.nodes.find(node => node.id === "core_a")).main;
+  const revision = async () => h.store.revisionOf(await h.store.read());
+  async function apply(input) {
+    const checked = await h.request("POST", "/api/sessions/preview", { ...input, inventoryRevision: await revision() });
+    assert.equal(checked.statusCode, 200, checked.body);
+    const response = await h.request("POST", "/api/sessions/apply", accepted(checked.json()));
+    assert.equal(response.statusCode, input.enabled === false ? 200 : 202, response.body);
+    assert.equal(response.json().config, checked.json().config);
+    assert.equal(response.json().config, config(await h.store.read()));
+    return response.json().session;
+  }
+  const transit = structuredClone(inventory.sessions.find(session => session.protocolName === "demo_ebgp_0"));
+  Object.assign(transit.channels.ipv4, {
+    importPolicy: { mode: "custom", inlineFilterSource: "if net = 0.0.0.0/0 then reject; accept;" },
+    exportPolicy: { mode: "form", formAction: "cidr" }, exportDefineId: "demo_static_prefixes",
+  });
+  const ipv4 = await apply(transit);
+  const dual = structuredClone(ipv4);
+  Object.assign(dual.channels.ipv6, { enabled: true, exportPolicy: { mode: "form", formAction: "cidr" }, exportDefineId: "announce6" });
+  await apply(dual);
+  const first = await h.store.read();
+  const saved = first.sessions.find(session => session.id === transit.id);
+  assert.deepEqual(saved.channels.ipv4, ipv4.channels.ipv4);
+  assert.equal(saved.channels.ipv6.exportDefineId, "announce6");
+  const single = config(first);
+  assert.match(single, /route 2001:db8:55::\/48 blackhole/);
+  assert.doesNotMatch(single, /route 2001:db8:77:/);
+  assert.match(single, /net ~ LAB_ANNOUNCE6/);
+  assert.match(single, /protocol ospf/);
+  const ix = await apply({
+    nodeId: "core_a", peerId: "demo_ebgp_v6", protocolName: "ix_north", localAsn: 64512,
+    localPort: 2179, localAddress: "2001:db8:1::1", bgp: { bfd: "on" },
+    channels: { ipv4: { enabled: true, importLimit: { value: 1000, action: "restart" } }, ipv6: { enabled: true } },
+  });
+  const running = config(await h.store.read());
+  // IPv4 over IPv6 also infers the extension at render time for legacy payloads.
+  assert.match(running, /protocol bgp ix_north[\s\S]*?ipv4 \{[\s\S]*?extended next hop on;/);
+  assert.equal(ix.localPort, 2179);
+  assert.equal(ix.channels.ipv4.importLimit.value, 1000);
+  assert.equal(ix.bgp.bfd, "on");
+  assert.ok(h.calls.every(call => call.nodeId === "core_a"));
+  h.calls.length = 0;
+  const prior = await revision();
+  const stop = await h.request("POST", "/api/sessions/" + ix.id + "/control", { inventoryRevision: prior, action: "disable" });
+  assert.equal(stop.statusCode, 200, stop.body);
+  assert.equal(await revision(), prior);
+  assert.deepEqual(h.calls.map(call => [call.method, call.params.protocolName, call.params.enabled]), [
+    ["bird.protocol_state", "ix_north", false],
+  ]);
+  assert.equal(config(await h.store.read()), running);
+  const stopped = await apply({ ...ix, enabled: false });
+  assert.equal(config(await h.store.read()), single);
+  await apply({ ...stopped, enabled: true });
+  assert.equal(config(await h.store.read()), running);
+  const removed = await h.request("DELETE", "/api/sessions/" + ix.id, { inventoryRevision: await revision() });
+  assert.equal(removed.statusCode, 200, removed.body);
+  assert.equal(config(await h.store.read()), single);
+  assert.ok(h.calls.every(call => call.nodeId === "core_a"));
+  h.calls.length = 0;
+  const removePeer = async id => h.request("DELETE", "/api/peers/" + id, { inventoryRevision: await revision() });
+  assert.equal((await removePeer(ix.peerId)).statusCode, 200);
+  assert.equal((await removePeer(transit.peerId)).statusCode, 409);
+  assert.deepEqual(h.calls, []);
+  const final = await h.store.read();
+  assert.equal(config(final), single);
+  assert.deepEqual(final.sessions, first.sessions);
+});

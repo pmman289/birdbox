@@ -1,3 +1,4 @@
+import { shellSingleQuote } from "../packages/contracts/src/setup-command.js";
 import { redactDiagnostic } from "./secret-redaction.js";
 import type { AddressFamily, ManagedNode } from "../packages/contracts/src/inventory.js";
 import type { RouteDetail } from "../packages/contracts/src/api.js";
@@ -26,6 +27,7 @@ interface RouteInspectionResult {
 }
 
 export interface RoutePathResult {
+  status: "found" | "no_match" | "unparsed" | "failed";
   reachable: boolean;
   error: string | null;
   target: string;
@@ -54,6 +56,10 @@ export function routePageCommand(node: ManagedNode, query: RouteQuery) {
   if (query.target) terms.push("for", query.target);
   if (query.protocolName) terms.push(query.direction === "export" ? "export" : "protocol", query.protocolName);
   terms.push("all");
+  return pageBirdRouteOutput(node, terms.join(" "), query);
+}
+
+export function pageBirdRouteOutput(node: ManagedNode, text: string, query: Pick<RouteQuery, "offset" | "limit">, verbose = false) {
   return `umask 0077
 page_dir=$(mktemp -d) || exit 1
 cleanup_page() {
@@ -64,14 +70,19 @@ trap cleanup_page 0
 trap 'exit 1' 1 2 15
 (
   status=0
-  birdc -s '${node.socketPath}' '${terms.join(" ")}' 2>&1 || status=$?
+  birdc -s '${node.socketPath}' ${verbose ? "-v " : ""}${shellSingleQuote(text)} 2>&1 || status=$?
   printf '%s\\n' "$status" > "$page_dir/status"
 ) | awk -v offset='${query.offset}' -v limit='${query.limit}' -v more="$page_dir/more" '
   BEGIN { if (offset > 0) print "---BIRDBOX-ROUTE-PAGED---" }
   {
     row = $0
-    sub(/^[0-9][0-9][0-9][0-9][- ]/, "", row)
-    if (row ~ /^[[:space:]]*[[:xdigit:].:]+\\/[0-9]+(-[0-9]+)?[[:space:]]/) {
+    ${verbose ? `code = substr(row, 1, 5)
+    row = substr(row, 6)
+    if (row ~ /^Table / && offset > 0 && count <= offset) { tab = $0; next }
+    header = (code == "1007-" || code == "     ") && row ~ /^[^[:space:]]/ && index(row, " [") > 0
+    diagnostic = code ~ /^[89]/` : `sub(/^[0-9][0-9][0-9][0-9][- ]/, "", row)
+    header = row ~ /^[[:space:]]*[[:xdigit:].:]+\\/[0-9]+(-[0-9]+)?[[:space:]]/`}
+    if (header) {
       count += 1
       if (count > offset + limit) {
         print "---BIRDBOX-ROUTE-TRUNCATED---"
@@ -79,7 +90,8 @@ trap 'exit 1' 1 2 15
         exit
       }
     }
-    if (!count || count > offset) print
+    if (count > offset && tab != "") { print tab; tab = "" }
+    if (!count || count > offset || diagnostic) print
   }
 ' || exit 1
 IFS= read -r status < "$page_dir/status" || exit 1
@@ -99,6 +111,18 @@ async function readPage(node: ManagedNode, query: RouteQuery, signal?: AbortSign
     });
   signal?.throwIfAborted();
   return result;
+}
+
+// A valid empty reply may contain a BIRD greeting, the requested table and
+// the end-of-response code. An unknown format must not be reported as empty.
+function lookupIssue(raw: string, table: string, parsed: { table: string | null; routes: RouteDetail[]; truncated: boolean }) {
+  if (parsed.table && parsed.table !== table) return "返回的路由表与查询不一致，未采用该结果。";
+  if (parsed.routes.length) return null;
+  const unexpected = parsed.truncated || raw.split(/\r?\n/).some(input => {
+    const line = input.replace(/^\d{4}[- ]/, "").trim();
+    return !!line && !/^(?:BIRD\s+\S+\s+ready\.?|Table\s+[^:]+:|0000|Network not found\.?)$/i.test(line);
+  });
+  return unexpected ? "未能解析节点返回的路由内容，请核对 BIRD 版本和路由表输出。" : null;
 }
 
 export async function inspectProtocolRoutes(
@@ -124,9 +148,11 @@ export async function inspectProtocolRoutes(
   const result = await readPage(node, {
     table, limit, offset, ...(target && { target }), ...(!tableOnly && { protocolName, direction }),
   }, options.signal);
+  const parsed = parseRouteDetails(result.stdout, family, limit, offset);
+  const issue = result.ok && target && !offset ? lookupIssue(result.stdout, table, parsed) : null;
   return {
-    ok: result.ok, ...parseRouteDetails(result.stdout, family, limit, offset), offset,
-    error: result.ok ? null : redactDiagnostic(result.stderr || result.stdout || "无法读取 BIRD 路由明细"),
+    ok: result.ok && !issue, ...parsed, offset,
+    error: result.ok ? issue : redactDiagnostic(result.stderr || result.stdout || "无法读取 BIRD 路由明细"),
   };
 }
 
@@ -138,10 +164,13 @@ export async function inspectRoutePath(nodeInput: unknown, targetInput: unknown,
   const table = family === "ipv4" ? "master4" : "master6";
   const limit = 16;
   const result = await readPage(node, { table, target, limit, offset: 0 }, signal, true);
-  const { routes, truncated } = parseRoutePath(result.stdout, family, limit);
+  const parsed = parseRoutePath(result.stdout, family, limit);
+  const issue = result.ok ? lookupIssue(result.stdout, table, parsed) : null;
+  const status = !result.ok ? "failed" : issue ? "unparsed" : parsed.routes.length ? "found" : "no_match";
   return {
-    reachable: result.ok && routes.length > 0, target, family, table, routes, truncated, limit,
-    error: result.ok ? (routes.length ? null : "路由表中没有到达该目标 IP 的路径")
+    status, reachable: status === "found", target, family, table,
+    routes: status === "found" ? parsed.routes : [], truncated: parsed.truncated, limit,
+    error: result.ok ? issue ?? (parsed.routes.length ? null : "路由表中没有到达该目标 IP 的路径")
       : redactDiagnostic(result.stderr || result.stdout || "无法读取 BIRD 路由"),
   };
 }

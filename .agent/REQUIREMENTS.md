@@ -23,3 +23,7 @@
 | S1 | HTTP 权限、错误码、来源校验、日志脱敏、安全头、静态缓存、健康、指标、优雅退出 | http、observability、controller | observability、redaction、static-files、http-*、controller-* |
 | S2 | 新增管理审计查询、过滤、稳定游标翻页和请求追踪，不泄漏脚本令牌和配置 | audit、http/audit-routes、database | audit、observability、e2e |
 | I1 | 清洁安装、锁定构建、单实例 Compose、本地镜像、CI、演示及发布入口；不得发布或触碰生产 | Dockerfile、Compose、.github、scripts、docs | build、typecheck、配置解析、镜像构建 |
+| BO1 | 受管 BIRD 2 全实例、接口、协议、路由表、ROA/ASPA 与导出路径排查，保留设备错误与部分巡检结果 | bird-operation-*、operations、bird_operations.go | bird-console、bird-operations、bird-demo |
+| BO2 | 单协议处置、调试和 MRT，服务与日志、定时重载和确认撤销，核对身份、版本、磁盘和回读结果 | bird-operation-service、bird-service-command、bird_maintenance.go | bird-operations、bird-file-transaction、Go 操作测试 |
+| BO3 | 三段原生配置、候选预检、受管文件漂移、重新同步与停服修复 | bird-extension、bird-config-service、deployment-*、bird_repair.go | bird-config、bird-demo、Go 修复测试 |
+| BO4 | 同事务保存路由历史，命名、比较、取回和整版恢复。阻止跨接入目标重放，保留管理身份和草稿 | bird-history、store、source-policy-tasks | bird-config、bgp-ospf-compatibility、source-policy-tasks |

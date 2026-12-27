@@ -63,7 +63,7 @@ export interface SystemProtocolPreviewResponse extends Omit<SystemProtocolEditor
   previewId: string;
   candidateHash: string;
   resource: DirectProtocol | KernelProtocol;
-  configs: Array<{ nodeId: string; config: string; diff: string; validation: { ok: boolean; stdout: string; stderr: string } }>;
+  configs: Array<{ nodeId: string; config: string; diff: string; added?: number; removed?: number; validation: { ok: boolean; stdout: string; stderr: string } }>;
 }
 export interface SystemProtocolRuntimeResponse {
   resourceId: string;
@@ -187,6 +187,8 @@ export interface NodeHealthSummary {
   error: string | null;
   activeSessions: number;
   normalSessions: number;
+  /** Absent if BIRD could not be inspected, or on older controllers. */
+  abnormalSessionIds?: string[];
 }
 
 export interface ChangeEvent {
@@ -207,6 +209,7 @@ export interface NodeHealthResponse {
 }
 
 export interface DashboardResponse {
+  simulated?: boolean;
   /** Omitted for a complete response. The console requests the selected node first. */
   healthScope?: "selected";
   /** Revision at the last complete inventory load. Runtime refreshes do not advance it. */
@@ -254,6 +257,10 @@ export interface DeploymentReport {
     error?: string | null;
     code?: string | number | null;
     phase?: "preflight" | "apply" | "rollback";
+    preflight?: "passed" | "failed";
+    write?: "attempted" | "not_started" | "confirmed";
+    configRollback?: "confirmed" | "unknown";
+    rulesRollback?: "confirmed" | "unknown";
   }>;
   rollback?: { attempted: boolean; succeeded: boolean; error?: string | null };
   sessions: Array<{ id: string; nodeId: string; protocolName: string }>;
@@ -550,6 +557,7 @@ export interface AgentUpgradeResponse {
 
 export interface AgentBatchUpgradeItem {
   nodeId: string;
+  skipKind?: "current" | "not_started" | "offline" | "version_unknown" | "registration_changed" | "other";
   targetVersion: string;
   status: "pending" | "running" | "verifying" | "success" | "failed" | "skipped" | "unconfirmed";
   /** Only a fresh registration after the replacement can set this field. */
@@ -574,6 +582,7 @@ export interface AgentBatchUpgradeJob {
 
 export interface AgentBatchUpgradeResponse {
   job: AgentBatchUpgradeJob | null;
+  history?: AgentBatchUpgradeJob[];
   upgradeWarning?: string;
 }
 
@@ -646,6 +655,7 @@ export interface RouteDetail {
 }
 
 export interface RouteDetailsResponse {
+  lookup?: { target: string; view: "table" | "protocol"; checkedAt: string; inventoryRevision: number | null };
   session: { id: string; protocolName: string };
   family: AddressFamily;
   direction: "import" | "export";
@@ -674,6 +684,8 @@ export interface RoutePathEntry extends RouteDetail {
 }
 
 export interface RoutePathResponse {
+  status?: "found" | "no_match" | "unparsed" | "failed";
+  checkedAt?: string;
   node: { id: string; name: string };
   target: string;
   family: AddressFamily;
@@ -720,12 +732,13 @@ export interface PipeRoutesResponse {
 export interface StaticPreviewResponse extends RouteProtocolPreview<StaticProtocol> {}
 
 interface RouteProtocolPreview<Resource> {
+  resourceChanged?: boolean;
   valid: boolean;
   previewId: string;
   candidateHash: string;
   inventoryRevision: number | null;
   resource: Resource;
-  configs: Array<{ nodeId: string; config: string; previousConfig: string; diff: string; validation: NodeCommandResponse }>;
+  configs: Array<{ nodeId: string; config: string; previousConfig: string; diff: string; added?: number; removed?: number; validation: NodeCommandResponse }>;
 }
 export interface StaticRuntimeResponse {
   resourceId: string;

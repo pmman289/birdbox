@@ -205,3 +205,49 @@ for (const width of [375, 390, 430]) test(`source policy runtime has visible con
  const bounds = await drawer.evaluate(el => { const content = el.querySelector('.source-runtime-content')!; return { overflow: document.documentElement.scrollWidth - innerWidth, body: content.scrollWidth - content.clientWidth, height: content.clientHeight }; });
  expect(bounds.overflow).toBeLessThanOrEqual(0); expect(bounds.body).toBeLessThanOrEqual(1); expect(bounds.height).toBeGreaterThan(300);
 });
+
+test("中途拒绝时逐台展示回滚、未写入与未执行，可核对系统规则和同一次审计", async ({ page }) => {
+  const h = await fixture(page);
+  const requestId = "ffeeddcc-aaaa-bbbb-cccc-123456789012";
+  await page.route("**/api/source-policies/source_demo", route => route.fulfill({
+    status: 502, headers: { "x-request-id": requestId }, json: {
+      error: "B 拒绝切换", deployment: {
+        applied: false, nodeIds: ["local", "edge", "other"], sessions: [],
+        nodes: [{ id: "local", name: "A" }, { id: "edge", name: "B" }, { id: "other", name: "C" }],
+        rollback: { attempted: true, succeeded: true, error: null },
+        nodeResults: [
+          { nodeId: "local", status: "rolled_back", write: "confirmed", configRollback: "confirmed", rulesRollback: "confirmed" },
+          { nodeId: "edge", status: "failed", phase: "apply", code: "APPLY_NOT_STARTED", write: "not_started" },
+          { nodeId: "other", status: "not_attempted", preflight: "passed" },
+        ],
+      },
+    },
+  }));
+  await page.route("**/api/audit/page?*", route => route.fulfill({ json: {
+    nextBefore: null, events: [{ id: "12", requestId, status: 502, actor: "admin", outcome: "error", method: "PUT",
+      path: "/api/source-policies/source_demo", occurredAt: new Date().toISOString(), result: "rolled_back",
+      detail: null, remoteAddress: null, userAgent: null }],
+  } }));
+  await edit(page);
+  await page.locator("#sourcePolicySource0_0").fill("198.18.101.0/24");
+  await page.getByRole("button", { name: "预检并查看变更", exact: true }).click();
+  page.once("dialog", d => d.accept());
+  await page.getByRole("button", { name: "确认应用", exact: true }).click();
+  const results = page.getByRole("region", { name: "逐节点部署结果" });
+  const rows = results.locator(".deployment-node");
+  await expect(rows.nth(0)).toContainText("已应用，已回滚");
+  await expect(rows.nth(0)).toContainText("配置回滚 · 已确认");
+  await expect(rows.nth(0)).toContainText("系统规则回滚 · 已确认");
+  await expect(rows.nth(1)).toContainText("节点拒绝，未写入");
+  await expect(rows.nth(2)).toContainText("仅预检通过，未执行");
+  await results.getByRole("button", { name: "复核运行态规则" }).click();
+  await expect(rows.nth(0)).toContainText("规则匹配 2 / 2");
+  await expect(rows.nth(1)).toContainText("本次未返回此节点");
+  await results.getByRole("button", { name: "查看本次审计" }).click();
+  await expect(page.locator(".audit-dialog")).toContainText(requestId);
+  await page.getByRole("button", { name: "关闭操作详情" }).click();
+  await results.getByRole("button", { name: "保留草稿并重新预检" }).click();
+  await expect(page.locator("#sourcePolicyPreflight")).toBeVisible();
+  await expect(page.locator("#sourcePolicySource0_0")).toHaveValue("198.18.101.0/24");
+  expect(h.errors).toEqual([]);
+});

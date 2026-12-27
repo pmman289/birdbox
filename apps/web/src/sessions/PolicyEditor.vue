@@ -11,6 +11,7 @@ import type {
 } from "@birdbox/contracts/inventory";
 
 import { insertFunction, MAX_FUNCTION_STEPS } from "./channel-policy";
+import { blockedPolicySteps } from "@birdbox/contracts/policy-order";
 import type { ResourceWorkspaceTarget } from "../shared/events";
 import { resourceScopeShortLabel } from "../shared/resource-scope";
 
@@ -26,6 +27,7 @@ const props = withDefaults(defineProps<{
   disabled: boolean;
   showPolicyAction?: boolean;
   allowExportCidr?: boolean;
+  createDefine?: boolean;
   editorKey?: string;
   resourceFilterLabel?: string;
   inlineFilterLabel?: string;
@@ -42,6 +44,7 @@ const props = withDefaults(defineProps<{
 });
 
 const emit = defineEmits<{
+  "create-define": [];
   "update:policy": [policy: ChannelPolicy];
   "update:exportDefineId": [defineId: string | null];
   "open-policy-action": [];
@@ -77,6 +80,7 @@ watch(() => props.policy, value => {
   selectedFunctionId.value = "";
 });
 const atLimit = computed(() => functionSteps.value.length >= MAX_FUNCTION_STEPS);
+const blocked = computed(() => blockedPolicySteps(props.policy));
 
 function updatePolicy(patch: Partial<ChannelPolicy>): void {
   emitted = { ...props.policy, ...patch };
@@ -232,10 +236,15 @@ function openResource(target: ResourceWorkspaceTarget): void {
         </span>
       </div>
       <div class="function-picker">
+        <div v-if="blocked" class="policy-order-warning" role="alert">
+          <strong>{{ label }} {{ directionLabel }} · {{ blocked.message }}</strong>
+          <button class="secondary-button compact-command" type="button" data-field="policyOrder" :disabled="disabled"
+            @click="updatePolicy({ steps: [...functionSteps, { type: 'form' }] })">将系统策略移至末尾</button>
+        </div>
         <div v-for="(step, index) in orderedSteps" :key="step.type === 'form' ? 'form' : step.functionId" class="function-step selected" :class="{ 'form-step': step.type === 'form' }">
           <span class="step-order">{{ index + 1 }}</span>
           <span class="step-lock" :class="{ function: step.type === 'function' }" aria-hidden="true">{{ step.type === "form" ? "F" : "ƒ" }}</span>
-          <span class="step-name"><strong>{{ stepTitle(step) }}</strong><small>{{ stepSubtitle(step) }}</small></span>
+          <span class="step-name"><strong>{{ stepTitle(step) }}</strong><small>{{ stepSubtitle(step) }}</small><small v-if="blocked && index > blocked.index" class="field-error">不会执行</small></span>
           <select v-if="step.type === 'function'" :value="step.action" :disabled="disabled" :aria-label="`${stepTitle(step)} 命中动作`" @change="setFunctionAction(step.functionId, ($event.currentTarget as HTMLSelectElement).value as PolicyFunctionStep['action'])">
             <option value="accept">accept</option><option value="reject">reject</option><option value="execute">仅执行</option>
           </select>
@@ -263,7 +272,12 @@ function openResource(target: ResourceWorkspaceTarget): void {
         </div>
       </div>
       <div v-if="direction === 'export' && policy.formAction === 'cidr'" class="policy-form-fields">
-        <div class="field"><label :for="fieldId + '-exportDefineId'">{{ label }} CIDR Define</label>
+        <div class="field">
+          <div class="field-label-row">
+            <label :for="fieldId + '-exportDefineId'">{{ label }} CIDR Define</label>
+            <button v-if="createDefine" class="secondary-button compact-command" type="button" :disabled="disabled"
+              @click="emit('create-define')">新建 Define</button>
+          </div>
           <div class="select-actions prefix-select-actions">
             <select :id="fieldId + '-exportDefineId'" :value="exportDefineId ?? ''" :disabled="disabled" required @change="emit('update:exportDefineId', ($event.currentTarget as HTMLSelectElement).value || null)">
               <option value="">不导出 CIDR</option>

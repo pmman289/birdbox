@@ -32,6 +32,20 @@ const review = useInventoryReview(inventory => inventory.peers);
 const { conflict } = review;
 const editing = computed(() => editingId.value !== null);
 const nodes = computed(() => dashboard.value?.inventory.nodes ?? []);
+const dependentSessions = computed(() => !editingId.value ? [] : dashboard.value?.inventory.sessions.filter(
+  item => item.peerId === editingId.value && item.nodeId === nodeId.value,
+) ?? []);
+
+function inspectSession() {
+  const peer = dashboard.value?.inventory.peers.find(item => item.id === editingId.value && item.nodeId === nodeId.value);
+  if (!peer || pending.value || conflict.value) return;
+  if ((peer.name !== draft.name || peer.address !== draft.address || peer.asn !== draft.asn || peer.port !== draft.port)
+    && !window.confirm("离开后会丢弃未保存的 Peer 修改，继续查看会话？")) return;
+  close();
+  window.dispatchEvent(new CustomEvent("birdbox:workspace-session-open", {
+    detail: { nodeId: peer.nodeId, peerId: peer.id },
+  }));
+}
 
 const fieldMappings = [
   [/所属节点|不存在的节点/, "peerEditorNodeId"],
@@ -139,7 +153,7 @@ async function save(confirmed: boolean): Promise<void> {
 }
 
 async function remove(): Promise<void> {
-  if (pending.value || conflict.value || approval.value || review.revision.value == null) return;
+  if (pending.value || conflict.value || approval.value || review.revision.value == null || dependentSessions.value.length) return;
   const peer = dashboard.value?.inventory.peers.find((item) => item.id === editingId.value);
   if (!peer || !window.confirm(`删除 Peer ${peer.name}？`)) return;
   pending.value = true;
@@ -194,10 +208,17 @@ onBeforeUnmount(() => {
             <div class="field"><label for="peerEditorPort">BGP 端口</label><input id="peerEditorPort" v-model.number="draft.port" type="number" inputmode="numeric" min="1" max="65535" required></div>
           </div>
         </div>
+        <section v-if="dependentSessions.length" id="peerDeleteBlock" class="protocol-notice">
+          <p>此 Peer 仍被会话引用，须先移除会话才能删除。停用的会话也保留引用。</p>
+          <button v-for="session in dependentSessions" :key="session.id" type="button" class="secondary-button"
+            :disabled="pending || !!conflict" @click="inspectSession">查看会话 {{ session.protocolName }}{{ session.enabled ? '' : '（已停用）' }}</button>
+        </section>
         <InventoryConflict v-if="conflict" direct-edit :conflict="conflict" @compare="review.compare" @accept="resolveConflict" />
       </div>
       <div class="dialog-actions form-footer">
-        <button v-if="editing" id="deletePeerButton" class="text-danger-button" type="button" :disabled="pending || !!conflict || review.revision.value == null" @click="remove">删除 Peer</button>
+        <button v-if="editing" id="deletePeerButton" class="text-danger-button" type="button"
+          :aria-describedby="dependentSessions.length ? 'peerDeleteBlock' : undefined"
+          :disabled="pending || !!conflict || review.revision.value == null || !!dependentSessions.length" @click="remove">删除 Peer</button>
         <button class="secondary-button" type="button" data-close="peerDialog" :disabled="pending" @click="close">取消</button>
         <button id="savePeerButton" class="primary-button" type="submit" :disabled="pending || !!conflict || review.revision.value == null">{{ pending ? (editing ? "正在更新 Peer" : "正在添加 Peer") : "保存 Peer" }}</button>
       </div>

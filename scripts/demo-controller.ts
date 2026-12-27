@@ -35,6 +35,7 @@ export function demoSettings(directory: string, env: NodeJS.ProcessEnv) {
 
 export function demoAdapters(inventory: Inventory): ControllerAdapters {
   return {
+    simulated: true,
     createAgentBroker: (options, store) => new DemoAgentBroker(options, store, inventory),
     async runNodeProcess() {
       throw new Error("演示环境不执行本机或 SSH 命令");

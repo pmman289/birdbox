@@ -3,7 +3,7 @@ import { computed, onScopeDispose, ref, shallowRef, watch } from "vue";
 import type { IbgpDomainPreviewResponse } from "@birdbox/contracts/api";
 import type { BgpSession, IbgpDomain } from "@birdbox/contracts/inventory";
 import { api, ApiError } from "../shared/api-client";
-import { configuredDomain, configuredSessions } from "./domain-draft";
+import { configuredDomain, configuredSessions, ibgpFormKey } from "./domain-draft";
 import { completeReview, type ReviewInput } from "./review-evidence";
 
 type Revision = number | null | undefined;
@@ -56,6 +56,7 @@ export function useIbgpReview(options: ReviewOptions) {
     const { domain: { layout: _layout, ...domain }, ...fields } = input.value;
     return JSON.stringify([options.selectedId(), domain, fields]);
   });
+  const formKey = computed(() => input.value ? ibgpFormKey(input.value.domain, input.value.sessions) : "");
   const reviewed = computed(() => result.value?.signature === signature.value ? result.value.response : null);
   const accepted = computed(() => reviewed.value?.valid ? reviewed.value : null);
   const sides = computed(() => reviewed.value?.sides ?? []);
@@ -121,5 +122,5 @@ export function useIbgpReview(options: ReviewOptions) {
   watch(signature, key => { if (key !== lastKey) invalidate(); });
   watch(options.active, active => { if (!active) invalidate(); });
   onScopeDispose(invalidate);
-  return { configured, reviewed, accepted, pending, error, sides, run, cancel, invalidate };
+  return { configured, formKey, reviewed, accepted, pending, error, sides, run, cancel, invalidate };
 }

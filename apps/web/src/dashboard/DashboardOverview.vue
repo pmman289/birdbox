@@ -5,12 +5,18 @@ import { scrollBehavior } from "../shared/motion";
 import UiIcon from "../shared/UiIcon.vue";
 import { useDashboardStore } from "./dashboard-store";
 import { usePeerDirectory } from "./peer-directory";
+import PeerTopology from "./PeerTopology.vue";
 import PeerDirectoryRow from "./PeerDirectoryRow.vue";
 import { routesAvailable } from "./presentation";
 import PeerSessionDetail from "./PeerSessionDetail.vue";
 
-const props = defineProps<{ select: (nodeId: string | null, peerId: string | null) => Promise<boolean> }>();
+const props = defineProps<{
+  select: (nodeId: string | null, peerId: string | null) => Promise<boolean>;
+  stale: boolean;
+  error: string;
+}>();
 const { dashboard, loading, updatedAt } = useDashboardStore();
+const topology = ref<InstanceType<typeof PeerTopology>>();
 const mobileDetailVisible = ref(false);
 const detail = ref<HTMLElement>();
 const peerList = ref<HTMLElement>();
@@ -19,13 +25,13 @@ const node = computed(() => dashboard.value?.node ?? null);
 const selectedPeerId = computed(() => dashboard.value?.selection.peerId ?? "");
 const currentPeer = computed(() => dashboard.value?.selectedPeer);
 const {
-  searchTerm, statusFilter, configFilter, order, peers, sumByStatus, filtersActive,
+  searchTerm, statusFilter, configFilter, order, peers, rows, sumByStatus, filtersActive,
   filteredPeers, selectedPeer, selectedPage, visible, pages, page, clearFilters,
   movePage, moveFocus, revealSelection,
 } = usePeerDirectory(dashboard, selectedPeerId);
 const updatedAtLabel = computed(() => updatedAt.value === null
   ? "尚未刷新"
-  : "更新于 " + new Date(updatedAt.value).toLocaleTimeString("zh-CN", { hour12: false }));
+  : (props.stale ? "上次更新 " : "更新于 ") + new Date(updatedAt.value).toLocaleTimeString("zh-CN", { hour12: false }));
 
 watch(() => node.value?.id, () => {
   clearFilters();
@@ -45,11 +51,12 @@ function narrow() {
   return window.matchMedia("(max-width: 799px)").matches;
 }
 
-async function choose(nodeId: string, peerId: string | null, action: "list" | "detail" | "edit", reset = false) {
+async function choose(nodeId: string, peerId: string | null, action: "list" | "detail" | "edit" | "map", reset = false) {
   const unchanged = nodeId === node.value?.id && peerId === selectedPeerId.value;
   if (!unchanged && !await props.select(nodeId, peerId)) return;
   await nextTick();
   if (node.value?.id !== nodeId || (peerId && peerId !== selectedPeerId.value)) return;
+  if (action === "map") topology.value?.close();
   if (reset) clearFilters();
   revealSelection();
   mobileDetailVisible.value = action !== "list" && narrow();
@@ -79,7 +86,8 @@ function selectPeer(event: Event) {
 }
 
 function jumpTo(nodeId: string, peerId: string | null) {
-  return choose(nodeId, peerId, peerId ? "detail" : "list", true);
+  const target = nodeId === node.value?.id ? peerId ?? (selectedPeerId.value || null) : peerId;
+  return choose(nodeId, target, peerId ? "detail" : "list", true);
 }
 
 async function backToList() {
@@ -130,9 +138,15 @@ defineExpose({ jumpTo, locatePeer, targetHidden });
 <template>
   <section class="ebgp-overview-section" aria-labelledby="ebgpOverviewTitle" :aria-busy="loading">
     <div class="overview-heading">
-      <div>
-        <h2 id="ebgpOverviewTitle">Peer 会话总览</h2>
-        <span class="updated-at"><UiIcon name="clock" :size="14" />{{ loading ? "正在更新…" : updatedAtLabel }}</span>
+      <div class="overview-title">
+        <div>
+          <h2 id="ebgpOverviewTitle">Peer 会话总览</h2>
+          <span class="updated-at"><UiIcon name="clock" :size="14" />{{ loading ? "正在更新…" : updatedAtLabel }}</span>
+        </div>
+        <button v-if="peers.length" class="secondary-button topology-trigger" type="button"
+          aria-haspopup="dialog" :disabled="loading" @click="topology?.open()">
+          <UiIcon name="topology" :size="17" />Peer 拓扑
+        </button>
       </div>
       <div v-if="dashboard && nodes.length" class="selection-section" role="group" aria-label="节点与远端选择">
         <div class="selection-group">
@@ -166,6 +180,8 @@ defineExpose({ jumpTo, locatePeer, targetHidden });
       </div>
     </div>
 
+    <PeerTopology v-if="node && peers.length" ref="topology" :node="node" :entries="rows"
+      :selected-id="selectedPeerId" :loading="loading" :stale="stale" :error="error" @select="choose(node.id, $event, 'map', true)" />
     <div v-if="node && dashboard && (!dashboard.runtime.reachable || !dashboard.runtime.bird2)" class="node-diagnostic" role="status">
       <UiIcon name="warning" :size="17" />
       <div>
@@ -244,7 +260,7 @@ defineExpose({ jumpTo, locatePeer, targetHidden });
 
       <aside ref="detail" class="ebgp-peer-detail-panel" tabindex="-1" aria-label="Peer 会话详情">
         <button class="ebgp-mobile-back" type="button" @click="backToList"><UiIcon name="back" :size="16" />返回 Peer 列表</button>
-        <PeerSessionDetail v-if="selectedPeer" :key="selectedPeer.id" :peer="selectedPeer" :node="node"
+        <PeerSessionDetail v-if="selectedPeer" :key="selectedPeer.id" :peer="selectedPeer" :node="node" :stale="stale"
           @routes="openRoutes(selectedPeer.id)" @details="openDetails(selectedPeer.id)" @edit="focusEditor" />
         <div v-else class="ebgp-detail-empty">
           <UiIcon name="filter" :size="26" />

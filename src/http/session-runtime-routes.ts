@@ -1,6 +1,7 @@
 import type { FastifyPluginAsync } from "fastify";
 import type { ChangeEvent, ProtocolDetailsResponse, RouteDetailsResponse } from "../../packages/contracts/src/api.js";
 import type { WithNodeLock } from "../deployment-coordinator.js";
+import { BirdOperationService } from "../bird-operation-service.js";
 import type { InventoryStore } from "../store.js";
 import { fail } from "../errors.js";
 import { findNode } from "../inventory-domain.js";
@@ -35,13 +36,29 @@ export const sessionRuntimeRoutes: FastifyPluginAsync<SessionRuntimeRoutesOption
   await app.register(nodeRuntimeRoutes, options);
   await app.register(protocolRuntimeRoutes, options);
 
+  const bird = new BirdOperationService(options);
+  type NodeRequest = { Params: { nodeId: string } };
+  app.get<NodeRequest>("/api/nodes/:nodeId/bird/files", async (request, reply) =>
+    jsonReply(reply, 200, await bird.files(validId(request.params.nodeId), readSignal(reply))));
+  app.get<NodeRequest & { Querystring: Record<string, unknown> }>("/api/nodes/:nodeId/bird/query", async (request, reply) =>
+    jsonReply(reply, 200, await bird.query(validId(request.params.nodeId), request.query, readSignal(reply))));
+  app.post<NodeRequest>("/api/nodes/:nodeId/bird/control/preview", async (request, reply) =>
+    jsonReply(reply, 200, await bird.preview(validId(request.params.nodeId), jsonBody(request), readSignal(reply))));
+  app.post<NodeRequest>("/api/nodes/:nodeId/bird/control", async (request, reply) =>
+    jsonReply(reply, 200, await bird.apply(validId(request.params.nodeId), jsonBody(request))));
+
   app.get<{
     Params: { sessionId: string };
-    Querystring: { family?: string; direction?: string; page?: string; pageSize?: string };
+    Querystring: { family?: string; direction?: string; page?: string; pageSize?: string; target?: string; view?: string };
   }>("/api/sessions/:sessionId/routes", async (request, reply) => {
     const sessionId = validId(request.params.sessionId);
     const family = String(request.query.family ?? "").toLowerCase();
     const direction = String(request.query.direction ?? "").toLowerCase();
+    const target = request.query.target;
+    const view = request.query.view ?? "protocol";
+    if (view !== "table" && view !== "protocol") fail(400, "路由查询范围不合法");
+    if (view === "table" && !target) fail(400, "查询本地表必须指定目标 IP");
+    if (target !== undefined && (typeof target !== "string" || !target.trim())) fail(400, "请输入目标 IP");
     if (family !== "ipv4" && family !== "ipv6") fail(400, "路由地址族必须是 ipv4 或 ipv6");
     if (direction !== "import" && direction !== "export") fail(400, "路由方向必须是 import 或 export");
     const page = pageNumber(request.query.page, 1);
@@ -60,12 +77,15 @@ export const sessionRuntimeRoutes: FastifyPluginAsync<SessionRuntimeRoutesOption
     const node = findNode(state, session.nodeId);
     const result = await inspectProtocolRoutes(node, session.protocolName, family, direction, {
       signal: readSignal(reply),
+      tableOnly: view === "table",
+      ...(target && { target }),
       table: channel.table,
       limit: pageSize,
       offset,
     });
     if (!result.ok) fail(502, result.error || "无法读取 BIRD 路由明细");
     const payload: RouteDetailsResponse = {
+      ...(target && { lookup: { target, view, checkedAt: new Date().toISOString(), inventoryRevision: options.store.revisionOf(state) } }),
       session: { id: session.id, protocolName: session.protocolName },
       family,
       direction,

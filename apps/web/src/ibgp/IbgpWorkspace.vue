@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import "./layout.css";
 import IbgpReviewDialog from "./IbgpReviewDialog.vue";
 import { useIbgpReview } from "./use-ibgp-review";
 import { useIbgpDomainList } from "./use-ibgp-domain-list";
@@ -8,6 +9,7 @@ import { scrollBehavior } from "../shared/motion";
 import UiIcon from "../shared/UiIcon.vue";
 import { useConnectionSelection } from "../topology/use-connection-selection";
 import ConnectionBar from "../topology/ConnectionBar.vue";
+import RouterGlyph from "../topology/RouterGlyph.vue";
 import TopologyConnector from "../topology/TopologyConnector.vue";
 import TopologyControls from "../topology/TopologyControls.vue";
 import { SECRET_PLACEHOLDER } from "@birdbox/contracts/credential-fields";
@@ -31,7 +33,7 @@ import { dispatchToast } from "../shared/events";
 import { cloneReactive } from "../shared/clone-reactive";
 import { uniqueBirdName } from "../shared/resource-names";
 import IbgpIsolatedMembers from "./IbgpIsolatedMembers.vue";
-import { canvasMembers, isolatedMembers, setMemberAddress } from "./domain-draft";
+import { canvasMembers, configuredSessions, ibgpFormKey, isolatedMembers, setMemberAddress } from "./domain-draft";
 import { ibgpNeighborAddress } from "@birdbox/contracts/ibgp-address";
 import { useIbgpCanvas } from "./use-ibgp-canvas";
 import IbgpCandidatePreview from "./IbgpCandidatePreview.vue";
@@ -41,6 +43,8 @@ import PolicyActionDialog from "../sessions/PolicyActionDialog.vue";
 import { defaultBgpOptions, defaultChannel } from "../sessions/session-draft";
 import IbgpConflictComparison from "./IbgpConflictComparison.vue";
 import IbgpSessionSideEditor from "./IbgpSessionSideEditor.vue";
+import IbgpPairSummary, { type PairField } from "./IbgpPairSummary.vue";
+import type { IbgpFocus } from "../shared/events";
 
 const { dashboard } = useDashboardStore();
 const selectedDomainId = ref<string | null>(null);
@@ -50,6 +54,7 @@ const leftEditor = useTemplateRef<InstanceType<typeof IbgpSessionSideEditor>>("l
 const rightEditor = useTemplateRef<InstanceType<typeof IbgpSessionSideEditor>>("rightEditor");
 const endpointView = ref<"left" | "right" | "both">("left");
 const workspace = ref<HTMLElement | null>(null);
+const pairSummary = useTemplateRef<InstanceType<typeof IbgpPairSummary>>("pairSummary");
 const reviewDialog = useTemplateRef<InstanceType<typeof IbgpReviewDialog>>("reviewDialog");
 const draft = ref<IbgpDomain | null>(null);
 const sessionDrafts = ref<Record<string, BgpSession>>({});
@@ -60,7 +65,8 @@ const saving = ref(false);
 const draftDirty = ref(false);
 const leftSideColumn = ref<HTMLElement | null>(null);
 const rightSideColumn = ref<HTMLElement | null>(null);
-const props = defineProps<{ active: boolean }>();
+const props = defineProps<{ active: boolean; focusTarget?: IbgpFocus }>();
+const emit = defineEmits<{ focused: [] }>();
 const policyActionDialog = ref<InstanceType<typeof PolicyActionDialog> | null>(
   null,
 );
@@ -70,7 +76,7 @@ const policyActionContext = ref<{
   direction: "import" | "export";
 } | null>(null);
 let adjacencySequence = 0;
-let suppressDraftDirty = false;
+let cleanForm = "";
 
 const { pending: layoutSaving, save: saveLayout } = useIbgpLayout({
   selectedId: () => selectedDomainId.value,
@@ -155,7 +161,7 @@ watch(() => props.active, active => {
 const appliedDomain = computed(() => selectedDomainId.value ? storedDomain(selectedDomainId.value) : undefined);
 const liveAdjacency = computed(() => appliedAdjacency(appliedDomain.value, selectedAdjacency.value));
 const { refresh: refreshEndpoints, status: endpointStatus, pending: endpointsPending, failures: endpointFailures } =
-  useIbgpRuntime(() => props.active && !loading.value, liveAdjacency);
+  useIbgpRuntime(() => props.active && !loading.value, liveAdjacency, inventoryRevision);
 
 const selectedPairSessions = computed(() => {
   const adjacency = selectedAdjacency.value;
@@ -218,8 +224,25 @@ const endpointRows = computed(() => (["left", "right"] as const).map(side => {
     if (edited.protocolName !== live.protocolName) notes.push("协议名改为 " + (edited.protocolName || "空"));
     if (edited.enabled !== live.enabled) notes.push(edited.enabled ? "启用会话" : "停用会话");
   }
-  return { side, node, protocol: live?.protocolName, state: endpointStatus(live), changes: notes.join(" · ") };
+  const state = conflict.value && live ? { label: "状态待核对", tone: "status-warning" } : endpointStatus(live);
+  return { side, node, protocol: live?.protocolName, state, changes: notes.join(" · ") };
 }));
+// The map is a draft. Only the selected, applied pair has a runtime
+// observation, so never infer reachability for the surrounding links.
+const pairEstablished = computed(() => !!liveAdjacency.value?.enabled &&
+  endpointRows.value.every(row => row.state.tone === "status-established"));
+const pairWarning = computed(() => endpointRows.value.some(row => row.state.tone === "status-warning"));
+const editingNodeId = computed(() => {
+  if (choosing.value) return null;
+  if (!selectedAdjacency.value) return selectedNodeId.value;
+  return endpointView.value === "right" ? selectedAdjacency.value.rightNodeId : selectedAdjacency.value.leftNodeId;
+});
+function inPair(id: string): boolean {
+  return selectedAdjacency.value?.leftNodeId === id || selectedAdjacency.value?.rightNodeId === id;
+}
+function editing(id: string): boolean {
+  return editingNodeId.value === id || (endpointView.value === "both" && inPair(id));
+}
 const selectedPreviewSides = computed(() =>
   previewSides.value.filter(
     (item) => item.session.managedBy?.adjacencyId === selectedAdjacencyId.value,
@@ -237,8 +260,9 @@ const rightPreview = computed(() =>
   rightSession.value ? previewForSession(rightSession.value.id) : null,
 );
 
-function markDraftDirty(): void {
-  draftDirty.value = true;
+function markClean(): void {
+  cleanForm = review.formKey.value;
+  draftDirty.value = false;
 }
 
 function confirmDiscardDraft(): boolean {
@@ -263,6 +287,13 @@ async function focusPairSide(side: "left" | "right"): Promise<void> {
   if ((workspace.value?.clientWidth ?? 0) < 1100) panel?.scrollIntoView({ block: "start" });
 }
 
+async function inspectPairField(side: "left" | "right", field: PairField) {
+  if (endpointView.value !== "both") endpointView.value = side;
+  await nextTick();
+  const editor = side === "left" ? leftEditor.value : rightEditor.value;
+  await editor?.jumpToField(field);
+}
+
 const isolated = computed(() => draft.value ? isolatedMembers(draft.value, appliedDomain.value) : []);
 const pendingRemovals = computed(() => {
   if (!removedMemberIds.value.size) return [];
@@ -274,7 +305,6 @@ const pendingRemovals = computed(() => {
 function toggleRemoval(id: string) {
   if (saving.value || !isolated.value.some(member => member.nodeId === id)) return;
   if (!removedMemberIds.value.delete(id)) removedMemberIds.value.add(id);
-  markDraftDirty();
 }
 const memberIds = computed(() => new Set(configured.value?.members.map(member => member.nodeId)));
 const configuredMemberCount = computed(() => memberIds.value.size);
@@ -301,7 +331,7 @@ function clone<T>(value: T): T {
 const canvas = useTemplateRef<HTMLElement>("canvas");
 const {
   canvasNodes, layoutForId, startDrag, dragNode, stopDrag, shouldSelect, dragging,
-  position, center, zoom, scale, viewportEvents, minimum: minimumScale, worldStyle, focusPoint,
+  position, center, zoom, scale, overview, viewportEvents, minimum: minimumScale, worldStyle, gridStyle, focusPoint,
 } = useIbgpCanvas(canvas, draft, nodes,
   () => !props.active || loading.value || saving.value || layoutSaving.value || choosing.value,
   nodeId => void saveLayout(nodeId),
@@ -311,10 +341,10 @@ const {
 // a node is located via the keyboard or the node selector.
 const inspectedNodeId = ref<string | null>(null);
 const inspectedNode = computed(() => {
-  const id = inspectedNodeId.value ?? firstNode.value ?? selectedNodeId.value;
+  const id = inspectedNodeId.value ?? editingNodeId.value ?? firstNode.value;
   return canvasNodes.value.find(node => node.id === id) ?? canvasNodes.value[0];
 });
-watch([draft, selectedNodeId, firstNode], () => { inspectedNodeId.value = null; });
+watch([draft, editingNodeId, firstNode], () => { inspectedNodeId.value = null; });
 
 function locateNode(id: string): void {
   inspectedNodeId.value = id;
@@ -442,19 +472,12 @@ function selectDomain(domainId: string, reload = false): void {
   const authoritativeSessions = inventorySnapshot.value?.sessions
     ?? dashboard.value?.inventory.sessions
     ?? [];
-  suppressDraftDirty = true;
-  try {
-    sessionDrafts.value = Object.fromEntries(
-      authoritativeSessions
-        .filter((session) => session.managedBy?.domainId === domainId)
-        .map((session) => [session.id, clone(session)]),
-    );
-    for (const adjacency of draft.value.adjacencies)
-      ensureAdjacencySessions(adjacency);
-  } finally {
-    suppressDraftDirty = false;
-  }
-  draftDirty.value = false;
+  sessionDrafts.value = Object.fromEntries(
+    authoritativeSessions.filter(session => session.managedBy?.domainId === domainId)
+      .map(session => [session.id, clone(session)]),
+  );
+  for (const adjacency of draft.value.adjacencies) ensureAdjacencySessions(adjacency);
+  markClean();
   connection.clear();
 }
 
@@ -465,11 +488,9 @@ function newDomain(): void {
   draft.value = makeDraft();
   selectedNodeId.value = draft.value.members[0]?.nodeId ?? null;
   selectedAdjacencyId.value = null;
-  suppressDraftDirty = true;
   sessionDrafts.value = {};
-  suppressDraftDirty = false;
   connection.clear();
-  draftDirty.value = false;
+  markClean();
 }
 
 function resetReview(): void {
@@ -493,6 +514,8 @@ function rebaseDraft(useLatest: boolean): void {
     if (latest) selectDomain(latest.id, true);
     else newDomain();
   } else if (latest) {
+    const latestSessions = Object.fromEntries(context.inventory.sessions.map(session => [session.id, session]));
+    cleanForm = ibgpFormKey(latest, configuredSessions(latest, latestSessions));
     selectedDomainId.value = latest.id;
     const retained = new Set(latest.members.map(member => member.nodeId));
     removedMemberIds.value = new Set([...removedMemberIds.value].filter(id => retained.has(id)));
@@ -521,7 +544,10 @@ function rebaseDraft(useLatest: boolean): void {
       if (session.bgp.aoKeys === SECRET_PLACEHOLDER) session.bgp.aoKeys = "";
     }
   }
-  if (!useLatest && !conflict.value) void openReview();
+  if (!useLatest && !conflict.value) {
+    draftDirty.value = !latest || review.formKey.value !== cleanForm;
+    void openReview();
+  }
 }
 
 async function openReview(): Promise<void> {
@@ -622,7 +648,6 @@ function connectPair(source: string, target: string): void {
   removedConnections.delete(key);
   removedMemberIds.value.delete(source);
   removedMemberIds.value.delete(target);
-  markDraftDirty();
   const adjacency: IbgpAdjacency = undo ?? {
     id,
     leftNodeId: source,
@@ -641,7 +666,6 @@ function connectPair(source: string, target: string): void {
 function removeConnection(adjacency: IbgpAdjacency): void {
   if (!draft.value) return;
   connection.clear();
-  markDraftDirty();
   draft.value.adjacencies = draft.value.adjacencies.filter(
     (item) => item.id !== adjacency.id,
   );
@@ -652,7 +676,6 @@ function removeConnection(adjacency: IbgpAdjacency): void {
 
 function updateSessionDraft(sessionId: string, session: BgpSession): void {
   if (!draft.value) return;
-  markDraftDirty();
   const previous = sessionDrafts.value[sessionId];
   sessionDrafts.value[sessionId] = session;
   if (previous?.localAddress === session.localAddress) return;
@@ -696,14 +719,41 @@ function confirmLeave(logout = false): boolean {
 }
 defineExpose({ confirmLeave });
 
+watch([() => props.focusTarget, () => props.active, loading], ([target, active, reading]) => {
+  if (!active || !target || reading) return;
+  emit("focused");
+  if (saving.value || choosing.value || layoutSaving.value) {
+    error.value = "请先结束当前操作，再定位告警连接。";
+    return;
+  }
+  const domain = domains.value.find(item => item.id === target.domainId);
+  const edge = domain?.adjacencies.find(item => item.id === target.adjacencyId);
+  const side = edge?.leftNodeId === target.nodeId ? "left" : "right";
+  if (!domain || !edge || (side === "left" ? edge.leftSessionId !== target.sessionId
+    : edge.rightNodeId !== target.nodeId || edge.rightSessionId !== target.sessionId)) {
+    error.value = "当前版本找不到原告警端，请刷新后重新定位。";
+    return;
+  }
+  if (draftDirty.value && selectedDomainId.value !== domain.id) {
+    error.value = "已保留当前域草稿，请先处理未应用修改再切换到告警域。";
+    return;
+  }
+  selectDomain(domain.id);
+  if (!draft.value?.adjacencies.some(item => item.id === edge.id && item.leftSessionId === edge.leftSessionId
+    && item.rightSessionId === edge.rightSessionId)) {
+    error.value = "原连接在当前草稿中已变化，请核对草稿。";
+    return;
+  }
+  selectEdge(edge.id);
+  selectNode(target.nodeId);
+  const location = target.location;
+  void focusPairSide(side).then(() => {
+    if (location?.family) void (side === "left" ? leftEditor.value : rightEditor.value)?.jumpToField(location.family, location.direction);
+  });
+}, { immediate: true, flush: "post" });
+
 watch([selectedAdjacencyId, selectedNodeId], () => { endpointView.value = selectedAdjacency.value?.rightNodeId === selectedNodeId.value ? "right" : "left"; });
-watch(
-  sessionDrafts,
-  () => {
-    if (!suppressDraftDirty) draftDirty.value = true;
-  },
-  { deep: true, flush: "sync" },
-);
+watch(review.formKey, key => { draftDirty.value = key !== cleanForm; });
 
 onMounted(() => window.addEventListener("beforeunload", beforeUnload));
 onBeforeUnmount(() => window.removeEventListener("beforeunload", beforeUnload));
@@ -714,7 +764,7 @@ onBeforeUnmount(() => window.removeEventListener("beforeunload", beforeUnload));
     <div class="section-heading ibgp-heading">
       <div>
         <h2 id="ibgpTitle">iBGP 管理</h2>
-        <p v-if="draft" class="section-note">从节点的加号拖出连线，点击已有连线编辑两端会话。</p>
+        <p v-if="draft" class="section-note">在域内建立连接，分别设置两端会话和路由策略。</p>
       </div>
       <div v-if="draft" class="ibgp-toolbar" role="region" aria-label="iBGP 配置操作" :inert="loading">
         <select
@@ -766,6 +816,7 @@ onBeforeUnmount(() => window.removeEventListener("beforeunload", beforeUnload));
         :latest="comparedDomain" :sessions="sessionDrafts" :saved="latestContext.inventory.sessions" @rebase="rebaseDraft" />
     </section>
     <IbgpReviewDialog ref="reviewDialog" :reviewed="reviewed" :removals="pendingRemovals" :pending="previewPending" :error="previewError"
+      :inventory="currentInventory" :changed="draftDirty || !selectedDomainId"
       :saving="saving" :conflict="conflict" @close="closeReview" @apply="applyReviewedDomain" />
     <p v-if="saving" class="ibgp-status-notice" role="status">正在串行检查并应用各节点配置，请保持页面打开；单个节点失败会明确标记并尝试回滚。</p>
     <section v-if="deploymentResult" class="ibgp-status-notice" role="status">
@@ -798,7 +849,7 @@ onBeforeUnmount(() => window.removeEventListener("beforeunload", beforeUnload));
         <div class="ibgp-domain-strip" tabindex="-1">
           <div class="field">
             <label for="ibgpName">域名称</label
-            ><input id="ibgpName" v-model.trim="draft.name" maxlength="80" @input="markDraftDirty" />
+            ><input id="ibgpName" v-model.trim="draft.name" maxlength="80" />
           </div>
           <div class="field">
             <label for="ibgpAsn">内部 ASN</label
@@ -808,7 +859,7 @@ onBeforeUnmount(() => window.removeEventListener("beforeunload", beforeUnload));
               type="number"
               min="1"
               max="4294967295"
-              @input="markDraftDirty"
+
             />
           </div>
         </div>
@@ -820,7 +871,7 @@ onBeforeUnmount(() => window.removeEventListener("beforeunload", beforeUnload));
             </div>
             <div class="ibgp-map-actions">
               <button v-if="selectedDomainId" class="secondary-button" type="button" :disabled="layoutSaving" @click="saveLayout()">
-                {{ layoutSaving ? "保存中" : "保存位置" }}
+                <UiIcon name="grid" :size="15" />{{ layoutSaving ? "保存中" : "保存位置" }}
               </button>
               <button class="secondary-button" type="button" :disabled="draft.members.length < 2" @click="connection.start">
                 <UiIcon name="plus" :size="16" />添加连接
@@ -831,30 +882,38 @@ onBeforeUnmount(() => window.removeEventListener("beforeunload", beforeUnload));
             :from="from?.name" :to="to?.name" @change="connection.change" @cancel="connection.clear" @edit="revealPair" />
           <div v-else class="ibgp-map-hint">
             <span v-if="canvasNodes.length < 2">建立连接需要至少两个受管节点。</span>
+            <span v-else-if="!selectedAdjacency">点击添加连接，在拓扑中依次选择端点 A 和端点 B。</span>
             <template v-else>
-              <span class="ibgp-desktop-hint">点击“添加连接”后，在拓扑中依次选择端点 A 和端点 B。</span>
+              <span class="ibgp-desktop-hint">从加号拖出连线，点击已有连线编辑两端会话。</span>
               <span class="ibgp-touch-hint">点加号再选另一端，或直接从加号拖出连线。</span>
             </template>
           </div>
         </div>
-        <div ref="canvas" class="ibgp-canvas topology-surface" :class="{ 'choosing-endpoint': choosing, zoomed: scale > 1 }" v-on="viewportEvents"
+        <div ref="canvas" class="ibgp-canvas topology-surface" :style="gridStyle" :class="{ 'choosing-endpoint': choosing, zoomed: scale > 1 }" v-on="viewportEvents"
           tabindex="0" role="group" aria-label="iBGP 拓扑画布" aria-describedby="ibgp-canvas-help"
           aria-keyshortcuts="ArrowLeft ArrowRight ArrowUp ArrowDown Home 0 - =">
           <span id="ibgp-canvas-help" class="topology-key-help">方向键平移，按住 Shift 加快。加减键缩放，0 或 Home 显示全部节点，Tab 选择节点与操作。</span>
-          <div class="topology-world" :style="worldStyle">
-            <svg class="ibgp-edges" aria-hidden="true">
+          <div class="topology-world" :class="{ 'map-overview': overview }" :style="worldStyle">
+            <svg class="ibgp-edges topology-edges" aria-hidden="true">
               <g v-for="edge in draft.adjacencies" :key="edge.id" data-edge
-                :class="{ chosen: edge.id === selectedAdjacency?.id, disabled: !edge.enabled }"
+                :class="{ chosen: edge.id === selectedAdjacency?.id, disabled: !edge.enabled,
+                  warning: edge.id === selectedAdjacency?.id && pairWarning }"
                 @click.stop="selectEdge(edge.id)">
-                <line v-bind="edgeCoordinates(edge)" />
+                <line class="topology-wire" v-bind="edgeCoordinates(edge)" />
+                <line v-if="edge.id === selectedAdjacency?.id && edge.enabled && pairEstablished"
+                  class="wire-trace" v-bind="edgeCoordinates(edge)" />
                 <line class="edge-hit" v-bind="edgeCoordinates(edge)" />
               </g>
             </svg>
             <button v-for="node in canvasNodes" :key="node.id"
-              class="ibgp-node" :data-topology-node="node.id"
+              class="ibgp-node topology-router" :data-topology-node="node.id"
+              :aria-pressed="choosing ? firstNode === node.id : editing(node.id)"
               :title="node.name + ' · ' + (node.address || '待设置 IGP 地址') + (choosing ? ' · 选择端点' : ' · 点击查看，拖动移位')"
               :class="{
-                selected: !choosing && selectedNodeId === node.id,
+                selected: editing(node.id),
+                nearby: inPair(node.id),
+                dragging: dragging?.nodeId === node.id && dragging.position,
+                candidate: !memberIds.has(node.id),
                 'ibgp-candidate': !memberIds.has(node.id),
                 'connect-source': choosing && firstNode === node.id,
                 'connect-target': choosing && firstNode !== node.id,
@@ -865,11 +924,14 @@ onBeforeUnmount(() => window.removeEventListener("beforeunload", beforeUnload));
               @pointerdown.stop="startDrag($event, node.id)" @pointermove.stop="dragNode"
               @pointerup.stop="stopDrag" @pointercancel.stop="stopDrag" @lostpointercapture.stop="stopDrag"
               @click="shouldSelect($event, node.id) && selectNode(node.id)">
-              <span v-if="firstNode === node.id" class="ibgp-node-endpoint-badge ibgp-node-endpoint-a">A</span>
-              <span v-else-if="secondNode === node.id" class="ibgp-node-endpoint-badge ibgp-node-endpoint-b">B</span>
+              <span v-if="firstNode === node.id" class="router-endpoint ibgp-node-endpoint-badge ibgp-node-endpoint-a">A</span>
+              <span v-else-if="secondNode === node.id" class="router-endpoint ibgp-node-endpoint-badge ibgp-node-endpoint-b">B</span>
+              <RouterGlyph />
+              <span v-if="inPair(node.id) && liveAdjacency" class="router-status"
+                :class="endpointRows.find(row => row.node?.id === node.id)?.state.tone" />
               <strong>{{ node.name }}</strong>
               <small>{{ node.address || "待设置 IGP 地址" }}</small>
-              <span>{{ memberIds.has(node.id) ? node.connectionCount + ' 条连接' : removedMemberIds.has(node.id) ? '待移除' : '未加入' }}</span>
+              <span class="router-note">{{ memberIds.has(node.id) ? node.connectionCount + ' 条连接' : removedMemberIds.has(node.id) ? '待移除' : '未加入' }}</span>
             </button>
             <TopologyConnector :nodes="canvasNodes" :position="position" :offset="72" :half-height="34" :from="choosing ? firstNode : null"
               :disabled="!active || saving || !!dragging" @choose="connection.port" @connect="connection.connect" />
@@ -878,6 +940,7 @@ onBeforeUnmount(() => window.removeEventListener("beforeunload", beforeUnload));
             @zoom="zoom" @center="center" @locate="locateNode" @edit="selectEdge" />
         </div>
         <div v-if="inspectedNode" class="ibgp-node-detail" aria-live="polite">
+          <UiIcon name="server" :size="15" />
           <strong>{{ inspectedNode.name }}</strong>
           <span>{{ memberIds.has(inspectedNode.id) ? '域成员' : removedMemberIds.has(inspectedNode.id) ? '待移除' : '未加入' }}</span>
           <code>{{ inspectedNode.address || '待设置 IGP 地址' }}</code>
@@ -893,16 +956,19 @@ onBeforeUnmount(() => window.removeEventListener("beforeunload", beforeUnload));
         <div class="subsection-head ibgp-pair-heading">
           <div class="pair-title">
             <h3>双端会话配置</h3>
-            <label class="compact-toggle"><span>启用当前连接</span><input v-model="selectedAdjacency.enabled" type="checkbox" @change="markDraftDirty" /><i aria-hidden="true" /></label>
+            <label class="compact-toggle"><span>启用当前连接</span><input v-model="selectedAdjacency.enabled" type="checkbox" /><i aria-hidden="true" /></label>
             <button class="text-danger-button" type="button" @click="removeConnection(selectedAdjacency)">移除连接</button>
           </div>
           <div class="ibgp-pair-status">
             <span class="ibgp-live-title">{{ liveAdjacency ? "已应用会话" : "新连接" }}</span>
             <span v-for="row in endpointRows" :key="row.side" :class="['ibgp-status', row.state.tone]">
-              <i />{{ row.node?.name }} · {{ row.state.label }}<code v-if="row.protocol">{{ row.protocol }}</code>
+              <strong>{{ row.node?.name }}</strong>
+              <span :key="row.state.label"><i />{{ row.state.label }}</span>
+              <!-- Generated names often differ only in the endpoint suffix. -->
+              <code v-if="row.protocol" :title="row.protocol"><span>{{ row.protocol.slice(0, -8) }}</span>{{ row.protocol.slice(-8) }}</code>
             </span>
             <button class="secondary-button compact-button" type="button" :disabled="endpointsPending || !liveAdjacency?.enabled" @click="refreshEndpoints">
-              {{ endpointsPending ? "正在读取" : "刷新双端状态" }}
+              <UiIcon name="refresh" :size="14" />{{ endpointsPending ? "正在读取" : "刷新双端状态" }}
             </button>
           </div>
           <div v-if="draftDirty || !liveAdjacency" class="ibgp-runtime-draft" role="status">
@@ -942,6 +1008,13 @@ onBeforeUnmount(() => window.removeEventListener("beforeunload", beforeUnload));
           {{ previewError }}
         </p>
         <p class="protocol-help">切换端点会保留草稿。导入为从对端接收，导出为向对端发布。</p>
+        <IbgpPairSummary v-if="leftSession && rightSession && leftNode && rightNode && currentInventory"
+          ref="pairSummary" :key="selectedAdjacency.id" :left="leftSession" :right="rightSession"
+          :left-name="leftNode.name" :right-name="rightNode.name" :inventory="currentInventory" @jump="inspectPairField" />
+        <div v-if="leftNode && rightNode" class="pair-return">
+          <strong>{{ endpointView === "both" ? leftNode.name + " ↔ " + rightNode.name : editingNodeId === rightNode.id ? rightNode.name : leftNode.name }}</strong>
+          <button class="secondary-button compact-button" type="button" @click="pairSummary?.restore()">返回双端摘要</button>
+        </div>
         <div class="ibgp-session-grid" :class="{ 'single-side': endpointView !== 'both' }">
           <div v-if="leftSession && leftPeer && leftNode" v-show="endpointView !== 'right'" ref="leftSideColumn" class="ibgp-side-column">
             <IbgpSessionSideEditor ref="leftEditor" :key="leftSession.id"
@@ -952,7 +1025,7 @@ onBeforeUnmount(() => window.removeEventListener("beforeunload", beforeUnload));
               :defines="inventoryDefines"
               :functions="inventoryFunctions"
               :filters="inventoryFilters"
-              @dirty="markDraftDirty"
+
               @update:model-value="updateSessionDraft(selectedAdjacency.leftSessionId, $event)"
               @open-policy-action="
                 openPolicyAction(
@@ -974,7 +1047,7 @@ onBeforeUnmount(() => window.removeEventListener("beforeunload", beforeUnload));
               :defines="inventoryDefines"
               :functions="inventoryFunctions"
               :filters="inventoryFilters"
-              @dirty="markDraftDirty"
+
               @update:model-value="updateSessionDraft(selectedAdjacency.rightSessionId, $event)"
               @open-policy-action="
                 openPolicyAction(

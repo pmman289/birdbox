@@ -78,7 +78,7 @@ func (c *Client) serve(ctx context.Context, version string, wait func(context.Co
 
 func drainsOnShutdown(method string) bool {
 	switch method {
-	case "bird.apply", "bird.rollback", "network.ip_rules", ruleTransactionMethod:
+	case birdControlMethod, birdRepairMethod, "bird.apply", "bird.rollback", "network.ip_rules", ruleTransactionMethod:
 		return true
 	default:
 		return false

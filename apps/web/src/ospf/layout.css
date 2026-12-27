@@ -1,0 +1,355 @@
+.ospf-topology-panel { display: grid; grid-template-columns: minmax(0, 1fr); gap: 12px; }
+.ospf-topology-panel h3 { display: flex; align-items: center; gap: 8px; font-size: 17px; margin-bottom: 3px; }
+.ospf-topology-panel h3 .ui-icon { color: var(--accent); }
+.ospf-topology-actions { display: flex; align-items: center; gap: 8px; }
+.ospf-topology-actions button { padding: 6px 10px; font-size: 13px; min-height: 36px; }
+.ospf-topology-actions .add-ospf-link { color: var(--accent); background: var(--accent-soft); border-color: var(--accent-border); }
+.ospf-layout-status { display: block; }
+.ospf-load-status { display: flex; align-items: center; gap: 8px; color: var(--muted); font-size: 12px; }
+.ospf-form-error { margin: 10px 0 0; color: var(--danger, #b42318); font-size: 12px; }
+.ospf-node-membership-actions { display: flex; align-items: center; justify-content: flex-end; flex-wrap: wrap; gap: 8px; }
+.ospf-topology-canvas { height: clamp(350px, 100svh - 460px, 700px); }
+.ospf-layout-status { color: var(--muted); font-size: 11px; white-space: nowrap; }
+.ospf-layout-status.error { color: var(--danger, #b42318); max-width: 180px; overflow: hidden; text-overflow: ellipsis; }
+.ospf-checkbox { display: inline-flex; align-items: center; gap: 6px; min-height: 34px; }
+.ospf-checkbox input, .ospf-options input, .switch-label input {
+  width: 16px !important; height: 16px !important; min-height: 16px !important; padding: 0 !important;
+  accent-color: var(--accent); box-shadow: none !important;
+}
+.ospf-policy-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; margin-top: 18px; }
+:where(.ospf-policy-grid) .policy-block { min-width: 0; margin: 0; }
+.ospf-version-checks { display: flex; flex-wrap: wrap; gap: 8px; }
+.ospf-version-checks label {
+  display: inline-flex; align-items: center; gap: 6px; padding: 9px 11px;
+  border: 1px solid var(--line); border-radius: 6px; background: var(--surface); cursor: pointer;
+}
+.ospf-version-checks input { width: 16px; height: 16px; accent-color: var(--accent); }
+.ospf-version-policy { margin-top: 18px; padding-top: 14px; border-top: 1px solid var(--line); }
+.ospf-version-heading { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; }
+.ospf-version-heading small { color: var(--muted); font-size: 11px; }
+.ospf-topology-node { color: var(--ink); }
+
+.ospf-layout {
+  display: grid; grid-template-columns: minmax(220px, .8fr) minmax(440px, 1.8fr) minmax(260px, .95fr);
+  gap: 16px; align-items: start;
+}
+.ospf-node-panel, .ospf-editor { min-width: 0; border: 1px solid var(--line); background: var(--panel); padding: 16px; }
+.ospf-search { width: 100%; margin: 12px 0; }
+.ospf-node-list { display: grid; gap: 6px; }
+.ospf-node-row {
+  display: flex; justify-content: space-between; gap: 10px; width: 100%; padding: 10px;
+  border: 1px solid transparent; background: transparent; text-align: left; color: inherit;
+  cursor: pointer;
+}
+.ospf-node-row:hover, .ospf-node-row.selected {
+  border-color: var(--accent); background: color-mix(in srgb, var(--accent) 8%, transparent);
+}
+.ospf-node-main, .ospf-node-stats { display: grid; gap: 3px; min-width: 0; }
+.ospf-node-main small, .ospf-node-stats small { color: var(--muted); font-size: 11px; }
+.ospf-node-stats { text-align: right; font-size: 10px; }
+.ospf-node-stats em { color: var(--muted); font-style: normal; }
+.ospf-node-stats em.up { color: var(--positive); }
+.ospf-node-stats em.warn { color: var(--orange, #b45309); }
+.ospf-editor-head, .ospf-section-head { display: flex; justify-content: space-between; gap: 12px; align-items: center; }
+.ospf-form-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; margin: 18px 0; }
+.ospf-area-tabs { display: flex; gap: 6px; margin: 12px 0; border-bottom: 1px solid var(--line); }
+.ospf-area-tabs button { border: 0; background: transparent; color: var(--muted); padding: 8px 10px; cursor: pointer; }
+.ospf-area-tabs button.active { color: var(--accent); border-bottom: 2px solid var(--accent); }
+.ospf-area-tabs .add-area { margin-left: auto; }
+.ospf-interface-table { overflow-x: auto; }
+.ospf-table-row {
+  display: grid; grid-template-columns: 1.4fr 1fr .65fr 1.25fr 1fr 32px; gap: 8px; align-items: center;
+  min-width: 620px; padding: 7px 0; border-bottom: 1px solid var(--line);
+}
+.ospf-table-header { color: var(--muted); font-size: 11px; }
+.inline-number { display: flex; align-items: center; gap: 4px; }
+.inline-number input { width: 50px; }
+.ospf-options { display: flex; flex-wrap: wrap; gap: 16px; margin-top: 16px; color: var(--muted); font-size: 12px; }
+.runtime-summary-card {
+  display: grid; gap: 3px; min-width: 0; padding: 9px 4px; border: 1px solid transparent;
+  border-radius: 6px; background: transparent; color: inherit; text-align: center; cursor: pointer;
+}
+.runtime-summary-card:hover, .runtime-summary-card:focus-visible {
+  border-color: var(--line-strong); background: var(--surface-soft); outline: none;
+}
+.ospf-preview-dialog { width: min(1400px, calc(100vw - 32px)); height: min(900px, calc(100vh - 32px)); }
+.ospf-preview-dialog .route-dialog-shell { display: flex; flex-direction: column; height: 100%; box-sizing: border-box; }
+.ospf-preview-fullscreen {
+  flex: 1; min-height: 0; margin: 20px 0 0; padding: 16px; overflow: auto;
+  border: 1px solid var(--line-strong); border-radius: 6px; background: var(--code-bg, #101820);
+  color: var(--code-fg, #d6e4ef);
+  font: 12px/1.55 ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; white-space: pre;
+}
+.ospf-runtime-dialog { width: min(900px, calc(100vw - 32px)); }
+.ospf-runtime-detail-body { margin-top: 20px; }
+.ospf-runtime-table-wrap { max-height: min(58vh, 560px); overflow: auto; border: 1px solid var(--line-strong); border-radius: 6px; }
+.ospf-runtime-table { width: 100%; border-collapse: collapse; font-size: 12px; }
+.ospf-runtime-table th, .ospf-runtime-table td {
+  padding: 9px 10px; border-bottom: 1px solid var(--line); text-align: left; white-space: nowrap;
+}
+.ospf-runtime-table th { position: sticky; top: 0; background: var(--surface-soft); color: var(--muted); font-size: 11px; }
+.runtime-state-up { color: var(--positive); }
+.runtime-state-warn { color: var(--amber); }
+.ospf-runtime-route-list, .ospf-area-detail-list { display: grid; gap: 9px; max-height: min(58vh, 560px); overflow: auto; }
+.ospf-runtime-route-list article, .ospf-area-detail-list article {
+  padding: 11px 13px; border: 1px solid var(--line); border-radius: 6px;
+  background: var(--surface-soft);
+}
+.ospf-runtime-route-list article header, .ospf-area-detail-list article header {
+  display: flex; justify-content: space-between; gap: 12px;
+}
+.ospf-runtime-route-list article header span, .ospf-area-detail-list article header span { color: var(--muted); font-size: 11px; }
+.ospf-runtime-route-list article p { margin: 7px 0 0; color: var(--muted); font-size: 11px; }
+.ospf-runtime-route-list article pre { margin: 7px 0 0; white-space: pre-wrap; font-size: 11px; }
+.ospf-area-detail-link {
+  display: flex; flex-wrap: wrap; justify-content: space-between; gap: 8px; margin-top: 9px;
+  padding-top: 9px; border-top: 1px solid var(--line); color: var(--muted); font-size: 11px;
+}
+.ospf-advanced, .ospf-link-advanced { flex: 1 1 100%; margin-top: 10px; border-top: 1px solid var(--line); padding-top: 10px; }
+.ospf-ipsec-warning { grid-column: 1 / -1; margin: 0; color: var(--danger, #b42318); }
+.ospf-advanced summary, .ospf-link-advanced summary { cursor: pointer; color: var(--accent); font-size: 12px; font-weight: 600; }
+.ospf-advanced-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(145px, 1fr)); gap: 10px; margin-top: 10px; }
+.ospf-advanced-grid .field { display: grid; gap: 4px; color: var(--muted); font-size: 11px; }
+.ospf-advanced-grid input, .ospf-advanced-grid select { width: 100%; min-width: 0; }
+.ospf-advanced-grid .checkbox-inline { display: flex; align-items: center; gap: 6px; font-size: 11px; color: var(--muted); }
+.ospf-advanced-grid .checkbox-inline input { width: 15px; height: 15px; }
+.ospf-area-advanced, .ospf-virtual-links { margin-top: 14px; }
+.ospf-area-advanced h4, .ospf-virtual-links h4 { margin: 0 0 8px; font-size: 12px; }
+.ospf-area-card {
+  display: flex; flex-wrap: wrap; align-items: end; gap: 8px 12px; padding: 9px;
+  border: 1px solid var(--line); border-radius: 6px; margin-top: 7px;
+}
+.ospf-area-entry-groups { display: grid; gap: 9px; margin-top: 10px; }
+.ospf-area-entry-group { display: grid; gap: 5px; padding: 8px; border: 1px solid var(--line); border-radius: 6px; }
+.ospf-area-entry-group .ospf-subheading strong { font-size: 11px; }
+.ospf-subheading { display: flex; align-items: center; justify-content: space-between; }
+@media (max-width: 1180px) {
+  .ospf-layout { grid-template-columns: 220px minmax(0, 1fr); }
+}
+@media (max-width: 700px) {
+  .ospf-layout, .ospf-policy-grid { grid-template-columns: 1fr; }
+  .ospf-node-panel { order: 0; }
+  .ospf-editor { order: 1; }
+  .ospf-version-heading { align-items: flex-start; flex-direction: column; }
+  .ospf-topology-actions { align-items: flex-end; flex-direction: column; gap: 6px; }
+  .ospf-topology-canvas { height: min(75vh, 700px); min-height: 420px; }
+}
+
+/* OSPF controls stay readable on narrow screens instead of collapsing into a
+ * single squeezed flex line. Keep the primary actions in the first viewport
+ * and let the topology itself remain the scroll/pan surface. */
+.ospf-apply-dialog { --form-width: 720px; }
+.ospf-apply-copy { display: grid; gap: 4px; padding: 12px; border-radius: 7px; background: var(--surface-soft); }
+.ospf-apply-copy span { color: var(--muted); font-size: 12px; }
+.ospf-apply-list { display: grid; gap: 6px; margin-top: 14px; overflow-wrap: anywhere; }
+.ospf-apply-row {
+  display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 10px 12px;
+  border: 1px solid var(--line); border-radius: 6px;
+}
+.ospf-apply-row.status-failed, .ospf-apply-row.status-unknown {
+  border-color: color-mix(in srgb, var(--danger, #b42318) 45%, var(--line));
+}
+.ospf-apply-node { display: grid; grid-template-columns: 8px minmax(0, 1fr); gap: 3px 8px; align-items: center; min-width: 0; }
+.ospf-apply-node i { grid-row: 1 / span 2; width: 8px; height: 8px; border-radius: 999px; background: var(--muted); }
+.status-success .ospf-apply-node i { background: var(--positive); }
+.status-failed .ospf-apply-node i, .status-unknown .ospf-apply-node i { background: var(--danger, #b42318); }
+.status-applying .ospf-apply-node i { background: var(--amber, #f59e0b); }
+.ospf-apply-node small, .ospf-apply-status small { color: var(--muted); font-size: 11px; }
+.ospf-apply-status { color: var(--muted); font-size: 12px; text-align: right; }
+.ospf-preview-actions { justify-content: space-between; }
+.ospf-preview-diff-summary {
+  display: grid; gap: 6px; margin-top: 14px; padding: 12px; border: 1px solid var(--line);
+  border-radius: 7px; background: var(--surface-soft);
+}
+.ospf-preview-diff-summary h3 { margin: 0 0 2px; font-size: 13px; }
+.ospf-preview-diff-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 10px; align-items: center; font-size: 12px; }
+.ospf-preview-diff-row .field-error { grid-column: 1 / -1; margin: 0; }
+.ospf-interface-manual { margin-top: 5px; }
+.ospf-topology-actions { flex-wrap: wrap; justify-content: flex-end; }
+.ospf-topology-actions > button { white-space: nowrap; }
+.ospf-editor { container-type: inline-size; }
+.ospf-advanced-grid > .area-wide { grid-column: 1 / -1; }
+.ospf-link-editor .ospf-advanced-grid input:not([type="checkbox"]) { width: 100%; min-width: 0; }
+.ospf-node-membership-actions { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 8px; }
+@media (max-width: 700px) {
+  .ospf-workspace .section-heading { flex-direction: column; }
+  .ospf-workspace .section-heading > * { width: 100%; min-width: 0; }
+  .ospf-topology-panel > .panel-head { flex-direction: column; align-items: stretch; gap: 12px; }
+  .ospf-topology-panel { padding: 12px; }
+  .ospf-topology-actions {
+    display: grid; grid-template-columns: 1fr 1fr 1.18fr; align-items: center; justify-content: stretch;
+    gap: 7px; width: 100%;
+  }
+  .ospf-topology-actions > button { width: 100%; min-width: 0; padding-inline: 2px; font-size: 12px; }
+  .ospf-topology-canvas { height: min(72svh, 620px); min-height: 460px; }
+  .ospf-node-row { align-items: flex-start; }
+  .ospf-node-stats { max-width: 45%; }
+  .ospf-area-card, .ospf-area-entry-groups, .ospf-area-entry-group, .ospf-virtual-links, .ospf-virtual-link-row {
+    min-width: 0; max-width: 100%;
+  }
+}
+
+/* OSPF workspace: topology is the stable primary surface; the current object
+ * is edited in one independently scrolling inspector. */
+.ospf-workbench { display: grid; grid-template-columns: minmax(0, 1fr) minmax(380px, 460px); gap: 16px; align-items: start; }
+.ospf-workbench .ospf-topology-panel { min-width: 0; margin-bottom: 0; }
+.ospf-inspector {
+  position: sticky; top: 16px; display: flex; flex-direction: column; min-width: 0;
+  max-height: calc(100svh - 32px); overflow: hidden;
+}
+.ospf-inspector-head {
+  display: flex; align-items: center; justify-content: space-between; gap: 12px;
+  padding: 16px 16px 10px; border-bottom: 1px solid var(--line);
+}
+.ospf-inspector-head-actions { display: flex; align-items: center; gap: 6px; flex-shrink: 0; }
+.ospf-inspector-head h3 { margin: 2px 0 4px; }
+.ospf-draft-badge, .ospf-saved-badge { display: inline-flex; align-items: center; gap: 4px; font-size: 11px; }
+.ospf-draft-badge { color: var(--amber, #b45309); }
+.ospf-saved-badge { color: var(--positive); }
+.ospf-inspector-nav {
+  display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 4px; padding: 8px 12px;
+  border-bottom: 1px solid var(--line); background: var(--surface-soft);
+}
+.ospf-inspector-nav button {
+  min-width: 0; padding: 8px 4px; border: 1px solid transparent; border-radius: 7px;
+  background: transparent; color: var(--muted); font-size: 12px; cursor: pointer;
+}
+.ospf-inspector-nav button:hover, .ospf-inspector-nav button.active {
+  border-color: var(--line-strong); background: var(--surface); color: var(--accent);
+}
+.ospf-inspector-runtime-summary {
+  display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; padding: 10px 12px;
+  border-bottom: 1px solid var(--line); background: var(--surface-soft);
+}
+.ospf-inspector-runtime-summary .runtime-summary-card { min-width: 0; padding: 8px 6px; }
+.ospf-runtime-drawer-error {
+  display: flex; align-items: center; justify-content: space-between; gap: 10px; margin: 16px 0 0;
+  padding: 10px 12px; border: 1px solid color-mix(in srgb, var(--amber) 45%, var(--line));
+  border-radius: 6px; background: color-mix(in srgb, var(--amber) 10%, var(--surface));
+  color: var(--ink); font-size: 12px;
+}
+.ospf-domain-inspector { min-height: 0; overflow: auto; padding: 16px; }
+.ospf-domain-health-strip {
+  display: flex; justify-content: space-between; gap: 8px; padding: 10px 12px;
+  border: 1px solid var(--line); border-radius: 7px; background: var(--surface-soft); font-size: 12px;
+}
+.ospf-domain-health-strip span { color: var(--muted); }
+.ospf-empty-state {
+  margin: 12px 0; padding: 12px; border: 1px dashed var(--line-strong); border-radius: 7px;
+  color: var(--muted); font-size: 12px; line-height: 1.5;
+}
+.ospf-setup-card {
+  display: grid; gap: 12px; margin: 14px 0 18px; padding: 16px;
+  border: 1px solid color-mix(in srgb, var(--accent) 42%, var(--line)); border-radius: 10px;
+  background: color-mix(in srgb, var(--accent) 7%, var(--surface));
+}
+.ospf-setup-card h4 { margin: 2px 0 0; font-size: 16px; }
+.ospf-setup-card > p { margin: 0; color: var(--muted); font-size: 12px; line-height: 1.55; }
+.ospf-setup-card .primary-button { width: 100%; }
+.ospf-setup-steps {
+  display: flex; flex-wrap: wrap; justify-content: space-between; gap: 6px; margin: 0; padding: 0;
+  list-style: none; counter-reset: setup-step;
+}
+.ospf-setup-steps li { display: flex; align-items: center; gap: 5px; color: var(--muted); font-size: 12px; }
+.ospf-setup-steps li::before {
+  display: grid; width: 22px; height: 22px; flex: 0 0 22px; place-items: center;
+  border: 1px solid var(--line-strong); border-radius: 999px; content: counter(setup-step);
+  counter-increment: setup-step; font-size: 11px;
+}
+.ospf-setup-steps li.active { color: var(--accent); font-weight: 700; }
+.ospf-setup-steps li.done { color: var(--accent); }
+.ospf-setup-steps li.done::before {
+  border-color: var(--accent); background: color-mix(in srgb, var(--accent) 12%, var(--surface));
+  content: "✓";
+}
+.ospf-area-inspector { display: grid; gap: 8px; margin-top: 18px; }
+.ospf-area-inspector h4 { margin: 0 0 3px; }
+.ospf-area-inspector .ospf-area-card { display: grid; gap: 8px; align-items: stretch; margin: 0; cursor: pointer; }
+.ospf-area-inspector .ospf-area-card.selected {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 15%, transparent);
+}
+.ospf-area-summary { display: flex; flex-wrap: wrap; gap: 6px 12px; color: var(--muted); font-size: 11px; }
+.ospf-area-compact-fields {
+  display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; padding-top: 8px;
+  border-top: 1px solid var(--line);
+}
+.ospf-area-compact-fields .area-wide { grid-column: 1 / -1; }
+.ospf-area-compact-fields .field { display: grid; gap: 3px; font-size: 11px; color: var(--muted); }
+.ospf-area-compact-fields input { width: 100%; min-width: 0; }
+.ospf-area-advanced-details { margin-top: 10px; border-top: 1px solid var(--line); padding-top: 10px; }
+.ospf-area-advanced-details summary { cursor: pointer; color: var(--accent); font-size: 12px; font-weight: 600; }
+.ospf-inspector .ospf-policy-grid { grid-template-columns: 1fr; }
+.ospf-inspector .ospf-version-policy { margin-top: 14px; }
+.ospf-inspector .ospf-version-policy .policy-block { overflow: hidden; }
+.ospf-inspector-body {
+  display: flex; flex: 1 1 auto; flex-direction: column; gap: 12px; min-height: 320px; overflow: auto;
+  padding: 12px; background: var(--surface-soft);
+}
+.ospf-inspector-body > .ospf-domain-inspector,
+.ospf-inspector-body > .ospf-link-editor {
+  flex: 0 0 auto; margin: 0; border: 1px solid var(--line-strong); border-radius: 10px;
+  background: var(--surface); box-shadow: 0 4px 14px var(--shadow-soft, rgba(15, 23, 42, .06));
+}
+.ospf-inspector-body > .ospf-domain-inspector { min-height: 220px; overflow: visible; }
+.ospf-inspector-body > .ospf-link-editor { min-height: 300px; }
+.ospf-inspector .ospf-layout {
+  display: block; min-width: 0; margin: 0; overflow: visible; border: 1px solid var(--line-strong);
+  border-radius: 10px; background: var(--surface);
+}
+.ospf-inspector .ospf-layout .ospf-node-panel {
+  border: 0; border-bottom: 2px solid var(--line-strong); border-radius: 10px 10px 0 0;
+  padding: 14px 16px; background: var(--surface-soft);
+}
+.ospf-inspector .ospf-layout .ospf-editor { border: 0; border-radius: 0 0 10px 10px; padding: 18px 16px; background: var(--surface); }
+.ospf-inspector .ospf-link-editor {
+  display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); align-items: start; gap: 12px;
+  padding: 16px; overflow: visible;
+}
+@media (max-width: 980px) {
+  .ospf-workbench { grid-template-columns: minmax(0, 1fr) minmax(320px, 380px); }
+}
+@media (max-width: 760px) {
+  .ospf-workbench { display: block; }
+  .ospf-inspector { position: static; max-height: none; margin-top: 12px; }
+  .ospf-inspector-body { min-height: 0; overflow: visible; padding: 10px; }
+  .ospf-inspector-body > .ospf-domain-inspector, .ospf-inspector-body > .ospf-link-editor { border-radius: 8px; }
+}
+
+.ospf-conflict-panel {
+  padding: 16px; margin-bottom: 16px; border: 1px solid var(--red-border); border-radius: 8px;
+  background: var(--surface); overflow-wrap: anywhere;
+}
+.ospf-conflict-panel p { margin: 0 0 12px; }
+.ospf-conflict-comparison { display: flex; flex-wrap: wrap; gap: 12px; margin-top: 12px; min-width: 0; }
+.ospf-conflict-comparison details { flex: 1 1 280px; min-width: 0; max-width: 100%; }
+.ospf-conflict-comparison pre { max-height: 280px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; font-size: 12px; }
+.ospf-conflict-panel button { max-width: 100%; white-space: normal; }
+.ospf-runtime-protocol-status {
+  display: flex; flex-wrap: wrap; gap: 12px; padding: 12px 20px; border-bottom: 1px solid var(--line);
+  flex-shrink: 0;
+}
+.ospf-runtime-protocol-status details { flex: 1 1 220px; min-width: 0; }
+.ospf-runtime-protocol-status pre, .ospf-runtime-detail-body details pre {
+  max-height: 240px; white-space: pre-wrap; overflow-wrap: anywhere; overflow: auto; font-size: 12px;
+}
+
+.ospf-object-name { max-width: 100%; margin: 0 0 6px; color: var(--muted); font-size: 12px; overflow-wrap: anywhere; }
+.ospf-inspector-head > div:first-child { min-width: 0; }
+.ospf-inspector-nav button:disabled { opacity: .5; cursor: default; }
+.ospf-policy-grid .channel-policy-disclosure { margin-top: 0; }
+.ospf-inspector .ospf-node-panel .ospf-node-list { max-height: 220px; overflow-y: auto; }
+.ospf-inspector .ospf-layout { display: flex; flex-direction: column; align-items: stretch; flex: 0 0 auto; }
+.ospf-inspector .ospf-layout .ospf-editor { order: 0; }
+.ospf-inspector .ospf-layout .ospf-node-panel {
+  order: 1; border-top: 1px solid var(--line-strong); border-bottom: 0; border-radius: 0 0 10px 10px;
+}
+.ospf-mobile-back { display: none; }
+@media (max-width: 760px) {
+  .ospf-mobile-back { display: block; margin: 8px 12px 0; }
+  .ospf-inspector { scroll-margin-top: 12px; }
+}
+@media (min-width: 761px) {
+  .ospf-inspector-body { min-height: 0; overscroll-behavior: contain; }
+}
+.ospf-inspector-body { overflow-anchor: none; }

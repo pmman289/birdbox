@@ -5,11 +5,19 @@ import UiIcon from "./UiIcon.vue";
 const props = defineProps<{ theme: "light" | "dark" }>();
 const emit = defineEmits<{ toggle: [] }>();
 const label = computed(() => props.theme === "dark" ? "切换到白色模式" : "切换到暗色模式");
+
+function toggle(event: MouseEvent) {
+  const button = event.currentTarget as HTMLButtonElement;
+  const box = button.getBoundingClientRect();
+  const origin = `${box.left + box.width / 2}px ${box.top + box.height / 2}px`;
+  document.documentElement.style.setProperty("--theme-origin", origin);
+  emit("toggle");
+}
 </script>
 
 <template>
   <button class="icon-button theme-toggle" type="button" data-theme-toggle
-    :title="label" :aria-label="label" @click="emit('toggle')">
+    :title="label" :aria-label="label" @click="toggle">
     <UiIcon :key="theme" :name="theme === 'dark' ? 'sun' : 'moon'" :size="19" />
   </button>
 </template>

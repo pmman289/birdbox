@@ -36,9 +36,12 @@ async function inspect(page: Page) { await page.getByRole('button', { name: '预
 for (const kind of ['directs', 'kernels'] as const) {
  test(`${kind}: create defaults, offline fallback, readonly preview → apply → reopen → disable → delete`, async ({ page }) => {
   const h = await fixture(page, kind); page.on('dialog', d => d.accept()); await page.getByRole('button', { name: `+ 添加 ${h.title}`, exact: true }).click();
-  await expect(page.locator('#systemProtocolDialog')).toBeVisible(); await expect(page.locator('#systemProtocolDialog .primary-button')).toBeEnabled();
+  await expect(page.locator('#systemProtocolDialog')).toBeVisible();
+  const submit = page.locator('#systemProtocolDialog .primary-button');
+  if (kind === 'directs') await expect(submit).toBeDisabled();
   if (kind === 'directs') { await expect(page.locator('#directNode')).toHaveValue('local'); await expect(page.locator('#systemProtocolDialog')).toContainText('节点接口目录离线'); await page.getByLabel('手动填写接口或匹配规则').fill('eth1, vlan*'); }
   else { await expect(page.locator('#kernelScope')).toHaveValue('false'); await expect(page.locator('#systemProtocolDialog details[open]')).toHaveCount(0); }
+  await expect(submit).toBeEnabled();
   await page.locator('#systemProtocolLabel').fill('验收路由'); await page.locator('#systemProtocolName').fill('acceptance_routes'); await inspect(page);
   expect(h.writes).toHaveLength(0); await expect(page.locator('#systemProtocolPreview')).toContainText('SERVER_GENERATED_DIFF');
   await page.getByRole('button', { name: '确认应用', exact: true }).click(); await expect(page.locator('#systemProtocolDialog')).not.toBeVisible();
@@ -129,4 +132,27 @@ test("global Kernel deletion names nodes added since the dashboard load and igno
   expect(message).toContain("E2E Router");
   await expect(page.locator("#systemProtocolDialog")).toBeVisible();
   expect(h.writes).toEqual([]);
+});
+
+test("Direct clearing the final rule requires an explicit all scope, and changing back cancels it", async ({ page }) => {
+  const h = await fixture(page, 'directs');
+  await edit(page, h.title, "directs");
+  const dialog = page.locator("#systemProtocolDialog");
+  await dialog.getByLabel("手动填写接口或匹配规则").clear();
+  const preview = dialog.getByRole("button", { name: "预检并查看变更" });
+  await expect(preview).toBeDisabled();
+  await expect(dialog).toContainText("请选择接口或填写规则");
+  expect(h.previews).toHaveLength(0);
+  await dialog.getByLabel("手动填写接口或匹配规则").fill("eth0, *");
+  await expect(preview).toBeDisabled();
+  await expect(dialog).toContainText("通配符 * 会匹配全部接口");
+  await dialog.getByLabel("手动填写接口或匹配规则").fill("eth0");
+  await dialog.getByText("全部接口", { exact: true }).click();
+  await expect(dialog).toContainText("范围将扩大至全部接口");
+  await inspect(page);
+  expect(h.previews[0]).toMatchObject({ interfaces: [], interfaceScope: "all" });
+  await dialog.getByText("指定接口", { exact: true }).click();
+  await expect(dialog.getByLabel("手动填写接口或匹配规则")).toHaveValue("eth0");
+  await expect(dialog.locator("#systemProtocolPreview")).toHaveCount(0);
+  expect(h.writes).toHaveLength(0);
 });

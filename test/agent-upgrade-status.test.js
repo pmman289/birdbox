@@ -117,7 +117,7 @@ test("an interrupted download is not replayed and a later registration cannot fo
 });
 
 test("a wrong running version after file replacement stops the rest of the batch", async t => {
-  const { broker, token } = await connected(t);
+  const { broker, token, database } = await connected(t);
   const next = await broker.issueToken("next");
   await broker.register(node("next", next));
   broker.startBatchUpgrade(inputs("edge", "next"));
@@ -128,7 +128,24 @@ test("a wrong running version after file replacement stops the rest of the batch
   assert.equal(upgradeJob(job), true);
   assert.deepEqual(job.items.map(item => item.status), ["failed", "skipped"]);
   assert.match(job.items[0].error, /wrong.*new/);
+  assert.equal(job.items[1].skipKind, "not_started");
   assert.equal(broker.pendingTasks().length, 0);
+  await broker.register(node("edge", token, "new"));
+  broker.startBatchUpgrade(inputs("next"));
+  accept(broker, await broker.poll("next", next, 1000), next);
+  await broker.register(node("next", next, "new"));
+  await turn();
+  await broker.upgradeCheckpoint();
+  broker.close();
+  const restarted = await initialize(t, database);
+  const [original] = restarted.previousBatchUpgrades();
+  assert.equal(original.id, job.id);
+  assert.equal(original.items[0].runningVersion, "wrong");
+  assert.equal(original.items[1].skipKind, "not_started");
+  assert.equal(restarted.batchUpgradeStatus().items[0].status, "success");
+  assert.doesNotMatch(JSON.stringify(original), /SENSITIVE|controller.invalid/);
+  assert.equal(upgradeItem({ ...original.items[0], skipKind: "current" }), false);
+  assert.equal(upgradeItem({ ...original.items[1], skipKind: "external" }), false);
 });
 
 test("registration deadline releases the slot without counting success or starting the next node", async t => {

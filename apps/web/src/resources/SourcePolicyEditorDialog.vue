@@ -1,5 +1,7 @@
 <script setup lang="ts">
 import FormHeader from "../shared/FormHeader.vue";
+import DeploymentFailure from "../shared/DeploymentFailure.vue";
+import { deploymentFailure, type FailureDetails } from "../shared/deployment-failure";
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, shallowRef, watch } from "vue";
 
 import type {
@@ -49,6 +51,7 @@ const submitted = ref(false);
 const form = ref<HTMLFormElement | null>(null);
 const editingId = ref<string | null>(null);
 const pending = ref(false);
+const failed = shallowRef<FailureDetails | null>(null);
 const deleted = ref(false);
 const scopeError = ref(false);
 const importText = ref("");
@@ -296,6 +299,7 @@ function setDraft(resource: SourcePolicyEgress | null): void {
 }
 
 function open(resource: SourcePolicyEgress | null): void {
+  failed.value = null;
   if (pending.value) return;
   invalidatePreview();
   editorGeneration++; contextReady.value = false; inventoryRevision.value = null; recovery.clear();
@@ -425,6 +429,7 @@ function previewReady(): boolean {
 }
 
 async function refreshPreview(preflight = false): Promise<void> {
+  if (preflight) failed.value = null;
   if (pending.value) return;
   if (!contextReady.value || conflict.value) return;
   if (preflight && (!form.value || !validateForm(form.value))) return;
@@ -444,6 +449,7 @@ async function refreshPreview(preflight = false): Promise<void> {
   previewController = controller;
   try {
     const response = await api<SourcePolicyPreviewResponse>("/api/source-policies/preview", {
+      headers: { "x-birdbox-preview-trigger": preflight ? "manual" : "auto" },
       method: "POST",
       mutationWait: false,
       signal: controller.signal,
@@ -536,6 +542,7 @@ async function save(): Promise<void> {
     dispatchToast((id ? "源地址出口映射已更新" : "源地址出口映射已添加") + (manual ? "，请核对手工规则任务" : hasAgent.value ? "，Agent 系统规则已处理" : "，本次未新增手工任务"), manual ? "" : "success");
   } catch (error) {
     previewError.value = error instanceof Error ? error.message : "应用失败，草稿已保留";
+    failed.value = deploymentFailure(error);
     recovery.record(error, candidate.resource.id);
     if (conflict.value) taskResourceId.value = candidate.resource.id;
     presentFormError(form.value, error, fieldMappings);
@@ -567,6 +574,7 @@ async function remove(): Promise<void> {
     dispatchToast(manual ? "映射集已删除，请核对手工规则任务" : hasAgent.value ? "映射集已删除，Agent 系统规则已处理" : "映射集已删除，本次未新增手工任务", manual ? "" : "success");
   } catch (error) {
     previewError.value = error instanceof Error ? error.message : "删除失败，草稿已保留";
+    failed.value = deploymentFailure(error);
     recovery.record(error);
     presentFormError(form.value!, error, fieldMappings);
     await nextTick();
@@ -617,6 +625,8 @@ onBeforeUnmount(() => {
       </FormHeader>
       <div class="form-body source-policy-content">
         <p v-if="previewError" role="alert" class="protocol-notice protocol-error">{{ previewError }}</p>
+        <DeploymentFailure v-if="failed" :report="failed" :mapping="editingId" :allow-preview="!submitBlocked"
+          @preview="refreshPreview(true)" />
         <p v-if="recoveryStatus" role="status" class="protocol-notice">{{ recoveryStatus }}</p>
         <div v-if="manualCount || recoveryStatus || deleted && plans.some(plan => plan.management !== 'agent')" class="source-policy-manual">
           <p v-if="recoveryStatus">先核对最新库存和任务，避免重复应用或清理。</p>

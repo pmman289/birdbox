@@ -1,4 +1,5 @@
 import { auditSemantics, type AuditEntry, type AuditPage, type AuditPageQuery } from "../packages/contracts/src/audit.js";
+import { auditSearchLiteral, operationLabel } from "../packages/contracts/src/audit-operations.js";
 import { codedError } from "./errors.js";
 import {
   AUDIT_RETENTION, auditLimit, auditPage, checkedAuditQuery, replacements, revisionNumber, stateConflict, stateKey,
@@ -82,8 +83,8 @@ export class MemoryDatabase implements StateDatabase {
 
   async appendAuditEvent(event: AuditEventRecord): Promise<void> {
     const id = this.#nextAuditId++;
-    const { action, result, ...fields } = event;
-    this.#audit[(id - 1) % AUDIT_RETENTION] = { ...structuredClone(fields), ...auditSemantics({ action, result }), id };
+    const { action, result, stage, objectId, protocolName, nodeIds, previewGroup, ...fields } = event;
+    this.#audit[(id - 1) % AUDIT_RETENTION] = { ...structuredClone(fields), ...auditSemantics(event), id };
   }
 
   async listAuditEvents(limit = 100): Promise<AuditEventRecord[]> {
@@ -92,16 +93,22 @@ export class MemoryDatabase implements StateDatabase {
   }
 
   async listAuditPage(input: AuditPageQuery): Promise<AuditPage> {
-    const { before, outcome, actor, search, limit } = checkedAuditQuery(input);
+    const { before, outcome, actor, search, limit, stage, nodeId, objectId, from, until } = checkedAuditQuery(input);
     const cursor = before && BigInt(before);
-    const keyword = search?.toLowerCase();
+    const keyword = search && auditSearchLiteral(search);
     const events: AuditEntry[] = [];
     for (let offset = 0; offset < this.#audit.length && events.length <= limit; offset++) {
       const event = this.#audit[(this.#nextAuditId - 2 - offset) % AUDIT_RETENTION]!;
       if (cursor && BigInt(event.id!) >= cursor) continue;
       if (actor && event.actor !== actor) continue;
       if (outcome && event.outcome !== outcome) continue;
-      if (keyword && !event.path.toLowerCase().includes(keyword) && !event.requestId.toLowerCase().includes(keyword)) continue;
+      if (stage && event.stage !== stage) continue;
+      if (nodeId && !event.nodeIds?.includes(nodeId)) continue;
+      if (objectId && event.objectId !== objectId) continue;
+      if (from && event.occurredAt < from || until && event.occurredAt >= until) continue;
+      if (keyword && !event.path.toLowerCase().includes(keyword) && !event.requestId.toLowerCase().includes(keyword)
+        && !event.objectId?.toLowerCase().includes(keyword) && !event.protocolName?.toLowerCase().includes(keyword)
+        && !(event.stage && operationLabel(event).toLowerCase().includes(keyword))) continue;
       events.push({ ...event, id: String(event.id) });
     }
     return auditPage(events, limit);

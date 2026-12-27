@@ -25,6 +25,7 @@ export interface ResourceListItem {
   nodeIds: string[] | null;
   families: AddressFamily[];
   status: string;
+  abnormal?: boolean;
   type: string;
   search: string;
   position: number;
@@ -49,6 +50,11 @@ export function defaultResourceQuery(): ResourceListQuery {
 
 export function activeResourceFilters(query: ResourceListQuery): number {
   return [query.keyword.trim(), query.nodeId, query.status, query.family, query.type].filter(Boolean).length;
+}
+
+export function abnormalNode(health?: NodeHealthSummary): boolean {
+  return !!health && (health.reachable === false || health.bird2 === false || health.status === 'error'
+    || health.status === 'warning' || health.activeSessions > health.normalSessions);
 }
 
 export function nodeConnectionStatus(health: Pick<NodeHealthSummary, 'reachable'> | undefined): string {
@@ -80,7 +86,7 @@ export function resourceListItems(inventory: Inventory | null, kind: ResourceWor
     case 'nodes': {
       const statuses = new Map(health.map(node => [node.nodeId, node]));
       return inventory.nodes.map((node, i) => item(node, i, {
-        nodeIds: [node.id], type: node.transport, status: nodeConnectionStatus(statuses.get(node.id)),
+        nodeIds: [node.id], type: node.transport, status: nodeConnectionStatus(statuses.get(node.id)), abnormal: abnormalNode(statuses.get(node.id)),
       }, [node.sshHost, node.sshUser, node.sshPort, node.routerId, node.igpAddress, node.listenPort, node.transport]));
     }
     case 'peers':
@@ -172,7 +178,7 @@ export function filterResourceItems(items: ResourceListItem[], query: ResourceLi
     return found.has(word);
   }
   const result = items.filter(item => (!query.nodeId || (query.nodeId === GLOBAL_SCOPE ? item.nodeIds === null : item.nodeIds === null || item.nodeIds.includes(query.nodeId)))
-    && (!query.status || item.status === query.status)
+    && (!query.status || (query.status === "abnormal" ? item.abnormal : item.status === query.status))
     && (!query.type || item.type === query.type)
     && (!query.family || (query.family === 'dual' ? item.families.length === 2 : item.families.includes(query.family as AddressFamily)))
     && words.every(word => matches(item, word)));

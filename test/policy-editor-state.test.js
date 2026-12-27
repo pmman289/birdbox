@@ -262,3 +262,49 @@ test("IRR test expansions stay independent from saved entries and stale source c
   assert.equal(irr.entries.value, null);
   assert.equal(irr.pending.value, false);
 });
+
+test("competing manual prefixes merge against latest scope and protect subsequent removals for each preview", async t => {
+  const h = fixture(t);
+  await h.open();
+  const other = "198.51.100.0/25", mine = "203.0.113.0/24{24,28}";
+  h.draft.source += "\n" + mine;
+  const latest = { ...policy, entries: [...policy.entries, other], label: "Latest" };
+  const loading = h.review.loadContext(true);
+  h.reads.at(-1).resolve(context(latest, 12));
+  await loading;
+  const delta = h.review.prefixComparison.value;
+  assert.deepEqual(delta.mine, [mine]);
+  assert.deepEqual(delta.theirs, [other]);
+  assert.deepEqual(delta.pendingRemoval, [other]);
+  h.review.keepDraft(true);
+  assert.equal(h.draft.source, [...latest.entries, mine].join("\n"));
+  assert.equal(h.draft.label, "Latest");
+  assert.equal(h.review.inventoryRevision.value, 12);
+  await h.inspect(candidate({ inventoryRevision: 12, resource: { ...latest, entries: [...latest.entries, mine] } }));
+  assert.equal(h.review.removalBlocked.value, false);
+  h.draft.source = mine;
+  const removes = candidate({ inventoryRevision: 12, resource: { ...latest, entries: [mine] } });
+  await h.inspect(removes);
+  assert.deepEqual(h.review.remoteRemovals.value, [other]);
+  await h.changes.submit("apply");
+  assert.equal(h.writes.length, 0);
+  h.review.removalReviewed.value = true;
+  assert.equal(h.review.removalBlocked.value, false);
+  await h.inspect(removes);
+  assert.equal(h.review.removalBlocked.value, true);
+});
+
+test("a removed prefix or conflicting simultaneous label edits cannot auto-merge", async t => {
+  const h = fixture(t);
+  await h.open();
+  h.draft.source = "203.0.113.0/24";
+  const read = h.review.loadContext(true);
+  h.reads.at(-1).resolve(context({ ...policy, label: "Other", entries: [...policy.entries, "198.51.100.0/25"] }, 12));
+  await read;
+  assert.equal(h.review.prefixComparison.value.merged, null);
+  h.draft.label = "Mine";
+  h.draft.source += "\n" + policy.entries[0];
+  h.review.keepDraft(true);
+  assert.equal(h.review.conflict.value, true);
+  assert.equal(h.draft.label, "Mine");
+});

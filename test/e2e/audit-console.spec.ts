@@ -79,7 +79,7 @@ test("审计游标翻页不重复，短暂中断后可恢复", async ({ page }) 
   await page.locator("#auditWorkspaceTab").click();
   const grid = page.locator(".audit-results");
   await expect(grid.locator(".audit-row")).toHaveCount(25);
-  await page.locator(".audit-filters input").fill("/api/defines/preview");
+  await page.locator(".audit-filters input[type=search]").fill("/api/defines/preview");
   await page.locator(".audit-filters button[type=submit]").click();
   await expect(grid.locator(".audit-row").last()).toContainText("预检 Define");
   const more = page.getByRole("button", { name: "下一页" });

@@ -279,10 +279,10 @@ func runIncludeBirdCheckWith(parent context.Context, run parserRunner, mainPath,
 }
 
 func stageBirdTask(parent context.Context, params map[string]any, r result) result {
-	return stageBirdTaskWith(parent, params, r, runCommandInDir)
+	return stageBirdTaskWith(parent, params, r, requireStableBird, runCommandInDir)
 }
 
-func stageBirdTaskWith(parent context.Context, params map[string]any, r result, parser parserRunner) result {
+func stageBirdTaskWith(parent context.Context, params map[string]any, r result, ready birdReadiness, parser parserRunner) result {
 	mode, main, generated, socket, base, err := birdPaths(params)
 	if err != nil {
 		r.Stderr, r.Code = err.Error(), "INVALID_STAGE"
@@ -311,6 +311,12 @@ func stageBirdTaskWith(parent context.Context, params map[string]any, r result, 
 	if deploymentID != "" {
 		if _, err = nextBirdStage(generated, deploymentID, fingerprint); err != nil {
 			r.Stderr, r.Code = err.Error(), "STAGE_FAILED"
+			return r
+		}
+	}
+	if deploymentID != "" || params["phase"] == "stage" {
+		if err = ready(parent, socket); err != nil {
+			r.Stderr, r.Code = err.Error(), "BIRD_CONFIG_BUSY"
 			return r
 		}
 	}

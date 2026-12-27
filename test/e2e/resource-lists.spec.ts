@@ -2,6 +2,12 @@ import { reviewHeaders, deploymentReport } from "./review-fixtures";
 import { expect, test, type Page } from '@playwright/test';
 test.afterEach(async ({ page }) => { await page.unrouteAll({ behavior: 'ignoreErrors' }); await page.request.post('/api/auth/logout'); });
 
+async function expandFilters(page: Page) {
+  const toggle = page.locator(".resource-filter-toggle");
+  await toggle.waitFor({ state: "attached" });
+  if (await toggle.isVisible() && await toggle.getAttribute("aria-expanded") === "false") await toggle.click();
+}
+
 async function fixture(page: Page, staticCount = 47, withReferences = false, agentCount = 25) {
  const statics = Array.from({ length: staticCount }, (_, offset) => {
   const i = offset + 1, family = i % 2 ? 'ipv4' : 'ipv6';
@@ -65,6 +71,7 @@ test('resource list combines filters, pages, sort, reset, refresh and independen
  await page.locator('#resourcePageSize').selectOption('10'); await page.getByRole('button', { name: '下一页', exact: true }).click(); await expect(rows.first()).toHaveAttribute('data-resource-id', 'list_static_11');
  await page.locator('#resourceDefinesTab').click(); await page.locator('#resourcePageSize').selectOption('10'); await page.getByRole('button', { name: '下一页', exact: true }).click(); await expect(page.locator('#managementDefineRows > tr').first().locator('td').nth(3)).toHaveText('11');
  await page.locator('#resourceStaticsTab').click(); await expect(page.locator('#resourcePageSize')).toHaveValue('10'); await expect(rows.first()).toHaveAttribute('data-resource-id', 'list_static_11');
+ await expandFilters(page);
  await page.locator('#resourceStatusFilter').selectOption('disabled'); await page.locator('#resourceFamilyFilter').selectOption('ipv6'); await page.locator('#resourceNodeFilter').selectOption('edge');
  await expect(rows).toHaveCount(2); await expect(page.getByRole('button', { name: '第 1 页', exact: true })).toHaveAttribute('aria-current', 'page');
  await page.locator('#resourceKeyword').fill('198.18.42'); await expect(page.getByTestId('resource-list-empty')).toContainText('未找到匹配'); // IPv6 row cannot match an IPv4 prefix.
@@ -92,6 +99,7 @@ test('declaration positions and moves stay global across pages and are protected
  const first = page.locator('#managementDefineRows > tr').first(); await expect(first.locator('td').nth(3)).toHaveText('11'); await expect(first.getByRole('button', { name: '上移 Define LIST_PREFIX_11', exact: true })).toBeEnabled();
  await first.getByRole('button', { name: '上移 Define LIST_PREFIX_11', exact: true }).click(); await expect(page.locator('#managementDefineRows > tr').first()).toHaveAttribute('data-resource-id', 'list_define_10'); expect(h.moves).toEqual([{ id: 'list_define_11', direction: 'up', inventoryRevision: 17 }]);
  await page.locator('#resourceKeyword').fill('LIST_PREFIX_11'); await expect(page.locator('#managementDefineRows > tr')).toHaveCount(1); await expect(page.locator('#managementDefineRows td').nth(3)).toHaveText('10'); await expect(page.getByRole('button', { name: '上移 Define LIST_PREFIX_11', exact: true })).toBeDisabled();
+ await expandFilters(page);
  await page.getByRole('button', { name: '重置筛选', exact: true }).click(); await page.locator('#resourceSort').selectOption('name-desc'); await expect(page.locator('#managementDefineRows [data-move-resource]:enabled')).toHaveCount(0); expect(h.errors).toEqual([]);
 });
 
@@ -122,13 +130,15 @@ test('policy counts include indirect and inline Static references but ignore com
 test('node selections distinguish this page and all filtered Agents, retain hidden selections and can be cleared', async ({ page }) => {
  const h = await fixture(page); await page.getByRole('checkbox', { name: '选择本页 Agent', exact: true }).check(); await expect(page.locator('.selection-count')).toContainText('已选 18 个');
  await page.getByRole('button', { name: '下一页', exact: true }).click(); await page.locator('#managementNodeRows input[type=checkbox]').first().check(); await expect(page.locator('.selection-count')).toContainText('已选 19 个'); await expect(page.locator('.selection-count')).toContainText('18 个不在本页');
+ await expandFilters(page);
  await page.locator('#resourceTypeFilter').selectOption('agent'); await page.getByRole('button', { name: '选择全部筛选结果（25 个 Agent）', exact: true }).click(); await expect(page.locator('.selection-count')).toContainText('已选 25 个');
  await page.locator('#resourceTypeFilter').selectOption('ssh'); await expect(page.locator('#managementNodeRows > tr')).toHaveCount(1); await expect(page.getByRole('checkbox', { name: '选择本页 Agent', exact: true })).toBeDisabled(); await expect(page.locator('.selection-count')).toContainText('25 个不在本页');
- await page.getByRole('button', { name: '清除选择', exact: true }).click(); await expect(page.getByRole('button', { name: '批量升级 Agent', exact: true })).toBeDisabled(); expect(h.errors).toEqual([]);
+ await page.getByRole('button', { name: '清除选择', exact: true }).click(); await expect(page.getByRole('button', { name: '批量升级 Agent', exact: true })).toHaveCount(0); expect(h.errors).toEqual([]);
 });
 
 for (const width of [375, 390, 430]) test(`resource filters, long tables and pagination fit ${width}px`, async ({ page }) => {
  await page.setViewportSize({ width, height: 844 }); const h = await fixture(page); await page.locator('#resourceStaticsTab').click(); await expect(page.locator('#managementStaticRows > tr')).toHaveCount(20); await page.locator('#resourcePageSize').selectOption('10'); await page.locator('#resourcePageJump').fill('5'); await page.getByRole('button', { name: '前往', exact: true }).click(); await expect(page.locator('#managementStaticRows > tr')).toHaveCount(7);
+ await expandFilters(page);
  const overflow = await page.locator('#resourceWorkspaceApp').evaluate(el => ({ page: document.documentElement.scrollWidth, viewport: innerWidth, controls: [...el.querySelectorAll<HTMLElement>('.resource-list-filters, .resource-pagination, .resource-results-toolbar')].map(e => ({ width: e.clientWidth, scroll: e.scrollWidth })) })); expect(overflow.page).toBeLessThanOrEqual(overflow.viewport + 1); expect(overflow.controls.every(e => e.scroll <= e.width + 1)).toBe(true);
  await page.locator('#resourceFamilyFilter').selectOption('ipv6'); await expect(page.getByRole('button', { name: '第 1 页', exact: true })).toHaveAttribute('aria-current', 'page'); await page.locator('#resourceKeyword').fill('不匹配'); await expect(page.getByTestId('resource-list-empty')).toBeVisible(); await page.getByRole('button', { name: '清除全部筛选', exact: true }).click(); await expect(page.locator('#managementStaticRows > tr')).toHaveCount(10);
  expect(h.errors).toEqual([]);
@@ -256,7 +266,16 @@ for (const lost of [true, false]) test(`batch refresh after ${lost ? "lost POST"
   await page.locator("#managementNodeRows tr").filter({ hasText: "Agent 01" }).getByRole("checkbox").check();
   await page.getByRole("button", { name: "批量升级 Agent", exact: true }).click();
   const dialog = page.getByRole("dialog", { name: "批量升级 Agent" });
-  await dialog.getByRole("button", { name: "再次批量升级" }).click();
+  const again = dialog.getByRole("button", { name: "再次批量升级" });
+  // The confirmation opens after a fresh status read, after click() can resolve.
+  await Promise.all([page.waitForEvent("dialog").then(prompt => prompt.dismiss()), again.click()]);
+  await expect(again).toBeEnabled();
+  expect(writes).toBe(0);
+  const [message] = await Promise.all([
+    page.waitForEvent("dialog").then(async prompt => { await prompt.accept(); return prompt.message(); }),
+    again.click(),
+  ]);
+  expect(message).toContain("全部 1 个节点");
   const refresh = dialog.getByRole("button", { name: "刷新状态" });
   await expect(refresh).toBeEnabled();
   await expect(dialog).not.toContainText("成功 1");
@@ -308,6 +327,7 @@ test('keyboard directory clears one filter at a time and reviews selected Agents
   await page.keyboard.press('ArrowRight');
   await page.keyboard.press('ArrowRight');
   await expect(page.locator('#resourceStaticsTab')).toBeFocused();
+  await expandFilters(page);
   await page.locator('#resourceFamilyFilter').selectOption('ipv6');
   await page.locator('#resourceStatusFilter').selectOption('disabled');
   await page.getByRole('button', { name: '清除地址族筛选 IPv6', exact: true }).click();
@@ -323,7 +343,80 @@ test('keyboard directory clears one filter at a time and reviews selected Agents
   await expect(page.locator('#managementNodeRows input:checked')).toHaveCount(2);
   await page.getByRole('button', { name: '清除选择', exact: true }).click();
   await expect(page.locator('#managementNodeRows > tr')).toHaveCount(20);
-  await expect(page.getByRole('button', { name: '批量升级 Agent', exact: true })).toBeDisabled();
+  await expect(page.getByRole('button', { name: '批量升级 Agent', exact: true })).toHaveCount(0);
   expect(h.errors).toEqual([]);
   expect(h.writes).toHaveLength(0);
+});
+
+test("快速跳转按 Static 名称或前缀进入只读详情，刷新只保留已授权对象", async ({ page }) => {
+  const h = await fixture(page);
+  const jump = page.getByRole("dialog", { name: "快速跳转" });
+  const open = async (value: string) => {
+    await page.keyboard.press("Control+k");
+    await jump.locator("input").fill(value);
+  };
+  await page.locator("#resourceStaticsTab").waitFor();
+  await open("list_static_41");
+  await jump.locator("input").press("Enter");
+  const detail = page.locator(".resource-inspection");
+  await expect(detail).toContainText("业务路由 41");
+  await expect(detail).toContainText("只读");
+  await expect(detail).toContainText("198.18.41.0/24");
+  await page.keyboard.press("Escape");
+  await open("198.18.41.0/24");
+  await jump.locator("input").press("Enter");
+  await expect(detail).toContainText("匹配路由");
+  await expect(detail).toContainText("blackhole");
+  expect(page.url()).not.toContain("198.18.41");
+  const saved = await page.evaluate(() => JSON.parse(sessionStorage.getItem("birdbox.location.v1") || "{}"));
+  expect(saved).toEqual({ workspace: "resourceWorkspace", tab: "statics", id: "list_static_41" });
+  await page.reload();
+  await expect(detail).toContainText("业务路由 41");
+  await expect(page.locator("#resourceStaticsTab")).toHaveAttribute("aria-selected", "true");
+  await expect(page.locator("#staticEditorDialog[open]")).toHaveCount(0);
+  h.statics.splice(40, 1);
+  await page.reload();
+  await expect(page.locator("#toastRegion")).toContainText("已删除或当前无权访问");
+  await expect(page.locator("#resourceStaticsTab")).toHaveAttribute("aria-selected", "true");
+  await expect(detail).toHaveCount(0);
+  await open("203.0.113.178");
+  await jump.getByRole("button", { name: /在 Static 中搜索/ }).click();
+  await expect(page.locator("#resourceKeyword")).toHaveValue("203.0.113.178");
+  await open("203.0.113.178/32");
+  await jump.getByRole("button", { name: /查询目标 IP/ }).click();
+  const path = page.getByRole("dialog", { name: "查询到目标 IP 的路径" });
+  await expect(path.locator("input")).toHaveValue("203.0.113.178");
+  expect(h.writes).toEqual([]);
+  expect(h.errors).toEqual([]);
+});
+
+
+test("手机 390 首屏完整显示三台节点，展开筛选保留选择和状态", async ({ page }, info) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.emulateMedia({ reducedMotion: "reduce" });
+  const h = await fixture(page, 3, false, 1);
+  const list = page.locator("#managementNodeRows");
+  const nodes = list.locator("tr[data-resource-id]");
+  await expect(nodes).toHaveCount(3);
+  const toggle = page.locator(".resource-filter-toggle");
+  await expect(toggle).toHaveAttribute("aria-expanded", "false");
+  await expect(page.getByRole("button", { name: /筛选异常资源/ })).toBeInViewport();
+  await expect(page.locator("#resourceKeyword")).toBeInViewport();
+  await expect(page.locator(".resource-selection-toolbar")).toHaveCount(0);
+  await expect(page.locator("#resourceTypeFilter")).not.toBeVisible();
+  await page.screenshot({ path: info.outputPath("compact-nodes.png"), animations: "disabled" });
+  const bounds = await nodes.evaluateAll(rows => rows.map(row => row.getBoundingClientRect().bottom));
+  expect(bounds[2]).toBeLessThanOrEqual(844);
+  await list.getByRole("checkbox").check();
+  await toggle.click();
+  await page.locator("#resourceTypeFilter").selectOption("agent");
+  await expect(page.locator(".selection-count")).toContainText("已选 1 个");
+  await expect(page.locator(".applied-filters")).toContainText("Agent");
+  await toggle.click();
+  await expect(toggle).toContainText("1");
+  await expect(page.locator(".applied-filters")).toContainText("Agent");
+  await expect(list.getByRole("checkbox")).toBeChecked();
+  await expect(page.locator("#resourceWorkspace")).toBeVisible();
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(390);
+  expect(h.errors).toEqual([]);
 });

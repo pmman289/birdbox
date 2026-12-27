@@ -51,11 +51,18 @@ function dispatchDashboardLoading(loading: boolean): void {
   window.dispatchEvent(new CustomEvent("birdbox:dashboard-loading", { detail: { loading } }));
 }
 
-export function setDashboardSnapshot(dashboard: DashboardResponse, updatedAt = Date.now()): void {
+// A local edit or mutation receipt may replace data without inspecting BIRD.
+// Only completed dashboard/runtime reads advance the observation time.
+export function setDashboardSnapshot(dashboard: DashboardResponse, updatedAt = dashboardUpdatedAt.value ?? Date.now()): void {
   cancelRuntimeRefresh();
   dashboardState.value = dashboard;
   dashboardUpdatedAt.value = updatedAt;
   dispatchDashboardUpdated(dashboard, updatedAt);
+}
+
+export function updateDashboardEvents(events: DashboardResponse["events"]): void {
+  // A preview and a runtime read can finish in either order.
+  if (dashboardState.value) dashboardState.value = { ...dashboardState.value, events };
 }
 
 export function setDashboardLoading(loading: boolean): void {
@@ -89,7 +96,7 @@ function publishSnapshot(snapshot: DashboardResponse): void {
   inventoryChanged.value = false;
   selectionLost.value = false;
   healthError.value = "";
-  setDashboardSnapshot(snapshot);
+  setDashboardSnapshot(snapshot, Date.now());
   dashboardLoadGeneration.value += 1;
 }
 
@@ -146,16 +153,17 @@ export async function loadDashboard(
 
 /** Enrich the open snapshot without resetting an editor, aborting an active
  * session read, or moving its last-updated time. Discard stale revisions. */
-export async function refreshOtherNodeHealth(): Promise<void> {
+export async function refreshOtherNodeHealth(includeSelected = false): Promise<void> {
   const initial = dashboardState.value;
   const exclude = initial?.node?.id;
-  if (!initial || !exclude || initial.inventory.nodes.length < 2 || dashboardLoading.value
+  if (!initial || !exclude || (!includeSelected && initial.inventory.nodes.length < 2) || dashboardLoading.value
     || healthController || inventoryChanged.value) return;
   const controller = new AbortController();
   healthController = controller;
   healthLoading.value = true;
   try {
-    const result = await api<NodeHealthResponse>("/api/nodes/health?exclude=" + encodeURIComponent(exclude), {
+    const path = includeSelected ? "/api/nodes/health" : "/api/nodes/health?exclude=" + encodeURIComponent(exclude);
+    const result = await api<NodeHealthResponse>(path, {
       signal: controller.signal,
     });
     const current = dashboardState.value;
@@ -168,7 +176,11 @@ export async function refreshOtherNodeHealth(): Promise<void> {
     }
     const selected = current.health.nodeStatuses?.find(node => node.nodeId === exclude);
     const index = new Map(result.nodeStatuses.map(node => [node.nodeId, node]));
-    if (selected) index.set(exclude, selected);
+    if (selected && !includeSelected) index.set(exclude, selected);
+    if (includeSelected && result.nodeStatuses.some(node => !Number.isSafeInteger(node.activeSessions)
+      || !Number.isSafeInteger(node.normalSessions) || node.normalSessions < 0 || node.normalSessions > node.activeSessions)) {
+      throw new Error("节点会话计数未获取，请重试。");
+    }
     const all = current.inventory.nodes.map(node => index.get(node.id)).filter(node => node !== undefined);
     if (all.length !== current.inventory.nodes.length) throw new Error("节点健康信息不完整");
     dashboardState.value = { ...current, healthScope: undefined, health: aggregateHealth(all) };
@@ -204,8 +216,10 @@ export async function refreshDashboardRuntime(): Promise<DashboardResponse | nul
     }
     const next = runtimeDashboardSnapshot(latest, response);
     if (next === latest) return null;
+    // A concurrent preview refreshed the event log after this read started.
+    if (current.events !== latest.events) next.events = latest.events;
     runtimeController = null;
-    setDashboardSnapshot(next);
+    setDashboardSnapshot(next, Date.now());
     return next;
   } catch (error) {
     if (controller.signal.aborted || dashboardState.value?.node?.id !== nodeId) return null;

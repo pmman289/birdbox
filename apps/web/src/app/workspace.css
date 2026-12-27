@@ -1,0 +1,49 @@
+.row-edit-button {
+  width: 32px; height: 32px; display: grid; place-items: center; color: var(--ink);
+  background: var(--surface); border: 1px solid var(--line-strong); border-radius: 5px;
+  font-size: 15px;
+}
+.row-edit-button:hover {
+  color: var(--accent-dark); border-color: var(--accent); background: var(--accent-soft);
+  transform: translateY(-1px);
+}
+.row-edit-button:active { transform: translateY(0); }
+.compact-command { min-height: 34px !important; padding: 6px 11px !important; font-size: 12px; }
+
+.section-heading { justify-content: space-between; margin-bottom: 18px; }
+.section-heading.compact { margin-bottom: 20px; }
+.section-heading h2, dialog h2 { margin: 2px 0 0; font-size: 19px; line-height: 24px; }
+.eyebrow { margin: 0; color: var(--accent); font: 650 11px/1.5 var(--font-sans); letter-spacing: .07em; text-transform: uppercase; }
+.updated-at { color: var(--muted); font-size: 12px; }
+
+.topology-actions { display: flex; align-items: center; gap: 10px; }
+.status-pill, .compatibility-badge {
+  min-height: 24px; display: inline-flex; align-items: center; padding: 3px 8px; border-radius: 999px;
+  font-size: 11px; font-weight: 700; white-space: nowrap; flex: 0 0 auto;
+  transition: color var(--motion-base) ease, background-color var(--motion-base) ease;
+}
+.status-pill.unknown { background: var(--amber-soft); color: var(--amber-text); }
+.status-pill.online, .status-pill.established { background: var(--positive-soft); color: var(--positive); }
+.status-pill.offline, .status-pill.down { background: var(--red-soft); color: var(--red); }
+.status-pill.disabled { background: var(--surface-soft); color: var(--muted); }
+.status-pill.unconfigured { background: var(--amber-soft); color: var(--amber); }
+.compatibility-badge { background: var(--amber-soft); color: var(--amber-text); }
+
+.compatibility-badge.saved { color: var(--positive); background: var(--positive-soft); }
+
+/* Forced colors replace the background and remove inset selection shadows. */
+@media (forced-colors: active) {
+  :is(button, [role="button"]):is([aria-selected="true"], [aria-pressed="true"], [aria-current]:not([aria-current="false"])) {
+    outline: 2px solid Highlight; outline-offset: -3px;
+  }
+  :is(button, [role="button"]):is([aria-selected="true"], [aria-pressed="true"], [aria-current]:not([aria-current="false"])):focus-visible {
+    outline: 4px double Highlight; outline-offset: -4px;
+  }
+}
+
+@media (max-width: 700px) {
+  .topology-actions { align-items: flex-end; flex-direction: column; }
+  .field.full-width { grid-column: 1; }
+  .section-heading { align-items: flex-start; gap: 12px; }
+  .section-heading.compact { margin-bottom: 14px; }
+}

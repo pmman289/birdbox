@@ -50,7 +50,8 @@ function resetDraft(clearPreview = true): void {
 
 function setPreviewConfig(config: string | null, context = contextKey.value): void {
   previewConfig.value = config;
-  previewContext.value = config ? context : null;
+  // An empty string is the valid preview of a disabled BGP session.
+  previewContext.value = config !== null ? context : null;
 }
 
 function replaceDraft(next: SessionDraft | null, markDirty = true): void {
@@ -74,7 +75,7 @@ function rebaseDraft(): void {
 function sessionPayload(): SessionMutationRequest | null {
   const peer = savedSource.value?.peer;
   if (!draft.value || !peer || remoteChanged.value) return null;
-  return toSessionMutationRequest(draft.value, peer);
+  return toSessionMutationRequest(draft.value, peer, savedSource.value?.session);
 }
 
 // A dashboard refresh with the same selection must never silently change

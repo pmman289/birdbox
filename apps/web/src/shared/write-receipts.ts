@@ -1,4 +1,4 @@
-import { deploymentReport, matchesId, object, sessionReceipt, text, validDomain, validLayout, type Fields } from "./receipt-shapes";
+import { deploymentReport, matchesId, object, positiveInteger, sessionReceipt, text, validDomain, validLayout, type Fields } from "./receipt-shapes";
 import { matchesResourceScope } from "./review-scope";
 import { replacementReceipt, upgradeJob } from "../../../../packages/contracts/src/agent-upgrades.js";
 
@@ -81,6 +81,30 @@ function savedTarget(kind: string, operation: string | undefined, id: string, re
   return sameScope(request, value) && sameScope(request, saved);
 }
 
+function birdReceipt(path: string, id: string, data: Fields, request: Fields): boolean {
+  const { inventoryRevision, action, previewId, deployment } = data;
+  if (!positiveInteger(inventoryRevision) || !positiveInteger(request.inventoryRevision)) return false;
+  if (path === "/api/bird/history/label") {
+    return request.inventoryRevision === inventoryRevision && positiveInteger(request.revision)
+      && Array.isArray(data.entries) && data.entries.some(item => object(item)
+        && item.revision === request.revision && item.label === request.label);
+  }
+  if (!text(previewId) || previewId !== request.previewId) return false;
+  if (path.endsWith("/bird/control")) {
+    return inventoryRevision === request.inventoryRevision && data.nodeId === id && text(request.op) && data.op === request.op
+      && object(request.args) && data.protocolName === request.args.protocol && text(data.command)
+      && text(data.checkedAt) && Number.isFinite(Date.parse(data.checkedAt)) && text(data.message)
+      && typeof data.output === "string" && typeof data.readback === "string"
+      && (data.outcome === "verified" || data.outcome === "accepted" || data.outcome === "unverified");
+  }
+  if (inventoryRevision !== request.inventoryRevision + 1 || request.action !== action || !deploymentReport(deployment)
+      || !deployment.applied) return false;
+  if (path === "/api/bird/history/restore") return action === "restore" && positiveInteger(request.sourceRevision)
+    && data.sourceRevision === request.sourceRevision && data.nodeId === undefined;
+  return (action === "edit" || action === "resync" || action === "repair") && data.nodeId === id && request.nodeId === id
+    && data.sourceRevision === undefined && deployment.nodeIds.length === 1 && deployment.nodeIds[0] === id;
+}
+
 /** A 2xx from an intermediary may describe a different request or contain only
  * { ok: true }. Check the operation and the target before discarding any draft. */
 export function hasWriteReceipt(
@@ -95,6 +119,7 @@ export function hasWriteReceipt(
   const request: unknown = typeof body === "string" && body ? JSON.parse(body) : {};
   if (!object(request)) return false;
   const [kind = "", id = "", operation] = path.slice(5).split("/").map(decodeURIComponent);
+  if (kind === "bird" || (kind === "nodes" && operation === "bird")) return method === "POST" && birdReceipt(path, id, data, request);
   if (kind === "agent") return upgradeReceipt(path, data, request);
   if (kind === "sessions" && operation === "control") {
     return data.sessionId === id && data.action === request.action && data.enabled === (request.action === "enable")

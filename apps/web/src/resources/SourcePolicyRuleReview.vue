@@ -13,7 +13,8 @@ defineProps<{ changes: SourcePolicyRuleChange[]; names: ReadonlyMap<string, stri
     <details v-for="(change, index) in changes" :key="change.nodeId" :open="index === 0">
       <summary>
         <strong>{{ names.get(change.nodeId) ?? change.nodeId }}</strong> · {{ managementLabels[change.management] }}
-        <span>移除 {{ change.removeRules.length }} 条 · 新增 {{ change.addRules.length }} 条</span>
+        <span>移除 {{ change.removeRules.length }} 条 · 新增 {{ change.addRules.length }} 条<template
+          v-if="change.retainedCount !== undefined"> · 保留 {{ change.retainedCount }} 条 · 应用后 {{ change.retainedCount + change.addRules.length }} 条</template></span>
       </summary>
       <p v-if="!change.addRules.length && !change.removeRules.length">此节点的系统规则没有变化。</p>
       <p v-else-if="change.management === 'agent'">应用时由 Agent 同步系统规则并持久化。</p>

@@ -63,9 +63,11 @@ export function sourcePolicyPlans(
       // keys, not group labels or list positions. A manual action must also
       // include older, unacknowledged removals that might still be installed.
       const existing = rulesOn(options.previewOf, node);
+      const addRules = difference(plan.managedRules, existing);
       ruleChanges.push({
         resourceId, nodeId: node.id, nodeName: node.name, management: plan.management,
-        addRules: difference(plan.managedRules, existing),
+        retainedCount: plan.managedRules.length - addRules.length,
+        addRules,
         removeRules: plan.management === "agent" ? difference(existing, desired) : plan.removeManagedRules,
       });
     }

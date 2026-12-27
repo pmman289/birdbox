@@ -1,5 +1,6 @@
 import type { AddressFamily, BgpOptions, Peer } from "@birdbox/contracts/inventory";
 import { channelRequiresExtendedNextHop, type SessionDraft } from "./session-draft";
+import { blockedPolicySteps } from "../../../../packages/contracts/src/policy-order.js";
 
 export interface SessionInputProblem {
   field: string;
@@ -48,6 +49,9 @@ export function firstSessionProblem(value: SessionDraft, peer: Peer): SessionInp
       return { family, field: "nextHopSelf", message: "Next Hop Keep 与 Next Hop Self 不能同时启用" };
     }
     for (const policy of [channel.importPolicy, channel.exportPolicy]) {
+      const blocked = value.enabled !== false && blockedPolicySteps(policy);
+      if (blocked) return { family, field: "policyOrder", message: (family === "ipv4" ? "IPv4 " : "IPv6 ")
+        + (policy === channel.importPolicy ? "导入" : "导出") + blocked.message };
       if (policy.mode === "custom" && !policy.filterId && !policy.inlineFilterSource?.trim()) {
         return { family, field: policy.inlineFilterSource == null ? "filterId" : "inlineFilter", message: "自定义策略必须选择 Filter 或编写当前项 Filter" };
       }
