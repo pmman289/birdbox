@@ -16,5 +16,5 @@ const parts = computed(() => configFragments(props.source));
 .address { color: #96d3ff; }
 .literal { color: #ffda94; }
 .value { color: #deb2ff; }
-.comment { color: #95b5bb; }
+.comment { color: #9eaccb; }
 </style>

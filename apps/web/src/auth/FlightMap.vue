@@ -58,22 +58,22 @@ const waypoints = [[-12, 663], [202, 564], [488, 695], [736, 510], [1117, 595], 
         <use href="#hop" class="glint"/><use href="#return-hop" class="glint reverse"/>
       </g>
       <g v-for="[x, y] in waypoints" :key="x" :transform="`translate(${x} ${y})`" stroke="var(--glint)">
-        <circle r="13" stroke-opacity=".54"/><circle r="6" fill="#159c88" stroke-width="2"/>
+        <circle r="13" stroke-opacity=".54"/><circle r="6" fill="#5361ee" stroke-width="2"/>
       </g>
     </svg>
     <svg class="swift-scene" viewBox="0 0 680 546" fill="none">
       <defs>
         <linearGradient id="wing-light" x1="0" y1="0" x2=".7" y2="1">
-          <stop stop-color="#cefff0"/><stop offset=".35" stop-color="#79ebcc"/><stop offset="1" stop-color="#10a890"/>
+          <stop stop-color="#e3f6ff"/><stop offset=".35" stop-color="#9edaff"/><stop offset="1" stop-color="#6165f8"/>
         </linearGradient>
         <linearGradient id="wing-facet" x2="1" y2=".86">
-          <stop stop-color="#7ffad7"/><stop offset=".55" stop-color="#14b290"/><stop offset="1" stop-color="#036959"/>
+          <stop stop-color="#97dcff"/><stop offset=".55" stop-color="#6870ff"/><stop offset="1" stop-color="#3732b7"/>
         </linearGradient>
         <linearGradient id="swift-body" x1=".86" y1=".12" x2=".28" y2=".85">
-          <stop stop-color="#50e8c3"/><stop offset=".55" stop-color="#09a386"/><stop offset="1" stop-color="#005f58"/>
+          <stop stop-color="#8fc5ff"/><stop offset=".55" stop-color="#5b60f5"/><stop offset="1" stop-color="#352fba"/>
         </linearGradient>
         <linearGradient id="swift-depth" x1="0" y1="1" x2="1" y2="0">
-          <stop stop-color="#063f46"/><stop offset="1" stop-color="#019788"/>
+          <stop stop-color="var(--feather-shadow)"/><stop offset="1" stop-color="var(--feather-light)"/>
         </linearGradient>
       </defs>
       <g class="airflow" stroke="var(--flight-line)" stroke-width="1">
@@ -87,23 +87,23 @@ const waypoints = [[-12, 663], [202, 564], [488, 695], [736, 510], [1117, 595], 
         <circle cx="524" cy="137" r="3"/><circle cx="163" cy="425" r="2"/>
       </g>
       <g class="swift">
-        <path fill="#087468" d="m92 202 245 24 37 104Z"/>
-        <path fill="#139381" d="m92 202 242 56 40 72Z"/>
+        <path fill="#3f39ba" d="m92 202 245 24 37 104Z"/>
+        <path fill="#5b58e4" d="m92 202 242 56 40 72Z"/>
         <g class="wing">
           <path fill="url(#wing-facet)" d="m124 61 278 127-64 147-82-65Z"/>
           <path fill="url(#wing-light)" d="m124 61 132 209 92-21Z"/>
-          <path fill="#046f68" d="m256 270 146-82-64 147Z"/>
-          <path fill="#015252" d="m256 270 102-31-20 96Z"/>
+          <path fill="#3236c0" d="m256 270 146-82-64 147Z"/>
+          <path fill="#292394" d="m256 270 102-31-20 96Z"/>
           <path d="M124 61 348 249 402 188" stroke="white" opacity=".58"/>
         </g>
         <path fill="url(#swift-depth)" d="m154 457 87-145 121-8Z"/>
-        <path fill="#027566" d="M154 457 303 309 241 312Z"/>
+        <path fill="#3b35b9" d="M154 457 303 309 241 312Z"/>
         <path fill="url(#swift-body)" d="M62 412 433 150 501 151 362 304Z"/>
         <path fill="url(#swift-depth)" d="M62 412 461 180 362 304Z"/>
-        <path fill="#4cd9b8" d="m433 150 68 1 61 36-101-7Z"/>
-        <path fill="#067567" d="m461 180 101 7-87 9-113 108Z"/>
-        <path fill="#08424c" d="m501 151 61 36-66-15Z"/>
-        <path fill="#dffff6" d="m433 150 68 1-65 3L62 412Z" opacity=".75"/>
+        <path fill="#80acff" d="m433 150 68 1 61 36-101-7Z"/>
+        <path fill="#3d40cd" d="m461 180 101 7-87 9-113 108Z"/>
+        <path fill="var(--beak)" d="m501 151 61 36-66-15Z"/>
+        <path fill="#f0f5ff" d="m433 150 68 1-65 3L62 412Z" opacity=".75"/>
       </g>
     </svg>
   </div>
@@ -111,21 +111,23 @@ const waypoints = [[-12, 663], [202, 564], [488, 695], [736, 510], [1117, 595], 
 
 <style scoped>
 .flight-map {
-  --ridge-top: #86c8bc; --ridge-bottom: #498a87;
-  --fold-top: #48a99d; --fold-bottom: #1a6264;
-  --slope-top: #14615f; --slope-bottom: #083844;
-  --haze: #7ac4bd40; --glint: #c5ffef; --flight-line: #25897f;
-  --contour: #ceffef85;
+  --feather-shadow: #241976; --feather-light: #5255dc; --beak: #22237d;
+  --ridge-top: #9faaf0; --ridge-bottom: #7786cf;
+  --fold-top: #7488ea; --fold-bottom: #414dba;
+  --slope-top: #414aae; --slope-bottom: #1a245c;
+  --haze: #acacf64d; --glint: #deecff; --flight-line: #5662c5;
+  --contour: #d5e2ff92;
   position: absolute; inset: 0; overflow: hidden;
-  background: radial-gradient(ellipse at 28% 46%, #ffffef 0%, transparent 48%), linear-gradient(155deg,#a4dad2 0%,#dcf3ed 40%,#b0dcd9 80%);
+  background: radial-gradient(ellipse at 28% 46%, #fff5ec 0%, transparent 48%), linear-gradient(155deg,#c4d8ff 0%,#eceaff 40%,#c1cafa 80%);
 }
 html[data-theme="dark"] .flight-map {
-  --ridge-top: #15575c; --ridge-bottom: #0b3439;
-  --fold-top: #125154; --fold-bottom: #102b33;
-  --slope-top: #093039; --slope-bottom: #09171f;
-  --haze: #2966694f; --flight-line: #78e4cc; --glint: #87fbe0;
-  --contour: #69e1c365;
-  background: radial-gradient(ellipse at 28% 50%, #215b5c 0%, transparent 52%), linear-gradient(160deg,#0a1f2b 0%,#0d303a 60%,#153f42 100%);
+  --feather-shadow: #3532a9; --feather-light: #798cff; --beak: #b8ddff;
+  --ridge-top: #42488e; --ridge-bottom: #283269;
+  --fold-top: #323b88; --fold-bottom: #182452;
+  --slope-top: #1b2659; --slope-bottom: #0b112c;
+  --haze: #5159c74f; --flight-line: #96adff; --glint: #aff0ff;
+  --contour: #95afff75;
+  background: radial-gradient(ellipse at 28% 50%, #424691 0%, transparent 52%), linear-gradient(160deg,#0e1739 0%,#17245a 60%,#2c316d 100%);
 }
 .landscape { position: absolute; inset: 0; width: 100%; height: 100%; }
 .airflow { opacity: .38; }
@@ -133,7 +135,7 @@ html[data-theme="dark"] .flight-map {
   position: absolute; left: var(--scene-center); top: 41%; transform: translate(-50%, -50%);
   width: min(48vw, 78svh, 850px); max-height: 76%;
 }
-.swift { filter: drop-shadow(0 24px 21px #0a4a4e25); animation: arrive 1.1s var(--ease); }
+.swift { filter: drop-shadow(0 24px 21px #282e9429); animation: arrive 1.1s var(--ease); }
 .wing { transform-origin: 355px 268px; animation: unfold 1.2s var(--ease); }
 .glint { stroke-dasharray: 35 2700; animation: connect 4.8s ease-out both; }
 .glint.reverse { animation-direction: reverse; }

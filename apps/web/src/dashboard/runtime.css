@@ -120,7 +120,7 @@ dialog.protocol-details-dialog { width: min(980px, calc(100vw - 32px)); }
   border-radius: 4px; font-size: 11px; font-weight: 700;
 }
 .route-segmented button:hover:not(:disabled) { color: var(--ink); background: var(--surface-hover); }
-.route-segmented button.active { color: var(--accent-dark); background: var(--surface); box-shadow: 0 1px 4px rgba(15, 25, 19, .1); }
+.route-segmented button.active { color: var(--accent-dark); background: var(--surface); box-shadow: 0 1px 4px rgba(19, 26, 63, .1); }
 .route-segmented button:disabled { display: none; }
 .route-dialog-meta {
   min-height: 36px; display: flex; align-items: center; justify-content: space-between; gap: 12px;

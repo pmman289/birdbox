@@ -144,7 +144,7 @@ h2 svg, .map-search:focus-within svg { color: var(--accent); }
 .map-tools button[aria-pressed=true] { color: var(--amber-text); background: var(--amber-soft); border-color: currentColor; }
 .map-viewport {
   overflow-y: auto; overscroll-behavior: contain; padding: 20px 26px;
-  background: radial-gradient(circle, #a3f2e023 .85px, transparent 1px) center / 17px 17px var(--network-bg);
+  background: radial-gradient(circle, #c3d4ff23 .85px, transparent 1px) center / 17px 17px var(--network-bg);
   color: var(--network-ink); display: grid;
 }
 .map-graph {
@@ -154,8 +154,8 @@ h2 svg, .map-search:focus-within svg { color: var(--accent); }
 .map-hub { grid-area: 1 / 1 / -1; text-align: center; display: grid; justify-items: center; gap: 5px; overflow-wrap: anywhere; }
 .map-hub svg { width: 100px; margin-bottom: 4px; }
 .map-wires { grid-area: 1 / 2 / -1; display: block; width: 100%; height: 100%; overflow: visible; }
-.map-graph { --wire: #a6c8c9; }
-.established { --wire: var(--network-wire); }
+.map-graph { --wire: var(--network-muted); }
+.established { --wire: var(--network-positive); }
 .error { --wire: #ffa3a8; }
 .waiting { --wire: #ffcb77; }
 .map-wires path {
@@ -174,15 +174,15 @@ h2 svg, .map-search:focus-within svg { color: var(--accent); }
 @keyframes map-item { from { opacity: 0; transform: translateX(-8px); } }
 .map-peer {
   display: flex; align-items: center; gap: 12px; width: 100%; min-height: 70px;
-  background: #17393e; color: inherit; text-align: left; padding: 12px 16px; border-radius: 10px;
-  border: 1px solid #365359; position: relative; overflow-wrap: anywhere;
+  background: #232d54; color: inherit; text-align: left; padding: 12px 16px; border-radius: 10px;
+  border: 1px solid #424f7a; position: relative; overflow-wrap: anywhere;
 }
 .map-peer::before {
   content: ""; position: absolute; left: -5px; top: calc(50% - 4px);
-  width: 8px; height: 8px; border-radius: 50%; background: var(--wire); box-shadow: 0 0 0 4px #102c32;
+  width: 8px; height: 8px; border-radius: 50%; background: var(--wire); box-shadow: 0 0 0 4px var(--network-bg);
 }
-.map-peer[aria-current] { background: #20494b; }
-.map-peer.highlighted { border-color: var(--wire); box-shadow: 0 3px 16px #020d1533; }
+.map-peer[aria-current] { background: #2f3b71; }
+.map-peer.highlighted { border-color: var(--wire); box-shadow: 0 3px 16px #04062033; }
 .map-peer:focus-visible { outline-color: var(--network-ink); }
 .map-peer span:first-child { margin-right: auto; min-width: 0; }
 .map-peer strong, .map-hub strong { font-size: 15px; }
@@ -207,7 +207,7 @@ footer > span:first-child { margin-right: auto; }
   .map-hub { grid-template-columns: 48px 1fr; justify-items: start; text-align: left; gap: 2px 8px; padding-bottom: 8px; }
   .map-hub svg { grid-row: 1 / 3; margin: 0; }
   .map-hub code { margin: 0; }
-  .map-entry { position: relative; margin-left: 24px; padding-left: 24px; border-left: 1px solid #6e9696; }
+  .map-entry { position: relative; margin-left: 24px; padding-left: 24px; border-left: 1px solid #7482b3; }
   .map-entry::before { content: ""; position: absolute; top: 50%; left: 0; width: 24px; border-top: 1px dashed var(--wire); }
   .map-entry.established::before { border-top-style: solid; }
   .map-tools button { padding-inline: 8px; }

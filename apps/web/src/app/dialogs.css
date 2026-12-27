@@ -1,9 +1,9 @@
 .mutation-wait-dialog {
   position: fixed; top: max(16px, env(safe-area-inset-top)); left: 50%;
   width: min(430px, calc(100vw - 32px)); margin: 0; padding: 0; translate: -50% 0; overflow: hidden;
-  border: 1px solid var(--line-strong); box-shadow: 0 18px 48px rgba(15, 25, 19, .3);
+  border: 1px solid var(--line-strong); box-shadow: 0 18px 48px rgba(13, 17, 44, .3);
 }
-.mutation-wait-dialog::backdrop { background: rgba(17, 26, 21, .32); }
+.mutation-wait-dialog::backdrop { background: rgba(12, 17, 43, .32); }
 .mutation-wait-content {
   display: grid; grid-template-columns: 34px minmax(0, 1fr); align-items: center; gap: 12px;
   padding: 15px 17px;
@@ -24,7 +24,7 @@
 dialog {
   width: min(460px, calc(100vw - 32px)); padding: 0; color: var(--ink); background: var(--surface);
   border: 1px solid var(--line); border-radius: var(--radius);
-  box-shadow: 0 24px 72px rgb(0 15 18 / 28%);
+  box-shadow: 0 24px 72px rgb(5 9 30 / 28%);
 }
 dialog[open] { animation: dialog-in var(--motion-base) var(--ease); }
 dialog[open]:focus { outline: none; }
@@ -37,7 +37,7 @@ dialog.ospf-warning-dialog { width: min(560px, calc(100vw - 32px)); }
 .ospf-warning-dialog .dialog-actions { padding: 18px 22px 22px; }
 .ospf-warning-dialog .primary-button.danger { background: #b43042; border-color: #b43042; }
 .ospf-warning-dialog .primary-button.danger:hover { background: #a02136; }
-dialog::backdrop { background: rgb(3 21 26 / 44%); backdrop-filter: blur(4px); }
+dialog::backdrop { background: rgb(7 12 34 / 44%); backdrop-filter: blur(4px); }
 dialog[open]::backdrop { animation: veil-in var(--motion-base) var(--ease); }
 @keyframes veil-in {
   from { opacity: 0; }

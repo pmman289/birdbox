@@ -13,7 +13,7 @@
 }
 .protocol-workflow .tracked::before {
   content: ""; position: absolute; inset: 4px auto 4px 4px; width: calc((100% - 8px) / 3);
-  background: var(--surface); border-radius: 7px; box-shadow: 0 1px 4px #031e2821;
+  background: var(--surface); border-radius: 7px; box-shadow: 0 1px 4px #11163a21;
   transform: translateX(calc(100% * var(--step))); transition: transform 320ms var(--ease);
 }
 .protocol-workflow .tracked button {

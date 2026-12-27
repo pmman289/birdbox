@@ -79,7 +79,7 @@
   font-size: 11px; font-weight: 700;
 }
 .segmented-control input:checked + span {
-  color: var(--ink); background: var(--surface); box-shadow: 0 1px 3px rgba(20, 35, 26, .12);
+  color: var(--ink); background: var(--surface); box-shadow: 0 1px 3px rgba(24, 32, 73, .12);
 }
 .segmented-control input:focus-visible + span { outline: 2px solid var(--accent); outline-offset: 1px; }
 .address-family-options { display: flex; flex-wrap: wrap; gap: 8px; }

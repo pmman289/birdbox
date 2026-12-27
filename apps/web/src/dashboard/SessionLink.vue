@@ -45,14 +45,14 @@ defineProps<{ peer: DashboardPeer; node: ManagedNode; established: boolean }>();
   display: flex; flex-wrap: wrap; justify-content: center; align-items: baseline;
   gap: 0 7px; color: var(--network-muted); font-size: 12px;
 }
-.endpoint small span { color: #8af2d4; font: 600 12px var(--font-mono); }
+.endpoint small span { color: var(--network-wire); font: 600 12px var(--font-mono); }
 .endpoint strong { color: var(--network-ink); font-size: 16px; line-height: 1.35; font-weight: 630; }
-.endpoint code { font: 13px/1.45 var(--font-mono); color: #c2dcdb; }
+.endpoint code { font: 13px/1.45 var(--font-mono); color: #d3dbfc; }
 .remote strong { font-family: var(--font-mono); }
 .link-art {
   position: absolute; top: calc(4px + var(--device) * .4); transform: translateY(-50%);
   inset-inline: calc(var(--terminal) + var(--device) * .55);
-  display: grid; justify-items: center; gap: 10px; color: #85a0a6;
+  display: grid; justify-items: center; gap: 10px; color: #96a3ce;
 }
 .link-label { font-size: 12px; line-height: 1; font-weight: 650; }
 .link-mode { font-size: 12px; line-height: 1; color: var(--network-muted); }
@@ -64,15 +64,15 @@ defineProps<{ peer: DashboardPeer; node: ManagedNode; established: boolean }>();
 .inbound { transform: scaleX(-1); }
 .established .link-art { color: var(--network-wire); }
 .established .signal-track {
-  opacity: 1; background: #53d5b87a;
+  opacity: 1; background: #919fff91;
   animation: establish 540ms 80ms var(--ease) backwards; transform-origin: left;
 }
 .established .inbound { transform-origin: center; }
 @keyframes establish { from { clip-path: inset(-6px 100% -6px -5px); } to { clip-path: inset(-6px -5px); } }
 .established .signal-track::before {
   content: ""; position: absolute; inset: 0 auto 0 0; width: 16%; border-radius: 2px;
-  background: linear-gradient(90deg, transparent, #57ffce 76%, #e1fff6);
-  box-shadow: 4px 0 8px #20ffd5aa; animation: signal 2.65s ease-in-out infinite;
+  background: linear-gradient(90deg, transparent, #8cddff 76%, #eff7ff);
+  box-shadow: 4px 0 8px #599bffcc; animation: signal 2.65s ease-in-out infinite;
 }
 .established .inbound::before { animation-delay: -1.2s; }
 @keyframes signal {
