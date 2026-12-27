@@ -31,6 +31,16 @@
 
 .compatibility-badge.saved { color: var(--positive); background: var(--positive-soft); }
 
+/* Forced colors replace the background and remove inset selection shadows. */
+@media (forced-colors: active) {
+  :is(button, [role="button"]):is([aria-selected="true"], [aria-pressed="true"], [aria-current]:not([aria-current="false"])) {
+    outline: 2px solid Highlight; outline-offset: -3px;
+  }
+  :is(button, [role="button"]):is([aria-selected="true"], [aria-pressed="true"], [aria-current]:not([aria-current="false"])):focus-visible {
+    outline: 4px double Highlight; outline-offset: -4px;
+  }
+}
+
 @media (max-width: 700px) {
   .topology-actions { align-items: flex-end; flex-direction: column; }
   .field.full-width { grid-column: 1; }

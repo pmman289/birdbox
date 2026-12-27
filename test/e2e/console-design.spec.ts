@@ -272,3 +272,32 @@ test("禁用站点存储时首屏跟随系统，主题过渡从按钮位置展�
   await theme.press("Enter");
   await expect(html).toHaveAttribute("data-theme", "dark");
 });
+
+test("系统强制配色时开关、策略单选、已选择项和链路仍然可识别", async ({ page, isMobile }) => {
+  await page.emulateMedia({ forcedColors: "active", colorScheme: isMobile ? "dark" : "light", reducedMotion: "reduce" });
+  await signIn(page);
+  if (isMobile) await page.locator(".peer-pick").first().click();
+  await expect(page.locator(".session-link .outbound")).toHaveCSS("border-top-width", "2px");
+  await expect(page.locator("#sessionWorkspaceTab")).not.toHaveCSS("outline-style", "none");
+  const enabled = page.locator(".session-enabled-row input");
+  const imports = page.locator("#ebgp-ipv4 .channel-policy-disclosure").first();
+  await imports.locator("summary").click();
+  const policy = imports.locator(".segmented-control input:checked").first();
+  const motion = page.locator("#reduceMotion");
+  for (const control of [enabled, policy]) {
+    await expect(control).toBeVisible();
+    await expect(control).toHaveCSS("opacity", "1");
+    await expect(control).toBeChecked();
+    expect((await control.boundingBox())!.width).toBeGreaterThanOrEqual(16);
+  }
+  await page.locator("#accountButton").click();
+  await expect(motion).toHaveCSS("opacity", "1");
+  await expect(motion).not.toBeChecked();
+  await motion.press("Space");
+  await expect(motion).toBeChecked();
+  await expect(motion).toHaveCSS("outline-style", "solid");
+  await page.keyboard.press("Escape");
+  await page.emulateMedia({ forcedColors: "none" });
+  await expect(enabled).toHaveCSS("opacity", "0");
+  await expect(page.locator(".session-enabled-row i")).toBeVisible();
+});

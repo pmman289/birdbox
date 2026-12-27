@@ -92,7 +92,6 @@
 }
 @media (forced-colors: active) {
   .ebgp-filter-row select { appearance: auto; background-image: none; }
-  .workspace-tab.active { outline: 2px solid; outline-offset: -3px; }
 }
 .ebgp-filter-summary { display: flex; justify-content: space-between; align-items: center; color: var(--muted); font-size: 12px; }
 .ebgp-peer-list { list-style: none; margin: 0; padding: 0; max-height: clamp(332px, 40vh, 484px); overflow: auto; scrollbar-width: thin; scrollbar-color: var(--line-strong) transparent; }

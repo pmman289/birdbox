@@ -81,6 +81,9 @@ html[data-theme="dark"] .app-header { background: #102126; }
   box-shadow: 0 0 0 4px color-mix(in srgb, var(--signal, var(--neutral)) 13%, transparent);
 }
 .global-state.ready { --signal: var(--network-wire); }
+@media (forced-colors: active) {
+  .global-state i, .state-nodes i { border: 4px solid currentColor; }
+}
 .global-state.warning { --signal: #ffba62; }
 .global-state.error { --signal: #ff8899; }
 .global-state .ui-icon { transition: transform var(--motion-base); }

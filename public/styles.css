@@ -204,6 +204,9 @@ textarea {
 }
 input:hover, select:hover, textarea:hover { border-color: var(--input-hover); }
 input:focus, select:focus, textarea:focus { border-color: var(--accent); box-shadow: var(--focus-ring); }
+@media (forced-colors: active) {
+  :is(input, select, textarea):focus-visible { outline: 2px solid Highlight; outline-offset: 2px; }
+}
 select:disabled { color: var(--muted); background: var(--surface-soft); }
 input:disabled, textarea:disabled { color: var(--muted); background: var(--surface-soft); }
 form.validation-attempted input:not([type="checkbox"]):invalid,

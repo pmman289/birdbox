@@ -81,6 +81,12 @@ defineProps<{ peer: DashboardPeer; node: ManagedNode; established: boolean }>();
   0% { transform: translateX(0); }
   90%, 100% { transform: translateX(525%); }
 }
+@media (forced-colors: active) {
+  .signal-track { opacity: 1; border-top: 2px dashed currentColor; }
+  .signal-track::after { top: -4px; }
+  .established .signal-track { border-top-style: solid; }
+  .established .signal-track::before { display: none; }
+}
 @container peer-detail (max-width: 525px) {
   .session-link { --device: 72px; --terminal: 22.5%; }
   .endpoint strong { font-size: 14px; }
