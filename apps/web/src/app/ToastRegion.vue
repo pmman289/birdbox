@@ -52,7 +52,7 @@ function resume(item: Notice) {
 }
 
 function show(message: string, type: ToastType) {
-  const dialog = document.activeElement?.closest("dialog[open]") ?? document.querySelector("dialog.form-dialog[open]");
+  const dialog = document.activeElement?.closest("dialog[open]:not([data-closing])") ?? document.querySelector("dialog.form-dialog[open]:not([data-closing])");
   setNoticeHost(dialog?.querySelector<HTMLElement>(".form-notice-slot") ?? null);
   const duplicate = notices.value.find(item => item.type === type && item.message === message);
   if (duplicate) return resume(duplicate);

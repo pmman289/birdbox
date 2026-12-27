@@ -41,6 +41,7 @@ test("manual rule recovery survives a lost DELETE response, an empty inventory a
   const apply = async () => {
     await dialog.getByRole("button", { name: "确认应用", exact: true }).click();
     await expect(dialog.locator(".source-policy-heading-status")).toContainText("已保存配置");
+    await expect(page.locator("#mutationWaitDialog")).toBeHidden();
     await expect(dialog).toContainText("1 项待手工处理");
     await expect(dialog).not.toContainText(scripts);
   };

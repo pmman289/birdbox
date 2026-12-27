@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { closeDialog, isDialogActive, showDialog } from "../shared/dialog-motion";
 import "./editors.css";
 import ResourceInspection from "./ResourceInspection.vue";
 import type { FollowReference, UseLocation } from "./resource-inspection";
@@ -149,7 +150,7 @@ async function resume() {
   parked.value = false;
   await nextTick();
   if (!dialog.value) return;
-  dialog.value.showModal();
+  showDialog(dialog.value);
   const content = dialog.value.querySelector(".policy-editor-content");
   const details = content?.querySelector<HTMLDetailsElement>(".define-references");
   if (details) details.open = true;
@@ -161,7 +162,7 @@ async function resume() {
 }
 
 async function refreshAfterEdit() {
-  if (!dialog.value?.open || pending.value || !contextReady.value || conflict.value) return;
+  if (!isDialogActive(dialog.value) || pending.value || !contextReady.value || conflict.value) return;
   if (review.inventoryRevision.value === dashboard.value?.inventoryRevision) return;
   await review.loadContext(dirty.value);
 }
@@ -338,7 +339,7 @@ function open(nextCollection: PolicyCollection, resource: PolicyResource | null)
   scopeError.value = false;
   if (!resource) syncName();
   if (form.value) clearFormValidation(form.value);
-  if (!dialog.value?.open) dialog.value?.showModal();
+  showDialog(dialog.value);
   void nextTick(() => {
     if (signal.aborted) return;
     if (collection.value === "defines") {
@@ -357,10 +358,11 @@ function close(): void {
 }
 
 function dismiss() {
-  review.end();
-  irr.reset();
-  dialog.value?.close();
-  emit("dismiss");
+  closeDialog(dialog.value, () => {
+    review.end();
+    irr.reset();
+    emit("dismiss");
+  });
 }
 
 function updateCursor(): void {
@@ -473,10 +475,10 @@ async function remove(): Promise<void> {
 }
 
 function beforeUnload(event: BeforeUnloadEvent) {
-  if ((dialog.value?.open || parked.value) && (dirty.value || pending.value)) { event.preventDefault(); event.returnValue = ""; }
+  if ((isDialogActive(dialog.value) || parked.value) && (dirty.value || pending.value)) { event.preventDefault(); event.returnValue = ""; }
 }
 function canSwitch(): boolean {
-  return !!dialog.value && !props.nested && !pending.value && !(dialog.value?.open && dirty.value && !window.confirm(`放弃尚未保存的 ${kindLabel.value} 修改并切换资源？`));
+  return !!dialog.value && !props.nested && !pending.value && !(isDialogActive(dialog.value) && dirty.value && !window.confirm(`放弃尚未保存的 ${kindLabel.value} 修改并切换资源？`));
 }
 function handleCreate(event: CustomEvent<{ kind: string }>): void {
   if (!["defines", "functions", "filters"].includes(event.detail.kind) || !canSwitch()) return;

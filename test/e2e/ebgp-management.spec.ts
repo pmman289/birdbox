@@ -404,6 +404,7 @@ test('eBGP distinguishes resync from a local port change and cancellation never 
   await expect(dialog).toContainText("表单未改");
   await expect(dialog).toContainText("未核实节点运行态");
   await dialog.getByRole("button", { name: "取消" }).click();
+  await expect(dialog).toBeHidden();
   const port = page.locator("#session-localPort");
   const before = await port.inputValue();
   await port.fill("7179");
@@ -412,6 +413,7 @@ test('eBGP distinguishes resync from a local port change and cancellation never 
   await expect(list).toContainText(before + " → 7179");
   await expect(list).not.toContainText("导出范围扩大");
   await dialog.getByRole("button", { name: "取消" }).click();
+  await expect(dialog).toBeHidden();
   await port.fill(before);
   await expect(page.getByRole("button", { name: "重新下发会话" })).toBeVisible();
   expect(h.writes).toHaveLength(0);

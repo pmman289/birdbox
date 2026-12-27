@@ -1,6 +1,6 @@
 # Docker Compose 部署流程
 
-当前源码为 **`0.40.0-alpha.1`**。要使用本次改动，选择[本地构建](#本地构建)。Docker Hub 部署请选择已发布版本，配套使用该版本的配置和说明。`latest` 可能指向预发布版本，也不会自动包含工作树中的代码。
+当前源码为 **`0.40.0-alpha.2`**。从工作树部署时，选择[本地构建](#本地构建)。Docker Hub 部署请选择已发布版本，配套使用该版本的配置和说明。`latest` 可能指向预发布版本，也不会自动包含工作树中的代码。
 
 ## 前置条件
 
@@ -67,7 +67,7 @@
 
 ### 本地构建
 
-设置 `COMPOSE_FILE=docker-compose.yml:compose.build.yml`，为每次构建分配独立的 `BIRDBOX_LOCAL_TAG`，如 `0.40.0-alpha.1-local1`。可以把 `BIRDBOX_VCS_REF` 设为对应的提交号。覆盖文件使用 `birdbox-local:<本地标签>`，默认标签为 `source`，设置 `pull_policy: never`。只拉取数据库，构建控制器并保留其镜像 ID 与源码版本。
+设置 `COMPOSE_FILE=docker-compose.yml:compose.build.yml`，为每次构建分配独立的 `BIRDBOX_LOCAL_TAG`，如 `0.40.0-alpha.2-local1`。可以把 `BIRDBOX_VCS_REF` 设为对应的提交号。覆盖文件使用 `birdbox-local:<本地标签>`，默认标签为 `source`，设置 `pull_policy: never`。只拉取数据库，构建控制器并保留其镜像 ID 与源码版本。
 
 ```bash
 (
@@ -355,7 +355,7 @@ docker inspect --format '{{.Id}} {{index .Config.Labels "com.docker.compose.proj
 ```dotenv
 COMPOSE_PROJECT_NAME=birdbox-prod
 COMPOSE_FILE=docker-compose.yml:compose.build.yml
-BIRDBOX_LOCAL_TAG=0.40.0-alpha.1-local2
+BIRDBOX_LOCAL_TAG=0.40.0-alpha.2-local2
 ```
 
 升级到已发布镜像时同样固定原项目名，改用 `COMPOSE_FILE=docker-compose.yml` 和已核实的 `BIRDBOX_IMAGE_TAG`。检查 Shell 变量、`-p` 与 `-f` 参数没有覆盖所选配置。始终使用同一 Docker 上下文，不要用 `source .env` 导入配置。
@@ -364,7 +364,7 @@ BIRDBOX_LOCAL_TAG=0.40.0-alpha.1-local2
 
 从未共享 Socket 的旧版升级时，需在停机窗口内使用新 Compose 文件重建数据库容器，沿用原数据库镜像和数据卷。先核实数据库镜像一致，版本不同时单独演练数据库升级。保持原项目名。只替换旧控制器镜像可能在首次认证或 MySQL 重启后遇到 `PUBLIC_KEY_RETRIEVAL_NOT_ALLOWED`。
 
-在当前 Bash 中把 `OLD_APP_ID`、`OLD_DB_ID` 分别设为刚记录的完整容器 ID。按预定目标设置 `EXPECTED_IMAGE`，上述本地示例使用 `EXPECTED_IMAGE=birdbox-local:0.40.0-alpha.1-local2`，已发布版填入完整的 `pmman/birdbox:版本标签@sha256:清单摘要`。不要从检查命令的结果反填预期值。
+在当前 Bash 中把 `OLD_APP_ID`、`OLD_DB_ID` 分别设为刚记录的完整容器 ID。按预定目标设置 `EXPECTED_IMAGE`，上述本地示例使用 `EXPECTED_IMAGE=birdbox-local:0.40.0-alpha.2-local2`，已发布版填入完整的 `pmman/birdbox:版本标签@sha256:清单摘要`。不要从检查命令的结果反填预期值。
 
 以下命令先确认原容器、卷和目标镜像名，再[按需更新数据库挂载和控制器](https://docs.docker.com/reference/cli/docker/compose/up/)。保留[目标镜像 ID](https://docs.docker.com/reference/cli/docker/image/inspect/)和[运行中容器的 ID 与镜像 ID](https://docs.docker.com/reference/cli/docker/inspect/)，用容器的 `.Image` 核对本地镜像的 `.Id`。
 

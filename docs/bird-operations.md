@@ -45,7 +45,7 @@ Birdbox 的管理单位是已接入的 BIRD 实例和已托管的配置范围。
 
 ### 接入方式和权限
 
-先按[节点接入说明](node-operations.md)完成接入。Agent 节点应升级到与本控制器配套的 `0.40.0-alpha.1` 或具备相同能力的版本，等它重新注册。未声明 `bird.query`、`bird.control`、`bird.compare` 或 `bird.repair` 时，相应操作会提示升级。普通资源部署继续使用原有接口，旧 Agent 无法提供新版本在节点侧的定时撤销保护。
+先按[节点接入说明](node-operations.md)完成接入。控制器 `0.40.0-alpha.2` 兼容已注册的 `0.40.0-alpha.1` Agent。较早版本的节点请升级至具备所需能力的版本并等待重新注册。未声明 `bird.query`、`bird.control`、`bird.compare` 或 `bird.repair` 时，相应操作会提示升级。普通资源部署继续使用原有接口，旧 Agent 无法提供新版本在节点侧的定时撤销保护。
 
 | 接入方式 | 使用范围 | 服务与日志、离线修复 |
 | --- | --- | --- |

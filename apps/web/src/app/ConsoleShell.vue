@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { closeDialog, showDialog } from "../shared/dialog-motion";
 import "./workspace.css";
 import "../sessions/editor.css";
 import "../dashboard/runtime.css";
@@ -56,6 +57,8 @@ const active = ref<Workspace>("sessionWorkspace");
 const opened = reactive(new Set<Workspace>());
 const resourceSelection = shallowRef<ResourceSelection | null>(null);
 const mutation = useMutations(reconcile);
+// Keep the last caption while the wait dialog leaves, without delaying completion.
+const waitCopy = computed<typeof mutation.value>(previous => mutation.value ?? previous ?? null);
 useSessionViewport();
 const failedRequest = ref("");
 const { selectionLost, selectionLock } = useDashboardStore();
@@ -92,7 +95,7 @@ async function logout(): Promise<void> {
 
 function activate(workspace: Workspace, target?: ResourceWorkspaceTarget, acknowledged = false, preserveSession = false): void {
   if (workspace === "ospfWorkspace" && !opened.has(workspace) && !acknowledged) {
-    if (!ospfWarning.value?.open) ospfWarning.value?.showModal();
+    showDialog(ospfWarning.value);
     return;
   }
   if (workspace !== active.value) {
@@ -155,10 +158,11 @@ async function followReference(action: FollowReference) {
 }
 
 function acceptOspf(): void {
-  ospfWarning.value?.close();
-  activate("ospfWorkspace", undefined, true);
-  // Native dialogs restore focus to the tab that opened them.
-  void nextTick(() => header.value?.focusSelectedTab());
+  closeDialog(ospfWarning.value, () => {
+    activate("ospfWorkspace", undefined, true);
+    // Native dialogs restore focus to the tab that opened them.
+    void nextTick(() => header.value?.focusSelectedTab());
+  });
 }
 
 async function navigate(target: Destination): Promise<void> {
@@ -332,13 +336,13 @@ onBeforeUnmount(() => {
     <div class="mutation-wait-content" role="status" aria-live="polite" aria-atomic="true">
       <span class="mutation-wait-spinner" aria-hidden="true"></span>
       <div class="mutation-wait-copy">
-        <strong id="mutationWaitTitle">{{ mutation?.title ?? "正在处理变更" }}</strong>
-        <span id="mutationWaitDetail">{{ mutation?.detail ?? "正在变更，请等待节点返回结果" }}</span>
+        <strong id="mutationWaitTitle">{{ waitCopy?.title ?? "正在处理变更" }}</strong>
+        <span id="mutationWaitDetail">{{ waitCopy?.detail ?? "正在变更，请等待节点返回结果" }}</span>
       </div>
     </div>
   </dialog>
 
-  <dialog id="ospfWarningDialog" ref="ospfWarning" class="editor-dialog ospf-warning-dialog" @close="closeWarning"
+  <dialog id="ospfWarningDialog" ref="ospfWarning" class="editor-dialog ospf-warning-dialog" @cancel.prevent="closeDialog(ospfWarning)" @close="closeWarning"
     aria-labelledby="ospfWarningTitle" aria-describedby="ospfWarningDetail">
     <div class="dialog-head">
       <span class="dialog-icon warning"><UiIcon name="warning" :size="22" /></span>
@@ -346,7 +350,7 @@ onBeforeUnmount(() => {
     </div>
     <p id="ospfWarningDetail" class="ospf-warning-copy">保存并应用会对受管节点执行 BIRD 配置检查、部署和重载。请先执行预检，确认已有配置备份和可用的回滚条件。</p>
     <div class="dialog-actions">
-      <button class="secondary-button" type="button" @click="ospfWarning?.close()">返回</button>
+      <button class="secondary-button" type="button" @click="closeDialog(ospfWarning)">返回</button>
       <button class="primary-button danger" type="button" @click="acceptOspf">我已了解风险，继续</button>
     </div>
   </dialog>

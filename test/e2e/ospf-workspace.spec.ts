@@ -535,6 +535,7 @@ test("OSPF 切换域独立恢复版本，移动节点不撤销预检，应用仅
 
   await page.getByRole("button", { name: "预检配置", exact: true }).click();
   await page.getByRole("button", { name: "关闭 OSPF 配置预览" }).click();
+  await expect(page.locator(".ospf-preview-dialog")).toBeHidden();
   expect(requests[0]).toMatchObject({ inventoryRevision: 9, draftSavedAt: null, name: domain.name });
   expect(requests[0]).not.toHaveProperty("layout");
   const canvas = page.locator(".ospf-topology-canvas");

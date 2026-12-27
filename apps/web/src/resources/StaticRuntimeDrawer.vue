@@ -4,7 +4,7 @@ import type { StaticRuntimeResponse } from "@birdbox/contracts/api";
 import { useDashboardStore } from "../dashboard/dashboard-store";
 import RuntimeHeader from "./RuntimeHeader.vue";
 import RuntimeRoutes from "./RuntimeRoutes.vue";
-import { runtimeLabels, runtimePath, useRuntimeQuery, useRuntimeStatus } from "./use-runtime-read";
+import { runtimeLabels, runtimePath, useRuntimeDialog } from "./use-runtime-read";
 
 const { dashboard } = useDashboardStore();
 const dialog = ref<HTMLDialogElement>();
@@ -12,22 +12,17 @@ const id = ref("");
 const resource = computed(() => dashboard.value?.inventory.staticProtocols.find(item => item.id === id.value));
 const node = computed(() => dashboard.value?.inventory.nodes.find(item => item.id === resource.value?.nodeId));
 const base = () => `/api/statics/${encodeURIComponent(id.value)}`;
-const { data: runtime, loading, error, refresh, reset } = useRuntimeStatus<StaticRuntimeResponse>(base);
-const { data: routes, loading: routeLoading, error: routeError, load, target, reset: clearRoutes } =
-  useRuntimeQuery(dialog, () => runtimePath(base(), {}));
+const { status, query, show, close } = useRuntimeDialog<StaticRuntimeResponse>(
+  dialog, base, () => runtimePath(base(), {}),
+);
+const { data: runtime, loading, error, refresh } = status;
+const { data: routes, loading: routeLoading, error: routeError, load, target } = query;
 
-function close() {
-  reset();
-  clearRoutes();
-  dialog.value?.close();
-}
 function open(event: WindowEventMap["birdbox:static-runtime-open"]) {
-  close();
-  id.value = event.detail.id;
-  target.value = "";
-  dialog.value?.showModal();
-  void refresh();
-  load();
+  show(() => {
+    id.value = event.detail.id;
+    target.value = "";
+  });
 }
 
 onMounted(() => window.addEventListener("birdbox:static-runtime-open", open));

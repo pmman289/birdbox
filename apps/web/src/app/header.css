@@ -95,10 +95,14 @@ html[data-theme="dark"] .app-header { background: #14192e; }
   max-height: min(64dvh, 500px); overflow: auto;
   background: var(--surface); color: var(--ink-soft); font-size: 13px;
   border: 1px solid var(--line); border-radius: var(--radius); box-shadow: var(--shadow);
-  animation: status-pop var(--motion-base) var(--ease); transform-origin: top right;
+  transform-origin: top right;
+  transition: opacity var(--motion-base) var(--ease), transform var(--motion-base) var(--ease);
   overscroll-behavior: contain; overflow-wrap: anywhere;
 }
-@keyframes status-pop { from { transform: translateY(-6px) scale(.96); opacity: 0; } }
+.global-state-tooltip[inert] {
+  visibility: hidden; opacity: 0; transform: translateY(-6px) scale(.96);
+  transition: visibility 0s var(--motion-fast), opacity var(--motion-fast), transform var(--motion-fast) ease-in;
+}
 .state-title { display: flex; align-items: center; justify-content: space-between; color: var(--ink); font-size: 16px; }
 .state-title span { font: 12px var(--font-mono); color: var(--muted); }
 .global-state-tooltip p { margin: 6px 0 0; color: var(--muted); }

@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { closeDialog, showDialog } from "../shared/dialog-motion";
 import { computed, onBeforeUnmount, onMounted, ref } from "vue";
 
 import type { DashboardPeer, ProtocolDetailsResponse } from "@birdbox/contracts/api";
@@ -18,7 +19,7 @@ const subtitle = computed(() => peer.value?.session
   ? `${dashboard.value?.node?.name ?? "节点"} · ${peer.value.session.protocolName} · ${peer.value.address}`
   : "");
 
-const { data: result, loading: pending, error: errorMessage, refresh, reset } = useLatestRead(async signal => {
+const { data: result, loading: pending, error: errorMessage, refresh, cancel, reset } = useLatestRead(async signal => {
   const session = peer.value?.session;
   if (!session) throw new Error("会话不存在，请刷新节点。");
   const response = await api<ProtocolDetailsResponse>(
@@ -38,13 +39,15 @@ function open(event: CustomEvent<{ peerId: string }>): void {
   const selectedPeer = dashboard.value?.peers.find(item => item.id === event.detail.peerId);
   if (!selectedPeer?.session) return;
   peerId.value = selectedPeer.id;
-  dialog.value?.showModal();
+  showDialog(dialog.value);
   load();
 }
 function close(): void {
-  reset();
-  peerId.value = null;
-  dialog.value?.close();
+  cancel();
+  closeDialog(dialog.value, () => {
+    reset();
+    peerId.value = null;
+  });
 }
 
 onMounted(() => window.addEventListener("birdbox:protocol-details-open", open));

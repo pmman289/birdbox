@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { closeDialog, isDialogActive, showDialog } from "../shared/dialog-motion";
 import FormHeader from "../shared/FormHeader.vue";
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from "vue";
 
@@ -174,7 +175,7 @@ function open(resource: RpkiSource | null, replace = false): void {
   previousTransport = draft.transport;
   baseline.value = signature.value;
   if (form.value) clearFormValidation(form.value);
-  if (!dialog.value?.open) dialog.value?.showModal();
+  showDialog(dialog.value);
   void nextTick(() => {
     const content = dialog.value?.querySelector<HTMLElement>(".rpki-editor-content"); if (content) content.scrollTop = 0;
     document.querySelector<HTMLInputElement>("#rpkiLabel")?.focus({ preventScroll: true });
@@ -184,7 +185,13 @@ function open(resource: RpkiSource | null, replace = false): void {
 
 function close(): void {
   if (!canSwitch()) return;
-  contextGeneration++; invalidate(); dialog.value?.close();
+  dismiss();
+}
+
+function dismiss() {
+  contextGeneration++;
+  previewController?.abort();
+  closeDialog(dialog.value, invalidate);
 }
 
 function payload(): Record<string, unknown> {
@@ -239,12 +246,12 @@ let previewGeneration = 0, contextGeneration = 0;
 let previewController: AbortController | null = null;
 function invalidate() { previewGeneration++; previewController?.abort(); previewController = null; preview.value = null; previewPending.value = false; }
 watch(signature, invalidate, { flush: "sync" });
-function canSwitch() { return !pending.value && !(dialog.value?.open && dirty.value && !window.confirm("放弃尚未保存的 RPKI 修改？")); }
+function canSwitch() { return !pending.value && !(isDialogActive(dialog.value) && dirty.value && !window.confirm("放弃尚未保存的 RPKI 修改？")); }
 async function loadContext(compare = false) {
   const request = ++contextGeneration; contextPending.value = true; editorError.value = "";
   try {
     const result = await recovery.read(undefined, revision.value);
-    if (request !== contextGeneration || !dialog.value?.open) return;
+    if (request !== contextGeneration || !isDialogActive(dialog.value)) return;
     if (!Array.isArray(result.references)) throw new Error("引用信息不完整，请重新读取。");
     scopeNodes.value = result.scopeNodes;
     references.value = result.references;
@@ -308,7 +315,7 @@ async function save(): Promise<void> {
       method: editingId.value ? "PUT" : "POST", body: JSON.stringify({ ...preview.value.resource, mode: "apply", inventoryRevision: preview.value.inventoryRevision, previewId: preview.value.previewId, candidateHash: preview.value.candidateHash }),
     });
     await loadDashboard(draft.nodeIds?.[0] ?? dashboard.value?.node?.id ?? null, dashboard.value?.selectedPeer?.id ?? null).catch(() => dispatchToast("应用成功，请刷新资源列表", "error"));
-    dialog.value?.close(); contextGeneration++; invalidate();
+    dismiss();
     dispatchToast(`RPKI 已保存，${deploymentSummary(result.deployment)}`, "success");
   } catch (error) { invalidate(); showError(error, candidateId); }
   finally { pending.value = false; }
@@ -320,11 +327,11 @@ async function remove(): Promise<void> {
   try {
     await api(`/api/rpki/${encodeURIComponent(editingId.value)}`, { method: "DELETE", body: JSON.stringify({ inventoryRevision: revision.value }) });
     await loadDashboard(dashboard.value?.node?.id ?? null, dashboard.value?.selectedPeer?.id ?? null).catch(() => dispatchToast("删除成功，请刷新资源列表", "error"));
-    dialog.value?.close(); contextGeneration++; invalidate(); dispatchToast("RPKI 已删除", "success");
+    dismiss(); dispatchToast("RPKI 已删除", "success");
   } catch (error) { showError(error); }
   finally { pending.value = false; }
 }
-function beforeUnload(event: BeforeUnloadEvent) { if (dialog.value?.open && dirty.value) { event.preventDefault(); event.returnValue = ""; } }
+function beforeUnload(event: BeforeUnloadEvent) { if (isDialogActive(dialog.value) && dirty.value) { event.preventDefault(); event.returnValue = ""; } }
 
 function handleCreate(event: CustomEvent<{ kind: string }>): void {
   if (event.detail.kind === "rpki") open(null);

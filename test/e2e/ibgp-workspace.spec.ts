@@ -200,6 +200,7 @@ test("iBGP 工作区提供拓扑连接、双端配置和保存前预检", async 
     const review = page.getByRole("dialog", { name: "保存前预检" });
     await expect(review).toContainText("受影响节点 2");
     await review.getByRole("button", { name: "取消", exact: true }).click();
+    await expect(review).toBeHidden();
   }
   await inspectDraft();
   await expect(page.locator(".ibgp-preview-panels")).toHaveCount(2);

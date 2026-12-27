@@ -1,4 +1,5 @@
 .mutation-wait-dialog {
+  --dialog-offset: translateY(-12px);
   position: fixed; top: max(16px, env(safe-area-inset-top)); left: 50%;
   width: min(430px, calc(100vw - 32px)); margin: 0; padding: 0; translate: -50% 0; overflow: hidden;
   border: 1px solid var(--line-strong); box-shadow: 0 18px 48px rgba(13, 17, 44, .3);
@@ -17,16 +18,25 @@
   from { transform: translateY(4px); opacity: 0; }
   to { transform: translateY(0); opacity: 1; }
 }
-@keyframes dialog-in {
-  from { transform: translateY(16px) scale(.97); opacity: 0; }
-  to { transform: translateY(0) scale(1); opacity: 1; }
-}
 dialog {
+  --dialog-offset: translateY(16px) scale(.97);
   width: min(460px, calc(100vw - 32px)); padding: 0; color: var(--ink); background: var(--surface);
   border: 1px solid var(--line); border-radius: var(--radius);
   box-shadow: 0 24px 72px rgb(5 9 30 / 28%);
 }
-dialog[open] { animation: dialog-in var(--motion-base) var(--ease); }
+dialog[open], dialog[open]::backdrop {
+  transition: opacity var(--motion-base) var(--ease), transform var(--motion-base) var(--ease);
+}
+@starting-style {
+  dialog[open] { opacity: 0; transform: var(--dialog-offset); }
+  dialog[open]::backdrop { opacity: 0; }
+}
+dialog[data-closing], dialog[data-closing]::backdrop {
+  opacity: 0;
+  transition-duration: var(--motion-fast);
+  transition-timing-function: cubic-bezier(.32, 0, .6, .85);
+}
+dialog[data-closing] { transform: var(--dialog-offset); pointer-events: none; }
 dialog[open]:focus { outline: none; }
 dialog.editor-dialog { width: min(580px, calc(100vw - 32px)); }
 dialog.editor-dialog { max-height: calc(100vh - 32px); overflow: auto; }
@@ -38,10 +48,6 @@ dialog.ospf-warning-dialog { width: min(560px, calc(100vw - 32px)); }
 .ospf-warning-dialog .primary-button.danger { background: #b43042; border-color: #b43042; }
 .ospf-warning-dialog .primary-button.danger:hover { background: #a02136; }
 dialog::backdrop { background: rgb(7 12 34 / 44%); backdrop-filter: blur(4px); }
-dialog[open]::backdrop { animation: veil-in var(--motion-base) var(--ease); }
-@keyframes veil-in {
-  from { opacity: 0; }
-}
 html:has(dialog:modal) { overflow: hidden; }
 dialog form { padding: 22px; }
 

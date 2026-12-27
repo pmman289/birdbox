@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { closeDialog, showDialog } from "../shared/dialog-motion";
 import { computed, onMounted, ref, shallowRef, watch } from "vue";
 import { routingSections, type BirdChangePlan, type BirdChangeReceipt, type RoutingSection } from "@birdbox/contracts/bird-history";
 import type { ManagedNode } from "@birdbox/contracts/inventory";
@@ -47,7 +48,7 @@ async function apply() {
   try {
     const result = await applyChange(plan, data.value);
     emit("committed", result);
-    dialog.value?.close();
+    closeDialog(dialog.value);
   } catch (cause) {
     failure.value = problem(cause, true);
     failureReport.value = deploymentFailure(cause);
@@ -56,10 +57,10 @@ async function apply() {
   }
 }
 function close() {
-  if (!busy.value) dialog.value?.close();
+  if (!busy.value) closeDialog(dialog.value);
 }
 watch(stale, value => { if (value && !busy.value) reset(); });
-onMounted(() => { dialog.value?.showModal(); review(); });
+onMounted(() => { showDialog(dialog.value); review(); });
 </script>
 
 <template>
@@ -122,7 +123,7 @@ onMounted(() => { dialog.value?.showModal(); review(); });
     </div>
     <footer>
       <button type="button" class="secondary-button" :disabled="busy" @click="close">{{ failure ? "关闭" : "返回" }}</button>
-      <button v-if="failure" type="button" class="secondary-button" @click="close(); emit('audit')">查看审计</button>
+      <button v-if="failure" type="button" class="secondary-button" @click="closeDialog(dialog, () => emit('audit'))">查看审计</button>
       <button v-else-if="data?.valid && !remaining && !submitted && !stale" type="button" class="primary-button" @click="review">重新预检</button>
       <button v-else-if="data?.valid" type="button" class="primary-button" :class="{ danger: plan.action !== 'edit' }" :disabled="!allowed" @click="apply">
         确认{{ labels[plan.action] }}

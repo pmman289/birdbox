@@ -1,4 +1,4 @@
-ARG BIRDBOX_VERSION=0.40.0-alpha.1
+ARG BIRDBOX_VERSION=0.40.0-alpha.2
 
 # Both controller images share the compiled JS/CSS and all cross-compiled
 # Agents. Keep bgpq4 and the production dependencies on the target platform.

@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { closeDialog, showDialog } from "../shared/dialog-motion";
 import FormHeader from "../shared/FormHeader.vue";
 import ConfigDiff from "../shared/ConfigDiff.vue";
 import { ref, watch } from "vue";
@@ -37,18 +38,18 @@ const statusLabel: Record<OspfApplyNode["status"], string> = {
 };
 
 watch(() => props.open, (open) => {
-  if (open && dialog.value && !dialog.value.open) dialog.value.showModal();
-  if (!open && dialog.value?.open) dialog.value.close();
+  if (open) showDialog(dialog.value);
+  else closeDialog(dialog.value);
 }, { flush: "post" });
 
 function close(): void {
   if (props.pending) return;
-  emit("close");
+  closeDialog(dialog.value, () => emit("close"));
 }
 </script>
 
 <template>
-  <dialog ref="dialog" class="form-dialog ospf-apply-dialog" aria-labelledby="ospfApplyDialogTitle" @cancel.prevent="close" @close="emit('close')">
+  <dialog ref="dialog" class="form-dialog ospf-apply-dialog" aria-labelledby="ospfApplyDialogTitle" @cancel.prevent="close">
     <FormHeader title-id="ospfApplyDialogTitle" title="应用 OSPF 配置" icon="topology" close-label="关闭 OSPF 应用确认" :busy="pending" @close="close">
       {{ domainName }} · {{ conflict ? "请核对最新配置" : "已完成服务端预检" }}
       <span v-if="!completed && !error && compared"> · 检查 {{ compared }} 台 · 更新 {{ nodes.length }} 台</span>
@@ -75,9 +76,9 @@ function close(): void {
     </div>
     <div class="dialog-actions form-footer">
       <button v-if="!completed" class="secondary-button" type="button" :disabled="pending" @click="close">取消</button>
-      <button v-if="conflict" class="primary-button" type="button" :disabled="pending" @click="emit('compare')">前往核对最新配置</button>
+      <button v-if="conflict" class="primary-button" type="button" :disabled="pending" @click="closeDialog(dialog, () => emit('compare'))">前往核对最新配置</button>
       <button v-else-if="completed" class="primary-button" type="button" @click="close">完成</button>
-      <button v-else-if="error" class="secondary-button" type="button" :disabled="pending" @click="emit('retry')">重新预检并重试</button>
+      <button v-else-if="error" class="secondary-button" type="button" :disabled="pending" @click="closeDialog(dialog, () => emit('retry'))">重新预检并重试</button>
       <button v-else class="primary-button" type="button" :disabled="pending" @click="emit('confirm')">{{ pending ? "正在处理…" : nodes.length ? "确认应用" : "仅保存域信息" }}</button>
     </div>
   </dialog>

@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { closeDialog, showDialog } from "../shared/dialog-motion";
 import { ref } from "vue";
 import { motionPreference, setReducedMotion } from "../shared/motion";
 import AccountSessions from "../account-sessions/AccountSessions.vue";
@@ -25,15 +26,14 @@ function clearPasswordForm(): void {
 
 function openAccountSettings(): void {
   clearPasswordForm();
-  accountDialog.value?.showModal();
+  showDialog(accountDialog.value);
   if (body.value) body.value.scrollTop = 0;
   window.dispatchEvent(new CustomEvent("birdbox:account-sessions-open"));
 }
 
 function closeAccountSettings(): void {
   if (passwordPending.value) return;
-  accountDialog.value?.close();
-  clearPasswordForm();
+  closeDialog(accountDialog.value, clearPasswordForm);
 }
 
 async function changePassword(): Promise<void> {
@@ -55,8 +55,7 @@ async function changePassword(): Promise<void> {
         confirmation: newPasswordConfirmation.value,
       }),
     });
-    accountDialog.value?.close();
-    clearPasswordForm();
+    closeDialog(accountDialog.value, clearPasswordForm);
     dispatchToast("管理密码已更新，其他登录会话已注销", "success");
   } catch (error) {
     if (error instanceof ApiError && error.unknownOutcome) {

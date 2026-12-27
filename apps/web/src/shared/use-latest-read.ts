@@ -8,9 +8,14 @@ export function useLatestRead<T>(read: (signal: AbortSignal) => Promise<T>) {
   const error = ref("");
   let request: AbortController | undefined;
 
-  function reset() {
+  // A departing dialog can stop work now and clear its last frame later.
+  function cancel() {
     request?.abort();
     request = undefined;
+  }
+
+  function reset() {
+    cancel();
     data.value = null;
     loading.value = false;
     error.value = "";
@@ -35,5 +40,5 @@ export function useLatestRead<T>(read: (signal: AbortSignal) => Promise<T>) {
     }
   }
   onScopeDispose(reset);
-  return { data, loading, error, refresh, reset };
+  return { data, loading, error, refresh, cancel, reset };
 }

@@ -1,3 +1,4 @@
+import { closeDialog, showDialog } from "../shared/dialog-motion";
 import { computed, inject, onBeforeUnmount, onMounted, provide, reactive, useTemplateRef, type InjectionKey } from "vue";
 import type { MutationStartEventDetail } from "../shared/events";
 import type { MutationWaitPresentation } from "../shared/interaction-state";
@@ -23,12 +24,12 @@ export function useMutations(reconcile: (committed: boolean) => Promise<void>) {
 
   function start(event: CustomEvent<MutationStartEventDetail>): void {
     pending.set(event.detail.requestId, event.detail.presentation);
-    if (!dialog.value?.open) dialog.value?.showModal();
+    showDialog(dialog.value);
   }
 
   function end(event: CustomEvent<{ requestId: number }>): void {
     pending.delete(event.detail.requestId);
-    if (!pending.size) dialog.value?.close();
+    if (!pending.size) closeDialog(dialog.value);
   }
 
   function schedule(event: CustomEvent<{ path: string; method: string }>): void {

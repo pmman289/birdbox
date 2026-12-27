@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { closeDialog, showDialog } from "../shared/dialog-motion";
 import FormHeader from "../shared/FormHeader.vue";
 import { computed, useId, nextTick, onBeforeUnmount, ref, shallowRef, watch } from "vue";
 
@@ -123,7 +124,7 @@ function reset(nextFamily: AddressFamily, nextDirection: Direction): void {
 
 function open(nextFamily: AddressFamily, nextDirection: Direction): void {
   reset(nextFamily, nextDirection);
-  dialog.value?.showModal();
+  showDialog(dialog.value);
   void nextTick(() =>
     form.value
       ?.querySelector<HTMLInputElement>("input:not([type=hidden])")
@@ -132,7 +133,7 @@ function open(nextFamily: AddressFamily, nextDirection: Direction): void {
 }
 
 function close(): void {
-  if (!pending.value) dialog.value?.close();
+  if (!pending.value) closeDialog(dialog.value);
 }
 
 function insertDefine(symbol: string): void {
@@ -199,7 +200,7 @@ function finish(resource: PolicyFunction, revision: number | null) {
       && revision === props.inventoryRevision + 1 ? revision : current.inventoryRevision,
   });
   emit("saved", resource, revision);
-  dialog.value?.close();
+  closeDialog(dialog.value);
   dispatchToast(`已生成 Function ${resource.name} 并加入策略草稿，请预检会话配置。`, "success");
 }
 

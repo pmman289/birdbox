@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { closeDialog, showDialog } from "../shared/dialog-motion";
 import { computed, onMounted, ref, shallowRef, watch } from "vue";
 import { birdControls, type BirdControlReceipt } from "@birdbox/contracts/bird-operations";
 import { BIRD_CONTROL_TTL_MS } from "../../../../packages/contracts/src/review-request.js";
@@ -46,11 +47,11 @@ async function submit() {
 }
 
 function close() {
-  if (!busy.value) dialog.value?.close();
+  if (!busy.value) closeDialog(dialog.value);
 }
 watch(stale, changed => { if (changed && !busy.value && !receipt.value) reset(); });
 onMounted(() => {
-  dialog.value?.showModal();
+  showDialog(dialog.value);
   void review();
 });
 </script>
@@ -94,8 +95,8 @@ onMounted(() => {
     </div>
     <footer>
       <button type="button" class="secondary-button" :disabled="busy" @click="close">{{ receipt || failure ? "关闭" : "取消" }}</button>
-      <button v-if="receipt || failure" class="secondary-button" type="button" @click="close(); emit('audit')">查看审计</button>
-      <button v-if="timed" class="primary-button" type="button" @click="close(); emit('service')">核对重载状态</button>
+      <button v-if="receipt || failure" class="secondary-button" type="button" @click="closeDialog(dialog, () => emit('audit'))">查看审计</button>
+      <button v-if="timed" class="primary-button" type="button" @click="closeDialog(dialog, () => emit('service'))">核对重载状态</button>
       <template v-else-if="!failure && !receipt && !error && !stale">
         <button v-if="data && !remaining && !busy" class="primary-button" type="button" @click="review">重新核对</button>
         <button v-else type="button" class="primary-button" :class="{ danger }" :disabled="!data || loading || busy" @click="submit">{{ request.op === "configure-confirm" ? "确认并保留重载" : "确认" + meta[0] }}</button>

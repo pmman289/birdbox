@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { closeDialog, showDialog } from "../shared/dialog-motion";
 import { computed, nextTick, onMounted, ref } from "vue";
 import type { AuditEntry } from "@birdbox/contracts/audit";
 import { copyText } from "../shared/copy-text";
@@ -43,11 +44,12 @@ async function copy(): Promise<void> {
     if (entry.value === source) copyStatus.value = "error";
   }
 }
-onMounted(() => dialog.value?.showModal());
+onMounted(() => showDialog(dialog.value));
 </script>
 
 <template>
-  <dialog ref="dialog" class="editor-dialog audit-dialog" aria-labelledby="auditHeading" @close="$emit('close')" @click.self="dialog?.close()"
+  <dialog ref="dialog" class="editor-dialog audit-dialog" aria-labelledby="auditHeading" @close="$emit('close')"
+    @cancel.prevent="closeDialog(dialog)" @click.self="closeDialog(dialog)"
     @keydown.left.exact.prevent="step(-1)" @keydown.right.exact.prevent="step(1)">
     <header>
       <span>{{ issuesOnly ? '本页异常' : '操作详情' }}</span>
@@ -55,7 +57,7 @@ onMounted(() => dialog.value?.showModal());
         <span class="visually-hidden">{{ operationLabel(entry) }}，{{ result.label }}，</span>
         {{ index + 1 }} / {{ events.length }}
       </span>
-      <button type="button" class="icon-button" title="关闭操作详情" aria-label="关闭操作详情" autofocus @click="dialog?.close()">
+      <button type="button" class="icon-button" title="关闭操作详情" aria-label="关闭操作详情" autofocus @click="closeDialog(dialog)">
         <UiIcon name="close" />
       </button>
     </header>

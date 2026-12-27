@@ -358,9 +358,6 @@ function closeRuntimeDetails(): void {
 function openOspfPreview(): void {
   previewDialog.value?.open(selectedNodeId.value);
 }
-function closeOspfPreview(): void {
-  previewDialog.value?.close();
-}
 const filteredNodes = computed(() =>
   nodes.value.filter((node) =>
     `${node.name} ${node.routerId}`
@@ -592,8 +589,10 @@ function removeSelectedLink(): void {
 }
 function prepareApplyDialog() {
   if (nothingToApply.value) return;
-  closeOspfPreview();
-  preparePlan(previewDiffByNode.value, new Map(nodes.value.map(node => [node.id, node.name])));
+  // Let the preview restore focus before the plan remembers its opener.
+  previewDialog.value?.close(() => {
+    preparePlan(previewDiffByNode.value, new Map(nodes.value.map(node => [node.id, node.name])));
+  });
 }
 function focusRuntime(nodeId?: string): void {
   const target = nodeId ?? (applied.value.members.has(selectedNodeId.value) ? selectedNodeId.value
@@ -617,6 +616,7 @@ async function saveOspf(): Promise<void> {
 }
 async function previewOspf(): Promise<void> {
   if (ospfActionPending.value || !ospfDomainsReady.value || conflictError.value) return;
+  const opener = document.activeElement;
   ospfActionPending.value = "preview";
   try {
     stabilizeDraftForSerialization();
@@ -628,12 +628,20 @@ async function previewOspf(): Promise<void> {
       const detail = failed?.validation?.stderr || failed?.validation?.stdout || result.diagnostics?.[0]?.message;
       dispatchToast(detail ? `OSPF 配置预检失败：${detail}` : previewError.value, "error");
     }
-    openOspfPreview();
   } catch (error) {
     dispatchToast(handleOspfError(error), "error");
+    return;
   } finally {
     ospfActionPending.value = null;
   }
+  // The pending state disabled the focused trigger. Re-enable it before
+  // showModal() records the element to return to on dismissal.
+  await nextTick();
+  if (!props.active) return;
+  if (document.activeElement === document.body && opener instanceof HTMLElement && opener.isConnected) {
+    opener.focus({ preventScroll: true });
+  }
+  openOspfPreview();
 }
 const {
   configs: serverPreviewByNode, reviewed, previewValidated, previewDiffByNode, previewError, previewLoading,

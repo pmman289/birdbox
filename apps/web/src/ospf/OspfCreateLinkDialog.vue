@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { closeDialog, showDialog } from "../shared/dialog-motion";
 import { ref, useTemplateRef, watch } from "vue";
 import FormHeader from "../shared/FormHeader.vue";
 import UiIcon from "../shared/UiIcon.vue";
@@ -32,7 +33,11 @@ watch(() => props.step, step => {
 });
 
 function open() {
-  if (props.step === "config" && !dialog.value?.open) dialog.value?.showModal();
+  if (props.step === "config") showDialog(dialog.value);
+}
+
+function cancel() {
+  closeDialog(dialog.value, () => emit("cancel"));
 }
 
 function addLink() {
@@ -42,21 +47,21 @@ function addLink() {
     remoteInterface: remoteInterface.value, area: area.value,
   };
   error.value = validateLinkDraft(draft);
-  if (!error.value) emit("create", draft);
+  if (!error.value) closeDialog(dialog.value, () => emit("create", draft));
 }
 defineExpose({ open });
 </script>
 
 <template>
-  <dialog ref="dialog" class="form-dialog ospf-add-link" aria-labelledby="ospfCreateLinkTitle" @cancel.prevent="emit('cancel')">
+  <dialog ref="dialog" class="form-dialog ospf-add-link" aria-labelledby="ospfCreateLinkTitle" @cancel.prevent="cancel">
     <form v-if="from && to" @submit.prevent="addLink">
-      <FormHeader title-id="ospfCreateLinkTitle" title="添加 OSPF 链路" icon="link" close-label="关闭添加链路" @close="emit('cancel')">
+      <FormHeader title-id="ospfCreateLinkTitle" title="添加 OSPF 链路" icon="link" close-label="关闭添加链路" @close="cancel">
         确认两端接口。创建后会在当前草稿中启用两个端点。
       </FormHeader>
       <div class="form-body">
         <div class="dialog-grid ospf-add-link-grid">
           <div class="field">
-            <button class="link-endpoint" type="button" title="重新选择端点 A" @click="emit('change', 'a')">
+            <button class="link-endpoint" type="button" title="重新选择端点 A" @click="closeDialog(dialog, () => emit('change', 'a'))">
               <b>A</b><span>{{ from.name }}</span><UiIcon name="edit" :size="14" />
             </button>
             <label for="newLinkInterfaceA">本端接口</label>
@@ -65,7 +70,7 @@ defineExpose({ open });
             <small class="field-hint" role="status">{{ discoveryHint(from.id) }}</small>
           </div>
           <div class="field">
-            <button class="link-endpoint" type="button" title="重新选择端点 B" @click="emit('change', 'b')">
+            <button class="link-endpoint" type="button" title="重新选择端点 B" @click="closeDialog(dialog, () => emit('change', 'b'))">
               <b>B</b><span>{{ to.name }}</span><UiIcon name="edit" :size="14" />
             </button>
             <label for="newLinkInterfaceB">对端接口</label>
@@ -81,7 +86,7 @@ defineExpose({ open });
         <p v-if="error" class="ospf-form-error" role="alert">{{ error }}</p>
       </div>
       <div class="dialog-actions form-footer ospf-add-link-actions">
-        <button class="secondary-button" type="button" @click="emit('cancel')">取消</button>
+        <button class="secondary-button" type="button" @click="cancel">取消</button>
         <button class="primary-button" type="submit" :disabled="busy">创建链路</button>
       </div>
     </form>

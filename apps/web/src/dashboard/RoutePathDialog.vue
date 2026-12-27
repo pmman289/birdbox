@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { closeDialog, showDialog } from "../shared/dialog-motion";
 import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 
 import type { RoutePathResponse } from "@birdbox/contracts/api";
@@ -19,7 +20,7 @@ const address = computed(() => routeAddress(target.value.trim()));
 const invalid = computed(() => !!target.value.trim() && !address.value);
 const targetFamily = computed(() => address.value?.family === "ipv4" ? "IPv4" : address.value ? "IPv6" : "自动识别");
 
-const { data: result, loading: pending, error: errorMessage, refresh, reset } = useLatestRead(async signal => {
+const { data: result, loading: pending, error: errorMessage, refresh, cancel, reset } = useLatestRead(async signal => {
   const selected = node.value;
   const requested = address.value;
   if (!selected || !requested) throw new Error("请选择节点并输入目标 IP。");
@@ -36,9 +37,12 @@ const { data: result, loading: pending, error: errorMessage, refresh, reset } = 
 });
 watch([target, () => node.value?.id], reset, { flush: "sync" });
 
-function close(): void {
-  reset();
-  dialog.value?.close();
+function close(staticId?: string): void {
+  cancel();
+  closeDialog(dialog.value, () => {
+    reset();
+    if (staticId) locateStatic(staticId);
+  });
 }
 function query(): void {
   if (pending.value || !address.value) return;
@@ -49,7 +53,7 @@ function open(event: Event): void {
   if (!node.value) return;
   reset();
   target.value = event instanceof CustomEvent && typeof event.detail?.target === "string" ? event.detail.target : "";
-  dialog.value?.showModal();
+  showDialog(dialog.value);
   dialog.value?.querySelector("input")?.focus();
 }
 function hopKey(address: string | null, interfaceName: string | null, index: number): string {
@@ -63,11 +67,11 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <dialog ref="dialog" class="route-dialog route-path-dialog" aria-labelledby="routePathDialogTitle" @cancel.prevent="close">
+  <dialog ref="dialog" class="route-dialog route-path-dialog" aria-labelledby="routePathDialogTitle" @cancel.prevent="close()">
     <div class="route-dialog-shell">
       <header class="route-dialog-head">
         <div><h2 id="routePathDialogTitle">查询到目标 IP 的路径</h2><span>{{ node?.name ?? "节点" }} · {{ dashboard?.simulated ? '模拟路由表' : '从当前 BIRD 路由表查询' }}</span></div>
-        <button class="icon-button" type="button" title="关闭" aria-label="关闭路径查询" @click="close"><UiIcon name="close" /></button>
+        <button class="icon-button" type="button" title="关闭" aria-label="关闭路径查询" @click="close()"><UiIcon name="close" /></button>
       </header>
       <form class="route-path-form" @submit.prevent="query">
         <label class="field full-width"><span class="field-label">目标 IP</span><input v-model="target" :aria-invalid="invalid" type="text" inputmode="url" maxlength="128" placeholder="例如 192.0.2.1 或 2001:db8::1" autocomplete="off" required /><span class="field-hint">地址族：{{ targetFamily }}</span></label>
@@ -95,7 +99,7 @@ onBeforeUnmount(() => {
                   <span v-for="(hop, index) in route.nextHops" :key="hopKey(hop.address, hop.interface, index)" class="route-path-hop"><strong>{{ index + 1 }}</strong><code>{{ hop.address ?? "直连接口" }}</code><span v-if="hop.interface">on {{ hop.interface }}</span></span>
                   <strong v-if="!route.nextHops.length">{{ routeOutcome(route) }}</strong>
                 </div>
-                <RouteOrigin :route="route" :node-id="result.node.id" @open="close(); locateStatic($event)" />
+                <RouteOrigin :route="route" :node-id="result.node.id" @open="close($event)" />
                 <pre>{{ route.prefix + ' ' + route.summary + '\n' + route.details }}</pre>
               </details>
             </li>

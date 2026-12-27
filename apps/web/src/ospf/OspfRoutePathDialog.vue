@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { closeDialog, showDialog } from "../shared/dialog-motion";
 import { computed, onBeforeUnmount, onMounted, ref, shallowRef, useTemplateRef, watch } from "vue";
 import type { RoutePathResponse } from "@birdbox/contracts/api";
 import { api } from "../shared/api-client";
@@ -88,7 +89,7 @@ async function query(): Promise<void> {
         { timeoutMs: 30_000, signal },
       ),
     });
-    if (request.value !== controller) return;
+    if (request.value !== controller || controller.signal.aborted) return;
     steps.value = result.steps;
     error.value = result.error;
     notice.value = result.notice ?? "";
@@ -96,12 +97,20 @@ async function query(): Promise<void> {
   } catch (cause) {
     if (!controller.signal.aborted) error.value = cause instanceof Error ? cause.message : "路径查询失败";
   } finally {
-    if (request.value === controller) request.value = null;
+    if (request.value === controller && !controller.signal.aborted) request.value = null;
   }
 }
 
+function close(staticId?: string): void {
+  request.value?.abort();
+  closeDialog(dialog.value, () => {
+    emit("close");
+    if (staticId) locateStatic(staticId);
+  });
+}
+
 watch([startNodeId, target], cancel, { flush: "sync" });
-onMounted(() => dialog.value?.showModal());
+onMounted(() => showDialog(dialog.value));
 onBeforeUnmount(() => {
   cancel();
   dialog.value?.close();
@@ -109,14 +118,14 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <dialog ref="dialog" class="route-dialog ospf-path-dialog" aria-labelledby="ospfPathDialogTitle" @cancel.prevent="emit('close')">
+  <dialog ref="dialog" class="route-dialog ospf-path-dialog" aria-labelledby="ospfPathDialogTitle" @cancel.prevent="close()">
     <div class="route-dialog-shell">
       <header class="route-dialog-head">
         <div>
           <h2 id="ospfPathDialogTitle"><UiIcon name="routes" :size="20" />OSPF 路径查询</h2>
           <span>{{ names.get(startNodeId) ?? "未选择开始节点" }} · 按已生效的 OSPF 拓扑查询，草稿链路不参与</span>
         </div>
-        <button class="icon-button" type="button" title="关闭" aria-label="关闭 OSPF 路径查询" @click="emit('close')"><UiIcon name="close" :size="18" /></button>
+        <button class="icon-button" type="button" title="关闭" aria-label="关闭 OSPF 路径查询" @click="close()"><UiIcon name="close" :size="18" /></button>
       </header>
       <form class="route-path-form" @submit.prevent="query">
         <div class="route-path-fields">
@@ -193,7 +202,7 @@ onBeforeUnmount(() => {
           <span v-else>{{ routeOutcome(step.route) }}</span>
           <div class="ospf-route-evidence">
             <small>Table {{ step.table }} · 本次检查 {{ checkTime(step.checkedAt) }} · 仅显示 BIRD 选路证据</small>
-            <RouteOrigin :route="step.route" :node-id="step.nodeId" @open="emit('close'); locateStatic($event)" />
+            <RouteOrigin :route="step.route" :node-id="step.nodeId" @open="close($event)" />
             <details>
               <summary>查看原始候选路由（{{ 1 + step.alternatives.length }}）</summary>
               <pre v-for="(entry, i) in [step.route, ...step.alternatives]" :key="i">{{ entry.prefix + ' ' + entry.summary + '\n' + entry.details }}</pre>

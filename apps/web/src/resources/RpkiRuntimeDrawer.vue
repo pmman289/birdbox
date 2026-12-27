@@ -5,7 +5,7 @@ import type { AddressFamily } from "@birdbox/contracts/inventory";
 import { resourceAppliesToNode } from "@birdbox/contracts/resource-scope";
 import { useDashboardStore } from "../dashboard/dashboard-store";
 import RuntimeHeader from "./RuntimeHeader.vue";
-import { runtimeLabels, runtimePath, useRuntimeQuery, useRuntimeStatus } from "./use-runtime-read";
+import { runtimeLabels, runtimePath, useRuntimeDialog } from "./use-runtime-read";
 
 const { dashboard } = useDashboardStore();
 const dialog = ref<HTMLDialogElement>();
@@ -16,9 +16,11 @@ const search = ref("");
 const resource = computed(() => dashboard.value?.inventory.rpki.find(item => item.id === id.value));
 const nodes = computed(() => dashboard.value?.inventory.nodes.filter(node => resource.value && resourceAppliesToNode(resource.value, node.id)) ?? []);
 const base = () => `/api/rpki/${encodeURIComponent(id.value)}`;
-const { data: runtime, loading, error, refresh, reset } = useRuntimeStatus<RpkiRuntimeResponse>(base);
-const { data: roas, loading: roaLoading, error: roaError, load, reset: clearRoas } =
-  useRuntimeQuery<RpkiRoaResponse>(dialog, () => runtimePath(base(), { nodeId: nodeId.value, family: family.value }, "roas"));
+const { status, query, show, close } = useRuntimeDialog<RpkiRuntimeResponse, RpkiRoaResponse>(
+  dialog, base, () => runtimePath(base(), { nodeId: nodeId.value, family: family.value }, "roas"),
+);
+const { data: runtime, loading, error, refresh } = status;
+const { data: roas, loading: roaLoading, error: roaError, load } = query;
 const filtered = computed(() => {
   const keyword = search.value.trim().toLowerCase();
   return roas.value?.entries.filter(entry => `${entry.prefix} AS${entry.asn}`.toLowerCase().includes(keyword)) ?? [];
@@ -50,20 +52,13 @@ const activeAlert = computed(() => {
   return alerts.value.get(nodeId.value) ?? "";
 });
 
-function close() {
-  reset();
-  clearRoas();
-  dialog.value?.close();
-}
 function open(event: WindowEventMap["birdbox:rpki-runtime-open"]) {
-  close();
-  id.value = event.detail.id;
-  search.value = "";
-  nodeId.value = nodes.value[0]?.id ?? "";
-  family.value = resource.value?.roa4Table ? "ipv4" : "ipv6";
-  dialog.value?.showModal();
-  void refresh();
-  load();
+  show(() => {
+    id.value = event.detail.id;
+    search.value = "";
+    nodeId.value = nodes.value[0]?.id ?? "";
+    family.value = resource.value?.roa4Table ? "ipv4" : "ipv6";
+  });
 }
 
 onMounted(() => window.addEventListener("birdbox:rpki-runtime-open", open));

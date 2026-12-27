@@ -142,7 +142,7 @@ test("双栈示例的 Cost 变更按节点分段展示，恢复原值无需下�
   const check = page.getByRole("button", { name: "预检配置", exact: true });
   const preview = page.getByRole("dialog", { name: "OSPF 配置预览" });
   await cost.fill("35");
-  await check.click();
+  await check.press("Enter");
   await expect(preview).toContainText("检查 3 台 · 更新 2 台");
   await expect(preview.getByRole("button", { name: /^Core Router A/ })).toContainText("不更新");
   await expect(preview.getByRole("button", { name: /^Core Router B/ })).toContainText("+2 / −2");
@@ -158,6 +158,8 @@ test("双栈示例的 Cost 变更按节点分段展示，恢复原值无需下�
   await expect(plan.locator(".ospf-apply-row")).toHaveCount(2);
   await expect(plan).not.toContainText("Core Router A");
   await plan.getByRole("button", { name: "取消" }).click();
+  await expect(plan).toBeHidden();
+  await expect(check).toBeFocused();
   await cost.fill("25");
   await check.click();
   await expect(preview).toContainText("检查 3 台 · 更新 0 台");
