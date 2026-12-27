@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { closeDialog, showDialog } from "../shared/dialog-motion";
 import { computed, onBeforeUnmount, onMounted, ref, shallowReactive, watch } from "vue";
 import type { DashboardRuntimeResponse, NodeRuntime } from "@birdbox/contracts/api";
 import type { BgpSession } from "@birdbox/contracts/inventory";
@@ -69,24 +70,31 @@ function refresh() {
     });
   }
 }
+function close() {
+  controller?.abort();
+  closeDialog(dialog.value, () => emit("close"));
+}
 function locate() {
   const item = session.value;
   if (!item) return;
-  if (internal.value && domain.value && pair.value) emit("ibgp", {
-    nodeId: item.nodeId, sessionId: item.id, domainId: domain.value.id, adjacencyId: pair.value.id,
-  });
-  else if (!internal.value) emit("session", item.nodeId, item.peerId);
+  controller?.abort();
+  if (internal.value && domain.value && pair.value) {
+    const target = { nodeId: item.nodeId, sessionId: item.id, domainId: domain.value.id, adjacencyId: pair.value.id };
+    closeDialog(dialog.value, () => emit("ibgp", target));
+  } else if (!internal.value) {
+    closeDialog(dialog.value, () => emit("session", item.nodeId, item.peerId));
+  }
 }
 watch([selected, () => dashboard.value?.inventoryRevision], refresh, { immediate: true });
-onMounted(() => dialog.value?.showModal());
+onMounted(() => showDialog(dialog.value));
 onBeforeUnmount(() => controller?.abort());
 </script>
 
 <template>
   <dialog ref="dialog" class="editor-dialog form-dialog health-inspection" aria-labelledby="healthInspectionTitle"
-    @close="emit('close')">
+    @cancel.prevent="close">
     <FormHeader title-id="healthInspectionTitle" icon="network" :title="!selected ? '异常分布' : internal ? 'iBGP 双端状态' : 'eBGP 会话状态'"
-      @close="dialog?.close()">
+      @close="close">
       {{ source?.name || nodeId }} · 只读核对，保留当前草稿
     </FormHeader>
     <div class="form-body">

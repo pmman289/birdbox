@@ -2,7 +2,7 @@
 
 Birdbox 是面向 **BIRD 2** 的多节点路由控制台。网络管理员可以在一个地方查看会话和路由，编辑 eBGP、iBGP、OSPF 和共享策略，核对每台节点的配置差异，再决定是否下发。
 
-**当前源码为 `0.40.0-alpha.1`。** 内置 MySQL 改用共享 Unix Socket。从尚未使用共享 Socket 的旧版升级时，必须同步更新 Compose 文件和数据库容器挂载。要使用这个工作树，请按下文构建本地镜像。Compose 基础文件的 `pmman/birdbox:latest` 独立于当前源码。已有数据的环境先看[升级与回退](#升级与回退)。
+**当前源码为 `0.40.0-alpha.2`。** 内置 MySQL 改用共享 Unix Socket。从尚未使用共享 Socket 的旧版升级时，必须同步更新 Compose 文件和数据库容器挂载。要使用这个工作树，请按下文构建本地镜像。Compose 基础文件的 `pmman/birdbox:latest` 独立于当前源码。已有数据的环境先看[升级与回退](#升级与回退)。
 
 ![eBGP 工作区中的节点、Peer、会话配置和实时详情](docs/images/ebgp-overview.png)
 
@@ -39,7 +39,7 @@ Birdbox 是面向 **BIRD 2** 的多节点路由控制台。网络管理员可以
 
    ```dotenv
    COMPOSE_FILE=docker-compose.yml:compose.build.yml
-   BIRDBOX_LOCAL_TAG=0.40.0-alpha.1-local1
+   BIRDBOX_LOCAL_TAG=0.40.0-alpha.2-local1
    BIRDBOX_BIND_ADDRESS=127.0.0.1
    BIRDBOX_PORT=3000
    ```

@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { closeDialog, showDialog } from "../shared/dialog-motion";
 import ConfigDiff from "../shared/ConfigDiff.vue";
 import FormHeader from "../shared/FormHeader.vue";
 import { useTableCatalog } from "./table-catalog";
@@ -166,7 +167,7 @@ function open(resource: StaticProtocol | null): void {
   if (form.value) clearFormValidation(form.value);
   savedSignature = signature.value;
   dialog.value?.querySelectorAll("details[open]").forEach(item => item.removeAttribute("open"));
-  if (!dialog.value?.open) dialog.value?.showModal();
+  showDialog(dialog.value);
   void loadTables();
   dialog.value?.scrollTo({ top: 0 });
   void nextTick(() => { dialog.value?.querySelector(".static-content")?.scrollTo({ top: 0 }); document.querySelector<HTMLInputElement>("#staticLabel")?.focus({ preventScroll: true }); });
@@ -175,7 +176,8 @@ function open(resource: StaticProtocol | null): void {
 function close(): void {
   if (pending.value) return;
   if (signature.value !== savedSignature && !window.confirm("放弃尚未保存的 Static 修改？")) return;
-  clearTables(); invalidatePreview(); dialog.value?.close();
+  previewController?.abort();
+  closeDialog(dialog.value, () => { clearTables(); invalidatePreview(); });
 }
 
 function payload(): StaticMutationRequest {
@@ -254,7 +256,7 @@ async function save(): Promise<void> {
     const peerId = dashboard.value?.node?.id === draft.nodeId ? dashboard.value.selectedPeer?.id ?? null : null;
     try { await loadDashboard(draft.nodeId, peerId); } catch { dispatchToast("Static 已应用，请刷新资源列表", "error"); }
     window.dispatchEvent(new CustomEvent("birdbox:resource-tab-select", { detail: { target: "statics" } }));
-    clearTables(); dialog.value?.close();
+    closeDialog(dialog.value, clearTables);
     dispatchToast(`Static 已${id ? "更新" : "添加"}，${deploymentSummary(result.deployment)}`, "success");
   } catch (error) {
     invalidatePreview();
@@ -276,7 +278,7 @@ async function remove(): Promise<void> {
     const result = await api<ResourceDeleteResponse>(`/api/statics/${encodeURIComponent(resource.id)}`, { method: "DELETE", body: JSON.stringify({ inventoryRevision: revision.value }) });
     try { await loadDashboard(resource.nodeId, dashboard.value?.node?.id === resource.nodeId ? dashboard.value.selectedPeer?.id ?? null : null); } catch { dispatchToast("Static 已删除，请刷新资源列表", "error"); }
     window.dispatchEvent(new CustomEvent("birdbox:resource-tab-select", { detail: { target: "statics" } }));
-    clearTables(); dialog.value?.close();
+    closeDialog(dialog.value, clearTables);
     dispatchToast(`Static 已删除，${deploymentSummary(result.deployment)}`, "success");
   } catch (error) {
     review.recordConflict(error);

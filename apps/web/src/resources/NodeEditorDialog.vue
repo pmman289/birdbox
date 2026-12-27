@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { closeDialog, isDialogActive, showDialog } from "../shared/dialog-motion";
 import UiIcon from "../shared/UiIcon.vue";
 import FormHeader from "../shared/FormHeader.vue";
 import RetirementHandoff from "../audit/RetirementHandoff.vue";
@@ -113,7 +114,7 @@ const legacy = computed(() => draft.deploymentMode === "legacy");
 const canReinstall = computed(() => !legacy.value && (isAgent.value || (isSsh.value && draft.sshIdentity === "managed")));
 const opened = ref(false);
 let reviewedPost: string | null = null;
-usePostReadback((path, committed) => opened.value && reviewedPost === path && (path !== "/api/nodes" || !committed));
+usePostReadback((path, committed) => isDialogActive(dialog.value) && reviewedPost === path && (path !== "/api/nodes" || !committed));
 const confirmedAgent = computed(() => {
   const target = agentReview.value;
   const current = dashboard.value;
@@ -272,7 +273,7 @@ function applySystemPreset(preset: NodeSystemPreset): void {
 function open(node: ManagedNode | null): void {
   resetDraft(node);
   opened.value = true;
-  if (!dialog.value?.open) dialog.value?.showModal();
+  showDialog(dialog.value);
   void nextTick(() => {
     if (pathSettings.value) {
       const hasSpace = window.matchMedia("(min-width: 641px) and (min-height: 760px)").matches;
@@ -284,15 +285,16 @@ function open(node: ManagedNode | null): void {
 }
 
 function closeEditor(): void {
-  opened.value = false;
-  reviewRules(null);
-  agentReview.value = null;
-  unconfirmedRemoval.value = false;
-  conflict.value = null;
-  resetAgentView();
-  setup.value = null;
-  clearVerification();
-  dialog.value?.close();
+  closeDialog(dialog.value, () => {
+    opened.value = false;
+    reviewRules(null);
+    agentReview.value = null;
+    unconfirmedRemoval.value = false;
+    conflict.value = null;
+    resetAgentView();
+    setup.value = null;
+    clearVerification();
+  });
 }
 
 function close(): void {
@@ -528,7 +530,7 @@ function reviewAgentResult(target: AgentTarget, cleanupPending = false): Promise
 
 async function verifyAgent(): Promise<void> {
   const attempt = agentReview.value;
-  if (!attempt || !opened.value) return;
+  if (!attempt || !isDialogActive(dialog.value)) return;
   const generation = loadGeneration.value;
   const current = dashboard.value;
   pending.value = true;
@@ -536,7 +538,7 @@ async function verifyAgent(): Promise<void> {
   reviewStatus.value = "正在读取最新库存…";
   try {
     const snapshot = await readDashboardSnapshot(current?.node?.id ?? null, current?.selectedPeer?.id ?? null);
-    if (agentReview.value !== attempt || !opened.value) return;
+    if (agentReview.value !== attempt || !isDialogActive(dialog.value)) return;
     const state = checkAgentTarget(attempt, snapshot);
     if (state === "confirmed" && adoptDashboardSnapshot(snapshot, generation)) {
       if (attempt.operation === "promote") {
@@ -621,7 +623,7 @@ function showCleanup(node: ManagedNode, status: CleanupStatus, requestId?: strin
   cleanupNode.value = node;
   cleanupStatus.value = status;
   cleanupRules.value = ruleSummary.value;
-  cleanupDialog.value?.showModal();
+  showDialog(cleanupDialog.value);
 }
 
 function nodeTarget(node: ManagedNode): string {
@@ -860,8 +862,8 @@ onBeforeUnmount(() => {
     </form>
   </dialog>
 
-  <dialog id="nodeCleanupDialog" ref="cleanupDialog" aria-labelledby="nodeCleanupDialogTitle">
-    <form method="dialog">
+  <dialog id="nodeCleanupDialog" ref="cleanupDialog" aria-labelledby="nodeCleanupDialogTitle" @cancel.prevent="closeDialog(cleanupDialog)">
+    <form method="dialog" @submit.prevent="closeDialog(cleanupDialog)">
       <div class="dialog-head"><span class="dialog-icon managed">!</span><div>
         <p class="eyebrow">{{ cleanupStatus === "pending" ? "控制器正在重试收尾" : "需要人工清理" }}</p>
         <h2 id="nodeCleanupDialogTitle">{{ cleanupStatus === "pending" ? "删除已提交，远端清理待核对" : cleanupStatus === "manual" ? "节点已强制删除" : "节点已删除，仍需人工清理" }}</h2>

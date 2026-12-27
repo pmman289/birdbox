@@ -11,6 +11,13 @@ test("登录与链路动效正常播放，工作区样式加载失败后可重�
       started.add(event.animationName);
       document.documentElement.dataset.played = [...started].join(" ");
     });
+    document.addEventListener("transitionrun", event => {
+      const dialog = event.target;
+      if (event.propertyName === "opacity" && dialog instanceof HTMLDialogElement &&
+          dialog.open && dialog.hasAttribute("data-closing")) {
+        document.documentElement.dataset.exiting = dialog.getAttribute("aria-labelledby") ?? "";
+      }
+    });
   });
   const styles: string[] = [];
   page.on("request", request => {
@@ -31,7 +38,11 @@ test("登录与链路动效正常播放，工作区样式加载失败后可重�
   await expect(html).toHaveAttribute("data-played", /signal/);
   await page.getByRole("button", { name: "Peer 拓扑", exact: true }).click();
   await expect(html).toHaveAttribute("data-played", /map-item/);
+  const topology = page.locator("dialog.peer-topology");
+  await expect(topology).toHaveCSS("opacity", "1");
   await page.keyboard.press("Escape");
+  await expect(html).toHaveAttribute("data-exiting", "peerMapTitle");
+  await expect(topology).toBeHidden();
   await page.emulateMedia({ reducedMotion: "reduce" });
   await expect.poll(() => wire.evaluate(link => getComputedStyle(link, "::before").animationName)).toBe("none");
   await expect(page.locator(".ebgp-detail-head")).toContainText("Established");

@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { closeDialog, isDialogActive, showDialog } from "../shared/dialog-motion";
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, useTemplateRef, watch } from "vue";
 import type {
   SourcePolicyManualPlan, SourcePolicyTask, SourcePolicyTaskDetail, SourcePolicyTaskList, SourcePolicyTaskReceipt,
@@ -53,7 +54,7 @@ async function readVerified(task: SourcePolicyTask, revision: number, signal?: A
   assertTaskCurrent(await getList(signal), task, revision);
   return data;
 }
-const { data: detail, refresh: loadDetail, reset: clearDetail, error: detailError, loading: checking } = useLatestRead(signal => {
+const { data: detail, refresh: loadDetail, cancel: cancelDetail, reset: clearDetail, error: detailError, loading: checking } = useLatestRead(signal => {
   if (!selected.value || !list.value) throw new Error("请重新选择任务。");
   return readVerified(selected.value, list.value.inventoryRevision, signal);
 });
@@ -76,23 +77,21 @@ function open(resourceId?: string) {
   search.value = "";
   limit.value = 30;
   selectedResource.value = resourceId ?? "";
-  if (!dialog.value?.open) dialog.value?.showModal();
+  showDialog(dialog.value);
   void refresh();
 }
 function close() {
   if (saving.value) return;
-  back();
-  dialog.value?.close();
+  cancelDetail();
+  closeDialog(dialog.value, back);
 }
 async function inspect(task: SourcePolicyTask) {
   if (saving.value || loading.value) return;
   back();
   selected.value = task;
   await loadDetail();
-  if (selected.value === task) {
-    await nextTick();
-    heading.value?.focus();
-  }
+  await nextTick();
+  if (selected.value === task && isDialogActive(dialog.value)) heading.value?.focus();
 }
 async function copyPlan(plan: SourcePolicyManualPlan, field: PlanField) {
   const current = detail.value;
@@ -100,7 +99,7 @@ async function copyPlan(plan: SourcePolicyManualPlan, field: PlanField) {
   copying.value = true;
   try {
     const verified = await readVerified(current.task, current.inventoryRevision);
-    if (current !== detail.value || !dialog.value?.open) return;
+    if (current !== detail.value || !isDialogActive(dialog.value)) return;
     const text = verified.plan?.[field];
     if (!text || text !== plan[field]) throw new Error("计划已变化，请刷新任务后重新核对。");
     try {
@@ -110,7 +109,7 @@ async function copyPlan(plan: SourcePolicyManualPlan, field: PlanField) {
       dispatchToast("浏览器未允许访问剪切板，请手动选择脚本复制。", "error");
     }
   } catch (error) {
-    if (current !== detail.value) return;
+    if (current !== detail.value || !isDialogActive(dialog.value)) return;
     clearDetail();
     problem.value = error instanceof Error ? error.message : "无法重新确认该任务，请刷新后重试。";
   } finally { copying.value = false; }
@@ -146,7 +145,7 @@ function hideScripts() {
 }
 watch(() => [props.active, props.inventoryRevision] as const, ([active]) => {
   if (saving.value) return;
-  if (active || dialog.value?.open) void refresh();
+  if (active || isDialogActive(dialog.value)) void refresh();
   else { back(); clearTasks(); }
 }, { immediate: true });
 onMounted(() => document.addEventListener("visibilitychange", hideScripts));

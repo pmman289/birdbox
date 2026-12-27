@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { closeDialog, showDialog, waitForDialogExit } from "../shared/dialog-motion";
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef } from "vue";
 import { useDashboardStore } from "../dashboard/dashboard-store";
 import { diagnosisTarget } from "../shared/route-evidence";
@@ -17,12 +18,15 @@ const address = computed(() => diagnosisTarget(query.value));
 const visible = computed(() => matches.value.slice(0, 60));
 
 async function open() {
-  if (document.querySelector("dialog[open]")) return;
+  // Esc followed immediately by Ctrl+K still belongs to the same interaction.
+  const closing = document.querySelectorAll<HTMLDialogElement>("dialog[data-closing]");
+  if (closing.length) await Promise.all(Array.from(closing, waitForDialogExit));
+  if (!dialog.value || document.querySelector("dialog[open]")) return;
   items.value = jumpItems(dashboard.value?.inventory);
   query.value = "";
   selected.value = 0;
   await nextTick();
-  dialog.value?.showModal();
+  showDialog(dialog.value);
   input.value?.focus();
 }
 
@@ -34,8 +38,7 @@ function navigate(item?: JumpItem) {
 }
 
 function go(target: Destination) {
-  dialog.value?.close();
-  emit("navigate", target);
+  closeDialog(dialog.value, () => emit("navigate", target));
 }
 
 function highlight(index: number) {
@@ -58,28 +61,29 @@ function handleKey(event: KeyboardEvent) {
 function handleShortcut(event: KeyboardEvent) {
   if (event.isComposing || event.defaultPrevented || event.altKey || event.shiftKey
     || !(event.ctrlKey || event.metaKey) || event.key.toLowerCase() !== "k") return;
-  if (!dialog.value?.open && document.querySelector("dialog[open]")) return;
+  const active = document.querySelector("dialog[open]:not([data-closing])");
+  if (active && active !== dialog.value) return;
   event.preventDefault();
   if (event.repeat) return;
-  if (dialog.value?.open) dialog.value.close();
+  if (active) closeDialog(dialog.value);
   else void open();
 }
 
-onMounted(() => window.addEventListener("keydown", handleShortcut));
-onBeforeUnmount(() => window.removeEventListener("keydown", handleShortcut));
+onMounted(() => window.addEventListener("keydown", handleShortcut, true));
+onBeforeUnmount(() => window.removeEventListener("keydown", handleShortcut, true));
 defineExpose({ open });
 </script>
 
 <template>
   <dialog ref="dialog" class="quick-jump" aria-label="快速跳转"
-    @click.self="dialog?.close()" @close="items = []">
+    @cancel.prevent="closeDialog(dialog)" @click.self="closeDialog(dialog)" @close="!dialog?.open && (items = [])">
     <div class="jump-search">
       <UiIcon name="search" :size="21" />
       <input ref="input" v-model="query" autocomplete="off" autofocus placeholder="搜索工作区、资源名称、前缀、节点或 Peer"
         role="combobox" aria-label="搜索跳转目标" aria-autocomplete="list" aria-controls="jumpResults"
         :aria-expanded="true" :aria-activedescendant="visible.length ? 'jump-' + selected : undefined"
         @input="highlight(0)" @keydown="handleKey">
-      <button class="icon-button" type="button" aria-label="关闭快速跳转" @click="dialog?.close()"><UiIcon name="close" /></button>
+      <button class="icon-button" type="button" aria-label="关闭快速跳转" @click="closeDialog(dialog)"><UiIcon name="close" /></button>
     </div>
     <div id="jumpResults" role="listbox" aria-label="跳转目标" class="jump-results">
       <div v-for="(item, index) in visible" :id="'jump-' + index" :key="index" role="option"

@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { closeDialog, isDialogActive, showDialog } from "../shared/dialog-motion";
 import ConfigDiff from "../shared/ConfigDiff.vue";
 import FormHeader from "../shared/FormHeader.vue";
 import { useTableCatalog } from "./table-catalog";
@@ -118,19 +119,29 @@ function reset(resource: DirectProtocol | KernelProtocol | null) {
   baseline.value = signature.value;
 }
 function stopInterfaces() { interfaceRequestId++; interfaceController?.abort(); interfaceController = null; interfaceLoading.value = false; }
-function canDiscard() { return !pending.value && (!dialog.value?.open || !dirty.value || window.confirm(`放弃尚未保存的 ${title.value} 修改？`)); }
-function close() { if (!canDiscard()) return; contextGeneration++; contextLoading.value = false; invalidate(); stopInterfaces(); clearTables(); dialog.value?.close(); }
+function canDiscard() { return !pending.value && (!isDialogActive(dialog.value) || !dirty.value || window.confirm(`放弃尚未保存的 ${title.value} 修改？`)); }
+function close() {
+  if (!canDiscard()) return;
+  contextGeneration++;
+  controller?.abort();
+  stopInterfaces();
+  closeDialog(dialog.value, () => {
+    contextLoading.value = false;
+    invalidate();
+    clearTables();
+  });
+}
 async function open(nextKind: SystemProtocolKind, resource: DirectProtocol | KernelProtocol | null) {
   if (!canDiscard()) return;
   scopeNodes.value = null;
   invalidate(); stopInterfaces(); kind.value = nextKind; reset(resource);
   error.value = ""; recovery.clear(); revision.value = null; clearTables(); interfaceError.value = ""; interfaceOptions.value = []; interfaceSearch.value = ""; kernelNodeSearch.value = "";
   dialog.value?.querySelectorAll("details[open]").forEach(el => el.removeAttribute("open"));
-  if (!dialog.value?.open) dialog.value?.showModal();
+  showDialog(dialog.value);
   contextLoading.value = true; const request = ++contextGeneration;
   try {
     const result = await recovery.read();
-    if (request !== contextGeneration || !dialog.value?.open) return;
+    if (request !== contextGeneration || !isDialogActive(dialog.value)) return;
     revision.value = result.inventoryRevision;
     scopeNodes.value = result.scopeNodes;
     if (resource && !result.resource) { recovery.compare(result); error.value = "资源已被删除，请比较后决定是否用本地草稿重新创建"; return; }
@@ -216,7 +227,7 @@ async function save() {
     await api(editingId.value ? `/api/${kind.value}/${encodeURIComponent(editingId.value)}` : `/api/${kind.value}`, { method: editingId.value ? "PUT" : "POST", body: JSON.stringify({ ...body(), id: p.resource.id, mode: "apply", previewId: p.previewId, candidateHash: p.candidateHash, inventoryRevision: p.inventoryRevision }) });
     baseline.value = signature.value; invalidate(); stopInterfaces();
     try { await loadDashboard(dashboard.value?.node?.id ?? null, dashboard.value?.selectedPeer?.id ?? null); } catch { dispatchToast("操作已成功，请刷新列表", "error"); }
-    clearTables(); dialog.value?.close(); dispatchToast("协议资源已保存并应用", "success");
+    closeDialog(dialog.value, clearTables); dispatchToast("协议资源已保存并应用", "success");
   } catch (e) { showError(e, p.resource.id); invalidate(); }
   finally { pending.value = false; }
 }
@@ -228,14 +239,14 @@ async function remove() {
     await api(`/api/${kind.value}/${encodeURIComponent(editingId.value)}`, { method: "DELETE", body: JSON.stringify({ inventoryRevision: revision.value }) });
     baseline.value = signature.value; invalidate(); stopInterfaces();
     try { await loadDashboard(dashboard.value?.node?.id ?? null, dashboard.value?.selectedPeer?.id ?? null); } catch { dispatchToast("删除已成功，请刷新列表", "error"); }
-    clearTables(); dialog.value?.close(); dispatchToast("协议资源已删除", "success");
+    closeDialog(dialog.value, clearTables); dispatchToast("协议资源已删除", "success");
   } catch (e) { showError(e); } finally { pending.value = false; }
 }
 async function compareLatest() {
   const request = ++contextGeneration; contextLoading.value = true;
   try {
     const result = await recovery.read(undefined, revision.value);
-    if (request === contextGeneration && dialog.value?.open) recovery.compare(result);
+    if (request === contextGeneration && isDialogActive(dialog.value)) recovery.compare(result);
   }
   catch (e) { if (request === contextGeneration) showError(e); } finally { if (request === contextGeneration) contextLoading.value = false; }
 }
@@ -259,7 +270,7 @@ function edit(e: CustomEvent<{ kind: string; id: string }>) {
   const resource = (e.detail.kind === "directs" ? dashboard.value?.inventory.directProtocols : dashboard.value?.inventory.kernelProtocols)?.find(item => item.id === e.detail.id);
   if (resource) void open(e.detail.kind, resource);
 }
-function beforeUnload(e: BeforeUnloadEvent) { if (dialog.value?.open && dirty.value) { e.preventDefault(); e.returnValue = ""; } }
+function beforeUnload(e: BeforeUnloadEvent) { if (isDialogActive(dialog.value) && dirty.value) { e.preventDefault(); e.returnValue = ""; } }
 onMounted(() => { window.addEventListener("birdbox:resource-create", create); window.addEventListener("birdbox:resource-edit", edit); window.addEventListener("beforeunload", beforeUnload); });
 onBeforeUnmount(() => { contextGeneration++; invalidate(); stopInterfaces(); window.removeEventListener("birdbox:resource-create", create); window.removeEventListener("birdbox:resource-edit", edit); window.removeEventListener("beforeunload", beforeUnload); });
 </script>

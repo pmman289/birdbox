@@ -5,7 +5,7 @@ import { resourceAppliesToNode } from "@birdbox/contracts/resource-scope";
 import { useDashboardStore } from "../dashboard/dashboard-store";
 import RuntimeHeader from "./RuntimeHeader.vue";
 import RuntimeRoutes from "./RuntimeRoutes.vue";
-import { runtimeLabels, runtimePath, useRuntimeQuery, useRuntimeStatus } from "./use-runtime-read";
+import { runtimeLabels, runtimePath, useRuntimeDialog } from "./use-runtime-read";
 
 const { dashboard } = useDashboardStore();
 const dialog = ref<HTMLDialogElement>();
@@ -15,24 +15,19 @@ const side = ref<"primary" | "peer">("primary");
 const resource = computed(() => dashboard.value?.inventory.pipeProtocols?.find(p => p.id === id.value));
 const nodes = computed(() => dashboard.value?.inventory.nodes.filter(n => resource.value && resourceAppliesToNode(resource.value, n.id)) ?? []);
 const base = () => `/api/pipes/${encodeURIComponent(id.value)}`;
-const { data: runtime, loading, error, refresh, reset } = useRuntimeStatus<PipeRuntimeResponse>(base);
-const { data: routes, loading: routeLoading, error: routeError, load, target, reset: clearRoutes } =
-  useRuntimeQuery<PipeRoutesResponse>(dialog, () => runtimePath(base(), { nodeId: nodeId.value, side: side.value }));
+const { status, query, show, close } = useRuntimeDialog<PipeRuntimeResponse, PipeRoutesResponse>(
+  dialog, base, () => runtimePath(base(), { nodeId: nodeId.value, side: side.value }),
+);
+const { data: runtime, loading, error, refresh } = status;
+const { data: routes, loading: routeLoading, error: routeError, load, target } = query;
 
-function close() {
-  reset();
-  clearRoutes();
-  dialog.value?.close();
-}
 function open(event: WindowEventMap["birdbox:pipe-runtime-open"]) {
-  close();
-  id.value = event.detail.id;
-  nodeId.value = nodes.value[0]?.id ?? "";
-  side.value = "primary";
-  target.value = "";
-  dialog.value?.showModal();
-  void refresh();
-  load();
+  show(() => {
+    id.value = event.detail.id;
+    nodeId.value = nodes.value[0]?.id ?? "";
+    side.value = "primary";
+    target.value = "";
+  });
 }
 
 onMounted(() => window.addEventListener("birdbox:pipe-runtime-open", open));

@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { closeDialog, showDialog } from "../shared/dialog-motion";
 import { computed, onBeforeUnmount, onMounted, ref, useId } from "vue";
 import { useDashboardStore } from "../dashboard/dashboard-store";
 import FormHeader from "../shared/FormHeader.vue";
@@ -14,14 +15,20 @@ const stale = computed(() => props.revision != null && props.revision !== dashbo
 const locations = computed(() => props.target.locations ?? []);
 const choose = computed(() => locations.value.length > 1 && ["sessions", "ospf"].includes(props.target.kind));
 const back = computed(() => props.origin ? "返回 " + props.origin + " 的引用" : "返回资源列表");
-onMounted(() => dialog.value?.showModal());
+function backToList() {
+  closeDialog(dialog.value, () => emit("back"));
+}
+function edit(part?: UseLocation) {
+  closeDialog(dialog.value, () => emit("edit", part));
+}
+onMounted(() => showDialog(dialog.value));
 onBeforeUnmount(() => dialog.value?.close());
 </script>
 
 <template>
-  <dialog ref="dialog" class="resource-inspection" :aria-labelledby="title" @cancel.prevent="emit('back')">
+  <dialog ref="dialog" class="resource-inspection" :aria-labelledby="title" @cancel.prevent="backToList">
     <FormHeader :title-id="title" icon="inventory" :title="snapshot?.label ?? target.label ?? '资源不可用'"
-      close-label="关闭只读详情" @close="emit('back')">
+      close-label="关闭只读详情" @close="backToList">
       {{ snapshot?.category }} · 只读 · 库存版本 {{ dashboard?.inventoryRevision ?? '未知' }}
     </FormHeader>
     <div class="inspection-body">
@@ -36,7 +43,7 @@ onBeforeUnmount(() => dialog.value?.close());
               <small>{{ part.via.length ? '经 ' + part.via.join(' → ') : '直接引用' }}</small>
             </span>
             <button v-if="choose" type="button" class="secondary-button compact-command" :disabled="stale"
-              :aria-label="'进入编辑 · ' + locationText(part, snapshot.nodeNames)" @click="emit('edit', part)">进入编辑</button>
+              :aria-label="'进入编辑 · ' + locationText(part, snapshot.nodeNames)" @click="edit(part)">进入编辑</button>
           </div>
           <p v-if="!locations.length">{{ target.via?.length ? '经 ' + target.via.join(' → ') : '直接引用' }}</p>
         </section>
@@ -49,8 +56,8 @@ onBeforeUnmount(() => dialog.value?.close());
       </template>
     </div>
     <footer>
-      <button class="secondary-button" type="button" @click="emit('back')">{{ back }}</button>
-      <button v-if="snapshot && !choose" type="button" class="primary-button" :disabled="stale" @click="emit('edit', locations[0])">
+      <button class="secondary-button" type="button" @click="backToList">{{ back }}</button>
+      <button v-if="snapshot && !choose" type="button" class="primary-button" :disabled="stale" @click="edit(locations[0])">
         进入编辑
       </button>
     </footer>

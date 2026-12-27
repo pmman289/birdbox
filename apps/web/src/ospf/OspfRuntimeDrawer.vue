@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { closeDialog, showDialog } from "../shared/dialog-motion";
 import { ospfNeighborState } from "../../../../packages/contracts/src/ospf-neighbor.js";
 import { computed, nextTick, ref, watch } from "vue";
 
@@ -34,16 +35,16 @@ const columns = ["协议", "Router ID", "状态", "接口", "邻居地址", "Dea
 const protocolDetails = computed(() => ([{ label: "OSPFv2", data: props.protocols?.v2 }, { label: "OSPFv3", data: props.protocols?.v3 }]).filter(item => item.data));
 const protocolState = { up: "运行中", down: "未运行", start: "启动中", disabled: "已停用", not_configured: "协议未加载", unknown: "未知", error: "检查失败" };
 const title = () => props.kind === "neighbors" ? "OSPF 邻居详情" : props.kind === "routes" ? "OSPF 路由详情" : "OSPF Area 详情";
-function close(): void { emit("close"); }
+function close(): void { closeDialog(dialog.value, () => emit("close")); }
 watch(() => props.open, async (open) => {
   await nextTick();
-  if (open && dialog.value && !dialog.value.open) dialog.value.showModal();
-  if (!open && dialog.value?.open) dialog.value.close();
+  if (open) showDialog(dialog.value);
+  else closeDialog(dialog.value);
 });
 </script>
 
 <template>
-  <dialog ref="dialog" class="route-dialog ospf-runtime-dialog" aria-labelledby="ospfRuntimeDialogTitle" @cancel.prevent="close" @close="close">
+  <dialog ref="dialog" class="route-dialog ospf-runtime-dialog" aria-labelledby="ospfRuntimeDialogTitle" @cancel.prevent="close">
     <div class="route-dialog-shell">
       <header class="route-dialog-head">
         <div><p class="eyebrow">OSPF RUNTIME</p><h2 id="ospfRuntimeDialogTitle">{{ title() }}</h2><span>{{ nodeName }} · {{ routerId }}</span></div>
@@ -52,7 +53,7 @@ watch(() => props.open, async (open) => {
       <div v-if="protocolDetails.length" class="ospf-runtime-protocol-status" aria-label="OSPF 实际协议状态"><details v-for="protocol in protocolDetails" :key="protocol.label"><summary>{{ protocol.label }} 协议 · {{ protocolState[protocol.data!.state] }}</summary><p v-if="protocol.data?.error" class="field-error">{{ protocol.data.error }}</p><pre>{{ protocol.data?.raw || '没有可用协议详情' }}</pre></details></div>
       <div v-if="error" class="ospf-runtime-drawer-error" role="alert">
         <span>{{ error }}</span>
-        <button class="secondary-button compact-button" type="button" @click="dialog?.close(); emit('select-node')">跳转到节点配置</button>
+        <button class="secondary-button compact-button" type="button" @click="closeDialog(dialog, () => emit('select-node'))">跳转到节点配置</button>
       </div>
       <div v-if="kind === 'neighbors'" class="ospf-runtime-detail-body">
         <div v-if="neighbors.length === 0" class="route-dialog-state">{{ neighborDetailsUnavailable ? `运行状态显示 ${neighborCount} 个邻居，但当前实例未返回明细，请刷新服务后重试` : "当前没有邻居信息" }}</div>

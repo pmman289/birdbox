@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { closeDialog, showDialog } from "../shared/dialog-motion";
 import { computed, ref } from "vue";
 import type { NodeDiff } from "./preview-state";
 import ConfigDiff from "../shared/ConfigDiff.vue";
@@ -36,16 +37,16 @@ function open(id: string): void {
   const preferred = affected.find(entry => entry.id === id) ?? affected[0];
   current.value = failed?.id ?? preferred?.id ?? id;
   view.value = props.validated && !failed && preferred?.diff?.unified ? "diff" : "config";
-  dialog.value?.showModal();
+  showDialog(dialog.value);
 }
-function close(): void {
-  dialog.value?.close();
+function close(afterClose?: () => void): void {
+  closeDialog(dialog.value, afterClose);
 }
 defineExpose({ open, close });
 </script>
 
 <template>
-  <dialog ref="dialog" class="route-dialog ospf-preview-dialog" aria-labelledby="ospfPreviewDialogTitle" @cancel.prevent="close">
+  <dialog ref="dialog" class="route-dialog ospf-preview-dialog" aria-labelledby="ospfPreviewDialogTitle" @cancel.prevent="close()">
     <div class="route-dialog-shell">
       <header class="route-dialog-head">
         <div>
@@ -53,7 +54,7 @@ defineExpose({ open, close });
           <span v-if="validated">已通过服务端预检 · 检查 {{ entries.length }} 台 · 更新 {{ updating }} 台</span>
           <span v-else>{{ error ? "预检未通过" : "服务端生成草稿" }} · {{ entries.length }} 个节点</span>
         </div>
-        <button class="icon-button" type="button" title="关闭" aria-label="关闭 OSPF 配置预览" @click="close">×</button>
+        <button class="icon-button" type="button" title="关闭" aria-label="关闭 OSPF 配置预览" @click="close()">×</button>
       </header>
       <p v-if="error" role="alert" class="field-error">{{ error }}</p>
       <div class="preview-browser">
@@ -85,7 +86,7 @@ defineExpose({ open, close });
       <div v-if="validated" class="dialog-actions ospf-preview-actions">
         <span class="field-hint">{{ unchanged ? "与已生效配置一致，无需保存或下发。" : updating ? "仅更新配置发生变化的节点。" : "仅保存域信息，无需重载 BIRD。" }}</span>
         <button v-if="!unchanged" class="primary-button" type="button" @click="emit('apply')">{{ updating ? '查看应用计划' : '查看保存内容' }}</button>
-        <button v-else class="secondary-button" type="button" @click="close">完成</button>
+        <button v-else class="secondary-button" type="button" @click="close()">完成</button>
       </div>
     </div>
   </dialog>

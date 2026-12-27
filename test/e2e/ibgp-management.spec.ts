@@ -115,6 +115,11 @@ async function review(page: Page) {
   await expect(page.getByRole('dialog', { name: '保存前预检', exact: true })).toBeVisible();
   await expect(page.getByRole('button', { name: /^(确认应用|重新下发|仅保存域信息)/ })).toBeEnabled();
 }
+async function cancelReview(page: Page, label = '取消') {
+  const modal = page.getByRole('dialog', { name: '保存前预检', exact: true });
+  await modal.getByRole('button', { name: label, exact: true }).click();
+  await expect(modal).toBeHidden();
+}
 async function apply(page: Page) {
   await page.getByRole('button', { name: /^(确认应用|重新下发|仅保存域信息)/ }).click();
   await expect(page.getByRole('dialog', { name: '保存前预检', exact: true })).not.toBeVisible();
@@ -135,7 +140,7 @@ test('iBGP deployment failure and CAS keep draft, compare/rebase then reviewed r
 });
 test('iBGP rejects stale domain preview errors and guards workspace switch without losing draft', async ({ page }) => {
   const h = await fixture(page); h.holdError(); await protocol(page).fill('old_pending'); await page.getByRole('button', { name: /^保存域/ }).last().click(); await expect.poll(() => h.previews.at(-1)?.sessionUpdates?.[0]?.protocolName).toBe('old_pending');
-  await page.getByRole('button', { name: '取消预检', exact: true }).click(); page.once('dialog', d => d.accept()); await page.getByRole('button', { name: '新建域', exact: true }).click(); h.release(); await expect(page.locator('#ibgpName')).toHaveValue('新 iBGP 域'); await review(page); await expect(page.locator('.ibgp-workspace')).not.toContainText('旧域检查失败'); await page.getByRole('button', { name: '取消', exact: true }).click();
+  await cancelReview(page, '取消预检'); page.once('dialog', d => d.accept()); await page.getByRole('button', { name: '新建域', exact: true }).click(); h.release(); await expect(page.locator('#ibgpName')).toHaveValue('新 iBGP 域'); await review(page); await expect(page.locator('.ibgp-workspace')).not.toContainText('旧域检查失败'); await cancelReview(page);
   await page.locator('#ibgpName').fill('Keep New'); page.once('dialog', d => d.dismiss()); await page.locator('#resourceWorkspaceTab').click(); await expect(page.locator('#ibgpWorkspace')).toBeVisible(); await expect(page.locator('#ibgpName')).toHaveValue('Keep New'); expect(h.errors).toEqual([]);
 });
 test('iBGP reviewed diff and dual-end editors fit 375/390/430px', async ({ page }) => {
@@ -306,7 +311,7 @@ test('iBGP keeps edits and the original revision on return after another invento
   await page.getByRole('button', { name: '加载最新版本并对比' }).click();
   await page.getByRole('button', { name: '保留本地草稿并重新预检' }).click();
   await expect(page.getByRole('button', { name: /^确认应用/ })).toBeEnabled();
-  await page.getByRole('dialog', { name: '保存前预检' }).getByRole('button', { name: '取消', exact: true }).click();
+  await cancelReview(page);
   await expect(page.locator('.ibgp-node')).toHaveCount(3);
   await expect(protocol(page)).toHaveValue('keep_draft');
   expect(h.previews.at(-1).inventoryRevision).toBe(2);
@@ -333,7 +338,7 @@ test("iBGP 真实预检允许空域，只使用两个端点明确填写的 IGP �
     expect(response.status(), data.error).toBe(200);
     expect(data.valid).toBe(true);
     await expect(page.getByRole("button", { name: data.affectedNodeIds.length ? /^确认应用/ : /^仅保存域信息/ })).toBeEnabled();
-    await page.getByRole("dialog", { name: "保存前预检" }).getByRole("button", { name: "取消", exact: true }).click();
+    await cancelReview(page);
     return data;
   }
   await expect(page.locator(".ibgp-workspace .protocol-context-strip")).toContainText("0 个域成员");
@@ -536,7 +541,7 @@ test('iBGP 断开后只移除指定孤立成员，支持取消、恢复与重新
   await expect(restoreA).toHaveCount(0);
   await review(page);
   expect(h.previews.at(-1).sessionUpdates).toContainEqual(expect.objectContaining({ id: 'left', protocolName: 'keep_a_draft' }));
-  await page.getByRole('dialog', { name: '保存前预检' }).getByRole('button', { name: '取消', exact: true }).click();
+  await cancelReview(page);
   await removePair.click();
   await expect(removeA).toBeVisible();
   page.once('dialog', dialog => dialog.accept());
@@ -559,7 +564,7 @@ test('iBGP 断开后只移除指定孤立成员，支持取消、恢复与重新
 test('iBGP 同版本同目标的旧预检内容不允许提交', async ({ page }) => {
   const h = await fixture(page);
   await review(page);
-  await page.getByRole('dialog', { name: '保存前预检' }).getByRole('button', { name: '取消', exact: true }).click();
+  await cancelReview(page);
   h.replay();
   await protocol(page).fill('newer_draft');
   await page.getByRole('button', { name: /^保存域/ }).last().click();
@@ -652,7 +657,7 @@ test("iBGP 未修改表单与零节点范围时不重复保存，改名后仅保
   const modal = page.getByRole("dialog", { name: "保存前预检" });
   await page.getByRole("button", { name: /^保存域/ }).last().click();
   await expect(modal.getByRole("button", { name: "无变更" })).toBeDisabled();
-  await modal.getByRole("button", { name: "取消", exact: true }).click();
+  await cancelReview(page);
   expect(h.writes).toHaveLength(0);
   await page.locator("#ibgpName").fill("Updated Core");
   await review(page);

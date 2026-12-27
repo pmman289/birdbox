@@ -5,7 +5,7 @@ import { resourceAppliesToNode } from "@birdbox/contracts/resource-scope";
 import { useDashboardStore } from "../dashboard/dashboard-store";
 import RuntimeHeader from "./RuntimeHeader.vue";
 import RuntimeRoutes from "./RuntimeRoutes.vue";
-import { runtimeLabels, runtimePath, useRuntimeQuery, useRuntimeStatus } from "./use-runtime-read";
+import { runtimeLabels, runtimePath, useRuntimeDialog } from "./use-runtime-read";
 
 const { dashboard } = useDashboardStore();
 const dialog = ref<HTMLDialogElement>();
@@ -16,9 +16,11 @@ const view = ref<"kernel" | "bird">("kernel");
 const resource = computed(() => dashboard.value?.inventory.sourcePolicies?.find(item => item.id === id.value));
 const nodes = computed(() => dashboard.value?.inventory.nodes.filter(node => resource.value && resourceAppliesToNode(resource.value, node.id)) ?? []);
 const base = () => `/api/source-policies/${encodeURIComponent(id.value)}`;
-const { data: runtime, loading, error, refresh, reset } = useRuntimeStatus<SourcePolicyRuntimeResponse>(base, 40_000);
-const { data: routes, loading: routeLoading, error: routeError, load, target, reset: clearRoutes } =
-  useRuntimeQuery(dialog, () => view.value === "bird" ? runtimePath(base(), { nodeId: nodeId.value, groupId: groupId.value }) : null);
+const { status, query, show, close } = useRuntimeDialog<SourcePolicyRuntimeResponse>(
+  dialog, base, () => view.value === "bird" ? runtimePath(base(), { nodeId: nodeId.value, groupId: groupId.value }) : null, 40_000,
+);
+const { data: runtime, loading, error, refresh } = status;
+const { data: routes, loading: routeLoading, error: routeError, load, target } = query;
 
 const currentNode = computed(() => runtime.value?.nodes.find(node => node.nodeId === nodeId.value));
 const group = computed(() => currentNode.value?.groups.find(item => item.groupId === groupId.value));
@@ -32,20 +34,14 @@ const persistenceLabels = {
   error: "恢复快照异常", unknown: "未知",
 };
 
-function close() {
-  reset();
-  clearRoutes();
-  dialog.value?.close();
-}
 function open(event: WindowEventMap["birdbox:source-policy-runtime-open"]) {
-  close();
-  id.value = event.detail.id;
-  target.value = "";
-  view.value = "kernel";
-  nodeId.value = nodes.value[0]?.id ?? "";
-  groupId.value = resource.value?.groups[0]?.id ?? "";
-  dialog.value?.showModal();
-  void refresh();
+  show(() => {
+    id.value = event.detail.id;
+    target.value = "";
+    view.value = "kernel";
+    nodeId.value = nodes.value[0]?.id ?? "";
+    groupId.value = resource.value?.groups[0]?.id ?? "";
+  });
 }
 
 onMounted(() => window.addEventListener("birdbox:source-policy-runtime-open", open));

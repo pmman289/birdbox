@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { closeDialog, showDialog } from "../shared/dialog-motion";
 import { computed, ref, watch } from "vue";
 
 import type { ChangeEvent } from "@birdbox/contracts/api";
@@ -40,11 +41,11 @@ const configDisplay = computed(() => {
 function readConfig() {
   if (!selectedSessionConfig.value) return;
   expanded.value = true;
-  reader.value?.showModal();
+  showDialog(reader.value);
 }
 
 watch([contextKey, selectedSessionConfig], ([key, source], [previousKey]) => {
-  if (key !== previousKey || !source) reader.value?.close();
+  if (key !== previousKey || !source) closeDialog(reader.value);
 });
 
 async function copyConfig(): Promise<void> {
@@ -110,13 +111,13 @@ function eventTime(event: ChangeEvent) {
       </div>
     </div>
   </div>
-  <dialog ref="reader" class="config-reader" aria-labelledby="readerTitle" @close="expanded = false">
+  <dialog ref="reader" class="config-reader" aria-labelledby="readerTitle" @cancel.prevent="closeDialog(reader)" @close="expanded = false">
     <header>
       <div><h2 id="readerTitle">{{ isDraft ? "eBGP 草稿预览" : "当前 eBGP 配置" }}</h2>
         <small>{{ dashboard?.node?.name }} · {{ dashboard?.selectedPeer?.name }}</small>
       </div>
       <button type="button" class="secondary-button" @click="copyConfig"><UiIcon name="copy" :size="16" />复制配置</button>
-      <button type="button" class="icon-button" aria-label="关闭配置预览" @click="reader?.close()"><UiIcon name="close" /></button>
+      <button type="button" class="icon-button" aria-label="关闭配置预览" @click="closeDialog(reader)"><UiIcon name="close" /></button>
     </header>
     <div class="form-notice-slot"></div>
     <pre v-if="expanded && selectedSessionConfig" tabindex="0"><BirdCode :source="selectedSessionConfig" /></pre>

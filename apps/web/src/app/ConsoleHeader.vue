@@ -127,7 +127,7 @@ onBeforeUnmount(() => {
             <i aria-hidden="true"></i><span>{{ health.text }}</span><UiIcon name="down" :size="14" />
             <UiIcon v-if="health.status === 'warning' || health.status === 'error'" class="health-alert-icon" name="warning" :size="18" />
           </button>
-          <div v-show="expanded" id="globalStateTooltip" class="global-state-tooltip" role="region"
+          <div :inert="!expanded" id="globalStateTooltip" class="global-state-tooltip" role="region"
             aria-label="节点状态详情">
             <div class="state-title">
               <strong>节点状态详情</strong>

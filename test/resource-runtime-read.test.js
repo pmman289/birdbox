@@ -13,6 +13,22 @@ function fixture(t) {
   return { state, tasks, scope };
 }
 
+test("closing cancels reads immediately while preserving the last frame until reset", async t => {
+  const { state, tasks } = fixture(t);
+  const first = state.refresh();
+  tasks[0].resolve("visible");
+  await first;
+  const late = state.refresh();
+  state.cancel();
+  assert.equal(tasks[1].signal.aborted, true);
+  tasks[1].resolve("late");
+  await late;
+  assert.equal(state.data.value, "visible");
+  state.reset();
+  assert.equal(state.data.value, null);
+  assert.equal(state.loading.value, false);
+});
+
 test("inspector supersedes stale successes and failures, including transports ignoring abort", async t => {
   const { state, tasks } = fixture(t);
   const old = state.refresh();

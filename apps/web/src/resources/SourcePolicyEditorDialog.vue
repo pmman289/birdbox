@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { closeDialog, isDialogActive, showDialog } from "../shared/dialog-motion";
 import FormHeader from "../shared/FormHeader.vue";
 import DeploymentFailure from "../shared/DeploymentFailure.vue";
 import { deploymentFailure, type FailureDetails } from "../shared/deployment-failure";
@@ -93,7 +94,7 @@ async function loadContext(compare = false): Promise<void> {
   contextPending.value = true; previewError.value = "";
   try {
     const result = await recovery.read(undefined, inventoryRevision.value);
-    if (request !== editorGeneration || !dialog.value?.open) return;
+    if (request !== editorGeneration || !isDialogActive(dialog.value)) return;
     if (compare || JSON.stringify(result.resource) !== JSON.stringify(initialResource.value)) {
       invalidatePreview(); recovery.compare(result);
       previewError.value = "服务端配置已变化。请对比后采用最新配置，或保留草稿重新预检。";
@@ -191,7 +192,7 @@ async function readSavedPlan(copy?: { plan: SourcePolicyManualPlan; field: PlanF
   if (copy ? copy.plan !== confirmedPlan.value : !canReadPlan.value) return;
   if (previewPending.value || !id || !summary || summary.resourceId !== id) return;
   const request = ++previewGeneration;
-  const current = () => request === previewGeneration && dialog.value?.open && selectedPlan.value === summary;
+  const current = () => request === previewGeneration && isDialogActive(dialog.value) && selectedPlan.value === summary;
   confirmedPlans.value = new Map();
   const controller = new AbortController();
   previewController = controller;
@@ -317,7 +318,7 @@ function open(resource: SourcePolicyEgress | null): void {
   importText.value = "";
   importOpen.value = false;
   if (form.value) clearFormValidation(form.value);
-  if (!dialog.value?.open) dialog.value?.showModal();
+  showDialog(dialog.value);
   void nextTick(() => {
     const content = dialog.value?.querySelector<HTMLElement>(".source-policy-content"); if (content) content.scrollTop = 0;
     document.querySelector<HTMLInputElement>("#sourcePolicyLabel")?.focus({ preventScroll: true });
@@ -330,8 +331,9 @@ function close(): void {
   if (pending.value) return;
   if (dirty.value && !window.confirm("放弃尚未保存的源地址出口映射修改？")) return;
   editorGeneration++;
-  invalidatePreview();
-  dialog.value?.close();
+  previewController?.abort();
+  if (previewTimer !== null) window.clearTimeout(previewTimer);
+  closeDialog(dialog.value, invalidatePreview);
 }
 function openRuntime(): void {
   if (editingId.value && !pending.value) window.dispatchEvent(new CustomEvent("birdbox:source-policy-runtime-open", { detail: { id: editingId.value } }));
@@ -437,7 +439,7 @@ async function refreshPreview(preflight = false): Promise<void> {
   if (scopeError.value) { previewError.value = "请至少选择一个下发节点"; return; }
   invalidatePreview();
   const generation = previewGeneration;
-  if (!dialog.value?.open || deleted.value || !previewReady()) {
+  if (!isDialogActive(dialog.value) || deleted.value || !previewReady()) {
     plans.value = [];
     previewError.value = preflight ? "请填写映射名称、出口地址和至少一条源 CIDR。" : "";
     previewPhase.value = null;
@@ -496,7 +498,7 @@ async function refreshPreview(preflight = false): Promise<void> {
 
 watch(selectedPlanIndex, () => { confirmedPlans.value = new Map(); }, { flush: "sync" });
 watch(draft, () => {
-  if (!dialog.value?.open || deleted.value || pending.value) return;
+  if (!isDialogActive(dialog.value) || deleted.value || pending.value) return;
   invalidatePreview();
   plans.value = [];
   previewError.value = "";
@@ -596,14 +598,14 @@ function handleCreate(event: CustomEvent<{ kind: string }>): void {
 
 function handleEdit(event: CustomEvent<{ kind: string; id: string }>): void {
   if (event.detail.kind !== "sourcePolicies") return;
-  if (dialog.value?.open && editingId.value === event.detail.id) return;
+  if (isDialogActive(dialog.value) && editingId.value === event.detail.id) return;
   if (!canSwitch()) return;
   const resource = inventory.value?.sourcePolicies.find((item) => item.id === event.detail.id) ?? null;
   if (resource) open(resource);
 }
 
-function canSwitch(): boolean { return !pending.value && !(dialog.value?.open && dirty.value && !window.confirm("放弃尚未保存的源地址出口映射修改并切换资源？")); }
-function beforeUnload(event: BeforeUnloadEvent): void { if (dialog.value?.open && dirty.value) { event.preventDefault(); event.returnValue = ""; } }
+function canSwitch(): boolean { return !pending.value && !(isDialogActive(dialog.value) && dirty.value && !window.confirm("放弃尚未保存的源地址出口映射修改并切换资源？")); }
+function beforeUnload(event: BeforeUnloadEvent): void { if (isDialogActive(dialog.value) && dirty.value) { event.preventDefault(); event.returnValue = ""; } }
 onMounted(() => {
   window.addEventListener("beforeunload", beforeUnload);
   window.addEventListener("birdbox:resource-create", handleCreate);

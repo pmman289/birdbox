@@ -1,7 +1,91 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 
+import { closeDialog, isDialogActive, showDialog, waitForDialogExit } from "../apps/web/src/shared/dialog-motion.ts";
 import { createMutationWaitController, resetFormPending, setFormPending } from "../apps/web/src/shared/interaction-state.ts";
+import { motionPreference } from "../apps/web/src/shared/motion.ts";
+
+function dialogFixture(t) {
+  const media = { matches: false };
+  const doc = Object.assign(new EventTarget(), { hidden: false });
+  for (const [name, value] of Object.entries({ document: doc, window: { matchMedia: () => media } })) {
+    const original = globalThis[name];
+    globalThis[name] = value;
+    t.after(() => {
+      if (original === undefined) delete globalThis[name];
+      else globalThis[name] = original;
+    });
+  }
+  const fade = Promise.withResolvers();
+  const dialog = Object.assign(new EventTarget(), {
+    open: true, isConnected: true, dataset: {},
+    showModal() { this.open = true; },
+    close() { this.open = false; },
+    getAnimations: () => [{ transitionProperty: "opacity", finished: fade.promise }],
+  });
+  return { dialog, fade, doc, media };
+}
+
+test("dialog exit holds the modal and its contents, blocking repeated actions until the fade ends", async t => {
+  const { dialog, fade } = dialogFixture(t);
+  const cleanup = t.mock.fn(() => assert.equal(dialog.open, false));
+  closeDialog(dialog, cleanup);
+  closeDialog(dialog, cleanup);
+  assert.equal(dialog.open, true);
+  assert.equal(dialog.dataset.closing, "");
+  assert.equal(isDialogActive(dialog), false);
+  for (const type of ["cancel", "click", "keydown", "submit"]) {
+    assert.equal(dialog.dispatchEvent(new Event(type, { cancelable: true })), false);
+  }
+  assert.equal(cleanup.mock.callCount(), 0);
+  const exited = waitForDialogExit(dialog);
+  assert.ok(exited);
+  fade.resolve();
+  await exited;
+  assert.equal(waitForDialogExit(dialog), undefined);
+  assert.equal(cleanup.mock.callCount(), 1);
+  assert.equal("closing" in dialog.dataset, false);
+  assert.equal(dialog.dispatchEvent(new Event("click", { cancelable: true })), true);
+});
+
+test("reopening cancels the previous exit and its deferred cleanup", async t => {
+  const { dialog, fade } = dialogFixture(t);
+  const cleanup = t.mock.fn();
+  closeDialog(dialog, cleanup);
+  showDialog(dialog);
+  fade.resolve();
+  await fade.promise;
+  assert.equal(dialog.open, true);
+  assert.equal(isDialogActive(dialog), true);
+  assert.equal("closing" in dialog.dataset, false);
+  assert.equal(cleanup.mock.callCount(), 0);
+});
+
+test("a hidden tab or interrupted transition releases the modal exactly once", async t => {
+  const { dialog, doc, fade } = dialogFixture(t);
+  const cleanup = t.mock.fn();
+  closeDialog(dialog, cleanup);
+  doc.hidden = true;
+  doc.dispatchEvent(new Event("visibilitychange"));
+  assert.equal(dialog.open, false);
+  fade.reject(new Error("interrupted"));
+  await fade.promise.catch(() => {});
+  assert.equal(cleanup.mock.callCount(), 1);
+});
+
+test("system and app reduced motion and a missing transition close immediately", t => {
+  const { dialog, media } = dialogFixture(t);
+  t.after(() => { motionPreference.value = false; });
+  for (const [system, app] of [[true, false], [false, true], [false, false]]) {
+    media.matches = system;
+    motionPreference.value = app;
+    if (!system && !app) dialog.getAnimations = () => [];
+    showDialog(dialog);
+    closeDialog(dialog);
+    assert.equal(dialog.open, false);
+    assert.equal("closing" in dialog.dataset, false);
+  }
+});
 
 function fakeForm(inert = false) {
   const attributes = new Map(inert ? [["inert", ""]] : []);

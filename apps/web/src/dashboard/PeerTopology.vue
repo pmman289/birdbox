@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { closeDialog, showDialog } from "../shared/dialog-motion";
 import { computed, nextTick, ref, watch } from "vue";
 import type { ManagedNode } from "@birdbox/contracts/inventory";
 import UiIcon from "../shared/UiIcon.vue";
@@ -37,7 +38,7 @@ function open() {
   attentionOnly.value = false;
   page.value = Math.max(1, 1 + Math.floor(matches.value.findIndex(row => row.peer.id === props.selectedId) / perPage));
   void nextTick(() => {
-    dialog.value?.showModal();
+    showDialog(dialog.value);
     if (viewport.value) viewport.value.scrollTop = 0;
     viewport.value?.querySelector('[aria-current="true"]')?.scrollIntoView({ block: "nearest" });
   });
@@ -53,7 +54,7 @@ function move(event: KeyboardEvent, index: number) {
 }
 
 function close() {
-  dialog.value?.close();
+  closeDialog(dialog.value);
 }
 
 watch([search, attentionOnly], () => { page.value = 1; }, { flush: "sync" });
@@ -67,7 +68,7 @@ defineExpose({ open, close });
 </script>
 
 <template>
-  <dialog ref="dialog" class="peer-topology" aria-labelledby="peerMapTitle" @close="opened = false; highlight = ''">
+  <dialog ref="dialog" class="peer-topology" aria-labelledby="peerMapTitle" @cancel.prevent="close" @close="opened = false; highlight = ''">
     <header>
       <h2 id="peerMapTitle"><UiIcon name="topology" :size="21" />Peer 拓扑</h2>
       <button type="button" class="icon-button" aria-label="关闭 Peer 拓扑" @click="close"><UiIcon name="close" /></button>

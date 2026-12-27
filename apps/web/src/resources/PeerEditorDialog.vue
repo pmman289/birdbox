@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { closeDialog, showDialog } from "../shared/dialog-motion";
 import NullableNumberInput from "../shared/NullableNumberInput.vue";
 import FormHeader from "../shared/FormHeader.vue";
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, shallowRef } from "vue";
@@ -69,14 +70,13 @@ function open(peer: Peer | null): void {
   nodeId.value = selectedNodeId;
   Object.assign(draft, { name: peer?.name ?? "", address: peer?.address ?? "", asn: peer?.asn ?? null, port: peer?.port ?? 179 });
   if (form.value) clearFormValidation(form.value);
-  if (!dialog.value?.open) dialog.value?.showModal();
+  showDialog(dialog.value);
   void nextTick(() => document.querySelector<HTMLInputElement>("#peerEditorName")?.focus());
 }
 
 function close(): void {
   if (pending.value || approval.value) return;
-  conflict.value = null;
-  dialog.value?.close();
+  closeDialog(dialog.value, () => { conflict.value = null; });
 }
 
 function resolveConflict(useSaved: boolean): void {
@@ -90,7 +90,7 @@ function resolveConflict(useSaved: boolean): void {
 }
 
 async function refreshAfterWrite(message: string, peerId?: string): Promise<void> {
-  dialog.value?.close();
+  closeDialog(dialog.value);
   try {
     await loadDashboard(nodeId.value, peerId);
     dispatchToast(message, "success");
@@ -100,8 +100,7 @@ async function refreshAfterWrite(message: string, peerId?: string): Promise<void
 }
 
 function cancelApply(): void {
-  applyDialog.value?.close();
-  approval.value = null;
+  closeDialog(applyDialog.value, () => { approval.value = null; });
 }
 
 async function save(confirmed: boolean): Promise<void> {
@@ -130,7 +129,7 @@ async function save(confirmed: boolean): Promise<void> {
   } else if (impact) {
     approval.value = { impact, body };
     await nextTick();
-    if (approval.value) applyDialog.value?.showModal();
+    if (approval.value) showDialog(applyDialog.value);
     return;
   }
   pending.value = true;

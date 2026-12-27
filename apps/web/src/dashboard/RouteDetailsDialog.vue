@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { closeDialog, showDialog } from "../shared/dialog-motion";
 import { computed, onBeforeUnmount, onMounted, ref } from "vue";
 
 import type { AddressFamily } from "@birdbox/contracts/inventory";
@@ -27,7 +28,7 @@ const enabledFamilies = computed(() => peer.value ? familiesOf(peer.value) : [])
 const subtitle = computed(() => peer.value?.session
   ? `${dashboard.value?.node?.name ?? "节点"} · ${peer.value.session.protocolName} · ${peer.value.address}${dashboard.value?.simulated ? " · 模拟数据" : ""}`
   : "");
-const { data: result, loading: pending, error: errorMessage, refresh, reset } = useLatestRead(async signal => {
+const { data: result, loading: pending, error: errorMessage, refresh, cancel, reset } = useLatestRead(async signal => {
   const session = peer.value?.session;
   if (!session) throw new Error("会话已移除，请刷新节点。");
   const query = { session, family: family.value, direction: direction.value, page: page.value };
@@ -93,15 +94,17 @@ function open(event: CustomEvent<{ peerId: string }>): void {
   direction.value = "import";
   page.value = 1;
   searchTerm.value = "";
-  dialog.value?.showModal();
+  showDialog(dialog.value);
   load();
 }
 
 function close(): void {
-  reset();
-  cache.clear();
-  peerId.value = null;
-  dialog.value?.close();
+  cancel();
+  closeDialog(dialog.value, () => {
+    reset();
+    cache.clear();
+    peerId.value = null;
+  });
 }
 
 onMounted(() => window.addEventListener("birdbox:routes-open", open));

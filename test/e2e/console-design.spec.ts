@@ -86,9 +86,10 @@ test("减少动态效果支持键盘、浏览器持久化、跨页同步和系�
   const html = page.locator("html");
   const dialog = page.locator("#passwordDialog");
   const toggle = dialog.getByRole("switch", { name: /减少动态效果/ });
-  const backdrop = () => dialog.evaluate(node => getComputedStyle(node, "::backdrop").animationName);
+  const backdrop = () => dialog.evaluate(node => getComputedStyle(node, "::backdrop").transitionDuration);
   await expect.poll(duration).not.toBe("0s");
   await page.locator("#accountButton").click();
+  await expect.poll(backdrop).not.toBe("0s");
   await expect(dialog.locator("#currentPassword")).not.toBeFocused();
   await expect(dialog.locator(".appearance-pref")).toBeInViewport({ ratio: 1 });
   await page.screenshot({ path: info.outputPath("appearance.png"), animations: "disabled", scale: "css" });
@@ -96,7 +97,7 @@ test("减少动态效果支持键盘、浏览器持久化、跨页同步和系�
   await expect(toggle).toBeChecked();
   await expect(html).toHaveAttribute("data-motion", "reduce");
   await expect.poll(duration).toBe("0s");
-  expect(await backdrop()).toBe("none");
+  expect(await backdrop()).toBe("0s");
   await page.reload();
   await expect(html).toHaveAttribute("data-motion", "reduce");
   await page.locator("#accountButton").click();
@@ -112,7 +113,7 @@ test("减少动态效果支持键盘、浏览器持久化、跨页同步和系�
   }
   await page.emulateMedia({ reducedMotion: "reduce" });
   await expect.poll(duration).toBe("0s");
-  expect(await backdrop()).toBe("none");
+  expect(await backdrop()).toBe("0s");
   await page.keyboard.press("Escape");
   const before = await html.getAttribute("data-theme");
   await page.locator("#themeToggle").click();

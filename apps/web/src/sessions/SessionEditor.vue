@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { closeDialog, showDialog } from "../shared/dialog-motion";
 import { loadPolicyEditor } from "../app/workspace-loaders";
 import FormHeader from "../shared/FormHeader.vue";
 import ConfigDiff from "../shared/ConfigDiff.vue";
@@ -402,7 +403,7 @@ async function openApplyDialog(): Promise<void> {
     // one explicit check of the current candidate, with visible errors.
     if (joinedBackgroundCheck && key === contextKey.value && signature === currentPayloadSignature() && !currentPreview.value?.valid && !hasConflict.value) await preview(false);
   }
-  if (props.active && key === contextKey.value && signature === currentPayloadSignature() && currentPreview.value?.valid && !hasConflict.value) applyDialog.value?.showModal();
+  if (props.active && key === contextKey.value && signature === currentPayloadSignature() && currentPreview.value?.valid && !hasConflict.value) showDialog(applyDialog.value);
 }
 
 function reloadSavedSession(): void {
@@ -412,7 +413,7 @@ function reloadSavedSession(): void {
 }
 
 function closeApplyDialog(): void {
-  if (!applyPending.value) applyDialog.value?.close();
+  if (!applyPending.value) closeDialog(applyDialog.value);
 }
 
 async function applySession(): Promise<void> {
@@ -421,7 +422,7 @@ async function applySession(): Promise<void> {
   if (!reviewed?.valid) { closeApplyDialog(); await preview(false); return; }
   if (!node.value || !peer.value) return;
   previewController.value?.abort();
-  applyDialog.value?.close();
+  closeDialog(applyDialog.value);
   applyPending.value = true;
   clearError();
   const nodeId = node.value.id;
@@ -649,7 +650,7 @@ watch(hasConflict, blocked => {
   lastPreviewFailureSignature.value = null;
   previewController.value?.abort();
   setPreviewConfig(null);
-  applyDialog.value?.close();
+  closeDialog(applyDialog.value);
 });
 
 // A newly selected Peer starts with an already initialized draft signature. Force
@@ -671,7 +672,7 @@ watch([contextKey, () => props.active], ([key], [previousKey]) => {
   previewController.value?.abort();
   previewController.value = null; previewPending.value = false;
   previewTask = null;
-  autoPreviewQueued = false; clearError(); applyDialog.value?.close();
+  autoPreviewQueued = false; clearError(); closeDialog(applyDialog.value);
   void loadEditorContext();
 }, { immediate: true });
 

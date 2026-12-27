@@ -6,7 +6,7 @@ import { resourceAppliesToNode } from "@birdbox/contracts/resource-scope";
 import { useDashboardStore } from "../dashboard/dashboard-store";
 import RuntimeHeader from "./RuntimeHeader.vue";
 import RuntimeRoutes from "./RuntimeRoutes.vue";
-import { runtimeLabels, runtimePath, useRuntimeQuery, useRuntimeStatus } from "./use-runtime-read";
+import { runtimeLabels, runtimePath, useRuntimeDialog } from "./use-runtime-read";
 
 const { dashboard } = useDashboardStore();
 const dialog = ref<HTMLDialogElement>();
@@ -21,26 +21,21 @@ const resource = computed(() => (kind.value === "directs" ? dashboard.value?.inv
 const nodes = computed(() => dashboard.value?.inventory.nodes.filter(node =>
   resource.value && ("nodeId" in resource.value ? resource.value.nodeId === node.id : resourceAppliesToNode(resource.value, node.id))) ?? []);
 const base = () => `/api/${kind.value}/${encodeURIComponent(id.value)}`;
-const { data: runtime, loading, error, refresh, reset } = useRuntimeStatus<SystemProtocolRuntimeResponse>(base);
-const { data: routes, loading: routeLoading, error: routeError, load, target, reset: clearRoutes } =
-  useRuntimeQuery(dialog, () => runtimePath(base(), { nodeId: nodeId.value, family: family.value, direction: direction.value }));
+const { status, query, show, close } = useRuntimeDialog<SystemProtocolRuntimeResponse>(
+  dialog, base, () => runtimePath(base(), { nodeId: nodeId.value, family: family.value, direction: direction.value }),
+);
+const { data: runtime, loading, error, refresh } = status;
+const { data: routes, loading: routeLoading, error: routeError, load, target } = query;
 
-function close() {
-  reset();
-  clearRoutes();
-  dialog.value?.close();
-}
 function open(event: WindowEventMap["birdbox:system-runtime-open"]) {
-  close();
-  kind.value = event.detail.kind;
-  id.value = event.detail.id;
-  target.value = "";
-  direction.value = kind.value === "kernels" ? "export" : "import";
-  nodeId.value = nodes.value[0]?.id ?? "";
-  family.value = resource.value?.ipv4 ? "ipv4" : "ipv6";
-  dialog.value?.showModal();
-  void refresh();
-  load();
+  show(() => {
+    kind.value = event.detail.kind;
+    id.value = event.detail.id;
+    target.value = "";
+    direction.value = kind.value === "kernels" ? "export" : "import";
+    nodeId.value = nodes.value[0]?.id ?? "";
+    family.value = resource.value?.ipv4 ? "ipv4" : "ipv6";
+  });
 }
 
 onMounted(() => window.addEventListener("birdbox:system-runtime-open", open));

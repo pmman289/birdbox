@@ -85,8 +85,10 @@ test('OSPF Area drawer displays actual per-version statistics separately from th
  const draft = drawer.locator('details').filter({ has: page.locator('summary', { hasText: '当前草稿 Area' }) });
  await expect(draft).not.toHaveAttribute('open', '');
  await drawer.getByRole('button', { name: '关闭 OSPF 运行详情' }).click();
+ await expect(drawer).toBeHidden();
  await page.getByRole('textbox', { name: 'OSPF 域名称' }).fill('Unsaved runtime draft'); await card.click();
  await expect(drawer).toContainText('Area 0.0.0.3'); await drawer.getByRole('button', { name: '关闭 OSPF 运行详情' }).click();
+ await expect(drawer).toBeHidden();
  await expect(page.getByRole('textbox', { name: 'OSPF 域名称' })).toHaveValue('Unsaved runtime draft');
  page.once('dialog', dialog => dialog.accept());
  await page.getByRole('button', { name: '新建域', exact: true }).click();

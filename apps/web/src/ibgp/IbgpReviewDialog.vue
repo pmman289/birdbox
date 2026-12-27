@@ -1,5 +1,6 @@
 <script setup lang="ts">
-import { computed, useTemplateRef } from "vue";
+import { closeDialog, showDialog } from "../shared/dialog-motion";
+import { computed, ref, useTemplateRef } from "vue";
 import type { IbgpDomainPreviewResponse } from "@birdbox/contracts/api";
 import type { Inventory } from "@birdbox/contracts/inventory";
 import FormHeader from "../shared/FormHeader.vue";
@@ -34,13 +35,20 @@ const pairs = computed(() => {
   });
 });
 
+// Cancelling a check clears the parent's pending state immediately.
+const cancelling = ref(false);
 function requestClose() {
-  if (!props.saving) emit("close");
+  if (props.saving) return;
+  cancelling.value = props.pending;
+  emit("close");
 }
 
 defineExpose({
-  open() { if (!dialog.value?.open) dialog.value?.showModal(); },
-  close() { if (dialog.value?.open) dialog.value.close(); },
+  open() {
+    cancelling.value = false;
+    showDialog(dialog.value);
+  },
+  close() { closeDialog(dialog.value, () => { cancelling.value = false; }); },
 });
 </script>
 
@@ -51,7 +59,7 @@ defineExpose({
     </FormHeader>
     <div class="form-body">
       <p v-if="error" class="form-error" role="alert">{{ error }}</p>
-      <p v-if="pending" class="ibgp-status-notice" role="status">正在检查实际受影响节点的候选配置…</p>
+      <p v-if="pending || cancelling" class="ibgp-status-notice" role="status">正在检查实际受影响节点的候选配置…</p>
       <template v-else-if="reviewed">
         <div class="ibgp-review-affected">
           <strong>受影响节点 {{ reviewed.affectedNodeIds.length }}</strong>
@@ -84,7 +92,7 @@ defineExpose({
       </template>
     </div>
     <div class="dialog-actions form-footer">
-      <button class="secondary-button" type="button" :disabled="saving" @click="requestClose">{{ pending ? '取消预检' : '取消' }}</button>
+      <button class="secondary-button" type="button" :disabled="saving" @click="requestClose">{{ pending || cancelling ? '取消预检' : '取消' }}</button>
       <button class="primary-button" type="button"
         :disabled="saving || pending || !reviewed?.valid || conflict || intent === 'unchanged'" @click="emit('apply')">
         {{ saving ? '正在保存' : intent === 'unchanged' ? '无变更' : intent === 'metadata' ? '仅保存域信息'

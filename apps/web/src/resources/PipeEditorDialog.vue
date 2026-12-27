@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { closeDialog, isDialogActive, showDialog } from "../shared/dialog-motion";
 import ConfigDiff from "../shared/ConfigDiff.vue";
 import FormHeader from "../shared/FormHeader.vue";
 import { useTableCatalog } from "./table-catalog";
@@ -53,7 +54,8 @@ watch(signature, invalidate, { flush: "sync" });
 function close() {
   if (pending.value) return;
   if (signature.value !== savedSignature && !window.confirm("放弃尚未保存的 Pipe 修改？")) return;
-  clearTables(); invalidate(); dialog.value?.close();
+  controller?.abort();
+  closeDialog(dialog.value, () => { clearTables(); invalidate(); });
 }
 async function open(resource?: PipeProtocol) {
   if (pending.value) return;
@@ -64,9 +66,9 @@ async function open(resource?: PipeProtocol) {
   scopeAll.value = resource?.nodeIds === null;
   savedSignature = signature.value; error.value = ""; clearTables(); nodeSearch.value = "";
   dialog.value?.querySelectorAll("details[open]").forEach(element => element.removeAttribute("open"));
-  dialog.value?.showModal();
+  showDialog(dialog.value);
   await nextTick(); dialog.value?.querySelector(".pipe-content")?.scrollTo({ top: 0 });
-  if (dialog.value?.open) void loadTables();
+  if (isDialogActive(dialog.value)) void loadTables();
 }
 function changeFamily() { if (["master4", "master6"].includes(draft.table.name)) draft.table.name = draft.family === "ipv4" ? "master4" : "master6"; }
 function validate() {
@@ -121,7 +123,7 @@ async function mutate(remove = false) {
     await api(editingId.value ? `/api/pipes/${encodeURIComponent(editingId.value)}` : "/api/pipes", {
       method: remove ? "DELETE" : editingId.value ? "PUT" : "POST", body: JSON.stringify(payload),
     });
-    savedSignature = signature.value; clearTables(); dialog.value?.close();
+    savedSignature = signature.value; closeDialog(dialog.value, clearTables);
     dispatchToast(remove ? "Pipe 已删除并应用" : onlyInfo ? "Pipe 信息已保存，节点无需更新" : "Pipe 已保存并应用", "success");
     try { await loadDashboard(dashboard.value?.node?.id ?? null, dashboard.value?.selectedPeer?.id ?? null); }
     catch { dispatchToast("操作已成功，请刷新资源列表", "error"); }

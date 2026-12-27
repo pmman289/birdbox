@@ -1,12 +1,36 @@
 import { ref, watch, type Ref } from "vue";
 import type { StaticRoutesResponse } from "@birdbox/contracts/api";
 import { api } from "../shared/api-client";
+import { closeDialog, isDialogActive, showDialog } from "../shared/dialog-motion";
 
 import { useLatestRead } from "../shared/use-latest-read";
 export { useLatestRead } from "../shared/use-latest-read";
 
-export function useRuntimeStatus<T>(base: () => string, timeoutMs = 35_000) {
-  return useLatestRead<T>(signal => api<T>(base() + "/runtime", { signal, timeoutMs }));
+export function useRuntimeDialog<T, Detail = StaticRoutesResponse>(
+  dialog: Readonly<Ref<HTMLDialogElement | undefined>>,
+  base: () => string, path: () => string | null, timeoutMs = 35_000,
+) {
+  const status = useLatestRead<T>(signal => api<T>(base() + "/runtime", { signal, timeoutMs }));
+  const query = useRuntimeQuery<Detail>(dialog, path);
+  function reset() {
+    status.reset();
+    query.reset();
+  }
+  function show(initialize: () => void) {
+    // Switching targets must finish initialization before the path watcher runs.
+    dialog.value?.close();
+    reset();
+    initialize();
+    showDialog(dialog.value);
+    void status.refresh();
+    query.load();
+  }
+  function close() {
+    status.cancel();
+    query.cancel();
+    closeDialog(dialog.value, reset);
+  }
+  return { status, query, show, close };
 }
 
 /** A selection change triggers one immediate lookup. Typing in the target
@@ -24,7 +48,7 @@ export function useRuntimeQuery<T = StaticRoutesResponse>(
   });
   function load() {
     query.reset();
-    if (dialog.value?.open && path()) void query.refresh();
+    if (isDialogActive(dialog.value) && path()) void query.refresh();
   }
   // Initialization takes place while the dialog is closed. A queued watcher
   // would run after showModal(), doubling the initial request.

@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { closeDialog, isDialogActive, showDialog } from "../shared/dialog-motion";
 import FormHeader from "../shared/FormHeader.vue";
 import UiIcon from "../shared/UiIcon.vue";
 import BatchUpgradeReport from "./BatchUpgradeReport.vue";
@@ -86,13 +87,8 @@ async function checkVersions(beforeRetry = false): Promise<boolean> {
 }
 
 function stopReading(): void {
-  review.value = [];
-  retryIds.value = [];
   reads?.abort();
   reads = undefined;
-  checking.value = false;
-  checkedAt.value = "";
-  checkError.value = "";
   if (pollTimer !== null) window.clearTimeout(pollTimer);
   pollTimer = null;
 }
@@ -150,6 +146,11 @@ async function refresh(): Promise<void> {
   stopReading();
   reads = new AbortController();
   const { signal } = reads;
+  review.value = [];
+  retryIds.value = [];
+  checking.value = false;
+  checkedAt.value = "";
+  checkError.value = "";
   loading.value = true;
   warning.value = "";
   statuses.value = [];
@@ -286,7 +287,7 @@ async function start(): Promise<void> {
     }
   } finally {
     submitting.value = false;
-    if (signal.aborted && dialog.value?.open) void refresh();
+    if (signal.aborted && reads && isDialogActive(dialog.value)) void refresh();
   }
 }
 
@@ -297,13 +298,13 @@ function open(event: CustomEvent<{ nodeIds: string[] }>): void {
     notice.value = "";
   }
   nodeIds.value = selected;
-  if (!dialog.value?.open) dialog.value?.showModal();
+  showDialog(dialog.value);
   void refresh();
 }
 
 function close(): void {
   stopReading();
-  dialog.value?.close();
+  closeDialog(dialog.value);
 }
 
 onMounted(() => window.addEventListener("birdbox:agent-batch-upgrade", open));
