@@ -1,4 +1,5 @@
 import { BlockList } from "node:net";
+import { DemoBird } from "./demo-bird.js";
 import { diagnosisTarget, prefixMembership } from "../packages/contracts/src/prefix-lookup.js";
 import type {
   AddressFamily,
@@ -237,13 +238,17 @@ function runtime(inventory: Inventory) {
   }
   // Show only the demo's static candidates. A saved prefix list alone
   // does not originate a route, and arbitrary BIRD code is never executed.
-  function exportRoutes(session: BgpSession, family: AddressFamily, target?: unknown): string | null {
+  function exportRoutes(session: BgpSession, family: AddressFamily, target?: unknown, view = "export"): string | null {
     const channel = session.channels[family];
     const policy = channel.exportPolicy;
     if (!channel.enabled || (session.nodeId === "core_b" && !session.managedBy)) return "";
-    if (policy.mode === "custom" || policy.steps.some(step => step.type === "function")) return null;
-    if (policy.formAction === "none") return "";
     const table = channel.table ?? (family === "ipv4" ? "master4" : "master6");
+    // In the demo the candidate set consists of local static prefixes.
+    // There is no asynchronous convergence or separate export history.
+    if (view === "preexport") return staticRoutes(session.nodeId, { table, target });
+    if (policy.mode === "custom" || policy.steps.some(step => step.type === "function")) return null;
+    const denied = view === "noexport";
+    if (policy.formAction === "none") return denied ? staticRoutes(session.nodeId, { table, target }) : "";
     const define = inventory.defines.find(d => d.id === channel.exportDefineId);
     if (policy.formAction === "cidr" && (!define?.enabled || define.type === "expression")) return null;
     const rules = policy.formAction === "cidr" && define && define.type !== "expression" ? define.entries : null;
@@ -262,8 +267,9 @@ function runtime(inventory: Inventory) {
     return staticRoutes(session.nodeId, { table, target }, prefix => {
       if (seen.has(prefix)) return false;
       seen.add(prefix);
-      if (!rules || exact.has(prefix) || exact.has(diagnosisTarget(prefix)?.prefix ?? "")) return true;
-      return ranges.length > 0 && prefixMembership(prefix, ranges).status === "match";
+      const accepted = !rules || exact.has(prefix) || exact.has(diagnosisTarget(prefix)?.prefix ?? "")
+        || (ranges.length > 0 && prefixMembership(prefix, ranges).status === "match");
+      return denied ? !accepted : accepted;
     });
   }
   function staticRoutes(nodeId: string, params: Record<string, unknown>, allow?: (prefix: string) => boolean): string {
@@ -321,9 +327,7 @@ function runtime(inventory: Inventory) {
 }
 
 export class DemoAgentBroker extends AgentBroker {
-  readonly #nodes: Set<string>;
-  readonly #active = new Map<string, string>();
-  readonly #rollback = new Map<string, string>();
+  readonly #nodes: Map<string, DemoBird>;
   readonly #systemRules = new Map<string, unknown[]>();
 
   constructor(
@@ -332,7 +336,7 @@ export class DemoAgentBroker extends AgentBroker {
     seed: Inventory,
   ) {
     super(options);
-    this.#nodes = new Set(seed.nodes.map((node) => node.id));
+    this.#nodes = new Map(seed.nodes.map(node => [node.id, new DemoBird(seed, node)]));
   }
 
   override dispatch: AgentBroker["dispatch"] = async (nodeId, method, params = {}, _timeout, options) => {
@@ -349,19 +353,36 @@ export class DemoAgentBroker extends AgentBroker {
       exportRoutes,
     } = runtime(inventory);
     const result = (stdout: string, ok = true, stderr = "") => ({ taskId: "demo", nodeId, ok, stdout, stderr });
-    if (!this.#nodes.has(nodeId) || !inventory.nodes.some((node) => node.id === nodeId))
-      return result("", false, "Demo 只支持预置的模拟节点");
+    const simulated = this.#nodes.get(nodeId);
+    const router = inventory.nodes.find(node => node.id === nodeId);
+    if (!simulated || !router) return result("", false, "Demo 只支持预置的模拟节点");
+    if (method === "bird.repair") {
+      if (simulated.running) return result("", false, "离线修复需要先确认绑定的 BIRD 服务已停止");
+      if (params.phase === "apply") simulated.apply(params);
+      else if (params.phase === "rollback") simulated.rollback();
+      else if (params.phase !== "stage") return result("", false, "无效阶段");
+      return { ...result("Demo · 离线修复（模拟）"), result: { rollbackPrepared: params.deploymentId } };
+    }
+    if (method === "bird.compare") return result(simulated.compare(params));
+    if (method === "bird.query" || method === "bird.control") return simulated.run(router, params, {
+      details: name => protocolDetails(nodeId, name), interfaces: nodeInterfaces(nodeId),
+      routes: input => this.dispatch(nodeId, "bird.routes", input, _timeout, options),
+    });
+    if (!simulated.running && ["bird.inspect", "bird.protocol", "bird.routes", "bird.ospf"].includes(method))
+      return result("", false, "模拟 BIRD 服务已停止");
     if (method === "system.interfaces") return result(nodeInterfaces(nodeId).join("\n"));
     if (method === "bird.inspect")
       return result(
         `BIRD version 2.19.2\n---BIRDBOX---\n${inventory.sessions
           .filter((s) => s.nodeId === nodeId && s.enabled)
-          .map((s) => protocolDetails(nodeId, s.protocolName))
+          .map((s) => simulated.protocol(s.protocolName, protocolDetails(nodeId, s.protocolName)))
           .join("\n")}\n---BIRDBOX-STATUS---\nversion=0\nprotocols=0`,
       );
     if (method === "bird.ospf") return result(ospfRuntime(nodeId, params));
-    if (method === "bird.protocol")
-      return result(protocolDetails(nodeId, String(params.protocolName ?? ""), params.ospfState === true));
+    if (method === "bird.protocol") {
+      const name = String(params.protocolName ?? "");
+      return result(simulated.protocol(name, protocolDetails(nodeId, name, params.ospfState === true)));
+    }
     if (method === "network.ip_rules.inspect") {
       const node = inventory.nodes.find((n) => n.id === nodeId)!;
       const rules = (this.#systemRules.get(nodeId) ??
@@ -403,8 +424,8 @@ export class DemoAgentBroker extends AgentBroker {
       if (bgp) {
         const peer = inventory.peers.find((p) => p.id === bgp.peerId)!;
         const v6 = params.table === (bgp.channels.ipv6.table ?? "master6");
-        if (params.direction === "export") {
-          const output = exportRoutes(bgp, v6 ? "ipv6" : "ipv4", params.target);
+        if (["export", "exported", "preexport", "noexport"].includes(String(params.direction))) {
+          const output = exportRoutes(bgp, v6 ? "ipv6" : "ipv4", params.target, String(params.direction));
           return output === null ? result("", false, "模拟环境不执行 Function 或自定义 Filter，导出结果未知。") : result(output);
         }
         return result(
@@ -430,6 +451,8 @@ export class DemoAgentBroker extends AgentBroker {
         return result(routes(nodeId, params.table === "master6", String(params.protocolName)));
       return result(systemRoutes(nodeId, params) ?? staticRoutes(nodeId, params));
     }
+    if (simulated.pending && ((method === "bird.stage" && params.deploymentId) || method === "bird.apply"))
+      return result("", false, "BIRD 正在等待重载确认，请先确认或撤销运行配置");
     if (method === "bird.stage") return result("Demo: 配置结构预检通过（模拟 BIRD 语法检查）");
     if (method === "network.ip_rules") {
       if (!Array.isArray(params.rules) || !Array.isArray(params.removeRules))
@@ -438,13 +461,12 @@ export class DemoAgentBroker extends AgentBroker {
       return result("Demo: 已模拟同步系统规则，未执行系统命令");
     }
     if (method === "bird.apply") {
-      this.#rollback.set(nodeId, this.#active.get(nodeId) ?? "");
       await new Promise((resolve) => setTimeout(resolve, 300));
-      this.#active.set(nodeId, String(params.config ?? ""));
+      simulated.apply(params);
       return result("Demo: 已应用到内存中的模拟节点");
     }
     if (method === "bird.rollback") {
-      this.#active.set(nodeId, this.#rollback.get(nodeId) ?? "");
+      simulated.rollback();
       return result("Demo: 模拟回滚成功");
     }
     if (method === "bird.access" || method === "bird.protocol_state") return result("Demo: ready");

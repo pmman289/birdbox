@@ -195,7 +195,9 @@ for (const committed of [false, true]) {
     });
     h.calls.length = 0;
     const result = await h.request("POST", "/api/ospf", accepted(p));
-    assert.deepEqual(keys, ["deployment_journal", "inventory", "inventory_ospf_drafts"]);
+    assert.deepEqual(keys, ["deployment_journal", "inventory", "inventory_bird_history", "inventory_bird_history_0", "inventory_ospf_drafts"]);
+    assert.equal((await h.store.birdHistory.list()).length, Number(committed));
+    if (committed) assert.deepEqual((await h.store.birdHistory.read(1)).ospfDomains, []);
     assert.equal(result.statusCode, committed ? 201 : 500, result.body);
     assert.equal((await h.store.read()).ospfDomains.length, committed ? 1 : 0);
     assert.deepEqual(await h.store.readOspfDraft("core"), committed ? undefined : before);

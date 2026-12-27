@@ -136,3 +136,26 @@ func BenchmarkRoutePageLargeOffset(b *testing.B) {
 		}
 	}
 }
+
+func TestBirdOperationPagingPreservesVerboseNetworksAndTableContext(t *testing.T) {
+	const hello = "0001 BIRD 2.17.5 ready.\n"
+	const table = "     Table vpn4:\n"
+	const match = "     0:64512:42 192.0.2.0/24 unicast [edge 12:00] * (100)\n     \tdev eth1\n                          blackhole [backup 11:00]\n1012-\tType: BGP\n"
+	ctx, stop := context.WithCancelCause(context.Background())
+	defer stop(nil)
+	page := newRoutePage(2, 1, 4096, stop)
+	page.verbose = true
+	data := hello + "1007-Table mpls:\n     1234                 unicast [first 12:00]\n     1235                 blackhole [second 12:00]\n" + table + match + "1007-flow4 { dst 203.0.113.0/24; }  [extra 12:00]\n"
+	for _, c := range []byte(data) {
+		_, _ = page.Write([]byte{c})
+	}
+	if output := page.output(); output != "---BIRDBOX-ROUTE-PAGED---\n"+hello+table+match+"---BIRDBOX-ROUTE-TRUNCATED---" || !errors.Is(context.Cause(ctx), errPageComplete) {
+		t.Fatal(output)
+	}
+	page = newRoutePage(100, 100, 4096, nil)
+	page.verbose = true
+	_, _ = page.Write([]byte(data + "8004 Stopped due to reconfiguration\n"))
+	if output := page.output(); !strings.Contains(output, "8004") || strings.Contains(output, "first") {
+		t.Fatal(output)
+	}
+}

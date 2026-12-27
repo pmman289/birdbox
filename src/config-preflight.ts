@@ -26,6 +26,9 @@ interface PreviewOptions {
   /** Disabled resources are checked as enabled, while the user sees the actual draft. */
   probe?: Inventory;
   mainOnly?: boolean;
+  /** Resync checks the current desired files even if inventory is unchanged. */
+  force?: boolean;
+  offlineRepair?: boolean;
   style?: DiffStyle;
 }
 
@@ -131,7 +134,7 @@ export function createConfigPreflight({ store, deploymentService }: PreflightCon
       const before = configBundleForNode(current, findNode(current, nodeId));
       const after = configBundleForNode(candidate, node);
       const targets: NodeConfigBundle[] = [];
-      if (!sameRenderedConfig(before, after)) targets.push(after);
+      if (options.force || !sameRenderedConfig(before, after)) targets.push(after);
       if (probe && probe !== candidate) {
         const enabled = configBundleForNode(probe, node);
         if (!sameRenderedConfig(after, enabled)) targets.push(enabled);
@@ -142,7 +145,7 @@ export function createConfigPreflight({ store, deploymentService }: PreflightCon
         try {
           for (const target of targets) {
             signal?.throwIfAborted();
-            validation = publicValidation(await deploymentService.preflight(node, target, signal, owners));
+            validation = publicValidation(await deploymentService.preflight(node, target, signal, owners, options.offlineRepair));
             signal.throwIfAborted();
             if (!validation.ok) break;
           }

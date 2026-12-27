@@ -2,7 +2,7 @@ import { expect, test, type Locator } from "@playwright/test";
 import { mkdir, writeFile } from "node:fs/promises";
 import { resolve } from "node:path";
 
-test("登录、五个工作区和运行详情在当前屏宽内可访问", async ({ page }, info) => {
+test("登录、六个工作区和运行详情在当前屏宽内可访问", async ({ page }, info) => {
   const errors: string[] = [];
   page.on("pageerror", error => errors.push(error.message));
   page.on("response", response => {
@@ -29,7 +29,7 @@ test("登录、五个工作区和运行详情在当前屏宽内可访问", async
       await page.evaluate(() => window.scrollTo({ top: 0, behavior: "instant" }));
     }
     const options = { path: info.outputPath(name + ".png"), animations: "disabled" as const, caret: "hide" as const };
-    const image = await (target ?? page).screenshot(options);
+    const image = target ? await target.screenshot(options) : await page.screenshot({ ...options, fullPage: name.startsWith("bird-") });
     if (manual) captures.set(name, image);
   }
   await page.goto("/");
@@ -139,6 +139,30 @@ test("登录、五个工作区和运行详情在当前屏宽内可访问", async
     .map(item => item.textContent));
   expect.soft(clipped, "OSPF 邻居表应完整显示 IPv6 地址和状态").toEqual([]);
   await page.getByRole("button", { name: "关闭 OSPF 运行详情" }).click();
+  await page.locator("#birdWorkspaceTab").click();
+  const operations = page.locator("#birdWorkspace");
+  await expect(operations.locator(".bo-daemon")).toContainText("运行中");
+  await expect(operations.locator(".bo-protocol-list")).toContainText("demo_ebgp_0");
+  await capture("bird-operations");
+  await operations.locator(".bo-row").filter({ hasText: "demo_ebgp_0" }).first().click();
+  await operations.getByRole("button", { name: "停用协议", exact: true }).click();
+  const control = page.getByRole("dialog", { name: "停用协议" });
+  await expect(control.getByRole("button", { name: "确认停用协议" })).toBeEnabled();
+  await capture("bird-review", control, false);
+  await control.getByRole("button", { name: "取消", exact: true }).click();
+  await operations.getByRole("button", { name: "排查路由导出" }).click();
+  await operations.getByLabel("精确前缀").fill("198.51.100.0/24");
+  await operations.getByRole("button", { name: "开始排查" }).click();
+  await expect(operations.locator(".bo-trace")).toContainText("导出过滤器拒绝了匹配路径");
+  await capture("bird-export", undefined, false);
+  await operations.getByRole("button", { name: "服务与日志", exact: true }).click();
+  const service = operations.locator(".bo-service");
+  await expect(service).toContainText("bird.service");
+  await service.locator("summary").filter({ hasText: "直接关闭 BIRD 进程" }).click();
+  await expect(service.getByRole("button", { name: "关闭进程", exact: true })).toBeEnabled();
+  await expect(service.getByRole("button", { name: "优雅关闭", exact: true })).toBeEnabled();
+  await capture("bird-service", undefined, false);
+
   await page.locator("#auditWorkspaceTab").click();
   await expect(page.locator(".audit-row").first()).toBeVisible();
   await capture("audit-log");

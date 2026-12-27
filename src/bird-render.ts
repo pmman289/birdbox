@@ -1,4 +1,4 @@
-import type { Inventory, ManagedNode } from "../packages/contracts/src/inventory.js";
+import type { BirdExtension, Inventory, ManagedNode } from "../packages/contracts/src/inventory.js";
 import { resourceAppliesToNode, type NodeScopedResource } from "../packages/contracts/src/resource-scope.js";
 import { policyBindings } from "./bird-bindings.js";
 import { assertValidation, normalizeNode, normalizePeer } from "./bird-normalize-common.js";
@@ -23,7 +23,7 @@ export { locateStaticRouteDiagnostic } from "./bird-render-static.js";
 export type NodeRenderInputs = Pick<Inventory,
   "peers" | "sessions" | "functions" | "filters" | "defines" | "rpki" | "staticProtocols" |
   "sourcePolicies" | "ospfDomains" | "directProtocols" | "kernelProtocols" | "pipeProtocols"
-> & { node: ManagedNode };
+> & { node: ManagedNode; extension?: BirdExtension };
 
 // The public positional API also accepts raw fixtures and historical data.
 // Normalize these once before entering the validated inventory render path.
@@ -80,7 +80,8 @@ export function renderNodeBundle(input: NodeRenderInputs): NodeConfigBundle {
 /** Compile a node in declaration order. The standalone API accepts normalized
  * records without assuming the caller has validated an entire topology. */
 function render(input: NodeRenderInputs, resources?: ConfigResourceFile[]): string {
-  const { node, peers, ospfDomains } = input;
+  const { node, peers, ospfDomains, extension } = input;
+  assertValidation(!extension || extension.nodeId === node.id, "原生配置与节点不匹配");
   const applies = (item: NodeScopedResource) => resourceAppliesToNode(item, node.id);
   const active = (item: NodeScopedResource & { enabled: boolean }) => item.enabled && applies(item);
   const pipes = input.pipeProtocols.filter(applies);
@@ -106,6 +107,7 @@ function render(input: NodeRenderInputs, resources?: ConfigResourceFile[]): stri
     config += "# This file is included by the system BIRD configuration.\n";
   }
   for (const [name, family] of tables.managed) config += `\n${family} table ${name};\n`;
+  if (extension?.preamble) config += "\n# Birdbox native declarations\n" + extension.preamble + "\n";
   config += renderResources(node, bindings, input.rpki.filter(active), resources);
   config += renderNodeProtocols(input.directProtocols.filter(active), kernels, bindings);
   config += renderSourcePolicies(node, sources, bindings);
@@ -115,6 +117,10 @@ function render(input: NodeRenderInputs, resources?: ConfigResourceFile[]): stri
   const routes = renderStaticProtocols(statics.filter((item) => item.enabled), bindings);
   const bgp = renderBgpForNode(node, peers, sessions, bindings);
   config += ospf.config;
-  if (ospf.needsBfd || routes.needsBfd || bgp.needsBfd) config += "\nprotocol bfd birdbox_bfd {\n}\n";
-  return config + routes.config + bgp.config;
+  if (extension?.bfdBody || ospf.needsBfd || routes.needsBfd || bgp.needsBfd) {
+    config += "\nprotocol bfd birdbox_bfd {\n" + (extension?.bfdBody ? extension.bfdBody + "\n" : "") + "}\n";
+  }
+  config += routes.config + bgp.config;
+  if (extension?.epilogue) config += "\n# Birdbox native protocols\n" + extension.epilogue + "\n";
+  return config;
 }

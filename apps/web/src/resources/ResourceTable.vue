@@ -11,6 +11,7 @@ import type {
   StaticProtocol,
 } from "@birdbox/contracts/inventory";
 
+import { locateBird } from "../shared/events";
 import type { ResourceEditKind } from "../shared/events";
 import { useDashboardStore } from "../dashboard/dashboard-store";
 import { abnormalNode, nodeConnectionStatus, resourcePageLookup, type ResourceListItem } from "../shared/resource-list";
@@ -166,7 +167,11 @@ function sourcePolicySources(resource: SourcePolicyEgress): number {
           {{ nodeHealth.get(node.id)?.bird2 === false ? "BIRD 不可用" : "状态异常" }}
         </small>
       </td>
-      <td><button class="row-edit-button" type="button" title="编辑节点" :aria-label="`编辑节点 ${node.name}`" @click="edit('nodes', node.id)"><UiIcon name="edit" :size="16" /></button></td>
+      <td><span class="resource-row-actions">
+        <button class="row-edit-button" type="button" title="BIRD 运维" :aria-label="'BIRD 运维 ' + node.name"
+          @click="locateBird(node.id)"><UiIcon name="activity" :size="16" /></button>
+        <button class="row-edit-button" type="button" title="编辑节点" :aria-label="`编辑节点 ${node.name}`" @click="edit('nodes', node.id)"><UiIcon name="edit" :size="16" /></button>
+      </span></td>
     </tr>
   </template>
 

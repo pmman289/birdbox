@@ -10,6 +10,7 @@ import { importInventoryFile, importSeedInventory } from "./legacy-inventory.js"
 import { logger } from "./logger.js";
 import { replaceAndConfirm, sameStoredValue } from "./state-confirmation.js";
 import { SourcePolicyTasks } from "./source-policy-tasks.js";
+import { BirdHistoryStore } from "./bird-history.js";
 import { RetirementHistory } from "./retirement-history.js";
 
 const INVENTORY_STATE_KEY = "inventory";
@@ -56,6 +57,7 @@ type Layouts = Record<string, Layout>;
 export class InventoryStore {
   readonly sourcePolicyTasks: SourcePolicyTasks;
   readonly retirements: RetirementHistory;
+  readonly birdHistory: BirdHistoryStore;
   private readonly database: StateDatabase;
   private readonly stateKey: string;
   private readonly inventoryPath: string;
@@ -63,10 +65,12 @@ export class InventoryStore {
   private readonly legacySessionPath: string;
   private readonly revisions: WeakMap<Inventory, number>;
   private initialization: Promise<void> | null;
+  #mutations = Promise.resolve();
 
   constructor({ database, dataDir, nodesPath, legacySessionPath, stateKey = INVENTORY_STATE_KEY }: InventoryStoreOptions) {
     this.sourcePolicyTasks = new SourcePolicyTasks(database, stateKey);
     this.retirements = new RetirementHistory(database, stateKey);
+    this.birdHistory = new BirdHistoryStore(database, stateKey);
     this.database = database;
     this.stateKey = stateKey;
     this.inventoryPath = path.join(dataDir, "inventory.json");
@@ -149,7 +153,16 @@ export class InventoryStore {
     const revision = this.revisions.get(current);
     if (!revision) fail(409, "无法确认库存版本，请刷新后重试", "STATE_CONFLICT");
     const normalized = candidate(value);
-    const written = await replaceAndConfirm(this.database, this.stateKey, revision, normalized, ...companions);
+    // write(trackedObject) also permits an in-place edit. In that case only
+    // the persisted record can supply the actual pre-change snapshot.
+    let before = current;
+    if (value === current) {
+      const persisted = await this.database.readState<unknown>(this.stateKey);
+      if (persisted?.revision !== revision) fail(409, "库存版本已变化", "STATE_CONFLICT");
+      before = currentInventory(persisted.value);
+    }
+    const history = await this.birdHistory.prepare(revision, before, normalized);
+    const written = await replaceAndConfirm(this.database, this.stateKey, revision, normalized, ...companions, ...history);
     return this.#track(normalized, written.revision);
   }
 
@@ -232,15 +245,17 @@ export class InventoryStore {
   }
 
   async mutate<Result>(mutator: (draft: Inventory) => Promise<Result> | Result): Promise<{ state: Inventory; result: Result | undefined }> {
-    await this.initialize();
-    const operation = await this.database.mutateState<unknown, Result>(this.stateKey, null, async current => {
-      // A missing inventory must fail the transaction instead of seeding an
-      // empty state on a controller that has already initialized.
-      const draft = currentInventory(current);
+    // Keep local callbacks ordered. Use the same conditional transaction as
+    // deployments so a direct edit cannot bypass history or revive a retired
+    // target. An outside writer causes a conflict, never a callback replay.
+    const operation = this.#mutations.then(async () => {
+      const current = await this.read();
+      const draft = structuredClone(current);
       const result = await mutator(draft);
-      return { value: candidate(draft), result };
+      return { state: await this.replace(current, draft), result };
     });
-    return { state: this.#track(currentInventory(operation.value), operation.revision), result: operation.result };
+    this.#mutations = operation.then(() => undefined, () => undefined);
+    return operation;
   }
 
   #track(value: Inventory, revision: number): Inventory {

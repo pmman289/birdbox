@@ -1,6 +1,7 @@
 import { timingSafeEqual } from "node:crypto";
 import type { FastifyInstance, FastifyRequest } from "fastify";
 import { AUDIT_OUTCOME_HEADER, type AuditAction, type AuditResult } from "../../packages/contracts/src/audit.js";
+import { isBirdControl } from "../../packages/contracts/src/bird-operations.js";
 import type { AgentBroker } from "../agent-broker.js";
 import type { StateDatabase } from "../database.js";
 import { optionalRecord } from "../errors.js";
@@ -32,6 +33,18 @@ function auditAction(request: FastifyRequest): AuditAction | undefined {
   if (request.method !== "DELETE" && (!request.body || typeof request.body !== "object" || Array.isArray(request.body))) return;
   const body = optionalRecord(request.body);
   switch (request.routeOptions.url) {
+    case "/api/bird/history/label":
+      return body.label === null ? "bird_unpin" : "bird_save";
+    case "/api/bird/history/restore":
+    case "/api/bird/history/restore/preview":
+      return "bird_restore";
+    case "/api/nodes/:nodeId/bird/config":
+    case "/api/nodes/:nodeId/bird/config/preview":
+      if (body.action === "repair") return "bird_repair";
+      return body.action === "resync" ? "bird_resync" : body.action === "edit" ? "bird_edit" : undefined;
+    case "/api/nodes/:nodeId/bird/control":
+    case "/api/nodes/:nodeId/bird/control/preview":
+      return isBirdControl(body.op) ? body.op : undefined;
     case "/api/nodes/setup-script":
       return body.rotateCredential === true && (body.transport === "agent" || body.transport === undefined)
         ? "rotate_credential" : "setup_script";
@@ -59,6 +72,10 @@ function auditResult(route: string | undefined, status: number, payload: unknown
   if (status === 202 && (route === "/api/agent/upgrades/batch" || route === "/api/agent/nodes/:nodeId/upgrade")) return "accepted";
   if (!route || route.startsWith("/api/agent/")) return;
   const response = optionalRecord(payload);
+  if (route === "/api/nodes/:nodeId/bird/control") {
+    if (response.outcome === "accepted") return "bird_accepted";
+    if (response.outcome === "unverified" || response.code === "BIRD_ACK_MISSING" || response.code === "BIRD_TIMEOUT") return "bird_unverified";
+  }
   if (response.valid === false && (route.endsWith("/preview") || route === "/api/sessions/apply")) return "preflight_failed";
   if (status < 400) return;
   if (response.code === "DEPLOYMENT_CLEANUP_PENDING") return "cleanup_pending";
@@ -127,7 +144,7 @@ export function installTelemetry(app: FastifyInstance, options: TelemetryOptions
     if (!isOperatorAction(request) || recorded.has(request)) return payload;
     recorded.add(request);
     const result = results.get(request);
-    const outcome = reply.statusCode >= 400 || result === "preflight_failed" ? "error" : "success";
+    const outcome = reply.statusCode >= 400 || result === "preflight_failed" || result === "bird_unverified" ? "error" : "success";
     const authenticated = wasAuthenticated(request);
     reply.header(AUDIT_OUTCOME_HEADER, outcome);
     audit.record({

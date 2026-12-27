@@ -34,6 +34,7 @@ export function readLocation(workspaces: readonly { id: Workspace }[], tabs: rea
       const tab = tabs.find(row => row.id === value.tab)?.id;
       return { workspace, tab, id: tab && valid(value.id) };
     }
+    if (workspace === "birdWorkspace") return { workspace, nodeId: valid(value.nodeId) };
     if (workspace === "sessionWorkspace") return { workspace, nodeId: valid(value.nodeId), peerId: valid(value.peerId) };
     return { workspace };
   } catch { return null; }

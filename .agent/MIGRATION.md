@@ -5,3 +5,9 @@
 旧单会话导入在只有一个节点时允许缺少节点标识。多节点环境必须在备份副本核对会话归属后填入 `left.nodeId` 或 `local.nodeId`，其值来自 `nodes.json`。无法确定归属时返回 `INVENTORY_LEGACY_SESSION_INVALID`，未建立库存，保留源文件。不会按列表顺序或地址猜测通告节点。
 
 0.39.0-alpha.1 继续使用 MySQL 结构 v2，库存格式 v31。实际改写前在同事务保留 inventory_before_v31_rN。完整备份包括 inventory_source_policy_tasks、agent_upgrade_status、凭据、草稿、恢复日志及身份卷。先等待部署与升级结束。SSH 迁移需重签已绑定当前设备的脚本，整文件先按指南拆分。禁止双控制器同时处理同一库存。还原旧程序必须配合同一时间点的数据库、卷和节点配置。见 [操作说明](../docs/storage.md)。
+
+## 2026-12-27 · 0.40.0-alpha.1
+
+延续 MySQL 结构 v2 和库存 v31。可选 `birdExtensions` 保存节点原生配置。历史目录与 16 个快照位置沿用既有状态表，可能含路由协议认证材料。整套备份应覆盖全部状态、控制器卷和节点配置。使用新字段后，旧程序可能拒绝库存。回退请恢复匹配的同批备份。
+
+先核对控制器版本，再升级并核实节点 Agent 能力和服务绑定。SSH Include 仅支持标准服务路径，整文件节点沿用原有启动恢复流程。生产前按[验收清单](../docs/production-readiness-checklist.md)在隔离设备验证计时撤销、修复和恢复。

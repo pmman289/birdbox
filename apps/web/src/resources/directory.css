@@ -195,6 +195,7 @@
   text-transform: none; font-weight: 550; color: var(--muted); background: var(--surface-soft);
 }
 .resource-table-wrap th:first-child { width: 24%; }
+.resource-table-wrap table:has(#managementNodeRows) th:last-child { width: 106px; }
 .resource-table-wrap :is(th, td):first-child { padding-left: var(--list-gutter); }
 .resource-table-wrap :is(th, td):last-child { text-align: right; padding-right: var(--list-gutter); width: 72px; }
 .resource-table-wrap :is(.ordered-resource-table, .protocol-resource-table) th:last-child { width: 148px; }
@@ -329,8 +330,8 @@
   #managementNodeRows tr[data-resource-id] {
     grid-template-columns: minmax(0, 1fr) minmax(0, 1.45fr) minmax(0, .72fr); gap: 10px 8px;
   }
-  #managementNodeRows tr[data-resource-id] td:first-child { padding-right: 112px; }
-  #managementNodeRows td:nth-child(5) { position: absolute; top: 20px; right: calc(var(--list-gutter) + 44px); }
+  #managementNodeRows tr[data-resource-id] td:first-child { padding-right: 150px; }
+  #managementNodeRows td:nth-child(5) { position: absolute; top: 20px; right: calc(var(--list-gutter) + 83px); }
   #managementNodeRows td:has(.resource-bird-warning) { top: 13px; text-align: right; }
   #managementNodeRows td:nth-child(5)::before, #managementNodeRows .agent-description { display: none; }
   .resource-list-filters { grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; }

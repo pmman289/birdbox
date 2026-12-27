@@ -203,6 +203,13 @@ for (const deploymentMode of ["include", "legacy"]) {
     const apply = calls.at(-1).command;
     const switchStart = apply.indexOf("\nswitching=1\n");
     assert.ok(switchStart > 0);
+    for (const script of [stage.command, calls[beforeApply - 2].command, apply]) {
+      const state = script.indexOf(" -v 'configure status'");
+      assert.ok(state > script.indexOf("flock -n 9") && state > 0);
+      assert.ok(state < script.indexOf(script === apply ? 'do save_path "$active"' : 'cat > "$tmp"'));
+      assert.ok(script.indexOf("Configuration unconfirmed") > state);
+      assert.ok(script.indexOf("Daemon is up and running") > script.indexOf("Configuration unconfirmed"));
+    }
     if (include) {
       assert.doesNotMatch(apply, /check_legacy_instance|\bbird -c |\bbirdc .* down/);
       const prerequisite = apply.indexOf("BIRD 主配置缺少活动 Include");
@@ -623,4 +630,38 @@ test("a timed-out SSH switch keeps its journal through lock contention and resum
     assert.ok(retry.indexOf('mv -f "$terminal" "$closed"') < retry.indexOf("echo 'BIRDBOX_APPLY_NOT_STARTED'", retry.indexOf("staged-")));
     assert.match(retry, /reload_bird\nswitching=0\n[\s\S]*'restored-[0-9a-f]{64}' >> "\$terminal"[\s\S]*completed=1/);
   }, adapter);
+});
+
+test("offline repair requires a stopped service and verifies the installed files without reload on SSH", async t => {
+  const calls = mockNodeCommands(t);
+  configureManagedSsh({ identityFile: "/tmp/unused-identity", knownHostsFile: "/tmp/unused-known-hosts" });
+  const instance = normalizeNode({
+    ...node, transport: "ssh", sshHost: "router.example", sshUser: "birdbox", sshIdentity: "managed", deploymentMode: "include",
+    mainConfigPath: "/etc/bird/bird.conf", generatedConfigPath: "/var/lib/birdbox/managed.conf", socketPath: "/run/bird/bird.ctl",
+  });
+  const bundle = { main: "include \"/var/lib/birdbox/resources/define_A.conf\";\n", resources: [
+    { relativePath: "define_A.conf", content: "define A = 1;\n" },
+  ] };
+  const options = { deploymentId: "repair", offlineRepair: true };
+  assert.ok((await stageAndValidate(instance, bundle, options)).rollbackPrepared);
+  assert.ok((await applyStagedConfig(instance, bundle, options)).ok);
+  assert.ok((await rollbackNode(instance, bundle, options)).ok);
+  assert.equal(calls.length, 5);
+  for (const {command} of calls.slice(1)) {
+    const parsed = spawnSync("/bin/sh", ["-n"], { input: command, encoding: "utf8" });
+    assert.equal(parsed.status, 0, parsed.stderr);
+    assert.match(command, /ActiveState/);
+    assert.match(command, /MainPID/);
+    assert.doesNotMatch(command, /\bbirdc\b|\bsystemctl .*(?: (?:restart|start|stop) )|ip rule/);
+    assert.match(command, /离线修复需要先确认/);
+  }
+  const install = calls.at(-2).command;
+  assert.match(install, /bird -p -c '\/etc\/bird\/bird.conf'/);
+  assert.ok(install.lastIndexOf("ActiveState") < install.indexOf('do save_path "$active"'));
+  assert.doesNotMatch(calls.at(-1).command, /bird -p -c/);
+  await assert.rejects(stageAndValidate({ ...node, deploymentMode: "legacy" }, bundle, options), /离线修复/);
+  await assert.rejects(applyStagedConfig(instance, bundle, { offlineRepair: true }), /部署 ID/);
+  await assert.rejects(rollbackNode(instance, bundle, { offlineRepair: true }), /部署 ID/);
+  await assert.rejects(applyStagedConfig(instance, { ...bundle, removedResources: ["define_A2.conf"] }, options));
+  assert.equal(calls.length, 5);
 });

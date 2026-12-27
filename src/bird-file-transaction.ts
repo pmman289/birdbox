@@ -2,15 +2,16 @@ import path from "node:path";
 import type { ManagedNode } from "../packages/contracts/src/inventory.js";
 import { ACTIVE_BIRD_INCLUDE_AWK, includeChecks } from "./bird-include.js";
 import { activeConfigPath, normalizeAbsolutePath, RUNTIME } from "./bird-normalize-common.js";
+import { stoppedBirdCommand } from "./bird-service-command.js";
 import { configResourcePath, type NodeConfigBundle } from "./config-bundle.js";
 
 import { APPLY_NOT_STARTED, birdLock, checkClosedDeployment, closeDeployment, deploymentIdentity, digest, type DeploymentIdentity } from "./bird-deployment-lock.js";
 
 export { APPLY_NOT_STARTED };
 
-export function versionName(name: string, text: string, resource = false): string {
+export function versionName(name: string, text: string, resource = false, alternate = false): string {
   const prefix = resource ? name.replace(/\.conf$/, "") : name;
-  return `${prefix}.${digest(text).slice(0, 16)}.conf`;
+  return `${prefix}.${alternate ? digest(text).slice(16, 32) : digest(text).slice(0, 16)}.conf`;
 }
 
 /** Keep the last good version available even when a later preview fails. */
@@ -101,12 +102,19 @@ check_candidate() {
   else
     test -L "$1.candidate" || return 1
     if [ -n "$2" ]; then
-      test "$(readlink "$1.candidate")" = "$2" || return 1
+      link_target=$(readlink "$1.candidate") || return 1
+      test "$link_target" = "$2" || { test -n "$4" && test "$link_target" = "$4"; } || return 1
+      test ! -L "$(dirname "$1")/$link_target" || return 1
     fi
   fi
-  if [ -n "$3" ] && command -v sha256sum >/dev/null 2>&1; then
-    actual=$(sha256sum < "$1.candidate") || return 1
-    test "\${actual%% *}" = "$3" || return 1
+  if [ -n "$3" ]; then
+    if command -v sha256sum >/dev/null 2>&1; then
+      actual=$(sha256sum < "$1.candidate") || return 1
+      test "\${actual%% *}" = "$3" || return 1
+    elif command -v openssl >/dev/null 2>&1; then
+      actual=$(openssl dgst -sha256 < "$1.candidate") || return 1
+      test "\${actual##* }" = "$3" || return 1
+    else return 1; fi
   fi
 }
 `.trim();
@@ -143,6 +151,27 @@ export function legacyIncludeGuard(main: string): string {
   else
     test "$?" -eq 1 || { echo '无法检查旧主配置的 Agent Include' >&2; exit 1; }
   fi
+fi`;
+}
+
+/** A new configure silently discards a pending automatic undo. Keep the
+ * check under the same lock as the write. A stopped legacy instance has
+ * no running configuration. Recovery can still stop an inaccessible unit. */
+export function stableBirdCommand(node: ManagedNode, rescue = false): string {
+  const probe = `birdc -s '${node.socketPath}' -v 'configure status'`;
+  const required = rescue ? ":" : "echo '无法核实 BIRD 运行配置，请先检查服务和控制通道' >&2; exit 1";
+  return `if [ -S '${node.socketPath}' ]; then
+  if bird_readiness=$(${probe}); then
+    case "$bird_readiness" in
+      *"Configuration unconfirmed"*) echo 'BIRD 正在等待重载确认，请先确认或撤销运行配置' >&2; exit 1 ;;
+      *"Daemon is up and running"*) : ;;
+      *) echo 'BIRD 配置状态未就绪，请等待重载完成后重试' >&2; exit 1 ;;
+    esac
+  else
+    ${required}
+  fi
+else
+  ${node.deploymentMode === "legacy" ? ":" : required}
 fi`;
 }
 
@@ -305,7 +334,7 @@ trap 'exit 1' 1 2 15`;
 
 /** Save every path before switching the first one, in either direction. */
 export function birdFileTransaction(
-  node: ManagedNode, bundle: NodeConfigBundle, action: "apply" | "rollback", deploymentId = "",
+  node: ManagedNode, bundle: NodeConfigBundle, action: "apply" | "rollback", deploymentId = "", offline = false,
 ): string {
   // Direct template callers must not write a lock or terminal marker in an
   // unrelated runtime directory, even for an old, staged-only transaction.
@@ -322,11 +351,13 @@ check_legacy_instance || exit 1`;
   const updates = bundle.resources.map(item => ({
     file: configResourcePath(node, item.relativePath), text: item.content,
     link: `versions/${versionName(item.relativePath, item.content, true)}`,
+    alternate: `versions/${versionName(item.relativePath, item.content, true, true)}`,
   }));
   const removed = (bundle.removedResources ?? []).map(name => configResourcePath(node, name));
   const include = node.deploymentMode === "include";
   const apply = action === "apply";
   const backup = apply ? "rollback" : "recovery";
+  const alternate = include && bundle.main ? `versions/${versionName(path.posix.basename(main), bundle.main, false, true)}` : "";
   const link = include ? (bundle.main ? `versions/${versionName(path.posix.basename(main), bundle.main)}` : "") : "regular";
   return [
     "set -eu", "umask 0077", `main='${main}'`, `files='${files.join(" ")}'`,
@@ -334,16 +365,22 @@ check_legacy_instance || exit 1`;
     ...(deploymentId ? [checkClosedDeployment(tags, !apply)] : []),
     `verify_link_content=${deploymentId ? 1 : 0}`,
     fileOperations,
-    reloadFunctions(node),
+    offline ? `reload_bird() {
+  if [ "\${1:-}" = recovery ]; then return 0; fi
+  ${apply ? `bird -p -c '${node.mainConfigPath}' || return 1` : ":"}
+  ${stoppedBirdCommand(node)}
+}` : reloadFunctions(node),
     finishTransaction(tags, apply, !!deploymentId),
     ...(files.length > 1 ? [`test ! -L '${directory}/resources' || { echo '资源目录不能是符号链接' >&2; exit 1; }`] : []),
     checkTransaction(tags, apply, !!deploymentId),
     ...(!include ? [legacyIncludeGuard(main), "check_legacy_instance || exit 1"] : []),
+    ...(offline ? [stoppedBirdCommand(node)] : []),
     ...(apply ? [
       ...(include ? includeChecks(node) : []),
+      ...(!offline ? [stableBirdCommand(node)] : []),
       verifyCandidate,
-      ...[...updates, { file: main, text: bundle.main, link }].map(item =>
-        `check_candidate '${item.file}' '${item.link}' '${item.text ? digest(item.text) : ""}' || { echo '候选配置缺少文件或已变化：${item.file}' >&2; exit 1; }`),
+      ...[...updates, { file: main, text: bundle.main, link, alternate }].map(item =>
+        `check_candidate '${item.file}' '${item.link}' '${item.text ? digest(item.text) : ""}' '${item.alternate}' || { echo '候选配置缺少文件或已变化：${item.file}' >&2; exit 1; }`),
       ...(removed.length ? [`mkdir -p '${directory}/resources'`] : []),
       'if [ "$reuse" -eq 0 ]; then',
     ] : []),

@@ -1,4 +1,4 @@
-ARG BIRDBOX_VERSION=0.39.0-alpha.1
+ARG BIRDBOX_VERSION=0.40.0-alpha.1
 
 # Both controller images share the compiled JS/CSS and all cross-compiled
 # Agents. Keep bgpq4 and the production dependencies on the target platform.
@@ -22,6 +22,7 @@ ARG BIRDBOX_VERSION
 WORKDIR /src/agent
 COPY agent/go.mod ./
 COPY agent/*.go ./
+COPY agent/testdata/bird_operations.json ./testdata/
 RUN set -eux; go vet ./...; go test ./...; mkdir -p /out; \
     build() { target="$1"; shift; env GOOS=linux CGO_ENABLED=0 "$@" go build -buildvcs=false -trimpath -ldflags="-s -w -X main.version=${BIRDBOX_VERSION} -X main.buildArch=$target" -o "/out/birdbox-agent-$target" .; }; \
     build amd64 GOARCH=amd64; build arm64 GOARCH=arm64; build arm GOARCH=arm GOARM=7; build armv6 GOARCH=arm GOARM=6; build armv5 GOARCH=arm GOARM=5; \

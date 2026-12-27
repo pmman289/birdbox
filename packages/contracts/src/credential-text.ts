@@ -61,7 +61,7 @@ export function redactDiagnostic(text: string): string {
 /** Editable BIRD fragments include policy declarations, Define expressions,
  * per-route filters and session-level / per-channel protocol options. */
 export function isBirdSourceField(key: string): boolean {
-  return /^(?:raw|bfdOptions|inlineFilterSource|source|value|custom)$/.test(key);
+  return /^(?:raw|bfdOptions|inlineFilterSource|source|value|custom|preamble|epilogue|bfdBody)$/.test(key);
 }
 
 export function redactBirdSource(text: string, key: string): string {

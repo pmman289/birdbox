@@ -6,7 +6,7 @@ import { optionalRecord } from "../errors.js";
 // A display group is local to this controller lifetime. Never write the preview
 // ticket, its candidate hash, request body, or rendered configuration to audit.
 const groupingKey = randomBytes(32);
-const tracked = /^\/api\/(?:nodes|peers|sessions|ibgp-domains|ospf|defines|functions|filters|statics|directs|kernels|pipes|source-policies|rpki|agent|retirements)(?:\/|$)/;
+const tracked = /^\/api\/(?:nodes|bird|peers|sessions|ibgp-domains|ospf|defines|functions|filters|statics|directs|kernels|pipes|source-policies|rpki|agent|retirements)(?:\/|$)/;
 
 export function auditContext(request: FastifyRequest, payload: unknown): AuditSemantics {
   const route = request.routeOptions.url;
@@ -24,10 +24,17 @@ export function auditContext(request: FastifyRequest, payload: unknown): AuditSe
   const id = resource.id ?? params.sessionId ?? params.resourceId ?? params.domainId ?? params.peerId
     ?? params.id ?? params.nodeId ?? body.id ?? (route.startsWith("/api/sessions/") ? body.sessionId : undefined);
   if (auditId(id)) result.objectId = id;
+  if (route.startsWith("/api/bird/history/")) {
+    const revision = route.endsWith("/label") ? body.revision : output.sourceRevision;
+    if (typeof revision === "number" && Number.isSafeInteger(revision) && revision > 0) result.objectId = "revision_" + revision;
+  }
   // Capture the reviewed identifier only. Never take an unvalidated name,
   // arbitrary display text or policy code from the submitted body.
   if (route.startsWith("/api/sessions/") && output.session && auditProtocolName(resource.protocolName)) {
     result.protocolName = resource.protocolName;
+  }
+  if (route.startsWith("/api/nodes/:nodeId/bird/control") && auditProtocolName(output.protocolName)) {
+    result.protocolName = output.protocolName;
   }
   if (route.startsWith("/api/retirements/") && auditId(resource.nodeId)) result.objectId = resource.nodeId;
   const ids = new Set<string>();

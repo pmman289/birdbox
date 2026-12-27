@@ -59,7 +59,7 @@ export async function executeNodeRpc(
   const { agentBroker } = connections();
   assertValidation(agentBroker !== null, "Agent 通信服务尚未初始化");
   const startedAt = Date.now();
-  const deploymentId = method === "bird.stage" ? params.deploymentId : undefined;
+  const deploymentId = method === "bird.stage" || (method === "bird.repair" && params.phase === "stage") ? params.deploymentId : undefined;
   logger.info("开始执行 Agent 操作", { nodeId: node.id, method, timeoutMs: timeout });
   try {
     const result = await agentBroker.dispatch(node.id, method, params, timeout, { signal });

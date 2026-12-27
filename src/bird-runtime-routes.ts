@@ -1,3 +1,4 @@
+import { shellSingleQuote } from "../packages/contracts/src/setup-command.js";
 import { redactDiagnostic } from "./secret-redaction.js";
 import type { AddressFamily, ManagedNode } from "../packages/contracts/src/inventory.js";
 import type { RouteDetail } from "../packages/contracts/src/api.js";
@@ -55,6 +56,10 @@ export function routePageCommand(node: ManagedNode, query: RouteQuery) {
   if (query.target) terms.push("for", query.target);
   if (query.protocolName) terms.push(query.direction === "export" ? "export" : "protocol", query.protocolName);
   terms.push("all");
+  return pageBirdRouteOutput(node, terms.join(" "), query);
+}
+
+export function pageBirdRouteOutput(node: ManagedNode, text: string, query: Pick<RouteQuery, "offset" | "limit">, verbose = false) {
   return `umask 0077
 page_dir=$(mktemp -d) || exit 1
 cleanup_page() {
@@ -65,14 +70,19 @@ trap cleanup_page 0
 trap 'exit 1' 1 2 15
 (
   status=0
-  birdc -s '${node.socketPath}' '${terms.join(" ")}' 2>&1 || status=$?
+  birdc -s '${node.socketPath}' ${verbose ? "-v " : ""}${shellSingleQuote(text)} 2>&1 || status=$?
   printf '%s\\n' "$status" > "$page_dir/status"
 ) | awk -v offset='${query.offset}' -v limit='${query.limit}' -v more="$page_dir/more" '
   BEGIN { if (offset > 0) print "---BIRDBOX-ROUTE-PAGED---" }
   {
     row = $0
-    sub(/^[0-9][0-9][0-9][0-9][- ]/, "", row)
-    if (row ~ /^[[:space:]]*[[:xdigit:].:]+\\/[0-9]+(-[0-9]+)?[[:space:]]/) {
+    ${verbose ? `code = substr(row, 1, 5)
+    row = substr(row, 6)
+    if (row ~ /^Table / && offset > 0 && count <= offset) { tab = $0; next }
+    header = (code == "1007-" || code == "     ") && row ~ /^[^[:space:]]/ && index(row, " [") > 0
+    diagnostic = code ~ /^[89]/` : `sub(/^[0-9][0-9][0-9][0-9][- ]/, "", row)
+    header = row ~ /^[[:space:]]*[[:xdigit:].:]+\\/[0-9]+(-[0-9]+)?[[:space:]]/`}
+    if (header) {
       count += 1
       if (count > offset + limit) {
         print "---BIRDBOX-ROUTE-TRUNCATED---"
@@ -80,7 +90,8 @@ trap 'exit 1' 1 2 15
         exit
       }
     }
-    if (!count || count > offset) print
+    if (count > offset && tab != "") { print tab; tab = "" }
+    if (!count || count > offset || diagnostic) print
   }
 ' || exit 1
 IFS= read -r status < "$page_dir/status" || exit 1

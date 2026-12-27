@@ -15,6 +15,14 @@ test("a source build and a published build use the same controller and Agent ver
   assert.equal(versions.length, dockerfile.match(/^FROM /gm).length, "pin all four stages");
   assert.match(dockerfile, /main\.version=\$\{BIRDBOX_VERSION\}/);
   assert.match(dockerfile, /org\.opencontainers\.image\.version="\$\{BIRDBOX_VERSION\}"/);
+  // The Agent stage runs the cross-language operation tests before building.
+  const fixturePath = "agent/testdata/bird_operations.json";
+  assert.ok(JSON.parse(await source(fixturePath)).length > 0);
+  const includes = (await source(".dockerignore")).split(/\r?\n/);
+  assert.ok(includes.includes("!agent/testdata/") && includes.includes("!" + fixturePath));
+  const agentStage = dockerfile.split(" AS agent-build")[1].split(/^FROM /m)[0];
+  const copyFixture = agentStage.indexOf("COPY " + fixturePath + " ./testdata/");
+  assert.ok(copyFixture >= 0 && copyFixture < agentStage.indexOf("go test ./..."));
   const expected = [...AGENT_ARCHITECTURES].sort();
   const targets = [...dockerfile.matchAll(/\bbuild ([a-z0-9]+) GOARCH=/g)].map(match => match[1]);
   assert.deepEqual(targets.sort(), expected);

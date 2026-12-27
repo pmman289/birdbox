@@ -38,6 +38,11 @@ export interface IbgpFocus {
   location?: PolicyUseLocation;
 }
 
+export interface BirdFocus {
+  nodeId: string;
+  protocol?: string;
+}
+
 export interface OspfFocus {
   domainId: string;
   nodeId: string;
@@ -79,6 +84,7 @@ declare global {
     "birdbox:deployment-committed": CustomEvent<{ path: string; method: string }>;
     "birdbox:unknown-mutation-outcome": CustomEvent<{ path: string; method: string }>;
     "birdbox:toast": CustomEvent<ToastEventDetail>;
+    "birdbox:workspace-bird-open": CustomEvent<BirdFocus>;
     "birdbox:workspace-resource-open": CustomEvent<ResourceSelection>;
     "birdbox:workspace-session-open": CustomEvent<{ nodeId: string; peerId: string }>;
   }
@@ -90,6 +96,10 @@ export function dispatchAuthRequired(): void {
 
 export function dispatchToast(message: string, type: ToastType = ""): void {
   window.dispatchEvent(new CustomEvent("birdbox:toast", { detail: { message, type } }));
+}
+
+export function locateBird(nodeId: string, protocol?: string) {
+  window.dispatchEvent(new CustomEvent("birdbox:workspace-bird-open", { detail: { nodeId, protocol } }));
 }
 
 export function locateStatic(id: string) {

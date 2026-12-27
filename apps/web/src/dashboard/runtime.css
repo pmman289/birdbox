@@ -324,3 +324,6 @@ dialog.ospf-path-dialog { width: min(980px, calc(100vw - 32px)); }
   .route-entry-summary { grid-column: 1; }
   .route-entry details > summary::after { grid-column: 2; grid-row: 1 / 3; }
 }
+
+.section-heading.session-tools { flex-wrap: wrap; gap: 8px; }
+.session-tools h2 { margin-right: auto; }

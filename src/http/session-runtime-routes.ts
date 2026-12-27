@@ -1,6 +1,7 @@
 import type { FastifyPluginAsync } from "fastify";
 import type { ChangeEvent, ProtocolDetailsResponse, RouteDetailsResponse } from "../../packages/contracts/src/api.js";
 import type { WithNodeLock } from "../deployment-coordinator.js";
+import { BirdOperationService } from "../bird-operation-service.js";
 import type { InventoryStore } from "../store.js";
 import { fail } from "../errors.js";
 import { findNode } from "../inventory-domain.js";
@@ -34,6 +35,17 @@ export const sessionRuntimeRoutes: FastifyPluginAsync<SessionRuntimeRoutesOption
 
   await app.register(nodeRuntimeRoutes, options);
   await app.register(protocolRuntimeRoutes, options);
+
+  const bird = new BirdOperationService(options);
+  type NodeRequest = { Params: { nodeId: string } };
+  app.get<NodeRequest>("/api/nodes/:nodeId/bird/files", async (request, reply) =>
+    jsonReply(reply, 200, await bird.files(validId(request.params.nodeId), readSignal(reply))));
+  app.get<NodeRequest & { Querystring: Record<string, unknown> }>("/api/nodes/:nodeId/bird/query", async (request, reply) =>
+    jsonReply(reply, 200, await bird.query(validId(request.params.nodeId), request.query, readSignal(reply))));
+  app.post<NodeRequest>("/api/nodes/:nodeId/bird/control/preview", async (request, reply) =>
+    jsonReply(reply, 200, await bird.preview(validId(request.params.nodeId), jsonBody(request), readSignal(reply))));
+  app.post<NodeRequest>("/api/nodes/:nodeId/bird/control", async (request, reply) =>
+    jsonReply(reply, 200, await bird.apply(validId(request.params.nodeId), jsonBody(request))));
 
   app.get<{
     Params: { sessionId: string };

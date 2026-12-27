@@ -1,6 +1,7 @@
 import type { WithDeploymentLock } from "./deployment-coordinator.js";
 import { createResourceOperations } from "./resource-operations.js";
 import { resourceReceipt } from "./resource-change.js";
+import { createBirdConfigService } from "./bird-config-service.js";
 import { createIbgpApplicationService } from "./ibgp-application-service.js";
 import { createOspfApplicationService } from "./ospf-application-service.js";
 import { createSourcePolicyService } from "./source-policy-service.js";
@@ -48,6 +49,7 @@ export function createResourceApplicationService(
   const { store, makeId, event, events, mutateResources } = operations;
 
   return {
+    ...createBirdConfigService(operations),
     ...createIbgpApplicationService(operations),
     ...createOspfApplicationService(operations),
     ...createRouteProtocolService(operations),

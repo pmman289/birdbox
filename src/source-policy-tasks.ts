@@ -81,6 +81,8 @@ function readTasks(value: unknown): PendingPolicyTask[] {
 
 export interface PreparedPolicyTasks {
   tasks: PendingPolicyTask[];
+  /** Pending entries created or amended by this transition, excluding unrelated work. */
+  touched?: PendingPolicyTask[];
   change?: StateReplacement;
   stamp?: string;
 }
@@ -147,11 +149,13 @@ export class SourcePolicyTasks {
     if (!revision(inventoryRevision)) fail(409, "无法确认库存版本，请重新预检", "STATE_CONFLICT");
     const { tasks, revision: expectedRevision } = await this.#read();
     const stamp = review && taskStamp(tasks, review);
+    const revisions = new Map(tasks.map(task => [task.id, task.taskRevision]));
     const changed = mergePolicyHistory(before, after, inventoryRevision + 1, nodes, tasks);
     assertManualReservations(after, tasks);
     if (!changed) return { tasks, stamp };
     const value: Ledger = { version: 1, tasks };
-    return { tasks, stamp, change: { key: this.key, expectedRevision, value } };
+    const touched = tasks.filter(task => revisions.get(task.id) !== task.taskRevision);
+    return { tasks, touched, stamp, change: { key: this.key, expectedRevision, value } };
   }
 
   async confirm(store: InventoryStore, id: string, body: Partial<SourcePolicyTaskConfirmation>): Promise<SourcePolicyTaskReceipt> {

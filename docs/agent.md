@@ -51,13 +51,19 @@ Include 应以独占行引用生成文件的实际绝对路径。保持主文件
 
 | 范围 | 方法和调度 |
 | --- | --- |
-| 只读 | `system.info`、`system.interfaces`、`bird.inspect`、`bird.access`、`bird.protocol`、`bird.routes`、`bird.ospf` 和 `network.ip_rules.inspect`。可与另一项工作并行 |
+| 只读 | `system.info`、`system.interfaces`、`bird.inspect`、`bird.access`、`bird.protocol`、`bird.routes`、`bird.ospf`、`bird.query`、`bird.compare` 和 `network.ip_rules.inspect`。可与另一项工作并行 |
 | 预检与暂存 | `bird.validate`、`bird.stage`。占用变更槽位，预检不会切换生效配置 |
-| 应用与恢复 | `bird.apply`、`bird.rollback`、`bird.protocol_state`、`network.ip_rules.transaction`、`network.ip_rules` 和 `agent.self_upgrade`。同节点串行执行 |
+| 应用与恢复 | `bird.apply`、`bird.rollback`、`bird.protocol_state`、`bird.control`、`bird.repair`、`network.ip_rules.transaction`、`network.ip_rules` 和 `agent.self_upgrade`。同节点串行执行 |
 
 控制器对每个节点最多保留 32 个未结束任务，其中后台查询最多 8 个。变更任务优先，已投递的查询不会被替换。Agent 保持一个长轮询，最多并行处理两个任务。读取、校验和暂存每 3 秒经心跳检查是否取消。应用、回滚、规则变更和升级采用 15 秒心跳，浏览器关闭后仍会继续执行至完成或截止。
 
 收到 SIGTERM 或 SIGINT 后停止取新任务，取消读取与下载，已开始的配置切换、回滚和两种规则写入最多保留 8 秒，原截止时间仍生效。主控与目标机需保持时钟同步。确认、重投及兼容语义详见[Agent 协议](agent-protocol.md)。
+
+## BIRD 系统服务绑定
+
+「BIRD 运维」使用 `bird.query`、`bird.control`、`bird.compare`、`bird.repair`。首次启用时先升级 Agent 并确认重新注册。标准路径使用系统的 BIRD 服务。自定义实例必须在本机绑定 `BIRDBOX_BIRD_SERVICE`，同时保留安装时设置的主配置、生成文件和 Socket 路径限制。常用环境文件是 `/etc/birdbox/agent.env`，也可能为 `/etc/birdbox-agent.env`。文件含凭据，不要回传。旧版 procd 启动脚本还需确认是否传递该变量。
+
+重装会更新环境文件。重装或迁移后，请按[接入方式和权限](bird-operations.md#接入方式和权限)核对服务管理器、服务名、运行 Router ID 及开机启动状态。未核实时避免停止服务。
 
 ## 系统规则和快照
 

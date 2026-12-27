@@ -197,6 +197,8 @@ func switchBirdFiles(ctx context.Context, changes []birdFileChange, gid int, con
 }
 
 type birdConfigCommands struct {
+	offline   bool
+	ready     birdReadiness
 	check     func(ctx context.Context, mode, generated, socket string) commandResult
 	configure func(ctx context.Context, socket, command string) commandResult
 }
@@ -207,7 +209,7 @@ func closeBirdStage(generated string, record rollbackRecord) error {
 }
 
 func changeBirdTask(parent context.Context, params map[string]any, r result, rollback bool) result {
-	return (birdConfigCommands{check: runBirdCheck, configure: runBirdcConfigure}).change(parent, params, r, rollback)
+	return (birdConfigCommands{ready: requireStableBird, check: runBirdCheck, configure: runBirdcConfigure}).change(parent, params, r, rollback)
 }
 
 func (commands birdConfigCommands) change(parent context.Context, params map[string]any, r result, rollback bool) result {
@@ -296,6 +298,11 @@ func (commands birdConfigCommands) change(parent context.Context, params map[str
 	}
 	var changes []birdFileChange
 	if rollback {
+		if commands.offline {
+			if err := commands.ready(parent, socket); err != nil {
+				return fail(err)
+			}
+		}
 		changes, err = prepareBirdRollback(bundle, generated, base, deploymentID)
 		if err == nil && len(changes) == 0 {
 			r.OK, r.Code = true, "APPLY_NOT_STARTED"
@@ -316,6 +323,11 @@ func (commands birdConfigCommands) change(parent context.Context, params map[str
 				return r
 			}
 		}
+		// A normal configure cancels BIRD's undo timer. Recheck under
+		// the same file lock as the switch, even after a valid stage.
+		if err := commands.ready(parent, socket); err != nil {
+			return fail(err)
+		}
 		changes, err = prepareBirdApply(bundle, mode, generated, base)
 	}
 	if err != nil {
@@ -331,7 +343,7 @@ func (commands birdConfigCommands) change(parent context.Context, params map[str
 	reloadAttempted := false
 	check := switchBirdFiles(parent, changes, gid, func() commandResult {
 		check := commands.check(parent, mode, generated, socket)
-		if check.ok && mode == "include" {
+		if check.ok && mode == "include" && !commands.offline {
 			reloadAttempted = true
 			configured := commands.configure(parent, socket, "configure")
 			check.stdout += configured.stdout

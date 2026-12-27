@@ -16,6 +16,9 @@ function removeNodeFromMultiScope<Resource extends { nodeIds: string[] | null }>
 
 /** Normal cleanup only removes a node after its dependent resources are detached. */
 export function removeNode(current: Inventory, targetNode: ManagedNode): Inventory {
+  if (current.birdExtensions?.some(item => item.nodeId === targetNode.id)) {
+    fail(409, "请先在 BIRD 运维中移除该节点的原生配置");
+  }
   if (current.ibgpDomains.some((domain) => domain.members.some((member) => member.nodeId === targetNode.id))) {
     fail(409, "请先从 iBGP 域中移除该节点或删除对应域");
   }
@@ -81,6 +84,7 @@ export function forgetNode(current: Inventory, targetNode: ManagedNode): Invento
   return validateInventory({
     ...current,
     nodes: current.nodes.filter((item) => item.id !== targetNode.id),
+    birdExtensions: current.birdExtensions?.filter(item => item.nodeId !== targetNode.id),
     peers: current.peers.filter((item) => !isDetachedManagedResource(item)),
     sessions: current.sessions.filter((item) => !isDetachedManagedResource(item)),
     defines: removeNodeFromMultiScope(current.defines, targetNode.id),

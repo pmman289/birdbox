@@ -13,6 +13,7 @@ export function deploymentSteps(plan: ActiveDeploymentJournal, direction: Deploy
   return targets.flatMap(target => {
     const id = target.node.id;
     const opposite = previous.get(id);
+    if (plan.offlineRepair) return [{ ...target, bird: true, rules: null }];
     const rules = sourcePolicyChange(id, plan.before, plan.after, plan.resync);
     const filesChanged = !opposite || opposite.node.transport !== target.node.transport
       || sshTargetLock(opposite.node) !== sshTargetLock(target.node)
@@ -36,6 +37,7 @@ async function apply(target: DeploymentTarget, deploymentId: string) {
 
 /** Legacy forward journals must pass every preflight before the first switch. */
 export async function replayForward(plan: ActiveDeploymentJournal): Promise<void> {
+  if (plan.offlineRepair) throw new Error("离线修复无需重放已提交的文件");
   const targets = deploymentSteps(plan, "forward");
   const owners = new SshTargets(plan.after, plan.before);
   for (const target of targets) owners.check(target.node, target.config);
@@ -82,7 +84,7 @@ export async function replayRollback(plan: ActiveDeploymentJournal, scope?: Read
         // Use the transport and complete file list of the attempted switch.
         const snapshot = prepared.has(id) ? original.get(id) : undefined;
         if (snapshot) {
-          const result = await rollbackNode(snapshot.node, snapshot.config, { deploymentId: plan.id });
+          const result = await rollbackNode(snapshot.node, snapshot.config, { deploymentId: plan.id, offlineRepair: plan.offlineRepair });
           if (!result.ok) throw new Error(result.stderr || result.stdout || "节点备份恢复失败");
           if (result.code === "APPLY_NOT_STARTED") continue;
         } else {

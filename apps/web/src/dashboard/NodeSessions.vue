@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, ref, watch } from "vue";
+import { locateBird } from "../shared/events";
 import UiIcon from "../shared/UiIcon.vue";
 import { useDashboardStore } from "./dashboard-store";
 import { enabledFamilies, familyLabel, protocolPresentation, routeCount, routesAvailable } from "./presentation";
@@ -38,8 +39,10 @@ watch(last, value => { if (page.value > value) turn(value); });
 </script>
 
 <template>
-  <div class="section-heading compact">
+  <div class="section-heading compact session-tools">
     <h2 id="inspectTitle"><UiIcon name="activity" :size="20" />节点会话</h2>
+    <button v-if="dashboard?.node" class="secondary-button compact-command" type="button"
+      @click="locateBird(dashboard.node.id, dashboard.selectedPeer?.session?.protocolName)"><UiIcon name="activity" :size="16" />BIRD 运维</button>
     <button class="secondary-button compact-command" type="button" :disabled="!dashboard?.node"
       title="从当前节点的 BIRD 路由表查询目标 IP 的下一跳路径"
       @click="$emit('path')"><UiIcon name="routes" :size="16" />查询路径</button>

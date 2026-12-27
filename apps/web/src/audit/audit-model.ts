@@ -51,6 +51,8 @@ const results: Record<AuditResult | AuditEntry["outcome"], Presentation> = {
   commit_unknown: { label: "提交结果未知", tone: "warning", guidance: "控制器未能确认提交结果。请先核对最新配置、凭据或登录状态，避免重复提交。" },
   rolled_back: { label: "失败已回滚", tone: "error", guidance: "本次变更失败，控制器已完成回滚。请核对节点状态后重新预检。" },
   rollback_pending: { label: "回滚未完成", tone: "warning", guidance: "部分节点仍需恢复。请先检查恢复进度和节点状态。" },
+  bird_accepted: { label: "BIRD 已受理", tone: "accepted", guidance: "请在 BIRD 运维中检查服务、协议与路由状态。" },
+  bird_unverified: { label: "待核实", tone: "warning", guidance: "操作已提交，节点结果尚未核实。请先检查运行状态，避免重复执行。" },
   accepted: { label: "已受理", tone: "accepted", guidance: "控制器已接收升级任务。请在节点详情或批量升级进度中核对实际运行版本。" },
 };
 

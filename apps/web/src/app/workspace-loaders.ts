@@ -39,4 +39,5 @@ export const loadPolicyEditor = workspace(() => import("../resources/PolicyResou
 export const loadResources = workspace(() => import("../resources/ResourceWorkspace.vue"));
 export const loadIbgp = workspace(() => import("../ibgp/IbgpWorkspace.vue"));
 export const loadOspf = workspace(() => import("../ospf/OspfWorkspace.vue"));
+export const loadBird = workspace(() => import("../operations/BirdWorkspace.vue"));
 export const loadAudit = workspace(() => import("../audit/AuditWorkspace.vue"));

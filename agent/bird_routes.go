@@ -16,6 +16,8 @@ type routePage struct {
 	selected                bytes.Buffer
 	stop                    context.CancelCauseFunc
 	done                    bool
+	verbose                 bool
+	table                   []byte
 }
 
 var errPageComplete = errors.New("route page complete")
@@ -36,8 +38,25 @@ func (p *routePage) finish(reason error) {
 	}
 }
 
+// In verbose output BIRD prints a five-character status field, replacing
+// repeated codes with spaces. A new network starts in column six. Other
+// paths for it, next hops and attributes are indented. This also covers
+// VPN, MPLS, ASPA and FlowSpec networks without guessing address syntax.
 func (p *routePage) line(line []byte) {
-	if birdRouteHeader.Match(line) {
+	newNetwork := false
+	if p.verbose {
+		if len(line) > 5 && (bytes.HasPrefix(line, []byte("1007-")) || bytes.HasPrefix(line, []byte("     "))) {
+			row := line[5:]
+			if bytes.HasPrefix(row, []byte("Table ")) && p.count <= p.offset && p.offset > 0 {
+				p.table = append(p.table[:0], line...)
+				return
+			}
+			newNetwork = row[0] != ' ' && row[0] != '\t' && bytes.Contains(row, []byte(" ["))
+		}
+	} else {
+		newNetwork = birdRouteHeader.Match(line)
+	}
+	if newNetwork {
 		p.count++
 		if p.count > p.offset+p.limit {
 			p.selected.WriteString("---BIRDBOX-ROUTE-TRUNCATED---")
@@ -45,12 +64,17 @@ func (p *routePage) line(line []byte) {
 			return
 		}
 	}
-	if p.count > 0 && p.count <= p.offset {
+	diagnostic := p.verbose && len(line) > 4 && (line[0] == '8' || line[0] == '9')
+	if p.count > 0 && p.count <= p.offset && !diagnostic {
 		return
 	}
-	if p.selected.Len()+len(line) > p.maxBytes-64 {
+	if p.selected.Len()+len(p.table)+len(line) > p.maxBytes-64 {
 		p.finish(errPageOverflow)
 		return
+	}
+	if p.count > p.offset && p.table != nil {
+		p.selected.Write(p.table)
+		p.table = nil
 	}
 	p.selected.Write(line)
 }
@@ -91,12 +115,21 @@ func (p *routePage) output() string {
 }
 
 func runBirdRoutes(parent context.Context, socket, query string, offset, limit, maxBytes int) commandResult {
+	return runBirdRoutePage(parent, socket, query, offset, limit, maxBytes, false)
+}
+
+func runBirdRoutePage(parent context.Context, socket, query string, offset, limit, maxBytes int, verbose bool) commandResult {
 	bounded, cancel := context.WithTimeout(parent, birdReadTimeout)
 	defer cancel()
 	ctx, stop := context.WithCancelCause(bounded)
 	defer stop(nil)
 	page := newRoutePage(offset, limit, maxBytes, stop)
-	cmd := exec.CommandContext(ctx, commandBinary("birdc"), "-s", socket, query)
+	page.verbose = verbose
+	args := []string{"-s", socket}
+	if verbose {
+		args = append(args, "-v")
+	}
+	cmd := exec.CommandContext(ctx, commandBinary("birdc"), append(args, query)...)
 	out := runWithOutput(ctx, cmd, page, maxResultStderr)
 	out.stdout = page.output()
 	if bounded.Err() == nil {

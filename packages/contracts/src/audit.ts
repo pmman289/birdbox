@@ -1,3 +1,5 @@
+import { isBirdControl, type BirdControl } from "./bird-operations.js";
+
 /** A failed preflight still carries its node diagnostics in a 2xx response. */
 export const AUDIT_OUTCOME_HEADER = "x-birdbox-audit-outcome";
 export const PREVIEW_TRIGGER_HEADER = "x-birdbox-preview-trigger";
@@ -8,18 +10,19 @@ export function auditId(value: unknown): value is string {
 }
 
 export function auditProtocolName(value: unknown): value is string {
-  return typeof value === "string" && /^[A-Za-z_][A-Za-z0-9_]{0,127}$/.test(value);
+  return typeof value === "string" && /^[A-Za-z0-9_.:-]{1,128}$/.test(value);
 }
 
 // Only operations sharing a method and path need a separate discriminator.
 const actions = [
   "setup_script", "rotate_credential", "save_ospf_draft", "apply_ospf",
   "source_policy_plan", "force_delete_node", "resync_node", "enable_session", "disable_session",
+  "bird_edit", "bird_resync", "bird_repair", "bird_save", "bird_unpin", "bird_restore",
 ] as const;
 const results = [
-  "preflight_failed", "cleanup_pending", "commit_unknown", "rolled_back", "rollback_pending", "accepted",
+  "preflight_failed", "cleanup_pending", "commit_unknown", "rolled_back", "rollback_pending", "accepted", "bird_accepted", "bird_unverified",
 ] as const;
-export type AuditAction = typeof actions[number];
+export type AuditAction = typeof actions[number] | BirdControl;
 export type AuditResult = typeof results[number];
 
 /** Legacy entries have neither field. Never project arbitrary text or keys from a payload. */
@@ -37,7 +40,7 @@ export function auditSemantics(value: unknown): AuditSemantics {
   if (!value || typeof value !== "object") return {};
   const { action, result, stage, objectId, protocolName, nodeIds, previewGroup } = value as AuditSemantics;
   return {
-    ...(action && actions.includes(action) ? { action } : {}),
+    ...(action && (isBirdControl(action) || actions.includes(action)) ? { action } : {}),
     ...(result && results.includes(result) ? { result } : {}),
     ...(stage && auditStages.includes(stage) ? { stage } : {}),
     ...(auditId(objectId) ? { objectId } : {}),

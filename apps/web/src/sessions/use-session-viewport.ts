@@ -4,6 +4,8 @@ import { onBeforeUnmount, onMounted } from "vue";
 // layout viewport. Recheck the actual focused control once the viewport moves.
 export function useSessionViewport() {
   let frame: number | undefined;
+  let previousWidth = innerWidth;
+  let previousHeight = window.visualViewport?.height ?? innerHeight;
   function adjust() {
     frame = undefined;
     const target = document.activeElement;
@@ -19,12 +21,21 @@ export function useSessionViewport() {
     const offset = Math.max(0, (bottom - top - bounds.height) / 2);
     window.scrollBy({ top: bounds.top - top - offset, behavior: "instant" });
   }
-  function resize() {
+  function schedule() {
     if (frame === undefined) frame = requestAnimationFrame(adjust);
+  }
+  function resize() {
+    const height = window.visualViewport?.height ?? innerHeight;
+    // A width-only reflow must not undo a deliberate scroll back to the
+    // toolbar just because a form field still owns focus.
+    const keyboard = height < innerHeight - 80 || (innerWidth === previousWidth && height < previousHeight - 80);
+    if (keyboard || (height < 500 && height < previousHeight)) schedule();
+    previousWidth = innerWidth;
+    previousHeight = height;
   }
   function focus() {
     const height = window.visualViewport?.height ?? innerHeight;
-    if (height < innerHeight - 80 || height < 500) resize();
+    if (height < innerHeight - 80 || height < 500) schedule();
   }
   onMounted(() => {
     window.visualViewport?.addEventListener("resize", resize);

@@ -1,9 +1,12 @@
+import { birdControls, isBirdControl, type BirdControl } from "./bird-operations.js";
 import type { AuditAction, AuditEntry } from "./audit.js";
 
-const actionLabels: Record<AuditAction, string> = {
+const actionLabels: Record<Exclude<AuditAction, BirdControl>, string> = {
   setup_script: "生成节点准备脚本", rotate_credential: "轮换 Agent 凭据并生成脚本",
   save_ospf_draft: "保存 OSPF 草稿", apply_ospf: "应用 OSPF 配置",
   source_policy_plan: "预览源地址出口计划", force_delete_node: "强制删除节点", resync_node: "重新同步节点",
+  bird_repair: "离线修复 BIRD 配置", bird_edit: "发布 BIRD 原生配置", bird_resync: "重同步 BIRD 配置", bird_save: "保留 BIRD 配置版本",
+  bird_unpin: "取消保留 BIRD 配置版本", bird_restore: "恢复 BIRD 配置版本",
   enable_session: "启动 BGP 会话", disable_session: "停止 BGP 会话",
 };
 
@@ -22,7 +25,8 @@ const resources = new Map([
 ]);
 
 export function operationLabel({ method, path, action: intent }: Pick<AuditEntry, "method" | "path" | "action">): string {
-  if (intent) return actionLabels[intent];
+  if (isBirdControl(intent)) return (path.endsWith("/preview") ? "预检 " : "") + "BIRD " + birdControls[intent][0];
+  if (intent) return (path.endsWith("/preview") && intent.startsWith("bird_") ? "预检 " : "") + actionLabels[intent];
   if (method === "POST" && /^\/api\/retirements\/[^/]+\/confirm$/.test(path)) return "核对退役主机清理";
   const action = operations.get(path);
   if (action) return action;

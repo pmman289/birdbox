@@ -1,4 +1,5 @@
 import { createHmac, randomBytes, randomUUID } from "node:crypto";
+import { PREVIEW_TTL_MS } from "../packages/contracts/src/review-request.js";
 import { fail } from "./errors.js";
 import { ExpiringCache } from "./expiring-cache.js";
 
@@ -10,8 +11,6 @@ export function assertInventoryRevision(body: Record<string, unknown>, revision:
   }
   return revision;
 }
-
-const PREVIEW_TTL_MS = 5 * 60_000;
 
 type Ticket<T> = T & { hash: string; revision: number | null };
 

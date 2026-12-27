@@ -264,6 +264,7 @@ test("MySQL HTTP deployment rolls back a node failure and confirms a lost commit
   assert.deepEqual(targets("bird.rollback"), ["two", "one"]);
   assert.deepEqual(await database.readState("inventory"), before);
   assert.equal((await h.deploymentService.readJournal()).active, null);
+  assert.deepEqual(await h.store.birdHistory.list(), []);
   assert.equal(lostResponse, false);
 
   h.failures.clear();
@@ -271,7 +272,12 @@ test("MySQL HTTP deployment rolls back a node failure and confirms a lost commit
   const applied = await save();
   assert.equal(applied.statusCode, 201, applied.body);
   assert.equal(lostResponse, true);
-  assert.deepEqual(reads, ["inventory", "deployment_journal"]);
+  assert.deepEqual(reads, ["inventory", "deployment_journal", "inventory_bird_history", "inventory_bird_history_0"]);
+  const snapshots = await h.store.birdHistory.list();
+  assert.equal(snapshots.length, 1);
+  assert.equal(snapshots[0].revision, before.revision);
+  assert.deepEqual(snapshots[0].sections, ["defines"]);
+  assert.deepEqual(await h.store.birdHistory.read(before.revision), before.value);
   assert.deepEqual(targets("bird.apply"), ["one", "two"]);
   assert.deepEqual(targets("bird.rollback"), []);
   const durable = await database.readState("inventory");

@@ -1,6 +1,6 @@
 {
   "name": "birdbox",
-  "version": "0.39.0-alpha.1",
+  "version": "0.40.0-alpha.1",
   "private": true,
   "description": "A BIRD 2 controller for routing policy, eBGP, iBGP, OSPF and managed Linux nodes",
   "type": "module",

@@ -10,6 +10,7 @@ export const workspaces = [
   { id: "ibgpWorkspace", label: "iBGP 管理", icon: "network" },
   { id: "ospfWorkspace", label: "OSPF 管理", icon: "topology" },
   { id: "resourceWorkspace", label: "资源管理", icon: "inventory" },
+  { id: "birdWorkspace", label: "BIRD 运维", icon: "activity" },
   { id: "auditWorkspace", label: "操作审计", icon: "shield" },
 ] as const;
 
@@ -31,8 +32,8 @@ export interface JumpItem {
 }
 
 const shortcuts: JumpItem[] = [
-  ...workspaces.map(({ id, label, icon }) => ({
-    icon, title: label, hint: "工作区", search: id === "sessionWorkspace" ? "会话 peer" : id === "auditWorkspace" ? "日志 记录 audit" : "",
+  ...[...workspaces].sort((a, b) => Number(a.id === "birdWorkspace") - Number(b.id === "birdWorkspace")).map(({ id, label, icon }) => ({
+    icon, title: label, hint: "工作区", search: id === "sessionWorkspace" ? "会话 peer" : id === "auditWorkspace" ? "日志 记录 audit" : id === "birdWorkspace" ? "birdc 节点 协议 路由 查询 日志 服务 巡检 配置 历史 BFD" : "",
     target: { kind: "workspace" as const, id },
   })),
   ...resourceTabs.map(({ id, label, title, icon }) => ({

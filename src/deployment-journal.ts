@@ -34,6 +34,8 @@ export interface ActiveDeploymentJournal {
   /** Persist successful rollbacks by retaining only unresolved node IDs here. */
   pendingRollbackNodeIds?: string[];
   resync?: true;
+  /** Single-node, inventory-preserving repair on a stopped Include instance. */
+  offlineRepair?: true;
   lockedNodeIds?: string[];
 }
 
@@ -110,6 +112,12 @@ export function readDeploymentJournal(value: unknown): DeploymentJournal {
     return value;
   };
   const prepared = checkedSubset(active.rollbackPreparedNodeIds);
+  if (active.offlineRepair !== undefined && (active.offlineRepair !== true || active.resync !== undefined
+    || !beforeRevision || prepared?.length !== 1 || ids.size !== 1 || !isDeepStrictEqual(before, after)
+    || !isDeepStrictEqual(forwardTargets, rollbackTargets) || forwardTargets[0]?.node.deploymentMode !== "include"
+    || active.ruleTransactionNodeIds !== undefined || active.rulesNotStartedNodeIds !== undefined)) {
+    throw new Error("部署恢复日志的离线修复范围不合法");
+  }
   const transactions = checkedSubset(active.ruleTransactionNodeIds);
   const untouched = checkedSubset(active.rulesNotStartedNodeIds);
   if (untouched && active.direction !== "rollback") throw new Error("部署恢复日志中的未执行规则标记不合法");
@@ -131,6 +139,7 @@ export function readDeploymentJournal(value: unknown): DeploymentJournal {
       ...(untouched !== undefined && { rulesNotStartedNodeIds: untouched }),
       ...(pending !== undefined && { pendingRollbackNodeIds: pending }),
       ...(active.resync === true && { resync: true }),
+      ...(active.offlineRepair === true && { offlineRepair: true }),
       forwardTargets, rollbackTargets, lockedNodeIds: uniqueNodeIds(locks, [...ids], removedNodeIds(before, after)).sort(),
     },
   };

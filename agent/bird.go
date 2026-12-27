@@ -87,6 +87,8 @@ func birdTaskStructured(parent context.Context, method string, params map[string
 		return r
 	}
 	switch method {
+	case birdQueryMethod, birdControlMethod, birdCompareMethod:
+		return birdOperationTask(parent, method, socket, params, r)
 	case "bird.inspect":
 		version := runCommand(parent, "bird", []string{"--version"}, 15*time.Second, 64*1024)
 		protocols := runBirdcVerbose(parent, socket, "show protocols all")
@@ -125,6 +127,8 @@ func birdTaskStructured(parent context.Context, method string, params map[string
 		return birdOspfTask(parent, params, r)
 	case "bird.access":
 		return birdAccessTask(parent, params, r)
+	case birdRepairMethod:
+		return birdRepairTask(parent, params, r)
 	case "bird.stage":
 		return stageBirdTask(parent, params, r)
 	case "bird.apply":

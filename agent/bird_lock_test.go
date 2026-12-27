@@ -32,10 +32,10 @@ func TestBirdLockExcludesOverlappingChangesAndClosesStagedRollback(t *testing.T)
 	if staged := recordBirdStage(generated, "cancelled", bundleFingerprint(bundle), result{OK: true}); !staged.OK {
 		t.Fatal(staged)
 	}
-	commands := birdConfigCommands{}
+	commands := birdConfigCommands{ready: stableFixtureBird}
 	run := func(rollback bool) result { return commands.change(ctx, params, result{}, rollback) }
 	stage := func() result {
-		return stageBirdTaskWith(ctx, params, result{}, func(context.Context, string, []string, time.Duration, int64, string) commandResult {
+		return stageBirdTaskWith(ctx, params, result{}, stableFixtureBird, func(context.Context, string, []string, time.Duration, int64, string) commandResult {
 			t.Fatal("busy or closed deployment ran a parser")
 			return commandResult{}
 		})

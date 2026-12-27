@@ -695,3 +695,30 @@ test("the promotion service dispatches no Agent job until the original SSH task 
   assert.deepEqual(h.calls.map(item => item.method), ["bird.access", "bird.inspect", "bird.stage", "bird.apply", "network.ip_rules"]);
   assert.deepEqual((await h.request("GET", tasks)).json().tasks, []);
 });
+
+test("BIRD history reviews pending manual transitions separately from remote targets and rejects an obsolete ledger", async t => {
+  const edge = source => mapping("edge", null, source);
+  const h = await fixture(t, { nodes: [local, agent], sourcePolicies: [edge("198.51.100.0/24")] });
+  const { manualTasks } = await h.api("PUT", policies + "/edge", edge("203.0.113.0/24"));
+  const input = { action: "restore", inventoryRevision: 2, sourceRevision: 1 };
+  const url = "/api/bird/history/restore";
+  const review = async () => {
+    const data = await h.api("POST", url + "/preview", input);
+    assert.equal(data.valid, true);
+    assert.deepEqual(data.affectedNodeIds, ["auto"]);
+    assert.deepEqual(data.rulesNodeIds, ["auto"]);
+    assert.deepEqual(data.manualRules, [{ nodeId: "here", nodeName: "Local", resourceLabel: "Mapping edge", action: "apply", blockedReason: null }]);
+    assert.doesNotMatch(JSON.stringify(data), /task_|ip -4 rule/);
+    return { ...input, previewId: data.previewId, candidateHash: data.candidateHash };
+  };
+  const stale = await review();
+  await h.confirm(await h.detail(manualTasks[0].id));
+  await h.api("POST", url, stale, 409);
+  assert.equal(h.calls.length, 1);
+  const result = await h.api("POST", url, await review());
+  assert.deepEqual(result.deployment.nodeIds, ["auto"]);
+  assert.equal(result.manualRules.length, 1);
+  assert.equal(result.manualRules[0].nodeId, "here");
+  assert.equal((await h.list()).tasks.length, 1);
+  assert.equal(h.calls.length, 2);
+});

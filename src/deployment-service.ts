@@ -38,6 +38,7 @@ export interface DeploymentHooks {
   onlyChanges?: boolean;
   /** Reinstalling a node must also restore unchanged managed Linux rules. */
   resync?: boolean;
+  offlineRepair?: boolean;
   /** A whole-file SSH migration can only roll back the Agent's fragment. */
   requireRollbackMarker?: boolean;
   /** Recheck short-lived approval after acquiring every affected node. */
@@ -190,9 +191,9 @@ export class DeploymentService {
 
   /** A preview writes the node's candidate files. It never owns the global commit lock. */
   preflight(
-    node: ManagedNode, config: NodeConfigBundle, signal: AbortSignal | undefined, targets: SshTargets,
+    node: ManagedNode, config: NodeConfigBundle, signal: AbortSignal | undefined, targets: SshTargets, offlineRepair = false,
   ): Promise<NodeCommandResult> {
-    const run = () => stageAndValidate(node, config, { signal });
+    const run = () => stageAndValidate(node, config, { signal, offlineRepair });
     const lock = this.#options.withPreviewLock ?? this.#options.withNodeOperationLock;
     targets.check(node, config);
     return withOrderedLocks(lock, [node.id, ...sshFileLocks(node, config)], run);
@@ -228,6 +229,12 @@ export class DeploymentService {
   async applyPrepared(before: Inventory, after: Inventory, nodeIds: string[], hooks: DeploymentHooks = {}) {
     const plan = deploymentPlan(this.#options, before, after, nodeIds);
     if (hooks.resync) plan.resync = true;
+    if (hooks.offlineRepair) {
+      if (hooks.resync || !sameStoredValue(before, after) || plan.forwardTargets.length !== 1 || plan.forwardTargets[0]?.node.deploymentMode !== "include") {
+        this.#options.fail(409, "离线修复只能覆盖一个 Include 实例的当前配置", "BIRD_REPAIR_SCOPE");
+      }
+      plan.offlineRepair = true;
+    }
     const steps = deploymentSteps(plan, "forward", hooks.onlyChanges);
     const targets = new SshTargets(after, before);
     for (const step of steps) {
@@ -282,11 +289,14 @@ export class DeploymentService {
           currentNode = results.get(node.id)!;
           currentNode.phase = "preflight";
           if (hooks.checkNode) await hooks.checkNode(node);
-          const validation = await stageAndValidate(node, config, { deploymentId: plan.id });
+          const validation = await stageAndValidate(node, config, { deploymentId: plan.id, offlineRepair: plan.offlineRepair });
           if (!validation.ok) {
             const diagnostic = validation.stderr || validation.stdout;
             const message = this.#options.validationError(config.main, diagnostic, `${node.name} 的 BIRD 语法检查失败`);
             throw new DeploymentValidationError(message, validation);
+          }
+          if (plan.offlineRepair && !validation.rollbackPrepared) {
+            this.#options.fail(409, "离线修复未取得原文件备份凭据，请检查节点能力", "AGENT_ROLLBACK_REQUIRED");
           }
           if (hooks.requireRollbackMarker && !validation.rollbackPrepared) {
             this.#options.fail(409, "整文件 SSH 迁移需要支持事务回滚的 Agent，请先升级 Agent", "AGENT_ROLLBACK_REQUIRED");
@@ -315,7 +325,7 @@ export class DeploymentService {
           attempted.push(attempt);
           currentNode.write = "attempted";
           if (bird) {
-            const applied = await applyStagedConfig(node, config, { deploymentId: plan.id });
+            const applied = await applyStagedConfig(node, config, { deploymentId: plan.id, offlineRepair: plan.offlineRepair });
             if (!applied.ok) {
               currentNode.code = taskFailureCode(applied);
               if (applied.code === "APPLY_NOT_STARTED") {
@@ -427,7 +437,7 @@ export class DeploymentService {
       result.phase = "rollback";
       if (bird) result.configRollback = "unknown";
       try {
-        const rollback = bird ? await rollbackNode(node, config, { deploymentId: plan.id }) : null;
+        const rollback = bird ? await rollbackNode(node, config, { deploymentId: plan.id, offlineRepair: plan.offlineRepair }) : null;
         if (rollback?.ok) result.configRollback = "confirmed";
         if (rollback && !rollback.ok) {
           result.code = taskFailureCode(rollback);

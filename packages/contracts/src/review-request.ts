@@ -1,3 +1,7 @@
+/** The controller enforces these lifetimes. Clients use them to show an estimate. */
+export const PREVIEW_TTL_MS = 5 * 60_000;
+export const BIRD_CONTROL_TTL_MS = 90_000;
+
 /** Correlates a preflight with one browser request, even for consecutive
  * edits of the same object at the same inventory revision. This is not an
  * authorization token. The server independently validates the candidate. */

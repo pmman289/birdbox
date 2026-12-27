@@ -18,7 +18,7 @@ import { useSessionViewport } from "../sessions/use-session-viewport";
 import { useConsoleLocation } from "./use-console-location";
 import { useControllerStatus } from "./use-controller-status";
 import { useMutations } from "./use-mutations";
-import { loadAudit, loadIbgp, loadOspf, loadResources } from "./workspace-loaders";
+import { loadAudit, loadBird, loadIbgp, loadOspf, loadResources } from "./workspace-loaders";
 
 import DashboardOverview from "../dashboard/DashboardOverview.vue";
 import HealthInspection from "../dashboard/HealthInspection.vue";
@@ -32,7 +32,7 @@ import SessionEditor from "../sessions/SessionEditor.vue";
 import { confirmLeaveSession, useSessionStore } from "../sessions/session-store";
 import UiIcon from "../shared/UiIcon.vue";
 import { api } from "../shared/api-client";
-import type { DashboardSelectionEventDetail, IbgpFocus, OspfFocus, ResourceSelection, ResourceWorkspaceTarget, ToastEventDetail } from "../shared/events";
+import type { BirdFocus, DashboardSelectionEventDetail, IbgpFocus, OspfFocus, ResourceSelection, ResourceWorkspaceTarget, ToastEventDetail } from "../shared/events";
 
 defineProps<{ theme: "light" | "dark" }>();
 const emit = defineEmits<{ toggleTheme: []; leave: [status?: AuthStatusResponse] }>();
@@ -41,6 +41,9 @@ const healthTarget = shallowRef<{ nodeId: string; sessionId?: string }>();
 const ibgpFocus = shallowRef<IbgpFocus>();
 const ospfFocus = shallowRef<OspfFocus>();
 const referenceReturn = shallowRef<FollowReference>();
+const birdFocus = shallowRef<BirdFocus>();
+const birdNode = ref<string>();
+const bird = ref<{ confirmLogout: () => boolean }>();
 const ospf = ref<{ confirmLogout: () => boolean }>();
 const header = ref<InstanceType<typeof ConsoleHeader>>();
 const sessionEditor = ref<InstanceType<typeof SessionEditor>>();
@@ -60,7 +63,7 @@ const { dirty: sessionDirty } = useSessionStore();
 const { dashboard, health, loading, warning, refresh, retry, dashboardError, stale } =
   useControllerStatus(active, () => Boolean(mutation.value), status => emit("leave", status));
 const { locate, clearLocation } = useConsoleLocation({
-  active, dashboard, resource: showResource, session: selectDashboard,
+  active, dashboard, resource: showResource, session: selectDashboard, birdNode,
   open: id => activate(id, undefined, true),
 });
 const hasPeers = computed(() => dashboard.value?.peers.some(isEbgpDashboardPeer) ?? false);
@@ -73,7 +76,8 @@ async function reconcile(committed: boolean): Promise<void> {
 
 function confirmLogout(): boolean {
   if (referenceReturn.value && !window.confirm("退出将关闭引用清单并放弃其未保存草稿，确认退出？")) return false;
-  return confirmLeaveSession() && ibgp.value?.confirmLeave(true) !== false && ospf.value?.confirmLogout() !== false;
+  return confirmLeaveSession() && ibgp.value?.confirmLeave(true) !== false && ospf.value?.confirmLogout() !== false
+    && bird.value?.confirmLogout() !== false;
 }
 
 async function logout(): Promise<void> {
@@ -93,8 +97,8 @@ function activate(workspace: Workspace, target?: ResourceWorkspaceTarget, acknow
   }
   if (workspace !== active.value) {
     if (active.value === "ibgpWorkspace" && ibgp.value?.confirmLeave() === false) return;
-    const fromSession = active.value === "sessionWorkspace" || active.value === "auditWorkspace";
-    if (fromSession && !preserveSession && workspace !== "auditWorkspace" && workspace !== "sessionWorkspace") {
+    const keepsDraft = (id: Workspace) => id === "sessionWorkspace" || id === "auditWorkspace" || id === "birdWorkspace";
+    if (keepsDraft(active.value) && !preserveSession && !keepsDraft(workspace)) {
       if (!confirmLeaveSession()) return;
       useSessionStore().resetDraft();
     }
@@ -190,6 +194,10 @@ function showResource(selection: ResourceSelection) {
   activate("resourceWorkspace", undefined, false, true);
   if (active.value === "resourceWorkspace") resourceSelection.value = { ...selection };
 }
+function birdOpen(event: WindowEventMap["birdbox:workspace-bird-open"]): void {
+  activate("birdWorkspace");
+  if (active.value === "birdWorkspace") birdFocus.value = event.detail;
+}
 function sessionOpen(event: WindowEventMap["birdbox:workspace-session-open"]): void {
   void navigate({ kind: "session", ...event.detail });
 }
@@ -214,6 +222,7 @@ onMounted(() => {
   window.addEventListener("birdbox:operation-failed", recordFailure);
   window.addEventListener("birdbox:workspace-resource-open", resourceOpen);
   window.addEventListener("birdbox:workspace-session-open", sessionOpen);
+  window.addEventListener("birdbox:workspace-bird-open", birdOpen);
   window.addEventListener("birdbox:dashboard-selection", select);
 });
 onBeforeUnmount(() => {
@@ -221,6 +230,7 @@ onBeforeUnmount(() => {
   window.removeEventListener("birdbox:operation-failed", recordFailure);
   window.removeEventListener("birdbox:workspace-resource-open", resourceOpen);
   window.removeEventListener("birdbox:workspace-session-open", sessionOpen);
+  window.removeEventListener("birdbox:workspace-bird-open", birdOpen);
   window.removeEventListener("birdbox:dashboard-selection", select);
   clearLocation();
   clearDashboard();
@@ -290,6 +300,15 @@ onBeforeUnmount(() => {
         </div>
         <DeferredView v-if="opened.has('resourceWorkspace')" v-slot="{ view }" label="资源管理" :load="loadResources">
           <div id="resourceWorkspaceApp"><component :is="view" :selection="resourceSelection" :inline-policy="!!sessionEditor?.addingDefine" @location="locate" @follow="followReference" /></div>
+        </DeferredView>
+      </section>
+      <section id="birdWorkspace" class="workspace-panel" role="tabpanel"
+        aria-labelledby="birdWorkspaceTab" :hidden="active !== 'birdWorkspace'">
+        <DeferredView v-if="opened.has('birdWorkspace')" v-slot="{ view }" label="BIRD 运维" :load="loadBird">
+          <component :is="view" ref="bird" v-model:node-id="birdNode" :active="active === 'birdWorkspace'"
+            :focus-target="birdFocus" :refresh-dashboard="refresh" @focused="birdFocus = undefined"
+            @policies="showResource({ target: 'sourcePolicies' })"
+            @nodes="id => showResource({ target: 'nodes', id })" @audit="activate('auditWorkspace')" />
         </DeferredView>
       </section>
       <section id="auditWorkspace" class="workspace-panel" role="tabpanel"

@@ -7,7 +7,7 @@ export default defineConfig({
   ...live,
   outputDir: "artifacts/demo-browser",
   testIgnore: [],
-  testMatch: ["**/*-live.spec.ts", "**/static-demo.spec.ts", "**/manual-source-demo.spec.ts"],
+  testMatch: ["**/*-live.spec.ts", "**/static-demo.spec.ts", "**/manual-source-demo.spec.ts", "**/bird-demo.spec.ts"],
   use: { actionTimeout: 15_000, screenshot: "only-on-failure", trace: "retain-on-failure" },
   quiet: true,
   metadata: { isolatedDemo: true },

@@ -76,6 +76,8 @@ node --import tsx --import ./test/helpers/isolated.js --test --test-concurrency=
 | `npm run test:demo` | `test/live` 中由 `playwright.demo.config.ts` 选择的流程。每例独立控制器和临时库存，使用模拟设备。外部站点和需要现场 Agent 的 `static.spec.ts` 不在此组 |
 | `npm run test:visual` | `test/visual` 在八组窗口与主题组合检查布局并保留截图，包含窄屏、横屏和平板。用完整 IPv6 地址和十位数路由计数检查表格中的截断与换行。另验证动效播放、减弱动态效果、首次登录及切换工作区时样式加载失败后的恢复。输出到 `output/playwright/screens` |
 
+[BIRD 运维](bird-operations.md)的演示用例由临时控制器和模拟节点提供，覆盖导出排查、协议处置、定时重载、停机修复、过期重新预检、发布和历史恢复。模拟导出使用静态候选和表单策略，无法代替实际 BGP 收敛或自定义过滤器验证。前端构建后可用 `npm run test:demo -- --grep 'BIRD 运维'` 单独运行。修改操作目录时，请同步更新 TypeScript、Go 和[两端共享的命令样本](../agent/testdata/bird_operations.json)。
+
 视觉测试默认使用 Chromium。安装相应的 Playwright 浏览器后，可分别执行 `BIRDBOX_VISUAL_BROWSER=firefox npm run test:visual` 和 `BIRDBOX_VISUAL_BROWSER=webkit npm run test:visual`。结果保存在 `output/playwright/screens-firefox` 和 `output/playwright/screens-webkit`。Firefox 使用相同窗口尺寸和触摸事件，关闭其不支持的 `isMobile` 选项。
 
 更新用户手册截图时使用下列两个命令。第二步会替换 `docs/images` 中的手册图片，提交前逐张检查标签、主题、裁切和敏感内容。

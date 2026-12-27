@@ -33,6 +33,8 @@ function errorReason(body: ApiErrorBody, status: number): string {
 export interface ApiRequestOptions extends RequestInit {
   timeoutMs?: number;
   mutationWait?: boolean;
+  /** Further bind a deployment to the reviewed scope held by its caller. */
+  verifyReceipt?: (data: unknown) => boolean;
 }
 
 export class ApiError extends Error {
@@ -71,6 +73,7 @@ function requestKind(path: string, method: string): RequestKind {
   if (method === "POST" && (path.endsWith("/preview") || path === "/api/defines/irr/resolve"
     || path === "/api/ospf/render" || path === "/api/nodes/test")) return "preview";
   if (method === "PATCH") return "write";
+  if (/^\/api\/(?:nodes\/[^/]+\/bird\/(?:config|control)|bird\/history\/(?:restore|label))$/.test(path)) return "deployment";
   if (/^\/api\/(defines|functions|filters|rpki|statics|directs|kernels|pipes|source-policies|ibgp-domains|ospf|sessions)(?:\/|$)/.test(path)) return "deployment";
   if (path === "/api/nodes" || /^\/api\/nodes\/[^/]+(?:\/promote-agent)?$/.test(path)) {
     return method === "POST" && path === "/api/nodes/setup-script" ? "write" : "deployment";
@@ -88,6 +91,10 @@ const timeoutByKind: Record<RequestKind, number> = {
 function mutationWaitPresentation(pathname: string, method: string, kind: RequestKind): MutationWaitPresentation {
   let title = "正在处理变更";
   if (pathname === "/api/sessions/apply") title = "正在应用会话变更";
+  else if (pathname.endsWith("/bird/control")) title = "正在执行 BIRD 操作并回读状态";
+  else if (pathname.endsWith("/bird/config")) title = "正在部署节点的 BIRD 配置";
+  else if (pathname === "/api/bird/history/restore") title = "正在恢复路由配置";
+  else if (pathname === "/api/bird/history/label") title = "正在更新历史版本";
   else if (pathname === "/api/sessions/preview") title = "正在预检会话配置";
   else if (pathname === "/api/defines/irr/resolve") title = "正在展开 IRR AS-SET";
   else if (pathname === "/api/ospf/render") title = "正在生成 OSPF 配置";
@@ -147,7 +154,7 @@ export function invalidateApiSession(): void {
 }
 
 export async function api<Response>(path: string, options: ApiRequestOptions = {}): Promise<Response> {
-  const { signal: callerSignal, timeoutMs, headers, mutationWait = true, ...fetchOptions } = options;
+  const { signal: callerSignal, timeoutMs, headers, mutationWait = true, verifyReceipt, ...fetchOptions } = options;
   const method = String(fetchOptions.method ?? "GET").toUpperCase();
   const pathname = path.split(/[?#]/, 1)[0] ?? path;
   const kind = requestKind(pathname, method);
@@ -197,7 +204,8 @@ export async function api<Response>(path: string, options: ApiRequestOptions = {
     let data: unknown;
     try {
       data = JSON.parse(responseText);
-      if ((needsReceipt || layoutWrite) && response.ok && !hasWriteReceipt(path, method, data, rotatedNode, fetchOptions.body)) {
+      if ((needsReceipt || layoutWrite) && response.ok &&
+        (!hasWriteReceipt(path, method, data, rotatedNode, fetchOptions.body) || verifyReceipt?.(data) === false)) {
         throw new Error("Missing write receipt");
       }
     } catch {

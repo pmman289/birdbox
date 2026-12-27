@@ -9,7 +9,7 @@ export const CURRENT_INVENTORY_VERSION: Inventory["version"] = 31;
 const fields: ReadonlySet<string> = new Set([
   "version", "nodes", "peers", "defines", "functions", "filters", "rpki",
   "staticProtocols", "directProtocols", "kernelProtocols", "pipeProtocols",
-  "sourcePolicies", "sessions", "ibgpDomains", "ospfDomains", "ospfLayout", "prefixLists",
+  "birdExtensions", "sourcePolicies", "sessions", "ibgpDomains", "ospfDomains", "ospfLayout", "prefixLists",
 ]);
 
 function invalid(detail: string): never {
