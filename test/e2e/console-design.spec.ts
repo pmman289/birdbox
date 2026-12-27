@@ -27,8 +27,10 @@ test("初始化需要令牌和错误提示时，飞鸟、表单与短屏操作�
     return document.documentElement.scrollWidth <= innerWidth && (bird.bottom < panel.top || bird.right < panel.left);
   })).toBe(true);
   await page.setViewportSize({ width: 844, height: 390 });
-  await page.locator("#authSubmitButton").scrollIntoViewIfNeeded();
+  await expect(page.locator(".auth-top .theme-toggle")).toBeInViewport({ ratio: 1 });
+  await expect(page.locator("#authError")).toBeInViewport({ ratio: 1 });
   await expect(page.locator("#authSubmitButton")).toBeInViewport({ ratio: 1 });
+  await page.screenshot({ path: info.outputPath("setup-landscape.png"), animations: "disabled", scale: "css" });
 });
 
 test("长状态计数下的导航无重叠，节点菜单保留当前草稿", async ({ page, isMobile }, info) => {
@@ -156,4 +158,80 @@ test("展开查看与复制沿用同一份配置，步骤跳转不丢草稿", as
   await nav.getByRole("button", { name: /基础连接/ }).click();
   await expect(page.locator("#session-localAddress")).toHaveValue("192.0.2.73");
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+});
+
+test("首次用方向键进入 OSPF，取消和接受后焦点都落在所选工作区", async ({ page }) => {
+  await signIn(page);
+  await page.locator("#sessionWorkspaceTab").press("ArrowRight");
+  const ibgp = page.locator("#ibgpWorkspaceTab");
+  await expect(ibgp).toBeFocused();
+  await page.keyboard.press("ArrowRight");
+  const warning = page.locator("#ospfWarningDialog");
+  await warning.getByRole("button", { name: "返回" }).click();
+  await expect(ibgp).toBeFocused();
+  await page.keyboard.press("ArrowRight");
+  await warning.getByRole("button", { name: "我已了解风险，继续" }).click();
+  await expect(page.locator("#ospfWorkspaceTab")).toBeFocused();
+  await page.keyboard.press("ArrowRight");
+  await expect(page.locator("#resourceWorkspaceTab")).toBeFocused();
+});
+
+test("矮屏步骤条滚出视口时仍跟踪当前配置段落", async ({ page, isMobile }) => {
+  await page.setViewportSize(isMobile ? { width: 844, height: 390 } : { width: 1280, height: 500 });
+  await page.emulateMedia({ reducedMotion: "reduce" });
+  await signIn(page);
+  const nav = page.getByRole("navigation", { name: "eBGP 配置步骤" });
+  await nav.getByRole("button", { name: /路由策略/ }).click();
+  await expect(page.locator("#ebgp-ipv4-tab")).toBeInViewport({ ratio: 1 });
+  // Wait until the scroll observer has recalculated the active step.
+  await page.evaluate(() => new Promise<void>(done => requestAnimationFrame(() => requestAnimationFrame(() => done()))));
+  await expect(nav.locator("[aria-current]")).toContainText("路由策略");
+});
+
+test("停用草稿预检后不再展示或复制旧的协议块", async ({ page }) => {
+  await signIn(page);
+  const config = page.locator("#localConfig");
+  await expect(config).toContainText("protocol bgp e2e_peer");
+  await page.locator(".session-enabled-row").click();
+  await expect(config).toContainText("应用后不会生成协议块");
+  await expect(page.locator("#localConfigTab")).toContainText("草稿预览");
+  await expect(config).not.toContainText("protocol bgp");
+  await expect(page.locator(".config-tools")).toBeHidden();
+  await page.locator(".session-enabled-row").click();
+  await expect(config).toContainText("protocol bgp e2e_peer");
+  await expect(page.locator(".config-tools")).toBeVisible();
+});
+
+test("自动预检保留运行态的观测时间和进行中的请求", async ({ page }) => {
+  const start = Promise.withResolvers<void>();
+  const finish = Promise.withResolvers<void>();
+  await page.route("**/api/nodes/*/runtime", async route => {
+    const original = await route.fetch();
+    const snapshot = await original.json();
+    start.resolve();
+    await finish.promise;
+    await route.fulfill({ response: original, json: { ...snapshot, events: [] } });
+  });
+  await signIn(page);
+  const updated = page.locator(".updated-at");
+  await expect(updated).toContainText("更新于");
+  const before = await updated.textContent();
+  await start.promise;
+  try {
+    await page.route("**/api/sessions/preview", async route => {
+      const original = await route.fetch();
+      const snapshot = await original.json();
+      snapshot.events = [{ timestamp: "2025-12-01T08:00:00Z", level: "info", message: "草稿已预检" }];
+      await route.fulfill({ response: original, json: snapshot });
+    });
+    await page.locator("#session-localAddress").fill("192.0.2.71");
+    await expect(page.locator("#localConfig")).toContainText("local 192.0.2.71");
+    await expect(updated).toHaveText(before!);
+  } finally {
+    finish.resolve();
+  }
+  await expect(updated).not.toHaveText(before!, { timeout: 2500 });
+  await page.locator("#eventLogTab").click();
+  await expect(page.locator("#eventLog")).toContainText("草稿已预检");
+  await expect(page.locator("#session-localAddress")).toHaveValue("192.0.2.71");
 });

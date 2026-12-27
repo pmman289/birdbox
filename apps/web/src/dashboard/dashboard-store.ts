@@ -51,11 +51,18 @@ function dispatchDashboardLoading(loading: boolean): void {
   window.dispatchEvent(new CustomEvent("birdbox:dashboard-loading", { detail: { loading } }));
 }
 
-export function setDashboardSnapshot(dashboard: DashboardResponse, updatedAt = Date.now()): void {
+// A local edit or mutation receipt may replace data without inspecting BIRD.
+// Only completed dashboard/runtime reads advance the observation time.
+export function setDashboardSnapshot(dashboard: DashboardResponse, updatedAt = dashboardUpdatedAt.value ?? Date.now()): void {
   cancelRuntimeRefresh();
   dashboardState.value = dashboard;
   dashboardUpdatedAt.value = updatedAt;
   dispatchDashboardUpdated(dashboard, updatedAt);
+}
+
+export function updateDashboardEvents(events: DashboardResponse["events"]): void {
+  // A preview and a runtime read can finish in either order.
+  if (dashboardState.value) dashboardState.value = { ...dashboardState.value, events };
 }
 
 export function setDashboardLoading(loading: boolean): void {
@@ -89,7 +96,7 @@ function publishSnapshot(snapshot: DashboardResponse): void {
   inventoryChanged.value = false;
   selectionLost.value = false;
   healthError.value = "";
-  setDashboardSnapshot(snapshot);
+  setDashboardSnapshot(snapshot, Date.now());
   dashboardLoadGeneration.value += 1;
 }
 
@@ -204,8 +211,10 @@ export async function refreshDashboardRuntime(): Promise<DashboardResponse | nul
     }
     const next = runtimeDashboardSnapshot(latest, response);
     if (next === latest) return null;
+    // A concurrent preview refreshed the event log after this read started.
+    if (current.events !== latest.events) next.events = latest.events;
     runtimeController = null;
-    setDashboardSnapshot(next);
+    setDashboardSnapshot(next, Date.now());
     return next;
   } catch (error) {
     if (controller.signal.aborted || dashboardState.value?.node?.id !== nodeId) return null;

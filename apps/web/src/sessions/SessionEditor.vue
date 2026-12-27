@@ -20,7 +20,7 @@ import type { BgpSession } from "@birdbox/contracts/inventory";
 import { editorSessionSnapshot } from "../dashboard/session-control-state";
 import {
   adoptDashboardSnapshot, loadDashboard, readDashboardSnapshot,
-  refreshDashboardRuntime, setDashboardSnapshot, useDashboardStore,
+  refreshDashboardRuntime, setDashboardSnapshot, updateDashboardEvents, useDashboardStore,
 } from "../dashboard/dashboard-store";
 import NullableNumberInput from "../shared/NullableNumberInput.vue";
 import OptionalTextInput from "../shared/OptionalTextInput.vue";
@@ -221,11 +221,11 @@ function updateDashboardPreview(
   sessionConfig?: string,
 ): void {
   if (!dashboard.value || (!config && !events && sessionConfig === undefined)) return;
-  const selectedConfig = sessionConfig || (config ? extractBgpProtocolConfig(config, protocolName) : null);
+  const selectedConfig = sessionConfig ?? (config ? extractBgpProtocolConfig(config, protocolName) : null);
   if (config || sessionConfig !== undefined) setPreviewConfig(selectedConfig, contextKey.value);
   // A preview belongs to the draft; dashboard.config remains the saved config
   // so invalidating the draft cannot expose an older preview as active config.
-  if (events) setDashboardSnapshot({ ...dashboard.value, events });
+  if (events) updateDashboardEvents(events);
 }
 
 function currentPayloadSignature(): string | null {

@@ -15,17 +15,26 @@ import { extractBgpProtocolConfig } from "../sessions/session-config";
 type RuntimeTab = "config" | "events";
 
 const { dashboard } = useDashboardStore();
-const { previewConfig, previewContext, contextKey, dirty } = useSessionStore();
+const { previewConfig, previewContext, contextKey, dirty, draft } = useSessionStore();
 const activeTab = ref<RuntimeTab>("config");
 const reader = ref<HTMLDialogElement>();
 const expanded = ref(false);
 const events = computed(() => [...(dashboard.value?.events ?? [])].reverse());
 const preview = computed(() => previewContext.value === contextKey.value ? previewConfig.value : null);
-const isDraft = computed(() => Boolean(preview.value && (dirty.value || !dashboard.value?.selectedPeer?.session)));
+const isDraft = computed(() => preview.value !== null && (dirty.value || !dashboard.value?.selectedPeer?.session));
 const selectedSessionConfig = computed(() => {
   const session = dashboard.value?.selectedPeer?.session;
-  if (!dashboard.value) return null;
-  return preview.value || (session ? extractBgpProtocolConfig(dashboard.value.config, session.protocolName) : null);
+  if (preview.value !== null) return preview.value;
+  if (!dashboard.value || !session || session.enabled === false) return null;
+  return extractBgpProtocolConfig(dashboard.value.config, session.protocolName);
+});
+const configDisplay = computed(() => {
+  if (selectedSessionConfig.value) return selectedSessionConfig.value;
+  if (isDraft.value) return draft.value?.enabled === false
+    ? "# 草稿已停用此会话，应用后不会生成协议块" : "# 当前草稿未生成协议块";
+  const session = dashboard.value?.selectedPeer?.session;
+  if (session?.enabled === false) return "# 会话已停用，未生成协议块";
+  return session ? "# 当前 eBGP 配置暂不可用" : "# 当前 eBGP 会话尚未配置";
 });
 
 function readConfig() {
@@ -93,7 +102,7 @@ function eventTime(event: ChangeEvent) {
     </div>
   </div>
   <div class="tab-panels">
-    <pre id="localConfig" class="tab-panel" :class="{ active: activeTab === 'config' }" role="tabpanel" aria-labelledby="localConfigTab" tabindex="0"><BirdCode :source="selectedSessionConfig ?? (dashboard?.selectedPeer?.session ? '# 当前 eBGP 配置暂不可用' : '# 当前 eBGP 会话尚未配置')" /></pre>
+    <pre id="localConfig" class="tab-panel" :class="{ active: activeTab === 'config' }" role="tabpanel" aria-labelledby="localConfigTab" tabindex="0"><BirdCode :source="configDisplay" /></pre>
     <div id="eventLog" class="tab-panel event-log" :class="{ active: activeTab === 'events' }" role="tabpanel" aria-labelledby="eventLogTab">
       <div v-if="events.length === 0" class="empty-cell"><UiIcon name="clock" :size="20" />尚无变更日志</div>
       <div v-for="(entry, index) in events" v-else :key="`${entry.timestamp}:${entry.nodeId}:${index}`" class="log-row" :class="entry.level">

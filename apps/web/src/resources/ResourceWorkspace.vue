@@ -262,10 +262,10 @@ onBeforeUnmount(() => {
       <template v-for="(tab, index) in tabs" :key="tab.id">
         <span v-if="groupHeadings[tab.id]" class="resource-tab-group" aria-hidden="true">{{ groupHeadings[tab.id] }}</span>
         <button :id="tabDomId(tab.id)" class="resource-tab"
-          :class="{ active: activeTab === tab.id }" type="button" role="tab" :aria-label="tab.label"
+          :class="{ active: activeTab === tab.id }" type="button" role="tab"
           :aria-selected="activeTab === tab.id" :aria-controls="`resource-${tab.id}`" :data-resource-tab="tab.id"
           :tabindex="activeTab === tab.id ? 0 : -1" @click="selectTab(tab.id)" @keydown="moveTab($event, index)">
-          <UiIcon :name="tab.icon" :size="17" />{{ tab.label }}<span v-if="dashboard" class="resource-tab-count" aria-hidden="true">{{ resourceCounts[tab.id] }}</span>
+          <UiIcon :name="tab.icon" :size="17" />{{ tab.label }}<span v-if="dashboard" class="resource-tab-count">{{ resourceCounts[tab.id] }}</span>
         </button>
       </template>
     </nav>
@@ -286,7 +286,7 @@ onBeforeUnmount(() => {
         <button v-for="part in breakdown" :key="part.key" type="button"
           :class="part.key" :aria-pressed="query[shortcutField] === part.key"
           :title="query[shortcutField] === part.key ? '清除此筛选' : '仅看' + part.label"
-          :aria-label="`筛选${part.label}资源，共 ${part.count} 项`" @click="toggleShortcut(part.key)">
+          :aria-label="`${part.label} ${part.count} 项，筛选${part.label}资源`" @click="toggleShortcut(part.key)">
           {{ part.label }} <strong>{{ part.count }}</strong>
         </button>
       </div>
@@ -314,8 +314,7 @@ onBeforeUnmount(() => {
             :disabled="!pageAgentIds.length" @change="togglePageAgents">选择本页 Agent
         </label>
         <button class="resource-select-action" type="button" :disabled="!matchingAgentIds.length || selectedOnly"
-          :aria-label="`选择全部筛选结果（${matchingAgentIds.length} 个 Agent）`"
-          @click="selectAllAgents">{{ filterCount ? '选择匹配的' : '选择全部' }} {{ matchingAgentIds.length }} 个 Agent</button>
+          @click="selectAllAgents">选择全部筛选结果（{{ matchingAgentIds.length }} 个 Agent）</button>
         <span class="selection-count" role="status">已选 {{ selectedNodeIds.length }} 个<span v-if="selectedNodeIds.length"> · 跨页保留<span v-if="offPageSelectionCount">（{{ offPageSelectionCount }} 个不在本页）</span></span></span>
         <button v-if="selectedNodeIds.length" class="resource-select-action" type="button" :aria-pressed="selectedOnly"
           @click="selectedOnly = !selectedOnly">仅看已选</button>

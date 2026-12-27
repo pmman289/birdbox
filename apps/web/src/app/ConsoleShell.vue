@@ -31,6 +31,7 @@ const loadOspf = () => import("../ospf/OspfWorkspace.vue");
 const loadAudit = () => import("../audit/AuditWorkspace.vue");
 const ibgp = ref<{ confirmLeave: (logout?: boolean) => boolean }>();
 const ospf = ref<{ confirmLogout: () => boolean }>();
+const header = ref<InstanceType<typeof ConsoleHeader>>();
 const overview = ref<InstanceType<typeof DashboardOverview>>();
 const quickJump = ref<InstanceType<typeof QuickJump>>();
 const account = ref<InstanceType<typeof AccountDialog>>();
@@ -90,6 +91,8 @@ function activate(workspace: Workspace, target?: ResourceWorkspaceTarget, acknow
 function acceptOspf(): void {
   ospfWarning.value?.close();
   activate("ospfWorkspace", undefined, true);
+  // Native dialogs restore focus to the tab that opened them.
+  void nextTick(() => header.value?.focusSelectedTab());
 }
 
 async function navigate(target: Destination): Promise<void> {
@@ -142,7 +145,7 @@ onBeforeUnmount(() => {
 
 <template>
   <a href="#appMain" class="skip-to-main">跳到工作区</a>
-  <ConsoleHeader :theme="theme" :active="active" :health="health" :nodes="dashboard?.health.nodeStatuses" :warning="warning" :loading="loading"
+  <ConsoleHeader ref="header" :theme="theme" :active="active" :health="health" :nodes="dashboard?.health.nodeStatuses" :warning="warning" :loading="loading"
     @toggle-theme="emit('toggleTheme')" @select="activate" @refresh="retry"
     @jump="quickJump?.open()" @node="id => navigate({ kind: 'session', nodeId: id, peerId: null })" @settings="account?.open()" @logout="logout" />
   <QuickJump ref="quickJump" @navigate="navigate" />
@@ -159,7 +162,7 @@ onBeforeUnmount(() => {
       <section id="sessionWorkspace" class="workspace-panel" role="tabpanel"
         aria-labelledby="sessionWorkspaceTab" :hidden="active !== 'sessionWorkspace'">
         <div v-if="dashboard || !dashboardError" id="dashboardOverviewApp" class="dashboard-overview-host">
-          <DashboardOverview ref="overview" :select="selectDashboard" :stale="stale" />
+          <DashboardOverview ref="overview" :select="selectDashboard" :stale="stale" :error="dashboardError" />
         </div>
         <div v-show="dashboard?.node" class="session-workspace-grid" :class="{ 'single-column': !hasPeers }">
           <div v-show="hasPeers" id="sessionEditorApp">

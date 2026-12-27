@@ -39,11 +39,15 @@ function moveTab(event: KeyboardEvent, current: number) {
   if (!next) return;
   event.preventDefault();
   emit("select", next.id);
-  void nextTick(() => {
-    // Leaving a draft may be cancelled, or OSPF may be waiting for confirmation.
-    if (!document.querySelector("dialog[open]")) tabs.value?.querySelector<HTMLButtonElement>('[aria-selected="true"]')?.focus();
-  });
+  void nextTick(focusSelectedTab);
 }
+
+// Leaving a draft may be cancelled, or OSPF may be waiting for confirmation.
+function focusSelectedTab() {
+  if (!document.querySelector("dialog[open]")) tabs.value?.querySelector<HTMLButtonElement>('[aria-selected="true"]')?.focus();
+}
+
+defineExpose({ focusSelectedTab });
 
 function closeStatus() {
   expanded.value = false;
@@ -87,7 +91,7 @@ onBeforeUnmount(() => {
         </button>
       </nav>
       <div class="header-actions">
-        <button type="button" class="quick-trigger icon-button" title="快速跳转" aria-label="快速跳转"
+        <button type="button" class="quick-trigger icon-button" title="快速跳转" :aria-label="'快速跳转 ' + shortcut"
           aria-keyshortcuts="Control+k Meta+k" aria-haspopup="dialog" @click="emit('jump')">
           <UiIcon name="search" :size="18" /><span>快速跳转</span><kbd>{{ shortcut }}</kbd>
         </button>

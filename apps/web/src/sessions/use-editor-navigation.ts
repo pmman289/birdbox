@@ -15,8 +15,10 @@ export function useEditorNavigation(form: Ref<HTMLFormElement | null>) {
     function update() {
       frame = 0;
       if (!nav?.offsetHeight || !panel || !actions) return;
-      const top = nav.getBoundingClientRect().bottom;
-      const bottom = Math.min(innerHeight, panel.getBoundingClientRect().bottom, actions.getBoundingClientRect().top);
+      const bounds = panel.getBoundingClientRect();
+      // In a short viewport the step bar scrolls away with the form.
+      const top = Math.max(0, bounds.top, nav.getBoundingClientRect().bottom);
+      const bottom = Math.min(innerHeight, bounds.bottom, actions.getBoundingClientRect().top);
       if (top >= bottom) return;
       // The final review can be shorter than the remaining viewport.
       const selected = sections.find(section =>
@@ -28,12 +30,15 @@ export function useEditorNavigation(form: Ref<HTMLFormElement | null>) {
     }
     const observer = new ResizeObserver(schedule);
     observer.observe(element);
+    observer.observe(panel);
+    window.addEventListener("resize", schedule);
     panel.addEventListener("scroll", schedule, { passive: true });
     window.addEventListener("scroll", schedule, { passive: true });
     cleanup(() => {
       observer.disconnect();
       panel.removeEventListener("scroll", schedule);
       window.removeEventListener("scroll", schedule);
+      window.removeEventListener("resize", schedule);
       cancelAnimationFrame(frame);
     });
   }, { flush: "post" });

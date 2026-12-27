@@ -155,4 +155,10 @@ html[data-theme="dark"] .flight-map {
   .landscape { width: 160%; left: -12%; height: 74%; top: 26%; }
 }
 @media (max-height: 640px) and (max-width: 880px) { .swift-scene { display: none; } }
+@media (min-width: 660px) and (max-width: 880px) and (max-height: 540px) {
+  .swift-scene { display: block; left: 24%; top: 48%; width: min(45vw, 76svh); }
+}
+@media (min-width: 600px) and (max-height: 560px) {
+  .auth-setup .swift-scene { display: none; }
+}
 </style>

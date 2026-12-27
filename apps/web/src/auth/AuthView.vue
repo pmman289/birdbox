@@ -168,7 +168,7 @@ onBeforeUnmount(() => {
     <img :src="'/birdbox.svg'" alt="" width="44" height="44">
     <span>正在连接 Birdbox…</span>
   </div>
-  <section v-else id="authView" class="auth-view" aria-labelledby="authTitle" :hidden="!visible">
+  <section v-else id="authView" class="auth-view" :class="{ 'auth-setup': setupMode }" aria-labelledby="authTitle" :hidden="!visible">
     <header class="auth-top">
       <div class="brand-block">
         <img :src="'/birdbox.svg'" alt="" width="38" height="38">

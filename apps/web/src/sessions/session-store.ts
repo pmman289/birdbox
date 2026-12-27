@@ -50,7 +50,8 @@ function resetDraft(clearPreview = true): void {
 
 function setPreviewConfig(config: string | null, context = contextKey.value): void {
   previewConfig.value = config;
-  previewContext.value = config ? context : null;
+  // An empty string is the valid preview of a disabled BGP session.
+  previewContext.value = config !== null ? context : null;
 }
 
 function replaceDraft(next: SessionDraft | null, markDirty = true): void {

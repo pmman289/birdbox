@@ -90,8 +90,8 @@ const configLabel = computed(() => {
         <button class="secondary-button" type="button" :disabled="actionPending !== null || !ready || conflicted" @click="emit('draft')">
           {{ actionPending === "draft" ? "保存中" : "保存草稿" }}
         </button>
-        <button class="secondary-button" type="button" aria-label="预检配置" :disabled="actionPending !== null || !ready || conflicted" @click="emit('preview')">
-          {{ actionPending === "preview" ? "正在预检" : "预检" }}<span v-if="actionPending !== 'preview'">并查看变更</span>
+        <button class="secondary-button" type="button" title="预检并查看变更" :disabled="actionPending !== null || !ready || conflicted" @click="emit('preview')">
+          {{ actionPending === "preview" ? "正在预检" : "预检配置" }}
         </button>
         <button class="primary-button" type="button" aria-label="保存并应用" :disabled="actionPending !== null || !ready || conflicted" @click="emit('save')">
           <UiIcon name="check" :size="17" /><span v-if="actionPending !== 'save'">保存并</span>{{ actionPending === "save" ? "正在应用" : "应用" }}

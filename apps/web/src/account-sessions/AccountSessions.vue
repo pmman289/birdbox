@@ -171,8 +171,8 @@ onBeforeUnmount(() => {
     <div class="account-session-list" aria-live="polite">
       <p v-if="loading" class="account-session-empty">正在加载会话...</p>
       <template v-else-if="sessions.length">
-        <div v-for="session in sessions" :key="session.id" class="account-session-row">
-          <div class="account-session-copy">
+        <div v-for="(session, index) in sessions" :key="session.id" class="account-session-row">
+          <div :id="'accountSessionDetails-' + index" class="account-session-copy">
             <div class="account-session-title">
               <strong>{{ session.address || "来源地址未知" }}</strong>
               <span v-if="session.current" class="account-session-current">当前会话</span>
@@ -188,6 +188,7 @@ onBeforeUnmount(() => {
             class="text-danger-button"
             type="button"
             :disabled="unavailable"
+            :aria-describedby="'accountSessionDetails-' + index"
             @click="revokeSession(session)"
           >
             {{ pendingAction === session.id ? (session.current ? "正在退出" : "正在注销") : (session.current ? "退出此会话" : "注销") }}

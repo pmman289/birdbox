@@ -79,7 +79,7 @@ defineExpose({ open: openAccountSettings });
       </FormHeader>
       <div ref="body" class="form-body">
         <label class="appearance-pref toggle-row">
-          <span><strong>减少动态效果</strong><small>仅适用于此浏览器。关闭时跟随系统设置。</small></span>
+          <span><strong>减少动态效果</strong><small>仅限此浏览器，关闭时跟随系统。</small></span>
           <input id="reduceMotion" type="checkbox" role="switch" :checked="motionPreference"
             @change="setReducedMotion(($event.target as HTMLInputElement).checked)">
           <i aria-hidden="true"></i>
@@ -102,7 +102,7 @@ defineExpose({ open: openAccountSettings });
 
 
 <style scoped>
-.appearance-pref { margin: 0 0 20px; padding: 14px 16px; border-radius: 10px; }
+.appearance-pref { margin: 0 0 20px; padding: 14px 16px; gap: 12px; border-radius: 10px; }
 .appearance-pref strong, .appearance-pref small { display: block; }
 .appearance-pref strong { font-size: 14px; }
 .appearance-pref small { font-size: 12px; margin-top: 3px; color: var(--muted); font-weight: 400; }

@@ -13,6 +13,7 @@ import PeerSessionDetail from "./PeerSessionDetail.vue";
 const props = defineProps<{
   select: (nodeId: string | null, peerId: string | null) => Promise<boolean>;
   stale: boolean;
+  error: string;
 }>();
 const { dashboard, loading, updatedAt } = useDashboardStore();
 const topology = ref<InstanceType<typeof PeerTopology>>();
@@ -180,7 +181,7 @@ defineExpose({ jumpTo, locatePeer, targetHidden });
     </div>
 
     <PeerTopology v-if="node && peers.length" ref="topology" :node="node" :entries="rows"
-      :selected-id="selectedPeerId" :loading="loading" :stale="stale" @select="choose(node.id, $event, 'map', true)" />
+      :selected-id="selectedPeerId" :loading="loading" :stale="stale" :error="error" @select="choose(node.id, $event, 'map', true)" />
     <div v-if="node && dashboard && (!dashboard.runtime.reachable || !dashboard.runtime.bird2)" class="node-diagnostic" role="status">
       <UiIcon name="warning" :size="17" />
       <div>

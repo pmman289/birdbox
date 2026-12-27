@@ -11,6 +11,7 @@ const props = defineProps<{
   selectedId: string;
   loading: boolean;
   stale: boolean;
+  error: string;
 }>();
 const emit = defineEmits<{ select: [id: string] }>();
 const dialog = ref<HTMLDialogElement>();
@@ -73,13 +74,14 @@ defineExpose({ open, close });
     <div class="map-tools">
       <label class="map-search">
         <UiIcon name="search" :size="16" />
-        <input v-model="search" type="search" maxlength="180" placeholder="名称、IP、ASN 或协议名" aria-label="搜索拓扑中的 Peer">
+        <input v-model="search" type="search" maxlength="180" placeholder="名称 / IP / ASN / 协议" aria-label="搜索拓扑中的 Peer">
       </label>
       <button class="secondary-button" type="button" :aria-pressed="attentionOnly" @click="attentionOnly = !attentionOnly">
         <UiIcon name="warning" :size="15" />只看待关注
       </button>
     </div>
-    <div v-if="stale" role="status" class="map-warning">节点状态待刷新，显示上次获取的连接状态。</div>
+    <div v-if="error" role="alert" class="map-warning map-error">{{ error }} <span>可重新选择 Peer 重试。</span></div>
+    <div v-else-if="stale" role="status" class="map-warning">节点状态待刷新，显示上次获取的连接状态。</div>
     <div ref="viewport" class="map-viewport" :class="{ stale }">
       <div v-if="shown.length" class="map-graph" :style="{ '--items': shown.length }">
         <div class="map-hub">
@@ -132,7 +134,8 @@ header { padding-block: 16px; }
 h2 { margin: 0; }
 h2 svg, .map-search:focus-within svg { color: var(--accent); }
 .map-tools { padding-bottom: 16px; }
-.map-warning { padding: 8px 16px; font-size: 13px; color: var(--amber-text); background: var(--amber-soft); }
+.map-warning { flex: none; max-height: 22dvh; overflow: auto; overflow-wrap: anywhere; padding: 8px 16px; font-size: 13px; color: var(--amber-text); background: var(--amber-soft); }
+.map-error { color: var(--red); background: var(--red-soft); }
 .map-search { flex: 1; min-width: 0; position: relative; }
 .map-search svg { position: absolute; left: 12px; color: var(--muted); }
 .map-search input { padding-left: 36px; }
@@ -209,6 +212,11 @@ footer > span:first-child { margin-right: auto; }
   .map-tools button { padding-inline: 8px; }
   .map-tools button svg { display: none; }
   .map-search input { font-size: 13px; }
+}
+@media (max-width: 359px) {
+  .map-search svg { display: none; }
+  .map-search input { padding-inline: 8px; }
+  .map-tools { gap: 6px; }
 }
 @media (max-height: 520px) {
   header, footer { padding-block: 6px; }

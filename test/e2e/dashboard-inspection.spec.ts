@@ -38,6 +38,12 @@ async function populated(page: Page, count = 1) {
         id: "remote_" + n, session: null, protocol: null,
       });
     }
+    const requested = new URL(route.request().url()).searchParams.get("peerId");
+    const target = data.peers.find(row => row.id === requested);
+    if (target) {
+      data.selectedPeer = target;
+      data.selection.peerId = target.id;
+    }
     await route.fulfill({ response: upstream, json: data });
   });
   await page.route("**/api/nodes/*/runtime", async route => {
@@ -218,4 +224,21 @@ test("失去当前节点的运行态时暂停已建立连线，拓扑和详情�
   await expect(link).toHaveClass(/established/);
   await page.keyboard.press("Escape");
   await expect.poll(animation).not.toBe("none");
+});
+
+test("从拓扑切换 Peer 失败时弹窗内保留检索结果并允许重试", async ({ page }) => {
+  await populated(page, 3);
+  await page.getByRole("button", { name: "Peer 拓扑", exact: true }).click();
+  const graph = page.getByRole("dialog", { name: "Peer 拓扑" });
+  await graph.getByRole("searchbox").fill("AS64501");
+  const target = graph.locator(".map-peer");
+  await expect(target).toHaveCount(1);
+  await page.route("**/api/dashboard**", route =>
+    route.fulfill({ status: 503, json: { error: "暂时无法读取邻居信息" } }), { times: 1 });
+  await target.click();
+  await expect(graph.getByRole("alert")).toContainText("暂时无法读取邻居信息");
+  await expect(graph.getByRole("searchbox")).toHaveValue("AS64501");
+  await target.click();
+  await expect(graph).toBeHidden();
+  await expect(page.locator(".ebgp-detail-head")).toContainText("远端 1");
 });

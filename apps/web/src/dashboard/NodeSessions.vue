@@ -65,8 +65,9 @@ watch(last, value => { if (page.value > value) turn(value); });
           :class="{ inspected: peer.id === dashboard?.selection.peerId }">
           <td><strong>{{ peer.name }}</strong><code>{{ peer.address }}</code></td>
           <td>
-            <button v-if="peer.session" class="table-state-button" type="button" :aria-label="`查看 ${peer.name} 的协议状态详情`"
+            <button v-if="peer.session" class="table-state-button" type="button"
               @click="open(peer.id, 'protocol-details')">
+              <span class="visually-hidden">查看 {{ peer.name }} 的协议状态详情，</span>
               <span class="table-state" :class="status.className">{{ status.label }}</span>
             </button>
             <span v-else class="table-state">未配置</span>
@@ -74,8 +75,9 @@ watch(last, value => { if (page.value > value) turn(value); });
           </td>
           <td>
             <button v-if="peer.session" class="route-summary-button" type="button"
-              :disabled="!routesAvailable(peer, dashboard)" :aria-label="`查看 ${peer.name} 的路由明细`"
+              :disabled="!routesAvailable(peer, dashboard)"
               @click="open(peer.id, 'routes')">
+              <span class="visually-hidden">查看 {{ peer.name }} 的路由明细，导入 / 导出</span>
               <span class="route-summary-copy">
                 <span v-for="family in families" :key="family">
                   <b>{{ familyLabel(family) }}</b>
