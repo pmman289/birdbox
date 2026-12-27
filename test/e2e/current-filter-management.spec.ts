@@ -69,11 +69,20 @@ test("当前项 Filter 代码输入可进入 eBGP 预检且不要求共享 Filte
 test("属性动作只在确认预检凭据后插入原会话草稿，编辑后重新预检", async ({ page }) => {
   const writes: Array<Record<string, unknown>> = [];
   let draft: Record<string, unknown> = {};
+  let committedRevision: number | undefined;
+  // The mocked write never reaches the fixture database. Its polling endpoints
+  // must still report the committed revision when the preview is debounced.
+  await page.route(/\/api\/nodes\/(?:[^/?]+\/runtime|health)(?:\?.*)?$/, async route => {
+    if (committedRevision === undefined) return route.fallback();
+    const response = await route.fetch();
+    await route.fulfill({ response, json: { ...await response.json(), inventoryRevision: committedRevision } });
+  });
   await page.route("**/api/functions", async route => {
     const body = route.request().postDataJSON();
     writes.push(body);
     const { inventoryRevision, previewId, candidateHash, mode, ...resource } = body;
-    await route.fulfill({ json: { resource, inventoryRevision: inventoryRevision + 1, inventory: { functions: [resource] }, deployment: deploymentReport() } });
+    committedRevision = inventoryRevision + 1;
+    await route.fulfill({ json: { resource, inventoryRevision: committedRevision, inventory: { functions: [resource] }, deployment: deploymentReport() } });
   });
   await page.route("**/api/sessions/preview", async route => {
     const session = route.request().postDataJSON();
@@ -112,6 +121,8 @@ test("属性动作只在确认预检凭据后插入原会话草稿，编辑后�
   await expect(review).toContainText("bgp_local_pref = 140");
   await dialog.getByRole("button", { name: "确认创建并加入策略" }).click();
   await expect(dialog).toBeHidden();
+  // Exercise the background refresh between accepting a Function and previewing the edited draft.
+  await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
   await expect(policy.locator("summary")).toContainText("1 个 Function");
   expect(writes).toHaveLength(1);
   expect(writes[0]).toMatchObject({
